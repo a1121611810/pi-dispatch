@@ -5,6 +5,32 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.0] - 2026-11-29
+
+### 新增
+
+- `session-audit` 新增 `--format minimax`：读 Minimax Code 的
+  `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`。入参可以是文件，也可以是会话目录
+  （自动取该目录下的 `messages.jsonl`，**不递归**——会话目录里的 `.history-mutation-*/` 是变更历史副本）。
+  - `details` 三种互斥形态（`execution` / `ptc` / `status`）分别定口径。另有一批老会话
+    **整个 `details` 缺失**（5258 条 bash），那批按显式布尔 `isError` 判：`false ⇒ 0`；
+    `true ⇒ 从文本尾部读退出码标记，读不到 ⇒ 1`。
+  - `status: "completed"` **不等于**命令成功：PTC 里 213 条 completed 却带非零退出码，
+    靠 `PTC Bash child <id> … exit code N` 标记按 `child_tool_call_id` 认回来（213/213 对得上）。
+  - PTC 的 `completed` 且无标记 ⇒ **不产收据**：child_call 只有 8 个键，没有一个是退出码。
+  - 被策略 / 校验 / 中止拦下的命令（`Permission denied for bash` 等 7 类签名）不产收据 ——
+    给一个从没执行的命令兑现负评，会把诚实的失败自述做成「有收据的失败」。
+  - 信封闸：缺 `message_id` / `turn_id` 的行不认。别家日志（claude 的信封最像）因此退 `2`，
+    而不是"认出"几条消息后静默给一个判词（那会是一条退出码 0 的假绿）。
+  - 用户转向按**会话级** `canonicalTextRange` 门判别：本会话出现过该字段就按区间切人话
+    （空区间取 `genuineUserQueryText`）；整份会话一条都没有的（2026-03…08 那批）退回前缀黑名单 ——
+    否则那批会话的真人话会被整类判成注入，`stale` 永不再触发。
+- 真夹具 `test/fixtures/session-audit/minimax-{write,flat,readonly}.jsonl`（真实会话裁剪 + 脱敏）。
+- `scripts/sanitize-fixture.ts`：补 `message_id` / `turn_id` / `toolCallId` / `child_tool_call_id` /
+  `parent_tool_call_id` / `task_id` 六个键，以及 `bg_` / `msg-` / `turn_` 三种前缀的映射
+  （`turn_id` 实测有 6 种形状，只靠 uuid 正则兜不住）。
+- 破坏点 16 条（`scripts/breakpoints.ts`），全部 killed。
+
 ## [0.3.0] - 2026-11-28
 
 ### 新增
