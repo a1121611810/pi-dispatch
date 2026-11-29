@@ -114,7 +114,7 @@ npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 # 判词 verified    自述 2 路径 / 1 命令   收据 2 路径 / 3 命令
 ```
 
-- `--format codex|claude|pi|kimi` —— 读哪种日志；`kimi` 可以给 `wire.jsonl`，也可以直接给会话目录（自动取 `agents/main/wire.jsonl`）；
+- `--format codex|claude|pi|kimi|minimax` —— 读哪种日志；`kimi` 可以给 `wire.jsonl`，也可以直接给会话目录（自动取 `agents/main/wire.jsonl`）；`minimax` 读 `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`（自动识别 execution / ptc / flat 三种布局）；
 - `--cwd DIR` —— 解析自述里相对路径的基准；
 - `--max N` —— 只留最近 N 条命令、最先 N 条路径收据（默认全留）；
 - `--json` —— 完整记录；`--strict` —— 把 `unclaimed` 也当失败。
@@ -133,6 +133,8 @@ npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 
 kimi 另有两处已知盲区：**只读主代理**（子代理 `agents/agent-*` 的读写不算主链收据），以及
 **wire 1.0 与只有 `context.append_message` 的会话不支持**（退 `2` 并在文案里点名）。
+
+minimax 的盲区是**没有退出码标记的命令**：PTC 布局里，`completed` 但输出里没写 `PTC Bash child <id> completed with exit code N` 这种 marker 的 bash 子调用（占 PTC bash 子调用的近 9 成）一律不产命令收据，所以这类会话里「跑通了」的自述会落 `unverified` —— 这是**没有观测到证据**，不是判定它在撒谎。另外 flat 布局里超时（`reason!=exited`）/取消的命令同样没有结构化码，也不产收据。
 
 ```ts
 import { audit } from "@goodali/pi-dispatch/audit";

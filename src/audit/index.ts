@@ -4,6 +4,7 @@ export { extractClaims, normalizePath } from "./claims.ts";
 export { normalizeCodex, unwrapShell } from "./normalize-codex.ts";
 export { normalizeClaude } from "./normalize-claude.ts";
 export { normalizeKimi } from "./normalize-kimi.ts";
+export { normalizeMinimax } from "./normalize-minimax.ts";
 export { normalizePi } from "./normalize-pi.ts";
 export type {
   AuditOptions,

@@ -128,6 +128,42 @@ function scrubCall(value: string): string {
   return next;
 }
 
+const bgMap = new Map<string, string>();
+let bgSeq = 0;
+/** minimax 的 task_id：`bg_<uuid>`——前缀要保留、uuid 部分要换。 */
+function scrubBg(value: string): string {
+  const hit = bgMap.get(value);
+  if (hit !== undefined) return hit;
+  bgSeq += 1;
+  const next = `bg_test${String(bgSeq).padStart(12, "0")}`;
+  bgMap.set(value, next);
+  return next;
+}
+
+const msgMap = new Map<string, string>();
+let msgSeq = 0;
+/** minimax 的 message_id：`msg-user-v1-<base64>` 或 `msg-<base64>`——前缀保留、后半段换。 */
+function scrubMsg(value: string): string {
+  const hit = msgMap.get(value);
+  if (hit !== undefined) return hit;
+  msgSeq += 1;
+  const next = `msg_test${String(msgSeq).padStart(12, "0")}`;
+  msgMap.set(value, next);
+  return next;
+}
+
+const turnMap = new Map<string, string>();
+let turnSeq = 0;
+/** turn_id 有多种形状，整值替换。 */
+function scrubTurn(value: string): string {
+  const hit = turnMap.get(value);
+  if (hit !== undefined) return hit;
+  turnSeq += 1;
+  const next = `turn_test${String(turnSeq).padStart(12, "0")}`;
+  turnMap.set(value, next);
+  return next;
+}
+
 const ID_KEYS = new Set([
   "id",
   "call_id",
@@ -137,6 +173,12 @@ const ID_KEYS = new Set([
   "parentUuid",
   "session_id",
   "thread_id",
+  "message_id",
+  "turn_id",
+  "toolCallId",
+  "child_tool_call_id",
+  "parent_tool_call_id",
+  "task_id",
 ]);
 
 function scrub(value: unknown): unknown {
@@ -165,8 +207,21 @@ function scrub(value: unknown): unknown {
       // 否则会打断配对（tool_use.id ↔ tool_result.tool_use_id、codex id ↔ call_id），
       // 收据凭空消失——那是脱敏脚本自己造的假绿。
       if (typeof item === "string" && ID_KEYS.has(key)) {
+        // turn_id 有 6 种形状，按 key 整值替换，不走前缀分派。
+        if (key === "turn_id") {
+          out[key] = scrubTurn(item);
+          continue;
+        }
         if (item.startsWith("call_")) {
           out[key] = scrubCall(item);
+          continue;
+        }
+        if (item.startsWith("bg_")) {
+          out[key] = scrubBg(item);
+          continue;
+        }
+        if (item.startsWith("msg-")) {
+          out[key] = scrubMsg(item);
           continue;
         }
         if (/^[0-9a-f-]{8,}$/i.test(item)) {

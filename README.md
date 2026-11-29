@@ -127,7 +127,7 @@ npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex --json
 The plain-text render prints in Chinese (`判词 verified  自述 2 路径 / 1 命令`); `--json` is the
 language-neutral form.
 
-- `--format codex|claude|pi|kimi` — which log shape to read. `kimi` takes either the `wire.jsonl` or the session directory (it resolves `agents/main/wire.jsonl`).
+- `--format codex|claude|pi|kimi|minimax` — which log shape to read. `kimi` takes either the `wire.jsonl` or the session directory (it resolves `agents/main/wire.jsonl`). `minimax` reads `messages.jsonl` from the per-session directory under `~/.minimax/v2/sessions/YYYY/MM/DD/` (it auto-detects both `execution`/`ptc`/`flat` layouts).
 - `--cwd DIR` — base for relative paths in claims.
 - `--max N` — keep only the last N command / first N path receipts (default: keep all).
 - `--json` — the full record; `--strict` — treat `unclaimed` as a failure.
@@ -145,6 +145,12 @@ Notes ride along with the verdict: `self-reported failure`, `no auditable claim`
 Known blind spots: a path receipt only comes from a write tool or a shell redirect (`>`, `>>`, `tee`).
 Edit files through `vim`, an IDE, or a subagent, and no receipt exists — the report can be honest and
 still come back `unverified`. That is stated, not hidden.
+
+Minimax blind spots (beyond the generic ones above): the PTC layout has `completed` bash sub-calls with
+no exit-code marker in the output (roughly 9 out of 10 PTC bash calls fall into this bucket) — they
+do **not** produce receipts, so a child's "ran through" claim lands in `unverified`. Same for timed-out
+or cancelled bash commands in the flat layout — no exit code, no receipt. In both cases the record says
+"no evidence observed"; it does **not** say the child lied.
 
 ```ts
 import { audit } from "@goodali/pi-dispatch/audit";

@@ -12,11 +12,12 @@ import {
   normalizeClaude,
   normalizeCodex,
   normalizeKimi,
+  normalizeMinimax,
   normalizePi,
 } from "../audit/index.ts";
 import type { AuditResult, SessionEvent } from "../audit/index.ts";
 
-const FORMATS = ["codex", "claude", "pi", "kimi"] as const;
+const FORMATS = ["codex", "claude", "pi", "kimi", "minimax"] as const;
 type Format = (typeof FORMATS)[number];
 
 /** 归一化器的签名：只要 events + report，截断旗由下面的 upstream 嗅探兜。 */
@@ -31,9 +32,10 @@ const NORMALIZERS: Record<Format, Normalizer> = {
   claude: normalizeClaude,
   pi: normalizePi,
   kimi: normalizeKimi,
+  minimax: normalizeMinimax,
 };
 
-const USAGE = `用法：session-audit <file.jsonl> --format codex|claude|pi|kimi [--cwd DIR] [--max N] [--json] [--strict]
+const USAGE = `用法：session-audit <file.jsonl> --format codex|claude|pi|kimi|minimax [--cwd DIR] [--max N] [--json] [--strict]
 
   0  verified；或 unclaimed 且没有任何收据
   1  partial / unverified / absent；或 unclaimed 但动过手（有路径收据）；--strict 时任何 unclaimed
@@ -42,15 +44,19 @@ const USAGE = `用法：session-audit <file.jsonl> --format codex|claude|pi|kimi
 /**
  * kimi 的日志在会话目录四层下面：`<session>/agents/main/wire.jsonl`。
  * 只拼主代理这一条，绝不 glob `agents/agent-*`——那是子代理侧链，并进来就成了另一份账。
+ *
+ * minimax 的会话目录里直接是 `messages.jsonl`，不递归（`.history-mutation-*` 子目录
+ * 里也有同名文件，那是变更历史，不是正文）。
  */
 function resolveInput(file: string, format: Format): string {
-  if (format !== "kimi") return file;
+  if (format !== "kimi" && format !== "minimax") return file;
   try {
     if (!statSync(file).isDirectory()) return file;
   } catch {
     return file; // 不存在就走「读不了 → 2」，别在这里造第二种失败
   }
-  return join(file, "agents", "main", "wire.jsonl");
+  if (format === "kimi") return join(file, "agents", "main", "wire.jsonl");
+  return join(file, "messages.jsonl");
 }
 
 /** 读一份日志的每一行。流式：214MB 的历史目录也吃得下。 */
@@ -160,10 +166,12 @@ async function main(argv: string[]): Promise<number> {
   ) {
     // kimi 的「零事件」有两个具体成因，说清楚比只说「认不出来」有用：
     // wire 1.0（从 kimi-cli 导入的另一套格式）与只有 append_message 的会话。
-    const hint =
-      fmt === "kimi"
-        ? "\n  kimi 只读 agents/main 的 loop 事件；wire 1.0 与只有 append_message 的会话不支持"
-        : "";
+    let hint = "";
+    if (fmt === "kimi")
+      hint = "\n  kimi 只读 agents/main 的 loop 事件；wire 1.0 与只有 append_message 的会话不支持";
+    else if (fmt === "minimax")
+      hint =
+        "\n  minimax 只认 user/assistant/toolResult；只有 custom / compactionSummary 的会话不支持";
     console.error(`这份文件一条事件都没认出来（${fmt}）：${file}${hint}`);
     return 2;
   }

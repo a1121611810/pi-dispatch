@@ -287,3 +287,70 @@ test("CLI：--json 走管道不被截断（128 KiB 之后还在）", () => {
     assert.equal(parsed.receipts.commands.length, 4000, "一条都不能丢");
   });
 });
+
+// ── minimax CLI ────────────────────────────────────────────────────────────
+
+const minimaxLines = (): string[] => [
+  JSON.stringify({
+    message_id: "u1",
+    turn_id: "t1",
+    message: { role: "user", content: "改 src/a.ts" },
+  }),
+  JSON.stringify({
+    message_id: "a1",
+    turn_id: "t1",
+    message: {
+      role: "assistant",
+      content: [
+        { type: "text", text: "我来改一下。" },
+        { type: "toolCall", id: "tc1", name: "write", arguments: { path: "src/a.ts" } },
+      ],
+    },
+  }),
+  JSON.stringify({
+    message_id: "r1",
+    turn_id: "t1",
+    message: {
+      role: "toolResult",
+      toolCallId: "tc1",
+      toolName: "write",
+      details: { status: "completed" },
+      isError: false,
+    },
+  }),
+  JSON.stringify({
+    message_id: "a2",
+    turn_id: "t1",
+    message: { role: "assistant", content: "改完了 `src/a.ts`。" },
+  }),
+];
+
+test("CLI：--format minimax 能读 messages.jsonl", () => {
+  withFixture(minimaxLines(), (path) => {
+    const result = run([path, "--format", "minimax", "--json"]);
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /"deliverable": "verified"/);
+  });
+});
+
+test("CLI：--format minimax 收会话目录，解析其中的 messages.jsonl", () => {
+  // minimax 的会话目录：messages.jsonl 直接在目录根，不递归。
+  const dir = mkdtempSync(join(tmpdir(), "session-audit-minimax-"));
+  try {
+    writeFileSync(join(dir, "messages.jsonl"), minimaxLines().join("\n"), "utf8");
+    // 历史目录里也有同名文件——.history-mutation-* 子目录应当被忽略。
+    mkdirSync(join(dir, ".history-mutation-1"), { recursive: true });
+    writeFileSync(join(dir, ".history-mutation-1", "messages.jsonl"), "not json\n", "utf8");
+    const result = run([dir, "--format", "minimax", "--json"]);
+    assert.equal(result.status, 0, "只解析目录根 messages.jsonl");
+    assert.match(result.stdout, /"deliverable": "verified"/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI：--format minimax 读 claude 夹具 ⇒ 2", () => {
+  const path = join(root, "test/fixtures/session-audit/claude-write.jsonl");
+  const result = run([path, "--format", "minimax"]);
+  assert.equal(result.status, 2);
+});

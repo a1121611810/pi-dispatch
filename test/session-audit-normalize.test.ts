@@ -9,6 +9,7 @@ import {
   normalizeClaude,
   normalizeCodex,
   normalizeKimi,
+  normalizeMinimax,
   normalizePi,
   unwrapShell,
 } from "../src/audit/index.ts";
@@ -2161,4 +2162,601 @@ test("kimi：多条终态交叠时，只有报告之前的那几条算数", () =
     "两条都在报告之前，按终态到达顺序插回；第三条在报告之后，丢掉",
   );
   assert.equal(audit(normalized.events, normalized.report).deliverable, "verified");
+});
+
+// ── minimax：三种形态（execution / flat / ptc）的坑 ─────────────────────────
+// 夹具裁剪规则（`minimax-{write,flat,readonly}.jsonl`，来自真会话）：整份会话，
+// 未裁——直接是真机原始导出，所以产量断言可与脚本输出一对一核。
+
+const MX = {
+  msg: (message: unknown): string => JSON.stringify({ message_id: "m1", turn_id: "t1", message }),
+  user: (
+    text: string,
+    range?: { startOffset: number; endOffset: number },
+    genuine?: string,
+  ): string =>
+    MX.msg({
+      role: "user",
+      content: [{ type: "text", text }],
+      ...(range === undefined ? {} : { canonicalTextRange: range }),
+      ...(genuine === undefined ? {} : { genuineUserQueryText: genuine }),
+    }),
+  assistant: (blocks: unknown[], text?: string): string =>
+    MX.msg({
+      role: "assistant",
+      content: text !== undefined ? text : blocks,
+    }),
+  toolCall: (id: string, name: string, args: unknown): unknown => ({
+    type: "toolCall",
+    id,
+    name,
+    arguments: args,
+  }),
+  toolResult: (
+    id: string,
+    opts: {
+      details?: unknown;
+      isError?: boolean;
+      content?: unknown;
+      toolName?: string;
+    } = {},
+  ): string =>
+    MX.msg({
+      role: "toolResult",
+      toolCallId: id,
+      toolName: opts.toolName,
+      details: opts.details,
+      isError: opts.isError,
+      content: opts.content,
+    }),
+};
+
+// ── execution 形态 ──────────────────────────────────────────────────────────
+
+test("minimax：execution 的退出码只在 reason=exited 时才是数字", () => {
+  // 独立 toolCallId：pending 在第一次配对后被 delete，第二次不配对，
+  // 所以超时那条跟 exited 那条必须各自一个 toolCall + toolResult 对。
+  const result = normalizeMinimax([
+    MX.user("跑 pnpm test"),
+    MX.assistant([
+      MX.toolCall("t1", "bash", { command: "pnpm timeout" }),
+      MX.toolCall("t2", "bash", { command: "pnpm test" }),
+      MX.toolCall("t3", "bash", { command: "pnpm killed" }),
+    ]),
+    MX.toolResult("t1", {
+      toolName: "bash",
+      details: { execution: { reason: "timeout", exitCode: null } },
+      content: [{ type: "text", text: "killed after 30m" }],
+    }),
+    MX.toolResult("t2", {
+      toolName: "bash",
+      details: { execution: { reason: "exited", exitCode: 0 } },
+      content: [{ type: "text", text: "all green" }],
+    }),
+    // 真机上没出现过「非 exited 却带数字码」，但这条把不变量钉死：
+    // 只要 reason 不是 exited，就算 exitCode 是个数字也不能产收据。
+    // 少了它，「reason 检查」这条破坏点改掉之后没有任何用例会红（实测 survived）。
+    MX.toolResult("t3", {
+      toolName: "bash",
+      details: { execution: { reason: "command_timeout", exitCode: 7 } },
+      content: [{ type: "text", text: "timed out but carried a number" }],
+    }),
+  ]);
+  assert.equal(bashOf(result.events).length, 1, "只有 exited=0 那条产收据");
+  assert.equal(bashOf(result.events)[0]!.exitCode, 0);
+});
+
+// ── flat 形态 ──────────────────────────────────────────────────────────────
+
+test("minimax：flat 的 completed + isError=false 记 0", () => {
+  const result = normalizeMinimax([
+    MX.user("跑 pnpm test"),
+    MX.assistant([MX.toolCall("t1", "bash", { command: "pnpm test" })]),
+    MX.toolResult("t1", {
+      toolName: "bash",
+      details: { status: "completed" },
+      isError: false,
+      content: [{ type: "text", text: "all green" }],
+    }),
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [0],
+  );
+});
+
+test("minimax：flat 的 completed + isError=true 从 bash_status 读码", () => {
+  const result = normalizeMinimax([
+    MX.user("跑 pnpm test"),
+    MX.assistant([MX.toolCall("t1", "bash", { command: "pnpm test" })]),
+    MX.toolResult("t1", {
+      toolName: "bash",
+      details: { status: "completed" },
+      isError: true,
+      content: [{ type: "text", text: "Command exited with code 42.\nFAIL src/a.test.ts" }],
+    }),
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [42],
+  );
+});
+
+test("minimax：flat 的 started / auto_promoted 不产收据", () => {
+  // 三对独立 toolCall+toolResult：每对 status 各不相同。
+  const result = normalizeMinimax([
+    MX.user("跑 build"),
+    MX.assistant([
+      MX.toolCall("t1", "bash", { command: "sleep 300" }),
+      MX.toolCall("t2", "bash", { command: "ls" }),
+      MX.toolCall("t3", "bash", { command: "echo ok" }),
+    ]),
+    MX.toolResult("t1", {
+      toolName: "bash",
+      details: { status: "started" },
+      isError: false,
+    }),
+    MX.toolResult("t2", {
+      toolName: "bash",
+      details: { status: "auto_promoted" },
+      isError: false,
+    }),
+    MX.toolResult("t3", {
+      toolName: "bash",
+      details: { status: "completed" },
+      isError: false,
+    }),
+  ]);
+  assert.equal(bashOf(result.events).length, 1, "started/auto_promoted 都不产");
+  assert.equal(bashOf(result.events)[0]!.exitCode, 0);
+});
+
+test("minimax：没有 details 的 bash 行按 isError 判，成功的记 0", () => {
+  // 整份消息里没有 details 字段（老布局），isError 是显式 false。
+  const result = normalizeMinimax([
+    MX.user("跑 ls"),
+    MX.assistant([MX.toolCall("t1", "bash", { command: "ls" })]),
+    MX.toolResult("t1", {
+      toolName: "bash",
+      isError: false,
+      content: [{ type: "text", text: "file.txt\n" }],
+    }),
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [0],
+  );
+});
+
+test("minimax：没有 details 的失败行从尾部读退出码", () => {
+  // details 缺失，isError=true，输出尾部带真数字码。
+  const result = normalizeMinimax([
+    MX.user("跑 build"),
+    MX.assistant([MX.toolCall("t1", "bash", { command: "make build" })]),
+    MX.toolResult("t1", {
+      toolName: "bash",
+      isError: true,
+      content: [{ type: "text", text: "Compilation failed\nCommand exited with code 42.\n" }],
+    }),
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [42],
+  );
+});
+
+test("minimax：被策略拒的命令（无 details + isError）不产收据", () => {
+  // NEVER_RAN 命中：Permission denied，整份会话没有 details 也不应该产 exit 1。
+  const result = normalizeMinimax([
+    MX.user("删目录"),
+    MX.assistant([MX.toolCall("t1", "bash", { command: "rm -rf /" })]),
+    MX.toolResult("t1", {
+      toolName: "bash",
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "Permission denied for bash: Blocked: dangerous removal target",
+        },
+      ],
+    }),
+  ]);
+  assert.equal(bashOf(result.events).length, 0, "被策略拦下的命令根本没跑，不产收据");
+});
+
+// ── PTC 形态 ────────────────────────────────────────────────────────────────
+
+test("minimax：PTC 一个 run_code 展开成多条子调用", () => {
+  // 一条 run_code，两个 bash 子调用，两个 write 子调用（只有 completed 且无错的 write 产路径）。
+  const lines = [
+    MX.user("跑一下"),
+    MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
+    MX.toolResult("t1", {
+      toolName: "run_code",
+      details: {
+        ptc: {
+          child_calls: [
+            {
+              child_tool_call_id: "c1",
+              tool_name: "bash",
+              status: "completed",
+              input: { command: "echo hi" },
+            },
+            {
+              child_tool_call_id: "c2",
+              tool_name: "bash",
+              status: "completed",
+              input: { command: "ls" },
+            },
+            {
+              child_tool_call_id: "c3",
+              tool_name: "write",
+              status: "completed",
+              input: { path: "/repo/src/a.ts" },
+            },
+            {
+              child_tool_call_id: "c4",
+              tool_name: "edit",
+              status: "completed",
+              input: { file_path: "/repo/src/b.ts" },
+            },
+          ],
+        },
+      },
+      content: [
+        {
+          type: "text",
+          text:
+            "PTC Bash child c1 completed with exit code 0.\n" +
+            "PTC Bash child c2 completed with exit code 2.\n",
+        },
+      ],
+    }),
+  ];
+  const result = normalizeMinimax(lines);
+  assert.equal(bashOf(result.events).length, 2);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [0, 2],
+  );
+  assert.deepEqual(
+    writeOf(result.events).map((e) => e.input.path),
+    ["/repo/src/a.ts", "/repo/src/b.ts"],
+    "write 和 edit 两个子调用都产路径收据",
+  );
+});
+
+test("minimax：PTC 的 completed 无 marker 不产收据", () => {
+  const lines = [
+    MX.user("跑一下"),
+    MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
+    MX.toolResult("t1", {
+      toolName: "run_code",
+      details: {
+        ptc: {
+          child_calls: [
+            {
+              child_tool_call_id: "c1",
+              tool_name: "bash",
+              status: "completed",
+              input: { command: "ls" },
+            },
+          ],
+        },
+      },
+      content: [{ type: "text", text: "no marker here" }],
+    }),
+  ];
+  const result = normalizeMinimax(lines);
+  assert.deepEqual(bashOf(result.events), [], "completed bash 没 marker 不产收据");
+});
+
+test("minimax：PTC 的 failed 记 1", () => {
+  const lines = [
+    MX.user("跑一下"),
+    MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
+    MX.toolResult("t1", {
+      toolName: "run_code",
+      details: {
+        ptc: {
+          child_calls: [
+            {
+              child_tool_call_id: "c1",
+              tool_name: "bash",
+              status: "failed",
+              input: { command: "pnpm test" },
+            },
+          ],
+        },
+      },
+      content: [{ type: "text", text: "FAIL" }],
+    }),
+  ];
+  const result = normalizeMinimax(lines);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [1],
+  );
+});
+
+test("minimax：PTC 的 unknown 不产", () => {
+  const lines = [
+    MX.user("跑一下"),
+    MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
+    MX.toolResult("t1", {
+      toolName: "run_code",
+      details: {
+        ptc: {
+          child_calls: [
+            {
+              child_tool_call_id: "c1",
+              tool_name: "bash",
+              status: "unknown",
+              input: { command: "pnpm test" },
+            },
+          ],
+        },
+      },
+      content: [{ type: "text", text: "lost" }],
+    }),
+  ];
+  const result = normalizeMinimax(lines);
+  assert.deepEqual(bashOf(result.events), []);
+});
+
+test("minimax：PTC 的 marker 只认 child_tool_call_id 对得上的", () => {
+  const lines = [
+    MX.user("跑一下"),
+    MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
+    MX.toolResult("t1", {
+      toolName: "run_code",
+      details: {
+        ptc: {
+          child_calls: [
+            {
+              child_tool_call_id: "good",
+              tool_name: "bash",
+              status: "completed",
+              input: { command: "echo" },
+            },
+            {
+              child_tool_call_id: "bad",
+              tool_name: "bash",
+              status: "completed",
+              input: { command: "ls" },
+            },
+          ],
+        },
+      },
+      content: [
+        {
+          type: "text",
+          text: "PTC Bash child good completed with exit code 0.\nPTC Bash child someone_else completed with exit code 999.\n",
+        },
+      ],
+    }),
+  ];
+  const result = normalizeMinimax(lines);
+  assert.equal(bashOf(result.events).length, 1);
+  assert.equal(bashOf(result.events)[0]!.input.command, "echo");
+  assert.equal(bashOf(result.events)[0]!.exitCode, 0);
+});
+
+// ── 路径键 ─────────────────────────────────────────────────────────────────
+
+test("minimax：write 用 path、edit 用 file_path", () => {
+  const result = normalizeMinimax([
+    MX.user("改文件"),
+    MX.assistant([
+      MX.toolCall("t1", "write", { path: "/repo/src/a.ts" }),
+      MX.toolCall("t2", "edit", { file_path: "/repo/src/b.ts" }),
+    ]),
+    MX.toolResult("t1", {
+      toolName: "write",
+      details: { status: "completed" },
+      isError: false,
+    }),
+    MX.toolResult("t2", {
+      toolName: "edit",
+      details: { status: "completed" },
+      isError: false,
+    }),
+  ]);
+  assert.deepEqual(
+    writeOf(result.events).map((e) => e.input.path),
+    ["/repo/src/a.ts", "/repo/src/b.ts"],
+    "write 从 arguments.path 读，edit 从 arguments.file_path 读",
+  );
+});
+
+// 回退是防御性的：真机上用 path / file 的那 10 条 edit 全部 isError=true，
+// 本来就会被「失败的写不产收据」滤掉，所以这条钉的是格式漂移时的行为，不是已知缺陷。
+test("minimax：edit 的路径键回退到 path / file", () => {
+  const result = normalizeMinimax([
+    MX.user("改文件"),
+    MX.assistant([
+      MX.toolCall("t1", "edit", { file_path: "/repo/src/a.ts" }),
+      MX.toolCall("t2", "edit", { path: "/repo/src/b.ts" }),
+      MX.toolCall("t3", "edit", { file: "/repo/src/c.ts" }),
+    ]),
+    MX.toolResult("t1", { toolName: "edit", details: { status: "completed" }, isError: false }),
+    MX.toolResult("t2", { toolName: "edit", details: { status: "completed" }, isError: false }),
+    MX.toolResult("t3", { toolName: "edit", details: { status: "completed" }, isError: false }),
+  ]);
+  assert.deepEqual(
+    writeOf(result.events).map((e) => e.input.path),
+    ["/repo/src/a.ts", "/repo/src/b.ts", "/repo/src/c.ts"],
+    "edit 依次回退 file_path → path → file",
+  );
+});
+
+test("minimax：失败的 edit 不产路径收据", () => {
+  const result = normalizeMinimax([
+    MX.user("改文件"),
+    // flat 分支：显式 isError=true
+    MX.assistant([MX.toolCall("t1", "edit", { file_path: "/repo/src/a.ts" })]),
+    MX.toolResult("t1", {
+      toolName: "edit",
+      details: { status: "completed" },
+      isError: true,
+    }),
+    // PTC 分支：子调用 is_error=true 但 status 仍是 completed
+    // （真机上 is_error 只在失败时出现，status 却可能照旧写 completed —— 只看 status 会漏）
+    MX.assistant([MX.toolCall("t2", "run_code", { code: "await tools.edit({})" })]),
+    MX.toolResult("t2", {
+      toolName: "run_code",
+      details: {
+        ptc: {
+          child_calls: [
+            {
+              child_tool_call_id: "c1",
+              tool_name: "edit",
+              status: "completed",
+              is_error: true,
+              input: { file_path: "/repo/src/b.ts" },
+            },
+            {
+              child_tool_call_id: "c2",
+              tool_name: "edit",
+              status: "completed",
+              input: { file_path: "/repo/src/c.ts" },
+            },
+          ],
+        },
+      },
+    }),
+  ]);
+  // 只有 c2 那条诚实的写能产路径收据
+  assert.deepEqual(
+    writeOf(result.events).map((e) => e.input.path),
+    ["/repo/src/c.ts"],
+  );
+});
+
+test("minimax：Read / Grep / Glob 不是写", () => {
+  const result = normalizeMinimax([
+    MX.user("先看看"),
+    MX.assistant([
+      MX.toolCall("t1", "read", { path: "/repo/src/a.ts" }),
+      MX.toolCall("t2", "grep", { pattern: "foo" }),
+      MX.toolCall("t3", "glob", { pattern: "src/*.ts" }),
+    ]),
+    MX.toolResult("t1", {
+      toolName: "read",
+      details: { textFile: { path: "/repo/src/a.ts" } },
+      isError: false,
+    }),
+    MX.toolResult("t2", { toolName: "grep", details: {}, isError: false }),
+    MX.toolResult("t3", { toolName: "glob", details: {}, isError: false }),
+  ]);
+  assert.deepEqual(writeOf(result.events), [], "读工具一律不动路径收据");
+});
+
+// ── 注入 / 消息 ────────────────────────────────────────────────────────────
+
+test("minimax：有 canonicalTextRange 的会话里无区间消息是注入", () => {
+  const result = normalizeMinimax([
+    MX.user(
+      "<system-reminder>\n<agent-context>\n...</agent-context>\n真正的任务：改 src/a.ts。",
+      { startOffset: 0, endOffset: 0 },
+      "真正的任务：改 src/a.ts。",
+    ),
+    MX.user("<system-reminder>\n注入消息，不是人说的", {
+      startOffset: 0,
+      endOffset: 0,
+    }),
+  ]);
+  const msgs = messageOf(result.events).filter((e) => e.role === "user");
+  assert.equal(msgs.length, 1, "空区间消息应当丢掉（除非有 genuineUserQueryText）");
+});
+
+test("minimax：整份会话没有 canonicalTextRange 时退回前缀黑名单", () => {
+  const result = normalizeMinimax([
+    MX.user("真正的任务"),
+    MX.user("<system-reminder>\n注入"),
+    MX.user("[ZCode 历史运行时上下文；仅为旧会话背景，不是当前任务指令]旧内容"),
+    MX.user("普通人的第二条转向"),
+  ]);
+  const msgs = messageOf(result.events).filter((e) => e.role === "user");
+  assert.equal(msgs.length, 2, "只两条真人话，其余注入被前缀黑名单丢");
+});
+
+test("minimax：空区间的人话取 genuineUserQueryText", () => {
+  const result = normalizeMinimax([
+    MX.user(
+      "<system-reminder>\nagent-context:\n...",
+      { startOffset: 100, endOffset: 100 },
+      "真正的任务说明。",
+    ),
+  ]);
+  const msgs = messageOf(result.events).filter((e) => e.role === "user");
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0]!.text, "真正的任务说明。");
+});
+
+test("minimax：custom / compactionSummary 不产消息", () => {
+  const result = normalizeMinimax([
+    MX.msg({
+      role: "custom",
+      content: [{ type: "text", text: "todo_cadence_reminder: 记得提交 PR" }],
+    }),
+    MX.msg({ role: "compactionSummary" }),
+    MX.user("跑一下"),
+  ]);
+  assert.equal(messageOf(result.events).filter((e) => e.role === "user").length, 1);
+});
+
+test("minimax：content 是裸字符串也能取正文", () => {
+  // 第二参就是裸字符串 content（真机上出现过 `<runaway guard>` 那种裸串形态）
+  const result = normalizeMinimax([MX.user("跑一下"), MX.assistant([], "改完了 `src/a.ts`。")]);
+  const msgs = messageOf(result.events);
+  assert.equal(msgs.length, 2);
+  assert.ok(msgs[1]!.text.includes("src/a.ts"));
+});
+
+// ── 真夹具：产量断言 ────────────────────────────────────────────────────────
+
+test("minimax 真夹具（execution 布局）：2 条命令全带退出码 / 1 条路径收据", () => {
+  const result = normalizeMinimax(fixture("minimax-readonly.jsonl"));
+  assert.equal(result.malformed, 0);
+  assert.equal(bashOf(result.events).length, 2);
+  assert.equal(bashOf(result.events).filter((e) => typeof e.exitCode === "number").length, 2);
+  assert.equal(writeOf(result.events).length, 1);
+  assert.equal(audit(result.events, result.report).deliverable, "unclaimed");
+});
+
+test("minimax 真夹具（flat 布局）：10 命令收据条数与退出码分布", () => {
+  const result = normalizeMinimax(fixture("minimax-flat.jsonl"));
+  assert.equal(result.malformed, 0);
+  assert.equal(bashOf(result.events).length, 10);
+  assert.equal(bashOf(result.events).filter((e) => typeof e.exitCode === "number").length, 10);
+  // 这份 flat 会话的 bash 全是成功（真机全 isError=false）
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  );
+  assert.equal(writeOf(result.events).length, 8);
+  assert.equal(audit(result.events, result.report).deliverable, "unverified");
+});
+
+test("minimax 真夹具（PTC 布局）：一个 run_code 展开出 4 条命令收据", () => {
+  const result = normalizeMinimax(fixture("minimax-write.jsonl"));
+  assert.equal(result.malformed, 0);
+  // 这份 PTC 会话里 24 个 run_code → 33 个 bash 子调用 → 其中 4 个有 marker
+  assert.equal(bashOf(result.events).length, 4);
+  assert.equal(bashOf(result.events).filter((e) => typeof e.exitCode === "number").length, 4);
+  assert.equal(writeOf(result.events).length, 8);
+  assert.equal(audit(result.events, result.report).deliverable, "partial");
+});
+
+test("minimax：缺 message_id / turn_id 的行不认（别家日志不装成 minimax）", () => {
+  // 一条 claude 形状的行：{type, message:{role, content}}——message 体里有 role，但
+  // 没有 minimax 的信封键。外加一条正常 minimax 行。
+  const result = normalizeMinimax([
+    '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}',
+    MX.user("真的任务"),
+  ]);
+  assert.equal(messageOf(result.events).length, 1);
+  assert.equal(messageOf(result.events)[0]!.text, "真的任务");
+  assert.equal(result.malformed, 0); // 不是坏行，是别家行
 });

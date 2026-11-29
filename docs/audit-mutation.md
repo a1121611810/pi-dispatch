@@ -138,8 +138,8 @@
 
 ## 已有的守备
 
-- 1114 条测试，含 kimi 归一化 42 条（真夹具产量 + 边界 + 顺序 + 管道 + 跨流同判）
-- 395 条破坏点全 killed（`pnpm check:breakpoints`，含 kimi 19 条）
+- 1142 条测试，含 kimi 归一化 42 条（真夹具产量 + 边界 + 顺序 + 管道 + 跨流同判）
+- 411 条破坏点全 killed（`pnpm check:breakpoints`，含 kimi 19 条）
 - 真机跨流门 `pnpm test:audit-cross`：codex / claude 同判词（kimi 跨流在同判词单测里，不花真模型钱）
 
 ## kimi 适配器（`src/audit/normalize-kimi.ts`）
@@ -172,3 +172,39 @@
 `task.terminated` 那条 `command === undefined || typeof info.exitCode !== "number"` 原来记进 K7，
 复核时被 `verdict.ts:111` 推翻：非数字退出码的收据**会**顺着 `>` 重定向收路径。
 现在由用例「kimi：终态退出码不是数字就不产收据（连重定向路径也不算）」守着，不再是等价变异。
+
+## minimax 适配器（`src/audit/normalize-minimax.ts`）
+
+`pnpm check:breakpoints minimax` —— **16 / 16 killed**。16 条破坏点覆盖：
+execution 形态 reason 闸、flat 形态 completed+isError 双分支、flat 里 started/auto_promoted 后台启动的过滤、
+ptc 一个 run_code 展开多条子调用、ptc completed 无 marker 不产收据、ptc failed 记 1、
+ptc marker 只认 child_tool_call_id 对得上的、write 走 path / edit 走 file_path 两个不同键、
+失败的 edit 不产路径收据、会话没有 canonicalTextRange 时退回前缀黑名单、
+CLI 的 `--format minimax` 查表接到了 `normalizeMinimax`、
+**无 details 的老布局按 isError 判**（details 整段缺失时 `status` 不存在，靠显式布尔取码）、
+**没跑的命令不产收据**（isError=true 但文本是 Permission denied / not found / aborted 这类拦截标记的整条丢弃）、
+**信封闸挡住别家日志**（minimax 的 envelope 解析 `message.role` 只收 user/assistant/toolResult，`custom` / `compactionSummary` 整类跳过）。
+
+### 锚点取错过（写进来，免得下一次走同样的弯路）
+
+破坏点不是想锚哪行就哪行——minimax 跑点时两次锚点取错，改完再跑才绿。两条都记下：
+
+1. **execution 形态的 `typeof code !== "number"` 改不动超时用例**
+
+   变异锚了 `typeof code !== "number"`，想让 reason 不是 `exited` 也往下走。但前置
+   `if (str(details.execution.reason) !== "exited") continue;` 先在 reason 那行就把超时样本挡掉了——
+   码（不管是不是数字）根本取不到。**锚点必须挪到 reason 那行**，并且用例得带一条
+   「timeout 但 exitCode 字段意外是数字」的合成样本，reason 闸被拔掉后变异才露出差异。
+
+2. **flat 形态的 `const isError = message.isError === true` 不可观测**
+
+   这条变异把 `=== true` 改成 `!== false`（或直接删掉），想让缺省 `isError` 也被当成错误。但
+   所有真实样本里这个键要么 `true` 要么 `false`，从没有 `undefined`——上游 agent 给 flat 布局
+   的每次结果都显式带这个布尔。所以整条变异在可达输入上根本没机会触发。**把锚点改到
+   `if (isError === false) {`** 那行，变异后会把缺省误判成成功，用例才咬得住。
+
+3. **`edit: "file_path"` 字面量跟随 `writePathOf()` 搬家**
+
+   旧锚点盯 `edit: "file_path"` 这个字面量（edit 工具的参数键）。把常量 `WRITE_PATH_KEY` 换成
+   `writePathOf()` 辅助函数之后，这个字面量消失了，锚点自然「出现 0 次」。锚点跟着挪到
+   `if (name === "edit") return …` 那行——工具名判定是稳定的，不管键名怎么换都能咬到。
