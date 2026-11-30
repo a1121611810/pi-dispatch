@@ -212,6 +212,11 @@ async function main(argv: string[]): Promise<number> {
   }
   const result = audit(events, normalized.report, options);
 
+  // 坏行数要看得见：归一化器数出了 `malformed`，但判词层不认这个字段（它是归一化层的账）。
+  // 不透出去的话，一份 90% 是垃圾的文件会像个正经结论——运维在 CLI 上完全看不出来。
+  const malformed = (normalized as { malformed?: number }).malformed ?? 0;
+  if (malformed > 0) result.notes.push(`${malformed} 行读不了（坏 JSON 或不是记录）`);
+
   if (parsed.values.json === true) console.log(JSON.stringify(result, null, 2));
   else console.log(render(result));
   return exitCodeOf(result, parsed.values.strict === true);

@@ -14,6 +14,21 @@
   `absent`（退 1），改后退 2（无法解析）。**这条对所有格式生效，不只 omp**——
   退 2 比退 1 更贴事实：「一条可核对的事都没认出来」不该冒充「有个结论」。
   用它的破坏点：`scripts/breakpoints.ts` 的「零事件判据忽略 meta」。
+- **omp 适配器的畸形输入防线加厚**（`--format omp`）：退出码形态不对、守卫判「否」当「是」、
+  虚拟路径终止回退、同 id 二次调用覆盖——这些在本机 76 份真会话里一条都没出现，
+  是「omp 改日志格式才会中招」的潜伏项。现在都有断言钉住。
+  - 退出码：`"1"`（字符串）/ `null` / `Infinity` **不产收据**（原来会兜底成 exit 0，
+    把失败洗成成功）；`exitCode:0` 配 `isError:true` 不产收据；
+    `exitCode` 与 `trace.status` **冲突时取非零**。
+    （`exitCode` 非零配 `isError:true` 照常记非零码——真机 79 条全是这个形态，是一致的。）
+  - `async:false` / `prunedAt:null` / `prunedAt:0` **不**当「后台」/「已裁剪」（原来收据被吞）。
+  - `trace:null` 与「trace 缺席」同义。
+  - 虚拟路径（`local://` / `xd://` / 任何带 scheme 的 URL）**跳过该来源继续回退**——
+    原来它终止回退，把 `arguments.path` 里的真路径丢掉。
+  - 同 `toolCallId` 多次调用**排队**不覆盖：原来第二条结果会配到第一条调用的命令上。
+  - 行首 BOM 剥离；顶层数组计入 malformed；assistant 的 `content` 是裸字符串时不丢报告。
+- **CLI 会报坏行数**：`malformed` 之前被归一化器算了却被 CLI 丢掉，
+  一份 90% 是垃圾的文件会像个正经结论。现在 `notes` 里有「N 行读不了」。
 
 ### 新增
 

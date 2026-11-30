@@ -23,7 +23,10 @@
 // 「没支撑」（假红）。
 //
 // 等价变异（`pnpm mutate` 杀不掉的。2026-11-30 实跑 `pnpm mutate:audit` 后
-// 本文件幸存 7 个位点，全在此列；数字是那次运行的实测）：
+// 本文件幸存 9 个位点，全在此列；数字是那次运行的实测）：
+//   0. `typeof x === "number" && Number.isFinite(x)` 的 `&&` 换 `||`（两处，④ 与 ⑤）：
+//      只在「是数字但非有限」（Infinity / NaN）时分岔，而 ④ 的第一条守卫已经把
+//      非有限数拦成不产；`JSON.parse` 也只在那一个字面量上给出 Infinity。
 //   1. `str` 的 `&&` 换 `||`：非字符串输入（本机只有 `undefined`）两种写法都返回
 //      `undefined`；调用方要么用 `??`（把 null 与 undefined 同等看待），要么比
 //      `=== undefined`，而 JSON 里 id / name / toolName 从不是 null。
@@ -61,6 +64,12 @@
 //      挡住了，所以这条边界**今天不可达**。
 //      若将来 agent 自己发 user 消息（`sendUserMessage` 一类，attribution="agent"），
 //      会被当转向，可能凭空造出「报告早于转向」。
+//
+//   C. ⑥ 兜底要求 `details.exitCode === undefined`（键完全缺席）。这是 2026-11-30 加的：
+//      `exitCode: "1"`（字符串）/ `exitCode: null` 是「给了码但形态不对」，属失败证据，
+//      当成「没给码」兜底成 0 就是把失败洗成成功。
+//      **若 omp 将来把「没有退出码」写成 `exitCode: null`**，这 10 条瞬时命令会全部不产收据
+//      （漏报）。真机 79 条 exitCode 全是数字、0 条 null，所以今天没有可达输入。
 import * as posix from "node:path/posix";
 import type { SessionEvent } from "./types.ts";
 
@@ -135,19 +144,69 @@ export function bashExitCode(
   // ② 空 details：没记完整的一次调用，别拿它冒充成功（今天 8 条恰好全是 isError:true 掩盖了它）
   if (Object.keys(details).length === 0) return undefined;
   // ③ 后台还在跑：等不到结局（104 条，无数字码；真正只靠 ③ 拦下的是无 trace 的 30 条）
-  if (details.async !== undefined) return undefined;
+  //    判「是对象」而不是「键存在」：`async: false` 说的是「没在后台」，
+  //    当成「在后台」会把该有的收据吞掉（假红）。
+  if (typeof details.async === "object" && details.async !== null) return undefined;
   // ④ 显式退出码优先：omp 只在失败时写它（79 条），且今天 78 条与 trace.status 相等
-  if (typeof details.exitCode === "number") return details.exitCode;
-  // ⑤ 成功的命令靠 trace.status（4009 条，全部 0）。有 trace 但 status 非数字 ⇒ 结局未知
-  const trace = details.trace;
-  if (trace !== null && typeof trace === "object") {
-    const tr = trace as { status?: unknown };
-    if (typeof tr.status === "number") return tr.status;
+  //    **`isError === true` 只在配 `exitCode === 0` 时才否决**：真机 79 条 exitCode
+  //    **全部** `isError:true`（exitCode 1/2/126），那是「命令失败了」的**一致**标记，
+  //    必须照常记它的非零码。若一见 isError:true 就不产，会把这 79 条真失败全丢掉
+  //    （实测命令收据 4098 → 4019）。
+  //    只有 `exitCode:0 + isError:true` 才是自相矛盾（失败标记配成功码）⇒ 不产。
+  //    非有限数（Infinity / NaN）不认：`JSON.stringify` 会把它写成 null，
+  //    收据说 0 而输出说 null，两边对不上。
+  if (typeof details.exitCode === "number") {
+    if (!Number.isFinite(details.exitCode)) return undefined;
+    if (details.exitCode === 0 && isError === true) return undefined;
+    // ④ 与 ⑤ 冲突时取**非零**：两个都是证据，但 0≠1 说明有一方是错的，
+    // 宁可说失败也不说成功（假绿更糟）。真机 78 条两个字段全部相等、0 条冲突。
+    const traced = (details.trace as { status?: unknown } | undefined | null)?.status;
+    if (typeof traced === "number" && Number.isFinite(traced) && traced !== details.exitCode) {
+      return traced === 0 ? details.exitCode : traced;
+    }
+    return details.exitCode;
   }
-  // ⑥ 无 trace 的瞬时命令（find / wc / grep / ls，共 10 条）：只有 isError 显式 false 才算跑通
-  if (trace === undefined && isError === false) return 0;
+  // ⑤ 成功的命令靠 trace.status（4009 条，全部 0）。有 trace 但 status 非数字 ⇒ 结局未知
+  //    `trace: null` 与「trace 键缺席」是同一件事（JSON 里 null = 缺席）：
+  //    「有没有 trace」看的是**是不是一个对象**，不是键在不在。
+  const trace = details.trace;
+  // `trace` 键在但值是 null ⇒ 与「trace 缺席」同义（JSON 里 null = 缺席）：
+  // ⑥ 要看的是「有没有 trace **对象**」，不是「键在不在」。
+  const hasTrace = trace !== null && typeof trace === "object";
+  // 取 status 用可选链，不依赖 hasTrace：这样「hasTrace 的判定被改错」时
+  // 是**行为差异**（该产的不产 / 不该产的产），而不是 TypeError 崩掉——
+  // 崩掉会让破坏点跑器记 wrong-red（红在无关异常上），钉不住真正的语义。
+  const tracedStatus = (trace as { status?: unknown } | null | undefined)?.status;
+  if (typeof tracedStatus === "number" && Number.isFinite(tracedStatus)) return tracedStatus;
+
+  // ⑥ 无 trace 的瞬时命令（find / wc / grep / ls，共 10 条）：只有 isError 显式 false 才算跑通。
+  //    **`details.exitCode` 必须缺席**（不只是「不是数字」）：`exitCode: "1"`（字符串）、
+  //    `exitCode: null` 这类形态是「给了码但形态不对」，属失败证据；
+  //    若当成「没给码」而兜底成 0，就是把失败洗成成功（假绿）。
+  if (!hasTrace && isError === false && details.exitCode === undefined) return 0;
   // ⑦ 其余一律不产（无 trace + isError 非 false；有 trace 无数字 status）
   return undefined;
+}
+
+/**
+ * 不是文件系统路径的两种形态：
+ *
+ * 1. `local://` / `xd://` —— omp 的 artifact 命名空间（真机 18 条：write 11 + edit 2 + xd 5）。
+ * 2. 任何带 scheme 的 URL（`file://` / `http://` …）——真机 0 条。
+ *
+ * 命中它们**不代表这条路走完了**——只代表「这个来源给的不是文件路径」。
+ * 所以回退要**跳过这个来源继续找下一个**：details 给了 `local://PLAN.md` 而
+ * `arguments.path` 给了真路径时，后者才是路径收据该认的东西
+ * （否则真路径被丢掉 ⇒ 判词从 verified 掉到 unverified，假红）。
+ *
+ * 带 scheme 的路径尤其要处理：`posix.isAbsolute("file:///x")` 是 false，
+ * 于是它会被当相对路径拼成 `<cwd>/file:/x`——那是错的路径收据。
+ */
+const SCHEME_PATH = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+
+/** 这个来源给的路径是不是「不是文件系统路径」。 */
+function isVirtualPath(path: string): boolean {
+  return SCHEME_PATH.test(path);
 }
 
 /**
@@ -160,8 +219,7 @@ export function writePathOf(
   details: Record<string, unknown>,
   args: Record<string, unknown>,
 ): string | undefined {
-  const path = str(details.resolvedPath) ?? str(details.path) ?? str(args.path);
-  return path;
+  return firstRealPath([str(details.resolvedPath), str(details.path), str(args.path)]);
 }
 
 /**
@@ -172,8 +230,17 @@ export function editPathOf(
   details: Record<string, unknown>,
   args: Record<string, unknown>,
 ): string | undefined {
-  const path = str(details.path) ?? str(details.resolvedPath) ?? patchPathOf(args);
-  return path;
+  return firstRealPath([str(details.path), str(details.resolvedPath), patchPathOf(args)]);
+}
+
+/** 按顺序取第一个「像文件系统路径」的候选；全是虚拟路径 ⇒ 什么都不产。 */
+function firstRealPath(candidates: Array<string | undefined>): string | undefined {
+  for (const candidate of candidates) {
+    if (candidate === undefined) continue;
+    if (isVirtualPath(candidate)) continue;
+    return candidate;
+  }
+  return undefined;
 }
 
 /** edit 的 `arguments.input` 首行里的路径。`arguments.path` 少见，补丁头才是主来源。 */
@@ -210,7 +277,7 @@ interface RawMessage {
 
 export function normalizeOmp(lines: Iterable<string>): NormalizedOmp {
   const events: SessionEvent[] = [];
-  const pending = new Map<string, PendingCall>();
+  const pending = new Map<string, PendingCall[]>();
   let malformed = 0;
   let cwd: string | undefined;
   let seenUser = false;
@@ -220,12 +287,17 @@ export function normalizeOmp(lines: Iterable<string>): NormalizedOmp {
     if (line.trim() === "") continue;
     let record: { type?: unknown; cwd?: unknown; message?: unknown };
     try {
-      record = JSON.parse(line) as { type?: unknown; cwd?: unknown; message?: unknown };
+      // BOM 剥离：文件开头的 U+FEFF 会让第一行 JSON.parse 直接失败——
+      // 而第一行往往正是 `session` 记录，cwd 就丢了（相对路径全解析不出来）。
+      const payload = line.charCodeAt(0) === 0xfeff ? line.slice(1) : line;
+      record = JSON.parse(payload) as { type?: unknown; cwd?: unknown; message?: unknown };
     } catch {
       malformed++;
       continue;
     }
-    if (record === null || typeof record !== "object") {
+    if (record === null || typeof record !== "object" || Array.isArray(record)) {
+      // 顶层数组也计 malformed：否则一份全是数组的日志 `malformed === 0`，
+      // 运维在 CLI 上完全看不出来（CLI 也不输出 malformed）。
       malformed++;
       continue;
     }
@@ -263,31 +335,47 @@ export function normalizeOmp(lines: Iterable<string>): NormalizedOmp {
 
     if (role === "assistant") {
       const content = message.content;
-      if (!Array.isArray(content)) continue;
       const texts: string[] = [];
-      for (const block of content) {
-        if (block === null || typeof block !== "object") continue;
-        const b = block as {
-          type?: unknown;
-          text?: unknown;
-          id?: unknown;
-          name?: unknown;
-          arguments?: unknown;
-        };
-        const kind = str(b.type);
-        if (kind === "text") {
-          const text = typeof b.text === "string" ? b.text.trim() : "";
-          if (text === "") continue;
-          texts.push(text);
-          events.push({ kind: "message", role: "assistant", text });
-          continue;
+      // content 可以是裸字符串（与 user 侧同一个 `textBlocks` 口径）。
+      // 不支持就是**不对称**：裸字符串的 assistant 消息会整条丢（报告没了 ⇒ 退 2）。
+      if (typeof content === "string") {
+        // 裸字符串：当成一个 text 块，走同一条路（不重复实现，锚点也保持唯一）。
+        for (const text of textBlocks(content)) {
+          if (text.trim() === "") continue;
+          texts.push(text.trim());
+          events.push({ kind: "message", role: "assistant", text: text.trim() });
         }
-        // thinking（推理）与 image 不进正文。
-        if (kind !== "toolCall") continue;
-        const id = str(b.id);
-        const name = str(b.name);
-        if (id === undefined || name === undefined) continue;
-        pending.set(id, { name, args: recordOf(b.arguments) });
+      } else if (Array.isArray(content)) {
+        for (const block of content) {
+          if (block === null || typeof block !== "object") continue;
+          const b = block as {
+            type?: unknown;
+            text?: unknown;
+            id?: unknown;
+            name?: unknown;
+            arguments?: unknown;
+          };
+          const kind = str(b.type);
+          if (kind === "text") {
+            const text = typeof b.text === "string" ? b.text.trim() : "";
+            if (text === "") continue;
+            texts.push(text);
+            events.push({ kind: "message", role: "assistant", text });
+            continue;
+          }
+          // thinking（推理）与 image 不进正文。
+          if (kind !== "toolCall") continue;
+          const id = str(b.id);
+          const name = str(b.name);
+          if (id === undefined || name === undefined) continue;
+          // 同 id 多次调用**排队**，不覆盖：覆盖会让「真失败先、同 id 成功在后」这种输入
+          // 把失败那条的命令原文改掉，判词随顺序在 unverified ↔ verified 之间翻转（假绿）。
+          // 排队后第 n 条结果配第 n 次调用，两条调用各自的命令与退出码都不会串。
+          // 真机 7885/7885 零重复，所以今天排不排队同数——这是防漂移。
+          const queue = pending.get(id);
+          if (queue === undefined) pending.set(id, [{ name, args: recordOf(b.arguments) }]);
+          else queue.push({ name, args: recordOf(b.arguments) });
+        }
       }
       // 报告 = 最后一条**含至少一个非空 text 块**的 assistant 消息，多块按序拼接。
       // 只含空块的后续消息要跳过并向前回退；不是只取最后一块，也不是只取最后一条消息。
@@ -298,14 +386,19 @@ export function normalizeOmp(lines: Iterable<string>): NormalizedOmp {
     if (role !== "toolResult") continue;
 
     const id = str(message.toolCallId);
-    const call = id === undefined ? undefined : pending.get(id);
+    // 结果按到达顺序取同 id 队列的队首（先进先出）。
+    const call = id === undefined ? undefined : pending.get(id)?.shift();
     const toolName = str(message.toolName) ?? call?.name;
     const details = recordOf(message.details);
     const isError = message.isError;
     const args = call?.args ?? {};
 
     if (toolName === "bash") {
-      const exitCode = bashExitCode(details, isError, message.prunedAt !== undefined);
+      // `prunedAt` 判「是正整数」而不是「键存在」：JSON 里 `null` = 缺席，
+      // `prunedAt: null` 不是裁剪；`0` 也不是（真机 38 条全是正整数毫秒时间戳）。
+      // 当成裁剪会把该有的收据吞掉（假红）。
+      const pruned = typeof message.prunedAt === "number" && message.prunedAt > 0;
+      const exitCode = bashExitCode(details, isError, pruned);
       if (exitCode === undefined) continue;
       const command = str(args.command) ?? str(details.command);
       if (command === undefined) continue;
@@ -328,9 +421,9 @@ export function normalizeOmp(lines: Iterable<string>): NormalizedOmp {
     // 「未触碰文件」的写：防它经 arguments.path 回退拿到假路径（本机 0 条，防漂移）。
     if (details.touchesNoFiles === true) continue;
     const found = toolName === "write" ? writePathOf(details, args) : editPathOf(details, args);
+    // `found` 要么是 undefined（所有来源都没给出路径），要么**一定不是虚拟路径**
+    // ——`firstRealPath` 已经把虚拟路径跳过了（跳过该来源、继续回退下一个）。
     if (found === undefined) continue;
-    // `local://` / `xd://` 是 omp 的 artifact 命名空间，不是文件系统路径。
-    if (found.startsWith("local://") || found.startsWith("xd://")) continue;
     events.push({
       kind: "tool",
       name: "write",

@@ -2036,14 +2036,38 @@ function bashExitCode(details, isError, pruned) {
 	if (pruned) return void 0;
 	if (details.timedOut === true) return void 0;
 	if (Object.keys(details).length === 0) return void 0;
-	if (details.async !== void 0) return void 0;
-	if (typeof details.exitCode === "number") return details.exitCode;
-	const trace = details.trace;
-	if (trace !== null && typeof trace === "object") {
-		const tr = trace;
-		if (typeof tr.status === "number") return tr.status;
+	if (typeof details.async === "object" && details.async !== null) return void 0;
+	if (typeof details.exitCode === "number") {
+		if (!Number.isFinite(details.exitCode)) return void 0;
+		if (details.exitCode === 0 && isError === true) return void 0;
+		const traced = details.trace?.status;
+		if (typeof traced === "number" && Number.isFinite(traced) && traced !== details.exitCode) return traced === 0 ? details.exitCode : traced;
+		return details.exitCode;
 	}
-	if (trace === void 0 && isError === false) return 0;
+	const trace = details.trace;
+	const hasTrace = trace !== null && typeof trace === "object";
+	const tracedStatus = trace?.status;
+	if (typeof tracedStatus === "number" && Number.isFinite(tracedStatus)) return tracedStatus;
+	if (!hasTrace && isError === false && details.exitCode === void 0) return 0;
+}
+/**
+* 不是文件系统路径的两种形态：
+*
+* 1. `local://` / `xd://` —— omp 的 artifact 命名空间（真机 18 条：write 11 + edit 2 + xd 5）。
+* 2. 任何带 scheme 的 URL（`file://` / `http://` …）——真机 0 条。
+*
+* 命中它们**不代表这条路走完了**——只代表「这个来源给的不是文件路径」。
+* 所以回退要**跳过这个来源继续找下一个**：details 给了 `local://PLAN.md` 而
+* `arguments.path` 给了真路径时，后者才是路径收据该认的东西
+* （否则真路径被丢掉 ⇒ 判词从 verified 掉到 unverified，假红）。
+*
+* 带 scheme 的路径尤其要处理：`posix.isAbsolute("file:///x")` 是 false，
+* 于是它会被当相对路径拼成 `<cwd>/file:/x`——那是错的路径收据。
+*/
+const SCHEME_PATH = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+/** 这个来源给的路径是不是「不是文件系统路径」。 */
+function isVirtualPath(path) {
+	return SCHEME_PATH.test(path);
 }
 /**
 * write 的路径，按顺序回退：`details.resolvedPath`（133 条，全绝对）→
@@ -2052,14 +2076,30 @@ function bashExitCode(details, isError, pruned) {
 * 只从 `arguments.path` 取会带进 14 条相对、11 条 `local://`、5 条 `xd://`。
 */
 function writePathOf(details, args) {
-	return str(details.resolvedPath) ?? str(details.path) ?? str(args.path);
+	return firstRealPath([
+		str(details.resolvedPath),
+		str(details.path),
+		str(args.path)
+	]);
 }
 /**
 * edit 的路径：`details.path` / `details.resolvedPath`（669 条）→ 补丁首行（回退）。
 * `arguments.path` 只在 2 条上出现，照它取会让 695 条路径收据剩 2 条。
 */
 function editPathOf(details, args) {
-	return str(details.path) ?? str(details.resolvedPath) ?? patchPathOf(args);
+	return firstRealPath([
+		str(details.path),
+		str(details.resolvedPath),
+		patchPathOf(args)
+	]);
+}
+/** 按顺序取第一个「像文件系统路径」的候选；全是虚拟路径 ⇒ 什么都不产。 */
+function firstRealPath(candidates) {
+	for (const candidate of candidates) {
+		if (candidate === void 0) continue;
+		if (isVirtualPath(candidate)) continue;
+		return candidate;
+	}
 }
 /** edit 的 `arguments.input` 首行里的路径。`arguments.path` 少见，补丁头才是主来源。 */
 function patchPathOf(args) {
@@ -2085,12 +2125,13 @@ function normalizeOmp(lines) {
 		if (line.trim() === "") continue;
 		let record;
 		try {
-			record = JSON.parse(line);
+			const payload = line.charCodeAt(0) === 65279 ? line.slice(1) : line;
+			record = JSON.parse(payload);
 		} catch {
 			malformed++;
 			continue;
 		}
-		if (record === null || typeof record !== "object") {
+		if (record === null || typeof record !== "object" || Array.isArray(record)) {
 			malformed++;
 			continue;
 		}
@@ -2126,9 +2167,17 @@ function normalizeOmp(lines) {
 		if (role === "developer") continue;
 		if (role === "assistant") {
 			const content = message.content;
-			if (!Array.isArray(content)) continue;
 			const texts = [];
-			for (const block of content) {
+			if (typeof content === "string") for (const text of textBlocks(content)) {
+				if (text.trim() === "") continue;
+				texts.push(text.trim());
+				events.push({
+					kind: "message",
+					role: "assistant",
+					text: text.trim()
+				});
+			}
+			else if (Array.isArray(content)) for (const block of content) {
 				if (block === null || typeof block !== "object") continue;
 				const b = block;
 				const kind = str(b.type);
@@ -2147,7 +2196,12 @@ function normalizeOmp(lines) {
 				const id = str(b.id);
 				const name = str(b.name);
 				if (id === void 0 || name === void 0) continue;
-				pending.set(id, {
+				const queue = pending.get(id);
+				if (queue === void 0) pending.set(id, [{
+					name,
+					args: recordOf(b.arguments)
+				}]);
+				else queue.push({
 					name,
 					args: recordOf(b.arguments)
 				});
@@ -2157,13 +2211,13 @@ function normalizeOmp(lines) {
 		}
 		if (role !== "toolResult") continue;
 		const id = str(message.toolCallId);
-		const call = id === void 0 ? void 0 : pending.get(id);
+		const call = id === void 0 ? void 0 : pending.get(id)?.shift();
 		const toolName = str(message.toolName) ?? call?.name;
 		const details = recordOf(message.details);
 		const isError = message.isError;
 		const args = call?.args ?? {};
 		if (toolName === "bash") {
-			const exitCode = bashExitCode(details, isError, message.prunedAt !== void 0);
+			const exitCode = bashExitCode(details, isError, typeof message.prunedAt === "number" && message.prunedAt > 0);
 			if (exitCode === void 0) continue;
 			const command = str(args.command) ?? str(details.command);
 			if (command === void 0) continue;
@@ -2181,7 +2235,6 @@ function normalizeOmp(lines) {
 		if (details.touchesNoFiles === true) continue;
 		const found = toolName === "write" ? writePathOf(details, args) : editPathOf(details, args);
 		if (found === void 0) continue;
-		if (found.startsWith("local://") || found.startsWith("xd://")) continue;
 		events.push({
 			kind: "tool",
 			name: "write",

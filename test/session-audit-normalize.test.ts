@@ -2938,7 +2938,12 @@ test("omp：details 为空的 bash 不产收据（②：没记完整的一次调
 
 test("omp：无 trace 的 async 不产收据（③：后台还在跑）", () => {
   // 有 trace 的 async 会被 ⑤⑦ 拦住，测 ③ 必须用**无 trace** 的这批。
-  assert.equal(bashExitCode({ async: true, timeoutSeconds: 5 }, false, false), undefined);
+  // 用真机形态：omp 的 `async` 是对象 `{state:"running", jobId, type}`（实测 104 条全是它），
+  // 不是布尔。`async: false` 是「明确说没在后台」，要放行（见畸形输入那份）。
+  assert.equal(
+    bashExitCode({ async: { state: "running" }, timeoutSeconds: 5 }, false, false),
+    undefined,
+  );
 });
 
 test("omp：details.exitCode 是数字就用它（④，在 trace 之前）", () => {
