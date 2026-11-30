@@ -5,52 +5,48 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.5.0] - 2026-11-30
 
 ### 变更
 
-- **退出码契约：判「零事件」时忽略 `meta` 事件。** 归一化器只要拿到 `cwd` 就会产一个
-  `meta`（claude 的 init 行、codex 的 `session_meta` 都会）。改前这类文件走判词层得
-  `absent`（退 1），改后退 2（无法解析）。**这条对所有格式生效，不只 omp**——
-  退 2 比退 1 更贴事实：「一条可核对的事都没认出来」不该冒充「有个结论」。
+- **判「零事件」时忽略 `meta` 事件。** 归一化器只要拿到 `cwd` 就会产一个 `meta`
+  （claude 的 init 行、codex 的 `session_meta` 都会）。这类文件原先走判词层得 `absent`（退 1），
+  现在退 2（无法解析）。**这条对所有格式生效，不只 omp。** 退 2 比退 1 更贴事实：
+  一条可核对的事都没认出来，不该冒充「有个结论」。
   用它的破坏点：`scripts/breakpoints.ts` 的「零事件判据忽略 meta」。
-- **omp 适配器的畸形输入防线加厚**（`--format omp`）：退出码形态不对、守卫判「否」当「是」、
-  虚拟路径终止回退、同 id 二次调用覆盖——这些在本机 76 份真会话里一条都没出现，
-  是「omp 改日志格式才会中招」的潜伏项。现在都有断言钉住。
-  - 退出码：`"1"`（字符串）/ `null` / `Infinity` **不产收据**（原来会兜底成 exit 0，
-    把失败洗成成功）；`exitCode:0` 配 `isError:true` 不产收据；
-    `exitCode` 与 `trace.status` **冲突时取非零**。
-    （`exitCode` 非零配 `isError:true` 照常记非零码——真机 79 条全是这个形态，是一致的。）
-  - `async:false` / `prunedAt:null` / `prunedAt:0` **不**当「后台」/「已裁剪」（原来收据被吞）。
-  - `trace:null` 与「trace 缺席」同义。
-  - 虚拟路径（`local://` / `xd://` / 任何带 scheme 的 URL）**跳过该来源继续回退**——
-    原来它终止回退，把 `arguments.path` 里的真路径丢掉。
-  - 同 `toolCallId` 多次调用**排队**不覆盖：原来第二条结果会配到第一条调用的命令上。
-  - 行首 BOM 剥离；顶层数组计入 malformed；assistant 的 `content` 是裸字符串时不丢报告。
-- **CLI 会报坏行数**：`malformed` 之前被归一化器算了却被 CLI 丢掉，
-  一份 90% 是垃圾的文件会像个正经结论。现在 `notes` 里有「N 行读不了」。
 
 ### 新增
 
 - `session-audit` 新增 `--format omp`：读 omp 的
-  `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`。入参可以是文件，也可以是会话目录
-  （解析到同名兄弟 `.jsonl`；目录里的 `local/`、`blobs/`、`changes.jsonl` 是 artifact 与子代理轨迹，不是正文）。
-  - omp **退出码只挂在失败上**：成功的命令没有 `details.exitCode`，靠 `details.trace.status`。
-    判定链按「绝对守卫前置」排：`prunedAt` → `timedOut` → 空 `details` → `async` →
-    `details.exitCode` → `details.trace.status` → 无 trace 且 `isError === false` 记 0 → 其余不产。
-    本机 4213 条 bash 出 4098 条命令收据。
-  - 写工具的路径优先 `details`，`arguments` 只是回退：write 走 `resolvedPath` → `path` → `arguments.path`；
-    edit 走 `details.path` → `resolvedPath` → 补丁首行（`[path#HASH]` 与 `¶path#HASH` 两种语法，
-    909/911 可解析）。相对路径在归一化器里用 `session.cwd` 解析成绝对（`normalizePath` 只在含 `..` 时才用 cwd），
-    `local://` 与 `xd://` 不算文件系统路径。
-  - `developer` 角色、`synthetic` 消息、Orca 的 `You are working inside ` / `Orca restarted.` 注入都不算人话；
-    `──── From:` 与 `<file …>` 是真实指令与附件，保留。
-  - 盲区：后台命令（`async` 104 条）永不产收据；`prunedAt` 的记录（38 条）不产；
-    子代理写盘在 `changes.jsonl`，主会话读不到。
-  - 零事件的提示会列出本机真实存在的顶层 type（`custom` / `model_usage` /
-    `model_change` / `thinking_level_change` / `title`）——本机有两份会话只由
-    `session` + `model_change` + `thinking_level_change` 组成，提示若漏列这两个，
-    用户照着排查会找不到原因。
+  `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`。入参可以是文件，也可以是会话目录（解析到同名兄弟 `.jsonl`；目录里的 `local/`、`blobs/`、`changes.jsonl` 是 artifact 与子代理轨迹，不是正文）。
+- omp 的**退出码只挂在失败上**：成功的命令没有 `details.exitCode`，靠 `details.trace.status`。
+  判定链按「绝对守卫前置」排：`prunedAt` → `timedOut` → 空 `details` → `async` →
+  `details.exitCode` → `details.trace.status` → 无 trace 且 `isError === false` 记 0 → 其余不产。
+  本机 4213 条 bash 出 4098 条命令收据。
+- 退出码形态不对时**不产收据**，而不是兜底成 0：`"1"`（字符串）、`null`、`Infinity` 都不认；
+  `exitCode:0` 配 `isError:true` 不产收据（失败标记配成功码自相矛盾）；
+  `exitCode` 与 `trace.status` 冲突时取非零。
+  `exitCode` 非零配 `isError:true` 照常记非零码：本机 79 条全是这个形态，两者是一致的。
+- `async:false`、`prunedAt:null`、`prunedAt:0` **不算**「后台」或「已裁剪」；`trace:null` 与「trace 缺席」同义。
+- 写工具的路径优先 `details`，`arguments` 只是回退：write 走 `resolvedPath` → `path` → `arguments.path`；
+  edit 走 `details.path` → `resolvedPath` → 补丁首行（`[path#HASH]` 与 `¶path#HASH` 两种语法，909/911 可解析）。
+  相对路径在归一化器里用 `session.cwd` 解析成绝对（`normalizePath` 只在含 `..` 时才用 cwd）。
+- 不是文件系统路径的来源**跳过并继续回退**：`local://`、`xd://` 以及任何带 scheme 的 URL。
+  这样 `details` 给 `local://PLAN.md` 时，`arguments.path` 里的真路径仍然会被取到。
+- 同 `toolCallId` 多次调用**排队**，第 n 条结果配第 n 次调用；不覆盖。
+- 行首 BOM 剥离；顶层数组计入 `malformed`；assistant 的 `content` 是裸字符串时不丢报告。
+- CLI 会报坏行数：`malformed` 现在进 `notes`（「N 行读不了」）。
+  之前它被归一化器算了却被 CLI 丢掉，一份九成是垃圾的文件看起来仍像正经结论。
+- `developer` 角色、`synthetic` 消息、Orca 的 `You are working inside ` / `Orca restarted.` 注入都不算人话；
+  `──── From:` 与 `<file …>` 是真实指令与附件，保留。
+- 零事件的提示会列出本机真实存在的顶层 type（`custom` / `model_usage` /
+  `model_change` / `thinking_level_change` / `title`）。本机有两份会话只由
+  `session` + `model_change` + `thinking_level_change` 组成，提示漏列这两个，用户照着排查会找不到原因。
+- 盲区：后台命令（`async` 104 条）永不产收据；`prunedAt` 的记录（38 条）不产；
+  子代理写盘在 `changes.jsonl`，主会话读不到。
+- 上面几条里，退出码形态不对、`async:false`、`prunedAt:null`、虚拟路径终止回退、同 id 覆盖
+  这些形态，在本机 76 份真会话里一条都没出现。它们是「omp 改日志格式才会中招」的潜伏项，
+  现在各有断言与破坏点守。
 
 ## [0.4.0] - 2026-11-29
 
