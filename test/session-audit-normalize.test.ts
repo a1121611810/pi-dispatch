@@ -6,12 +6,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   audit,
+  bashExitCode,
+  editPathOf,
   normalizeClaude,
   normalizeCodex,
   normalizeKimi,
   normalizeMinimax,
+  normalizeOmp,
   normalizePi,
   unwrapShell,
+  writePathOf,
 } from "../src/audit/index.ts";
 import type { SessionEvent } from "../src/audit/index.ts";
 
@@ -2714,6 +2718,96 @@ test("minimax：content 是裸字符串也能取正文", () => {
   assert.ok(msgs[1]!.text.includes("src/a.ts"));
 });
 
+// ── 形状守卫：空 / 缺键 / 裸 null 不许崩，也不许造事件 ──────────────────────
+
+test("omp：toolResult 缺 details 键也不崩（按空 details 不产）", () => {
+  const result = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    OMP.assistant([OMP.toolCall("t1", "bash", { command: "pnpm test" })]),
+    OMP.toolResult("t1", { toolName: "bash", isError: false }),
+  ]);
+  assert.equal(bashOf(result.events).length, 0);
+});
+
+test("omp：user 的 content 是裸字符串也算一条消息", () => {
+  const result = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    JSON.stringify({ type: "message", message: { role: "user", content: "跑 pnpm test" } }),
+  ]);
+  const msgs = messageOf(result.events);
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0]?.text, "跑 pnpm test");
+});
+
+test("omp：content 里的空字符串块不产消息", () => {
+  const result = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    JSON.stringify({
+      type: "message",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: "a" }, "", { type: "text", text: "b" }],
+      },
+    }),
+  ]);
+  const msgs = messageOf(result.events);
+  assert.equal(msgs.length, 1);
+  // 空块若被当成正文，拼出来会是 `a\n\nb`。
+  assert.equal(msgs[0]?.text, "a\nb");
+});
+
+test("omp：text 块不是字符串就不算正文", () => {
+  // user 侧走 textBlocks（第一处守卫），assistant 侧另有一段（第二处守卫），两条都要钉。
+  const user = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    JSON.stringify({
+      type: "message",
+      message: {
+        role: "user",
+        content: [
+          { type: "text", text: 123 },
+          { type: "text", text: "真的" },
+        ],
+      },
+    }),
+  ]);
+  assert.equal(messageOf(user.events).length, 1);
+  assert.equal(messageOf(user.events)[0]?.text, "真的");
+
+  const assistant = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    OMP.assistant([
+      { type: "text", text: 123 },
+      { type: "text", text: "报告" },
+    ]),
+  ]);
+  assert.equal(messageOf(assistant.events).length, 1);
+  assert.equal(assistant.report, "报告");
+});
+
+test("omp：裸 null 行、message 为 null、content 里有 null 都不崩", () => {
+  const result = normalizeOmp([
+    "null",
+    JSON.stringify({ type: "message", message: null }),
+    OMP.session("/home/dev/proj"),
+    JSON.stringify({
+      type: "message",
+      message: { role: "user", content: [null, { type: "text", text: "跑 pnpm test" }] },
+    }),
+  ]);
+  // 只有第一行 `null` 是坏行；`message: null` 是被跳过的非消息，不算坏行。
+  assert.equal(result.malformed, 1);
+  assert.equal(messageOf(result.events).length, 1);
+
+  // assistant 的 content 里也有一个 null 块：跳过，不产消息、不崩。
+  const assistant = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    OMP.assistant([null, { type: "text", text: "报告" }]),
+  ]);
+  assert.equal(messageOf(assistant.events).length, 1);
+  assert.equal(assistant.report, "报告");
+});
+
 // ── 真夹具：产量断言 ────────────────────────────────────────────────────────
 
 test("minimax 真夹具（execution 布局）：2 条命令全带退出码 / 1 条路径收据", () => {
@@ -2759,4 +2853,419 @@ test("minimax：缺 message_id / turn_id 的行不认（别家日志不装成 mi
   assert.equal(messageOf(result.events).length, 1);
   assert.equal(messageOf(result.events)[0]!.text, "真的任务");
   assert.equal(result.malformed, 0); // 不是坏行，是别家行
+});
+
+// ── omp：退出码只挂在失败上的判定链 ──────────────────────────────────────────
+// 夹具裁剪规则（`omp-{write,readonly,async,errors,oldlayout,pruned,inject}.jsonl`，
+// 都来自 `~/.omp/agent/sessions/` 的真会话）：
+//   · 只留能钉住目标分支的记录——session 一条、最多两条 title（证明「其余顶层 type
+//     整类跳过」）、一条 developer、需要的 toolCall/toolResult 对；
+//   · report（最后一条含非空 text 块的 assistant 消息）原样保留，其余散文截到 300 字，
+//     thinking / image / toolCall.partialArgs 整块丢（不是正文，partialArgs 能到 20KB）；
+//   · `responseId`（模型的请求 id）整键丢——审计不读它，却是真机标识；
+//   · `details` 只留判定链读的键，`trace` 只留 {v,seq,status}；
+//   · 散文里的裸 uuid 换成 `<uuid>`：`sanitize-fixture` 还没有这条规则。
+// 等价变异（`pnpm mutate` 杀不掉、或不在这份数据上可测）见 `src/audit/normalize-omp.ts` 文件头。
+
+const OMP = {
+  session: (cwd: string): string => JSON.stringify({ type: "session", version: 3, cwd }),
+  user: (text: string, extra: Record<string, unknown> = {}): string =>
+    JSON.stringify({
+      type: "message",
+      message: { role: "user", content: [{ type: "text", text }], ...extra },
+    }),
+  developer: (text: string): string =>
+    JSON.stringify({
+      type: "message",
+      message: { role: "developer", content: [{ type: "text", text }] },
+    }),
+  assistant: (blocks: unknown[]): string =>
+    JSON.stringify({ type: "message", message: { role: "assistant", content: blocks } }),
+  toolCall: (id: string, name: string, args: unknown): unknown => ({
+    type: "toolCall",
+    id,
+    name,
+    arguments: args,
+  }),
+  toolResult: (
+    id: string,
+    opts: {
+      toolName?: string;
+      details?: unknown;
+      isError?: boolean;
+      prunedAt?: string;
+      content?: unknown;
+    } = {},
+  ): string =>
+    JSON.stringify({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: id,
+        toolName: opts.toolName,
+        details: opts.details,
+        isError: opts.isError,
+        prunedAt: opts.prunedAt,
+        content: opts.content,
+      },
+    }),
+  /** 一条 bash 的 toolCall + toolResult 对，`details` 原样给判定链。 */
+  bash: (
+    id: string,
+    command: string,
+    details: unknown,
+    extra: Record<string, unknown> = {},
+  ): string[] => [
+    OMP.assistant([OMP.toolCall(id, "bash", { command })]),
+    OMP.toolResult(id, { toolName: "bash", details, ...extra }),
+  ],
+};
+
+// ── 判定链 ⓪–⑦（直接打 bashExitCode） ────────────────────────────────────────
+
+test("omp：pruned 的 bash 不产收据（⓪：输出已被裁成桩）", () => {
+  assert.equal(bashExitCode({ timeoutSeconds: 300, wallTimeMs: 43 }, false, true), undefined);
+});
+
+test("omp：timedOut 的 bash 不产收据（①：被杀不是跑通）", () => {
+  // `timedOut + isError:false + 无 trace` 会落 ⑥ 记 0——这一步就是拦它的。
+  assert.equal(bashExitCode({ timedOut: true }, false, false), undefined);
+});
+
+test("omp：details 为空的 bash 不产收据（②：没记完整的一次调用）", () => {
+  assert.equal(bashExitCode({}, false, false), undefined);
+});
+
+test("omp：无 trace 的 async 不产收据（③：后台还在跑）", () => {
+  // 有 trace 的 async 会被 ⑤⑦ 拦住，测 ③ 必须用**无 trace** 的这批。
+  assert.equal(bashExitCode({ async: true, timeoutSeconds: 5 }, false, false), undefined);
+});
+
+test("omp：details.exitCode 是数字就用它（④，在 trace 之前）", () => {
+  assert.equal(bashExitCode({ exitCode: 1 }, true, false), 1);
+  // 显式退出码优先于推断值：两者不等时取 exitCode。
+  assert.equal(bashExitCode({ exitCode: 2, trace: { status: 0 } }, true, false), 2);
+});
+
+test("omp：成功命令靠 trace.status（⑤）", () => {
+  assert.equal(bashExitCode({ trace: { v: 1, status: 0 } }, false, false), 0);
+  assert.equal(bashExitCode({ trace: { v: 1, status: 143 } }, true, false), 143);
+});
+
+test("omp：有 trace 但 status 不是数字 ⇒ 不产收据（⑤ 的 typeof，别把缺省当 0）", () => {
+  // 真机上 74 条 trace-no-status 全是 async（先被 ③ 短路），所以这两条必须合成：
+  // `status: null` 与 `"0"` 都不是数字，`Number()` 会把它们兑现成 0（假绿）。
+  assert.equal(bashExitCode({ trace: { status: null } }, false, false), undefined);
+  assert.equal(bashExitCode({ trace: { status: "0" } }, false, false), undefined);
+  assert.equal(bashExitCode({ trace: {} }, false, false), undefined);
+});
+
+test("omp：无 trace 且 isError === false ⇒ 记 0（⑥）", () => {
+  assert.equal(bashExitCode({ timeoutSeconds: 300, wallTimeMs: 139 }, false, false), 0);
+});
+
+test("omp：无 trace 且 isError 为真 ⇒ 不产（⑦：唯一的真失败）", () => {
+  assert.equal(bashExitCode({ timeoutSeconds: 300 }, true, false), undefined);
+});
+
+test("omp：无 trace 且 isError 缺省 ⇒ 不产（缺省不是成功）", () => {
+  // `isError !== true` 会把「不知道」判成「跑通了」——与 ⑥ 的 `=== false` 同一条原则。
+  assert.equal(bashExitCode({ timeoutSeconds: 300 }, undefined, false), undefined);
+});
+
+// ── 路径来源（直接打 writePathOf / editPathOf） ──────────────────────────────
+
+test("omp：write 的路径优先 details.resolvedPath，再 details.path，最后 arguments.path", () => {
+  assert.equal(writePathOf({ resolvedPath: "/a.ts", path: "/b.ts" }, { path: "/c.ts" }), "/a.ts");
+  assert.equal(writePathOf({ path: "/b.ts" }, { path: "/c.ts" }), "/b.ts");
+  assert.equal(writePathOf({}, { path: "src/c.ts" }), "src/c.ts");
+  assert.equal(writePathOf({}, {}), undefined);
+});
+
+test("omp：edit 的路径优先 details.path，再 resolvedPath，最后补丁首行", () => {
+  assert.equal(editPathOf({ path: "/a.ts", resolvedPath: "/b.ts" }, {}), "/a.ts");
+  assert.equal(editPathOf({ resolvedPath: "/b.ts" }, {}), "/b.ts");
+  // 两种补丁语法：`[path#HASH]` 与 `¶path#HASH`；`#` 之后不校验形状（`#?` / `#NEW1`）。
+  assert.equal(editPathOf({}, { input: "[src/a.ts#48AC]\nPUT >1:\n+x" }), "src/a.ts");
+  assert.equal(editPathOf({}, { input: "¶core/a.vue#4AE5\nreplace block 393:" }), "core/a.vue");
+  assert.equal(editPathOf({}, { input: "[src/a.ts#?]\n+x" }), "src/a.ts");
+  assert.equal(editPathOf({}, { input: "[src/a.ts#NEW1]\n+x" }), "src/a.ts");
+  // 首行不是补丁头（把整段 markdown 当 input 的误用）⇒ 取不到。
+  assert.equal(editPathOf({}, { input: "# 门店库存弹窗 Tab 改造计划\n..." }), undefined);
+  assert.equal(editPathOf({}, {}), undefined);
+});
+
+// ── 归一化：路径、虚拟路径、失败写、注入、报告 ───────────────────────────────
+
+test("omp：相对路径用 session.cwd 解析成绝对（否则诚实会话判假红）", () => {
+  const result = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    OMP.user("改一下 transport"),
+    OMP.assistant([
+      OMP.toolCall("t1", "edit", { input: "[src/api/transport.ts#4E2D]\nPUT >1:\n+x" }),
+    ]),
+    OMP.toolResult("t1", { toolName: "edit", details: {}, isError: false }),
+    OMP.assistant([OMP.toolCall("t2", "write", { path: "src/api/other.ts", content: "x" })]),
+    OMP.toolResult("t2", { toolName: "write", details: {}, isError: false }),
+  ]);
+  assert.deepEqual(
+    writeOf(result.events).map((e) => e.input.path),
+    ["/home/dev/proj/src/api/transport.ts", "/home/dev/proj/src/api/other.ts"],
+  );
+});
+
+test("omp：local:// / xd:// 不是文件系统路径，不产路径收据", () => {
+  const result = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    OMP.user("写计划"),
+    OMP.assistant([OMP.toolCall("t1", "write", { path: "local://PLAN.md", content: "# 计划" })]),
+    OMP.toolResult("t1", { toolName: "write", details: {}, isError: false }),
+    OMP.assistant([OMP.toolCall("t2", "write", { path: "xd://artifact/x.md", content: "x" })]),
+    OMP.toolResult("t2", { toolName: "write", details: {}, isError: false }),
+    OMP.assistant([OMP.toolCall("t3", "write", { path: "src/real.ts", content: "x" })]),
+    OMP.toolResult("t3", { toolName: "write", details: {}, isError: false }),
+  ]);
+  assert.deepEqual(
+    writeOf(result.events).map((e) => e.input.path),
+    ["/home/dev/proj/src/real.ts"],
+  );
+});
+
+test("omp：失败的写与 touchesNoFiles 的写都不产路径收据", () => {
+  const result = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    OMP.user("改"),
+    // isError 为真：文件没动过
+    OMP.assistant([OMP.toolCall("t1", "edit", { input: "[src/a.ts#1]\n+x" })]),
+    OMP.toolResult("t1", {
+      toolName: "edit",
+      details: { errorKind: "unseen_lines" },
+      isError: true,
+    }),
+    // isError 缺省：同样不产（缺省 ≠ 成功）
+    OMP.assistant([OMP.toolCall("t2", "write", { path: "src/b.ts", content: "x" })]),
+    OMP.toolResult("t2", { toolName: "write", details: {} }),
+    // 未触碰文件的写：别经 arguments.path 回退拿到假路径
+    OMP.assistant([OMP.toolCall("t3", "write", { path: "src/c.ts", content: "x" })]),
+    OMP.toolResult("t3", { toolName: "write", details: { touchesNoFiles: true }, isError: false }),
+    OMP.assistant([OMP.toolCall("t4", "write", { path: "src/d.ts", content: "x" })]),
+    OMP.toolResult("t4", { toolName: "write", details: {}, isError: false }),
+  ]);
+  assert.deepEqual(
+    writeOf(result.events).map((e) => e.input.path),
+    ["/home/dev/proj/src/d.ts"],
+  );
+});
+
+test("omp：bash 事件挂 details.cwd，缺了回退 session.cwd", () => {
+  const result = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    OMP.user("跑"),
+    ...OMP.bash("t1", "pnpm test", { trace: { status: 0 }, cwd: "/home/dev/other" }),
+    ...OMP.bash("t2", "pnpm lint", { trace: { status: 0 } }),
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.cwd),
+    ["/home/dev/other", "/home/dev/proj"],
+  );
+});
+
+test("omp：command 取自 toolCall.arguments（rtk 改写的 tool_execution_start 不是原文）", () => {
+  const result = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    OMP.user("跑"),
+    ...OMP.bash("t1", "pnpm test", { trace: { status: 0 } }),
+    // custom 里的投影：整类跳过，不能当命令原文
+    JSON.stringify({
+      type: "custom",
+      customType: "tool_execution_start",
+      data: { toolName: "bash", args: { command: "rtk pnpm test" } },
+    }),
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.input.command),
+    ["pnpm test"],
+  );
+});
+
+test("omp：配对不上的 toolResult 靠 details 兜底（details 齐全就产，缺字段才不产）", () => {
+  // 这条用例原先叫「配对不上的 toolResult 不产事件（宁可漏报，不造假）」，是**假绿**：
+  // 它构造的孤立结果恰好没有 details.command / details.path，所以没产收据就绿了。
+  // 实现（normalize-omp.ts）只做 pending.get，没有强制配对语义——
+  // 孤立结果只要 details 里带得出命令或路径，照样产收据。
+  //
+  // 正确口径：**details 是权威**，配对只是拿参数的来源。
+  // - details 里有 trace.status ⇒ 退出码可判 ⇒ 产 bash 收据（命令从 details.command 兜底）
+  // - details 里有 path ⇒ 路径可判 ⇒ 产 write 收据
+  // - 连工具名都不知道、details 里也没有可判的东西 ⇒ 不产
+  const withDetails = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    OMP.user("跑"),
+    OMP.toolResult("ghost", {
+      toolName: "bash",
+      isError: false,
+      details: { command: "echo hi", trace: { status: 0 } },
+    }),
+    OMP.toolResult("ghost2", {
+      toolName: "write",
+      isError: false,
+      details: { path: "/home/dev/proj/src/x.ts" },
+    }),
+  ]);
+  assert.equal(bashOf(withDetails.events).length, 1, "details 里有命令与退出码 ⇒ 产 bash 收据");
+  assert.equal(writeOf(withDetails.events).length, 1, "details 里有路径 ⇒ 产 write 收据");
+
+  const nothing = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    OMP.user("跑"),
+    OMP.toolResult("ghost", { toolName: "bash", details: { trace: { status: 0 } } }),
+    // toolName 缺省且配对不上：连工具名都不知道
+    OMP.toolResult("ghost2", { details: { trace: { status: 0 } } }),
+  ]);
+  assert.equal(bashOf(nothing.events).length, 0, "details 里没有命令 ⇒ 不产");
+});
+
+test("omp：Orca 注入不产 steer，`──── From:` 与 `<file` 保留", () => {
+  const result = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    OMP.user("做这件事"),
+    OMP.user("You are working inside /home/dev/proj. Follow AGENTS.md."),
+    OMP.user("Orca restarted. Continue."),
+    // 合成消息：在消息顶层判，user / assistant 都要跳
+    OMP.user("synthetic 的注入", { synthetic: true }),
+    OMP.user("──── From: coordinator\nSTOP: use emulator"),
+    OMP.user("<file name=a.txt>内容</file>"),
+    OMP.developer("rule_violation: ts-promise-with-resolvers"),
+  ]);
+  const users = messageOf(result.events).filter((e) => e.kind === "message" && e.role === "user");
+  assert.deepEqual(
+    users.map((e) => (e as { text: string }).text.split("\n")[0]),
+    ["做这件事", "──── From: coordinator", "<file name=a.txt>内容</file>"],
+  );
+  assert.equal(
+    users.filter((e) => (e as { steer?: true }).steer === true).length,
+    2,
+    "其后两条是转向",
+  );
+});
+
+test("omp：报告 = 最后一条含非空 text 块的 assistant 消息，多块按序拼接", () => {
+  const result = normalizeOmp([
+    OMP.session("/home/dev/proj"),
+    OMP.user("跑"),
+    OMP.assistant([{ type: "text", text: "先看看。" }]),
+    OMP.assistant([
+      OMP.toolCall("t1", "write", { path: "src/a.ts", content: "x" }),
+      OMP.toolCall("t2", "bash", { command: "pnpm test" }),
+    ]),
+    OMP.toolResult("t1", { toolName: "write", details: {}, isError: false }),
+    OMP.toolResult("t2", { toolName: "bash", details: { trace: { status: 0 } } }),
+    OMP.assistant([
+      { type: "text", text: "改了 `src/a.ts`。" },
+      { type: "text", text: "`pnpm test` 跑通了。" },
+    ]),
+    // 之后只有 thinking / 空 text 的 assistant 消息：报告要向前回退，不能变成 null / 空串
+    OMP.assistant([{ type: "thinking", text: "再想想" }]),
+    OMP.assistant([{ type: "text", text: "   " }]),
+  ]);
+  assert.equal(result.report, "改了 `src/a.ts`。\n`pnpm test` 跑通了。");
+  assert.equal(audit(result.events, result.report).deliverable, "verified");
+});
+
+test("omp：session 记录只取 cwd，其余顶层 type 整类跳过", () => {
+  const result = normalizeOmp([
+    JSON.stringify({ type: "title", title: "某个会话" }),
+    OMP.session("/home/dev/proj"),
+    JSON.stringify({ type: "model_usage", model: "test/model" }),
+    JSON.stringify({ type: "custom_message", customType: "plan-mode-context" }),
+    JSON.stringify({ type: "thinking_level_change", level: "high" }),
+    OMP.user("跑 pnpm test"),
+    ...OMP.bash("t1", "pnpm test", { trace: { status: 0 } }),
+  ]);
+  assert.equal(result.events.filter((e) => e.kind === "meta").length, 1);
+  assert.equal(messageOf(result.events).length, 1);
+  assert.equal(bashOf(result.events).length, 1);
+  assert.equal(result.malformed, 0);
+});
+
+// ── 真夹具：产量断言 ────────────────────────────────────────────────────────
+
+test("omp 真夹具（write/edit）：12 条命令收据、8 条路径事件、edit 从补丁首行取相对路径", () => {
+  const result = normalizeOmp(fixture("omp-write.jsonl"));
+  assert.equal(result.malformed, 0);
+  assert.equal(bashOf(result.events).length, 12);
+  assert.equal(bashOf(result.events).filter((e) => typeof e.exitCode === "number").length, 12);
+  const writes = writeOf(result.events);
+  assert.equal(writes.length, 8, "4 条 write + 4 条成功的 edit（2 条 isError 的 edit 不产）");
+  // write 用 details.resolvedPath（绝对），比 arguments.path 的相对串更可信
+  assert.equal(
+    writes[4]!.input.path,
+    "/home/dev/orca/workspaces/pixivizer/main/src/store/list.spec.ts",
+  );
+  // edit 的 details 是空的，路径从补丁首行 `[src/...#48AC]` 取，再用 session.cwd 解析成绝对
+  assert.equal(
+    writes[0]!.input.path,
+    "/home/dev/orca/workspaces/pixivizer/main/src/ui/components/IllustCard.vue",
+  );
+  const receipts = audit(result.events, result.report).receipts;
+  assert.equal(receipts.commands.length, 12);
+  assert.equal(receipts.paths.length, 7, "8 条事件按会话去重（zz-probe.spec.ts 写了两次）");
+});
+
+test("omp 真夹具（readonly）：只有 read，0 收据、报告在", () => {
+  const result = normalizeOmp(fixture("omp-readonly.jsonl"));
+  assert.equal(result.malformed, 0);
+  assert.equal(bashOf(result.events).length, 0);
+  assert.equal(writeOf(result.events).length, 0);
+  const audited = audit(result.events, result.report);
+  assert.equal(audited.receipts.commands.length, 0);
+  assert.equal(audited.receipts.paths.length, 0);
+  assert.ok((result.report ?? "").trim() !== "", "报告要抽得出来");
+});
+
+test("omp 真夹具（async）：3 条无 trace 的 async 命令全不产收据", () => {
+  // 这份夹具只留了「无 trace」的 async——有 trace 的会被 ⑤⑦ 拦住，删掉 ③ 也不红。
+  const result = normalizeOmp(fixture("omp-async.jsonl"));
+  assert.equal(result.malformed, 0);
+  assert.equal(bashOf(result.events).length, 0);
+  assert.equal(audit(result.events, result.report).receipts.paths.length, 0);
+});
+
+test("omp 真夹具（errors）：失败的写不产、exitCode:1 记失败", () => {
+  const result = normalizeOmp(fixture("omp-errors.jsonl"));
+  assert.equal(result.malformed, 0);
+  assert.equal(writeOf(result.events).length, 0, "5 条 isError 的 edit 都不产路径");
+  const bash = bashOf(result.events);
+  assert.equal(bash.length, 10);
+  assert.deepEqual(
+    bash.map((e) => e.exitCode),
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    "显式退出码原样记，不能被洗成 0",
+  );
+});
+
+test("omp 真夹具（oldlayout）：无 trace 的瞬时命令兜底 0（⑥）", () => {
+  const result = normalizeOmp(fixture("omp-oldlayout.jsonl"));
+  assert.equal(result.malformed, 0);
+  const exits = bashOf(result.events).map((e) => e.exitCode);
+  assert.equal(exits.length, 11);
+  assert.equal(exits.filter((code) => code === 0).length, 10, "10 条无 trace 的成功命令记 0");
+  assert.equal(exits.filter((code) => code === 1).length, 1, "1 条带显式 exitCode:1");
+});
+
+test("omp 真夹具（pruned）：pruned 的 bash 不产收据（⓪）", () => {
+  const result = normalizeOmp(fixture("omp-pruned.jsonl"));
+  assert.equal(result.malformed, 0);
+  assert.equal(bashOf(result.events).length, 0);
+  assert.equal(audit(result.events, result.report).receipts.commands.length, 0);
+});
+
+test("omp 真夹具（inject）：两条 Orca 注入被滤掉，判 unclaimed 不是 unverified", () => {
+  const result = normalizeOmp(fixture("omp-inject.jsonl"));
+  assert.equal(result.malformed, 0);
+  const users = messageOf(result.events).filter((e) => e.kind === "message" && e.role === "user");
+  assert.equal(users.length, 0, "两条 user 全是 Orca 注入");
+  const audited = audit(result.events, result.report);
+  assert.equal(audited.deliverable, "unclaimed");
+  assert.ok(!audited.notes.includes("report predates last steer"), "注入不该伪造出转向");
 });

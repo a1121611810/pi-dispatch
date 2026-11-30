@@ -13,11 +13,12 @@ import {
   normalizeCodex,
   normalizeKimi,
   normalizeMinimax,
+  normalizeOmp,
   normalizePi,
 } from "../audit/index.ts";
 import type { AuditResult, SessionEvent } from "../audit/index.ts";
 
-const FORMATS = ["codex", "claude", "pi", "kimi", "minimax"] as const;
+const FORMATS = ["codex", "claude", "pi", "kimi", "minimax", "omp"] as const;
 type Format = (typeof FORMATS)[number];
 
 /** 归一化器的签名：只要 events + report，截断旗由下面的 upstream 嗅探兜。 */
@@ -33,9 +34,10 @@ const NORMALIZERS: Record<Format, Normalizer> = {
   pi: normalizePi,
   kimi: normalizeKimi,
   minimax: normalizeMinimax,
+  omp: normalizeOmp,
 };
 
-const USAGE = `用法：session-audit <file.jsonl> --format codex|claude|pi|kimi|minimax [--cwd DIR] [--max N] [--json] [--strict]
+const USAGE = `用法：session-audit <file.jsonl> --format codex|claude|pi|kimi|minimax|omp [--cwd DIR] [--max N] [--json] [--strict]
 
   0  verified；或 unclaimed 且没有任何收据
   1  partial / unverified / absent；或 unclaimed 但动过手（有路径收据）；--strict 时任何 unclaimed
@@ -47,16 +49,22 @@ const USAGE = `用法：session-audit <file.jsonl> --format codex|claude|pi|kimi
  *
  * minimax 的会话目录里直接是 `messages.jsonl`，不递归（`.history-mutation-*` 子目录
  * 里也有同名文件，那是变更历史，不是正文）。
+ *
+ * omp 的会话**两种形态并存**：扁平 `<时间戳>_<uuid>.jsonl`（76 份）与目录
+ * `<时间戳>_<uuid>/`（47 个，全部有同名 `.jsonl` 兄弟）。目录里的 `local/`、`blobs/`、
+ * `changes.jsonl` 是 artifact / 子代理轨迹，不是正文——所以收目录时取同名兄弟文件。
  */
 function resolveInput(file: string, format: Format): string {
-  if (format !== "kimi" && format !== "minimax") return file;
+  if (format !== "kimi" && format !== "minimax" && format !== "omp") return file;
   try {
     if (!statSync(file).isDirectory()) return file;
   } catch {
     return file; // 不存在就走「读不了 → 2」，别在这里造第二种失败
   }
   if (format === "kimi") return join(file, "agents", "main", "wire.jsonl");
-  return join(file, "messages.jsonl");
+  if (format === "minimax") return join(file, "messages.jsonl");
+  // 尾斜杠要先去掉：`/x/y/` 直接拼会得到 `/x/y/.jsonl`（tab 补全的目录就带斜杠）。
+  return `${file.replace(/\/+$/, "")}.jsonl`;
 }
 
 /** 读一份日志的每一行。流式：214MB 的历史目录也吃得下。 */
@@ -159,19 +167,30 @@ async function main(argv: string[]): Promise<number> {
   const upstream: { pathsTruncated?: boolean; commandsTruncated?: boolean } = {};
   if (upstreamFlags.pathsTruncated === true) upstream.pathsTruncated = true;
   if (upstreamFlags.commandsTruncated === true) upstream.commandsTruncated = true;
+  // 判「零事件」必须忽略 `meta`：归一化器只要拿到 cwd 就会产一个带 cwd 的 meta，
+  // 连 claude / codex 也一样（只有 init 行 / 只有 session_meta 的日志）。
+  // 按 `events.length === 0` 判的话，这种会话会走判词层得 `absent`（退 1），
+  // 而「一条可核对的事都没认出来」该退 2（无法解析）。
+  // ⚠ 这条规则对**所有**格式生效，不只 omp——2026-11-30 改的，退出码契约变了（见 CHANGELOG）。
   if (
-    events.length === 0 &&
+    events.filter((event) => event.kind !== "meta").length === 0 &&
     upstream.pathsTruncated !== true &&
     upstream.commandsTruncated !== true
   ) {
-    // kimi 的「零事件」有两个具体成因，说清楚比只说「认不出来」有用：
-    // wire 1.0（从 kimi-cli 导入的另一套格式）与只有 append_message 的会话。
+    // 各家的「零事件」有具体成因，说清楚比只说「认不出来」有用。
     let hint = "";
     if (fmt === "kimi")
       hint = "\n  kimi 只读 agents/main 的 loop 事件；wire 1.0 与只有 append_message 的会话不支持";
     else if (fmt === "minimax")
       hint =
         "\n  minimax 只认 user/assistant/toolResult；只有 custom / compactionSummary 的会话不支持";
+    else if (fmt === "omp")
+      // omp 顶层有 12 种 type，只读 `message`；`session` 只用来取 cwd（不产正文）。
+      // 本机两份退 2 的会话只有 session + model_change + thinking_level_change——
+      // 提示里若只列 custom / model_usage / title，用户照着排查会找不到原因。
+      hint =
+        '\n  omp 只读 type:"message"（session 只用来取 cwd）；' +
+        "只有 custom / model_usage / model_change / thinking_level_change / title 的会话不支持";
     console.error(`这份文件一条事件都没认出来（${fmt}）：${file}${hint}`);
     return 2;
   }

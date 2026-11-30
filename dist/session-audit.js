@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { createReadStream, statSync } from "node:fs";
-import { join, posix } from "node:path";
+import { join, posix as posix$1 } from "node:path";
 import { parseArgs } from "node:util";
+import * as posix from "node:path/posix";
 // src/core/steer.ts
 /** 首行标记：整行必须正好是标记——正文/前后缀伪造不算。 */
 const STEER_MARKER_RE = /^\[pi-dispatch-steer #(\d+)\]$/;
@@ -882,8 +883,8 @@ function looksLikePath(raw) {
 function normalizePath(raw, cwd) {
 	let p = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "").replace(/^\.\//, "");
 	if (!p.includes("..")) return p;
-	const base = typeof cwd === "string" && posix.isAbsolute(cwd) ? cwd : "/";
-	p = posix.resolve(base, p);
+	const base = typeof cwd === "string" && posix$1.isAbsolute(cwd) ? cwd : "/";
+	p = posix$1.resolve(base, p);
 	return p;
 }
 /**
@@ -1161,14 +1162,14 @@ function audit(events, report, opts = {}) {
 	};
 }
 // src/audit/normalize-codex.ts
-const str$3 = (value) => typeof value === "string" && value !== "" ? value : void 0;
+const str$4 = (value) => typeof value === "string" && value !== "" ? value : void 0;
 /** `["/bin/zsh","-lc",script]` → script；`/bin/zsh -lc "…"` → 内层；其余原样。 */
 function unwrapShell(command) {
 	if (Array.isArray(command)) {
 		const last = command[command.length - 1];
 		return typeof last === "string" ? last : void 0;
 	}
-	const text = str$3(command);
+	const text = str$4(command);
 	if (text === void 0) return void 0;
 	const m = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z|da|k)?sh\s+-l?c\s+(["'])([\s\S]*)\1$/.exec(text.trim());
 	return m ? m[2] : text;
@@ -1178,7 +1179,7 @@ function cmdOfArguments(arguments_) {
 	if (typeof arguments_ !== "string") return void 0;
 	try {
 		const parsed = JSON.parse(arguments_);
-		return str$3(parsed.cmd);
+		return str$4(parsed.cmd);
 	} catch {
 		return;
 	}
@@ -1213,12 +1214,12 @@ function normalizeCodex(lines) {
 			continue;
 		}
 		const payload = record.payload ?? {};
-		const payloadType = str$3(payload.type);
-		const topType = str$3(record.type);
-		const metaCwd = str$3(payload.cwd)?.replace(/^file:\/\//, "");
+		const payloadType = str$4(payload.type);
+		const topType = str$4(record.type);
+		const metaCwd = str$4(payload.cwd)?.replace(/^file:\/\//, "");
 		if (cwd === void 0 && metaCwd !== void 0) cwd = metaCwd;
 		if (topType === "response_item" && payloadType === "function_call") {
-			const callId = str$3(payload.call_id);
+			const callId = str$4(payload.call_id);
 			const cmd = cmdOfArguments(payload.arguments);
 			if (callId !== void 0 && cmd !== void 0) originals.set(callId, cmd);
 			continue;
@@ -1234,7 +1235,7 @@ function normalizeCodex(lines) {
 					...item.id !== void 0 ? { id: item.id } : {},
 					command,
 					...typeof item.exit_code === "number" ? { exitCode: item.exit_code } : {},
-					...str$3(item.cwd) !== void 0 ? { cwd: str$3(item.cwd).replace(/^file:\/\//, "") } : {}
+					...str$4(item.cwd) !== void 0 ? { cwd: str$4(item.cwd).replace(/^file:\/\//, "") } : {}
 				});
 				continue;
 			}
@@ -1248,16 +1249,16 @@ function normalizeCodex(lines) {
 				continue;
 			}
 			if (type === "agentmessage") {
-				const text = str$3(item.text) ?? textOf$3(item.content);
+				const text = str$4(item.text) ?? textOf$3(item.content);
 				if (text !== void 0) messages.push({
 					role: "assistant",
 					text,
-					...str$3(item.phase) !== void 0 ? { phase: str$3(item.phase) } : {}
+					...str$4(item.phase) !== void 0 ? { phase: str$4(item.phase) } : {}
 				});
 				continue;
 			}
 			if (type === "usermessage") {
-				const text = textOf$3(item.content) ?? str$3(item.text);
+				const text = textOf$3(item.content) ?? str$4(item.text);
 				if (text !== void 0) messages.push({
 					role: "user",
 					text
@@ -1266,7 +1267,7 @@ function normalizeCodex(lines) {
 			}
 		}
 		if (topType === "response_item" && payloadType === "message") {
-			const role = str$3(payload.role);
+			const role = str$4(payload.role);
 			const text = textOf$3(payload.content);
 			if ((role === "user" || role === "assistant") && text !== void 0) messages.push({
 				role,
@@ -1319,7 +1320,7 @@ const BACKGROUND_MARKERS = [
 	"did not complete within",
 	"moved to the background"
 ];
-const str$2 = (value) => typeof value === "string" && value !== "" ? value : void 0;
+const str$3 = (value) => typeof value === "string" && value !== "" ? value : void 0;
 const textOf$2 = (content) => {
 	if (typeof content === "string") return content === "" ? void 0 : content;
 	if (!Array.isArray(content)) return void 0;
@@ -1355,8 +1356,8 @@ function normalizeClaude(lines) {
 			malformed++;
 			continue;
 		}
-		if (cwd === void 0) cwd = str$2(record.cwd);
-		const type = str$2(record.type);
+		if (cwd === void 0) cwd = str$3(record.cwd);
+		const type = str$3(record.type);
 		if (type !== "assistant" && type !== "user") continue;
 		const message = record.message ?? {};
 		const sidechain = record.isSidechain === true;
@@ -1364,9 +1365,9 @@ function normalizeClaude(lines) {
 		for (const raw of blocks) {
 			if (!raw || typeof raw !== "object") continue;
 			const block = raw;
-			const kind = str$2(block.type);
+			const kind = str$3(block.type);
 			if (kind === "text") {
-				const text = str$2(block.text);
+				const text = str$3(block.text);
 				if (text === void 0) continue;
 				if (type === "assistant") {
 					messages.push({
@@ -1390,15 +1391,15 @@ function normalizeClaude(lines) {
 				continue;
 			}
 			if (kind === "tool_use" && type === "assistant") {
-				const id = str$2(block.id);
-				const name = str$2(block.name);
+				const id = str$3(block.id);
+				const name = str$3(block.name);
 				if (id === void 0 || name === void 0) continue;
 				const input = block.input ?? {};
 				pending.set(id, {
 					name,
 					input: {
-						...str$2(input.file_path) !== void 0 ? { path: str$2(input.file_path) } : str$2(input.notebook_path) !== void 0 ? { path: str$2(input.notebook_path) } : {},
-						...str$2(input.command) !== void 0 ? { command: str$2(input.command) } : {},
+						...str$3(input.file_path) !== void 0 ? { path: str$3(input.file_path) } : str$3(input.notebook_path) !== void 0 ? { path: str$3(input.notebook_path) } : {},
+						...str$3(input.command) !== void 0 ? { command: str$3(input.command) } : {},
 						...input.run_in_background === true ? { runInBackground: true } : {}
 					},
 					sidechain
@@ -1406,7 +1407,7 @@ function normalizeClaude(lines) {
 				continue;
 			}
 			if (kind === "tool_result" && type === "user") {
-				const id = str$2(block.tool_use_id);
+				const id = str$3(block.tool_use_id);
 				if (id === void 0) continue;
 				const tool = pending.get(id);
 				pending.delete(id);
@@ -1480,7 +1481,7 @@ const LAUNCHED = /^\s*task_id: bash-/;
 const THINK_BLOCK = /<think>[\s\S]*?<\/think>/g;
 /** 人话打断的排除项：skill 加载也走 `msg_`，但它不是人说的。 */
 const SKILL_LOAD = ["Skill tool loaded", "[ponytail"];
-const str$1 = (value) => typeof value === "string" && value !== "" ? value : void 0;
+const str$2 = (value) => typeof value === "string" && value !== "" ? value : void 0;
 /** 文本块既可能是字符串，也可能是 `[{type:"text",text}]`（后台任务的输出就是这样）。 */
 const textOf$1 = (value) => {
 	if (typeof value === "string") return value;
@@ -1488,7 +1489,7 @@ const textOf$1 = (value) => {
 	const parts = [];
 	for (const block of value) if (block && typeof block === "object") {
 		const b = block;
-		if (str$1(b.type) === "text" && typeof b.text === "string") parts.push(b.text);
+		if (str$2(b.type) === "text" && typeof b.text === "string") parts.push(b.text);
 	}
 	return parts.join("\n");
 };
@@ -1512,7 +1513,7 @@ function exitCodeOf$1(output, isError) {
 * 当成注入吞掉，报告之后的人话就再也标不出「早于最后一次转向」⇒ 假 verified。
 * 模型自己触发的技能加载是 `trigger: "model-tool"`（144 条），仍然不算。
 */
-const isHumanTurn = (origin) => str$1(origin.kind) === "user" || str$1(origin.kind) === "skill_activation" && str$1(origin.trigger) === "user-slash";
+const isHumanTurn = (origin) => str$2(origin.kind) === "user" || str$2(origin.kind) === "skill_activation" && str$2(origin.trigger) === "user-slash";
 function normalizeKimi(lines) {
 	const events = [];
 	const pending = /* @__PURE__ */ new Map();
@@ -1579,13 +1580,13 @@ function normalizeKimi(lines) {
 			malformed++;
 			continue;
 		}
-		const type = str$1(record.type);
+		const type = str$2(record.type);
 		if (type === "context.append_loop_event") {
 			const event = record.event ?? {};
-			const kind = str$1(event.type);
+			const kind = str$2(event.type);
 			if (kind === "content.part") {
 				const part = event.part ?? {};
-				if (str$1(part.type) !== "text") continue;
+				if (str$2(part.type) !== "text") continue;
 				if (typeof part.text !== "string") continue;
 				const step = `${event.turnId ?? ""}/${event.step ?? ""}`;
 				if (bufferStep !== null && bufferStep !== step) flush();
@@ -1595,24 +1596,24 @@ function normalizeKimi(lines) {
 			}
 			flush();
 			if (kind === "tool.call") {
-				const id = str$1(event.toolCallId);
-				const name = str$1(event.name);
+				const id = str$2(event.toolCallId);
+				const name = str$2(event.name);
 				if (id === void 0 || name === void 0) continue;
 				const args = event.args ?? {};
 				const display = event.display ?? {};
-				const path = str$1(display.path) ?? str$1(args.path);
+				const path = str$2(display.path) ?? str$2(args.path);
 				const background = name === "Bash" && args.run_in_background === true;
 				if (background) backgroundCalls.add(id);
 				pending.set(id, {
 					name,
 					...path !== void 0 ? { path } : {},
-					...str$1(args.command) !== void 0 ? { command: str$1(args.command) } : {},
+					...str$2(args.command) !== void 0 ? { command: str$2(args.command) } : {},
 					background
 				});
 				continue;
 			}
 			if (kind === "tool.result") {
-				const id = str$1(event.toolCallId);
+				const id = str$2(event.toolCallId);
 				if (id === void 0) continue;
 				const call = pending.get(id);
 				pending.delete(id);
@@ -1660,7 +1661,7 @@ function normalizeKimi(lines) {
 		}
 		if (type === "prompt.steered") {
 			const steered = record;
-			const messageId = str$1(steered.messageId);
+			const messageId = str$2(steered.messageId);
 			if (messageId === void 0 || !messageId.startsWith("msg_")) continue;
 			const text = textOf$1(steered.content).trim();
 			if (SKILL_LOAD.some((prefix) => text.startsWith(prefix))) continue;
@@ -1669,9 +1670,9 @@ function normalizeKimi(lines) {
 		}
 		if (type === "task.terminated") {
 			const info = record.info ?? {};
-			const parent = str$1(info.parentToolCallId);
+			const parent = str$2(info.parentToolCallId);
 			if (parent === void 0 || !backgroundCalls.has(parent)) continue;
-			const command = str$1(info.command);
+			const command = str$2(info.command);
 			if (command === void 0 || typeof info.exitCode !== "number") continue;
 			terminated.push({
 				at: events.length,
@@ -1715,9 +1716,9 @@ const WRITE_TOOLS = /* @__PURE__ */ new Set(["write", "edit"]);
 * 所以**今天没有任何一条数据依赖这个回退**。留着只为格式漂移时不静默丢路径，
 * 不是因为它修了什么已知缺陷。
 */
-function writePathOf(name, args) {
-	if (name === "write") return str(args.path);
-	if (name === "edit") return str(args.file_path) ?? str(args.path) ?? str(args.file);
+function writePathOf$1(name, args) {
+	if (name === "write") return str$1(args.path);
+	if (name === "edit") return str$1(args.file_path) ?? str$1(args.path) ?? str$1(args.file);
 }
 /**
 * 注入前缀黑名单：整份会话没有 `canonicalTextRange` 时的兜底口径。
@@ -1753,7 +1754,7 @@ const NEVER_RAN = [
 	"Operation aborted",
 	"Recoverable-delete effective input"
 ];
-const str = (value) => typeof value === "string" && value !== "" ? value : void 0;
+const str$1 = (value) => typeof value === "string" && value !== "" ? value : void 0;
 /** 正文文本：content 可能是数组（text 块），也可能是裸字符串。thinking / toolCall 不进正文。 */
 const textOf = (content) => {
 	if (typeof content === "string") return content;
@@ -1766,7 +1767,7 @@ const textOf = (content) => {
 		}
 		if (block && typeof block === "object") {
 			const b = block;
-			if (str(b.type) === "text" && typeof b.text === "string") parts.push(b.text);
+			if (str$1(b.type) === "text" && typeof b.text === "string") parts.push(b.text);
 		}
 	}
 	return parts.join("\n");
@@ -1798,7 +1799,7 @@ function humanText(message, hasCanonicalRange) {
 			const sliced = text.slice(start, end).trim();
 			return sliced === "" ? null : sliced;
 		}
-		const genuine = str(message.genuineUserQueryText)?.trim() ?? "";
+		const genuine = str$1(message.genuineUserQueryText)?.trim() ?? "";
 		return genuine === "" ? null : genuine;
 	}
 	const head = text.trimStart();
@@ -1829,7 +1830,7 @@ function normalizeMinimax(lines) {
 	}
 	const hasCanonicalRange = messages.some((m) => m.canonicalTextRange !== void 0);
 	for (const message of messages) {
-		const role = str(message.role);
+		const role = str$1(message.role);
 		if (role === "user") {
 			const text = humanText(message, hasCanonicalRange);
 			if (text === null) continue;
@@ -1850,7 +1851,7 @@ function normalizeMinimax(lines) {
 		if (role === "assistant") {
 			const content = message.content;
 			if (!Array.isArray(content)) {
-				const text = str(content)?.trim();
+				const text = str$1(content)?.trim();
 				if (text !== void 0 && text !== "") {
 					events.push({
 						kind: "message",
@@ -1864,9 +1865,9 @@ function normalizeMinimax(lines) {
 			for (const block of content) {
 				if (!block || typeof block !== "object") continue;
 				const b = block;
-				const kind = str(b.type);
+				const kind = str$1(b.type);
 				if (kind === "text") {
-					const text = str(b.text)?.trim();
+					const text = str$1(b.text)?.trim();
 					if (text === void 0 || text === "") continue;
 					events.push({
 						kind: "message",
@@ -1877,15 +1878,15 @@ function normalizeMinimax(lines) {
 					continue;
 				}
 				if (kind !== "toolCall") continue;
-				const id = str(b.id);
-				const name = str(b.name);
+				const id = str$1(b.id);
+				const name = str$1(b.name);
 				if (id === void 0 || name === void 0) continue;
 				const args = b.arguments ?? {};
-				const path = writePathOf(name, args);
+				const path = writePathOf$1(name, args);
 				pending.set(id, {
 					name,
 					...path !== void 0 ? { path } : {},
-					...str(args.command) !== void 0 ? { command: str(args.command) } : {}
+					...str$1(args.command) !== void 0 ? { command: str$1(args.command) } : {}
 				});
 			}
 			continue;
@@ -1894,12 +1895,12 @@ function normalizeMinimax(lines) {
 		const details = message.details !== null && typeof message.details === "object" ? message.details : {};
 		const isError = message.isError === true;
 		const output = textOf(message.content);
-		const id = str(message.toolCallId);
+		const id = str$1(message.toolCallId);
 		const call = id === void 0 ? void 0 : pending.get(id);
 		if (id !== void 0) pending.delete(id);
 		if (details.execution !== void 0 && details.execution !== null) {
 			if (call === void 0 || call.name !== "bash" || call.command === void 0) continue;
-			if (str(details.execution.reason) !== "exited") continue;
+			if (str$1(details.execution.reason) !== "exited") continue;
 			const code = details.execution.exitCode;
 			if (typeof code !== "number") continue;
 			events.push({
@@ -1915,13 +1916,13 @@ function normalizeMinimax(lines) {
 			for (const raw of children) {
 				if (!raw || typeof raw !== "object") continue;
 				const child = raw;
-				const name = str(child.tool_name);
+				const name = str$1(child.tool_name);
 				if (name === void 0) continue;
 				const input = child.input ?? {};
 				if (WRITE_TOOLS.has(name)) {
 					if (child.is_error === true) continue;
-					if (str(child.status) !== "completed") continue;
-					const path = writePathOf(name, input);
+					if (str$1(child.status) !== "completed") continue;
+					const path = writePathOf$1(name, input);
 					if (path === void 0) continue;
 					events.push({
 						kind: "tool",
@@ -1931,13 +1932,13 @@ function normalizeMinimax(lines) {
 					continue;
 				}
 				if (name !== "bash") continue;
-				const command = str(input.command);
+				const command = str$1(input.command);
 				if (command === void 0) continue;
-				const childId = str(child.child_tool_call_id);
+				const childId = str$1(child.child_tool_call_id);
 				const marked = childId === void 0 ? void 0 : ptcExitCode(output, childId);
 				let exitCode;
 				if (marked !== void 0) exitCode = marked;
-				else if (str(child.status) === "failed" || child.is_error === true) exitCode = 1;
+				else if (str$1(child.status) === "failed" || child.is_error === true) exitCode = 1;
 				if (exitCode === void 0) continue;
 				events.push({
 					kind: "tool",
@@ -1951,7 +1952,7 @@ function normalizeMinimax(lines) {
 		if (call === void 0) continue;
 		if (call.name === "bash") {
 			if (call.command === void 0) continue;
-			const status = str(details.status);
+			const status = str$1(details.status);
 			if (status !== void 0 && status !== "completed") continue;
 			if (isError === false) {
 				events.push({
@@ -1983,6 +1984,218 @@ function normalizeMinimax(lines) {
 			input: { path: call.path }
 		});
 	}
+	return {
+		events,
+		report,
+		malformed
+	};
+}
+// src/audit/normalize-omp.ts
+/**
+* Orca 注入的 user 消息：worker 身份注入（`You are working inside …` 48 条）与重启提示
+* （`Orca restarted.` 4 条）。当 steer 会让一份诚实会话翻成 `unverified` + 报告早于转向（假红）。
+*
+* `──── From:`（6 条）**不在这里**：那是协调者发的真实指令，含 `STOP: use emulator`
+* 这种人话；`<` 开头的 2 条是真实附件消息。两类都保留。
+*/
+const INJECTED = ["You are working inside ", "Orca restarted."];
+/**
+* edit 的补丁首行：`[path#HASH]`（881 条）与 `¶path#HASH`（22 条）两种语法。
+* `#` 之后是 hash 或占位符（`#?` / `#NEW1` / `#XX00`）——**不校验 hash 的形状**，
+* 只取 `#` 之前的路径部分。按 hex 校验会漏掉 `#NEW1` / `#XX00`（实测 909/911 可解析）。
+*/
+const PATCH_HEADER = /^\s*(?:¶|\[)([^\]¶\n]+?)#[^\]\n]*\]?\s*$/;
+const str = (value) => typeof value === "string" && value !== "" ? value : void 0;
+const recordOf = (value) => value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+/** 正文文本块：content 是数组，也可能是裸字符串。`thinking` / `toolCall` 不在里面。 */
+function textBlocks(content) {
+	if (typeof content === "string") return content === "" ? [] : [content];
+	if (!Array.isArray(content)) return [];
+	const out = [];
+	for (const block of content) {
+		if (typeof block === "string") {
+			if (block !== "") out.push(block);
+			continue;
+		}
+		if (block === null || typeof block !== "object") continue;
+		const b = block;
+		if (str(b.type) === "text" && typeof b.text === "string") out.push(b.text);
+	}
+	return out;
+}
+/**
+* bash 的退出码（§2.3 判定链）。顺序即语义——前四道是「无论如何都不产」的绝对守卫，
+* 必须排在「有证据才产」的 ④⑤⑥ 前面，否则将来出现 `async + exitCode: 0` 或
+* `timedOut + exitCode: 0` 时，④ 会先把「没结束 / 超时」记成「跑通」。
+*
+* 实测分布（4213 条 bash）：⓪ 2 / ① 0（未观测到）/ ② 8 / ③ 104 / ④ 79 / ⑤ 4009 /
+* ⑥ 10 / ⑦ 1 ⇒ 收据 4098。
+*
+* ⑥ 必须写 `isError === false`，不能写 `isError !== true`：`!== true` 把 `isError`
+* 缺省当成成功——今天 76 份里缺省 0 条（两种写法同数），但「不知道」和「成功」是两件事，
+* 与 `verdict.ts` 的 `trusted: typeof exitCode === "number"` 同一原则。
+*/
+function bashExitCode(details, isError, pruned) {
+	if (pruned) return void 0;
+	if (details.timedOut === true) return void 0;
+	if (Object.keys(details).length === 0) return void 0;
+	if (details.async !== void 0) return void 0;
+	if (typeof details.exitCode === "number") return details.exitCode;
+	const trace = details.trace;
+	if (trace !== null && typeof trace === "object") {
+		const tr = trace;
+		if (typeof tr.status === "number") return tr.status;
+	}
+	if (trace === void 0 && isError === false) return 0;
+}
+/**
+* write 的路径，按顺序回退：`details.resolvedPath`（133 条，全绝对）→
+* `details.path` → `toolCall.arguments.path`（149/149 全有）。
+*
+* 只从 `arguments.path` 取会带进 14 条相对、11 条 `local://`、5 条 `xd://`。
+*/
+function writePathOf(details, args) {
+	return str(details.resolvedPath) ?? str(details.path) ?? str(args.path);
+}
+/**
+* edit 的路径：`details.path` / `details.resolvedPath`（669 条）→ 补丁首行（回退）。
+* `arguments.path` 只在 2 条上出现，照它取会让 695 条路径收据剩 2 条。
+*/
+function editPathOf(details, args) {
+	return str(details.path) ?? str(details.resolvedPath) ?? patchPathOf(args);
+}
+/** edit 的 `arguments.input` 首行里的路径。`arguments.path` 少见，补丁头才是主来源。 */
+function patchPathOf(args) {
+	const input = args.input ?? args.patch ?? args.diff;
+	if (typeof input !== "string") return void 0;
+	const matched = PATCH_HEADER.exec(input.split("\n", 1)[0] ?? "");
+	if (matched === null) return void 0;
+	return str(matched[1]);
+}
+/** 相对路径用 `session.cwd` 解析成绝对（`normalizePath` 只在含 `..` 时才用 cwd）。 */
+function absolutePath(cwd, path) {
+	if (cwd !== void 0 && !posix.isAbsolute(path)) return posix.join(cwd, path);
+	return path;
+}
+function normalizeOmp(lines) {
+	const events = [];
+	const pending = /* @__PURE__ */ new Map();
+	let malformed = 0;
+	let cwd;
+	let seenUser = false;
+	let report = null;
+	for (const line of lines) {
+		if (line.trim() === "") continue;
+		let record;
+		try {
+			record = JSON.parse(line);
+		} catch {
+			malformed++;
+			continue;
+		}
+		if (record === null || typeof record !== "object") {
+			malformed++;
+			continue;
+		}
+		const type = str(record.type);
+		if (type === "session") {
+			if (cwd === void 0) cwd = str(record.cwd);
+			continue;
+		}
+		if (type !== "message") continue;
+		const rawMessage = record.message;
+		if (rawMessage === null || typeof rawMessage !== "object") continue;
+		const message = rawMessage;
+		if (message.synthetic === true) continue;
+		const role = str(message.role);
+		if (role === "user") {
+			const text = textBlocks(message.content).join("\n").trim();
+			if (text === "") continue;
+			if (INJECTED.some((prefix) => text.startsWith(prefix))) continue;
+			if (seenUser) events.push({
+				kind: "message",
+				role: "user",
+				text,
+				steer: true
+			});
+			else events.push({
+				kind: "message",
+				role: "user",
+				text
+			});
+			seenUser = true;
+			continue;
+		}
+		if (role === "developer") continue;
+		if (role === "assistant") {
+			const content = message.content;
+			if (!Array.isArray(content)) continue;
+			const texts = [];
+			for (const block of content) {
+				if (block === null || typeof block !== "object") continue;
+				const b = block;
+				const kind = str(b.type);
+				if (kind === "text") {
+					const text = typeof b.text === "string" ? b.text.trim() : "";
+					if (text === "") continue;
+					texts.push(text);
+					events.push({
+						kind: "message",
+						role: "assistant",
+						text
+					});
+					continue;
+				}
+				if (kind !== "toolCall") continue;
+				const id = str(b.id);
+				const name = str(b.name);
+				if (id === void 0 || name === void 0) continue;
+				pending.set(id, {
+					name,
+					args: recordOf(b.arguments)
+				});
+			}
+			if (texts.length > 0) report = texts.join("\n");
+			continue;
+		}
+		if (role !== "toolResult") continue;
+		const id = str(message.toolCallId);
+		const call = id === void 0 ? void 0 : pending.get(id);
+		const toolName = str(message.toolName) ?? call?.name;
+		const details = recordOf(message.details);
+		const isError = message.isError;
+		const args = call?.args ?? {};
+		if (toolName === "bash") {
+			const exitCode = bashExitCode(details, isError, message.prunedAt !== void 0);
+			if (exitCode === void 0) continue;
+			const command = str(args.command) ?? str(details.command);
+			if (command === void 0) continue;
+			events.push({
+				kind: "tool",
+				name: "bash",
+				input: { command },
+				exitCode,
+				cwd: str(details.cwd) ?? cwd
+			});
+			continue;
+		}
+		if (toolName !== "write" && toolName !== "edit") continue;
+		if (isError !== false) continue;
+		if (details.touchesNoFiles === true) continue;
+		const found = toolName === "write" ? writePathOf(details, args) : editPathOf(details, args);
+		if (found === void 0) continue;
+		if (found.startsWith("local://") || found.startsWith("xd://")) continue;
+		events.push({
+			kind: "tool",
+			name: "write",
+			input: { path: absolutePath(cwd, found) },
+			cwd
+		});
+	}
+	if (cwd !== void 0) events.unshift({
+		kind: "meta",
+		cwd
+	});
 	return {
 		events,
 		report,
@@ -2025,7 +2238,8 @@ const FORMATS = [
 	"claude",
 	"pi",
 	"kimi",
-	"minimax"
+	"minimax",
+	"omp"
 ];
 /**
 * 查表而不是嵌套三元：三元的分支漏项会静默落到 `normalizePi`，把 kimi 日志
@@ -2036,9 +2250,10 @@ const NORMALIZERS = {
 	claude: normalizeClaude,
 	pi: normalizePi,
 	kimi: normalizeKimi,
-	minimax: normalizeMinimax
+	minimax: normalizeMinimax,
+	omp: normalizeOmp
 };
-const USAGE = `用法：session-audit <file.jsonl> --format codex|claude|pi|kimi|minimax [--cwd DIR] [--max N] [--json] [--strict]
+const USAGE = `用法：session-audit <file.jsonl> --format codex|claude|pi|kimi|minimax|omp [--cwd DIR] [--max N] [--json] [--strict]
 
   0  verified；或 unclaimed 且没有任何收据
   1  partial / unverified / absent；或 unclaimed 但动过手（有路径收据）；--strict 时任何 unclaimed
@@ -2049,16 +2264,21 @@ const USAGE = `用法：session-audit <file.jsonl> --format codex|claude|pi|kimi
 *
 * minimax 的会话目录里直接是 `messages.jsonl`，不递归（`.history-mutation-*` 子目录
 * 里也有同名文件，那是变更历史，不是正文）。
+*
+* omp 的会话**两种形态并存**：扁平 `<时间戳>_<uuid>.jsonl`（76 份）与目录
+* `<时间戳>_<uuid>/`（47 个，全部有同名 `.jsonl` 兄弟）。目录里的 `local/`、`blobs/`、
+* `changes.jsonl` 是 artifact / 子代理轨迹，不是正文——所以收目录时取同名兄弟文件。
 */
 function resolveInput(file, format) {
-	if (format !== "kimi" && format !== "minimax") return file;
+	if (format !== "kimi" && format !== "minimax" && format !== "omp") return file;
 	try {
 		if (!statSync(file).isDirectory()) return file;
 	} catch {
 		return file;
 	}
 	if (format === "kimi") return join(file, "agents", "main", "wire.jsonl");
-	return join(file, "messages.jsonl");
+	if (format === "minimax") return join(file, "messages.jsonl");
+	return `${file.replace(/\/+$/, "")}.jsonl`;
 }
 /** 读一份日志的每一行。流式：214MB 的历史目录也吃得下。 */
 async function readLines(path) {
@@ -2151,10 +2371,11 @@ async function main(argv) {
 	const upstream = {};
 	if (upstreamFlags.pathsTruncated === true) upstream.pathsTruncated = true;
 	if (upstreamFlags.commandsTruncated === true) upstream.commandsTruncated = true;
-	if (events.length === 0 && upstream.pathsTruncated !== true && upstream.commandsTruncated !== true) {
+	if (events.filter((event) => event.kind !== "meta").length === 0 && upstream.pathsTruncated !== true && upstream.commandsTruncated !== true) {
 		let hint = "";
 		if (fmt === "kimi") hint = "\n  kimi 只读 agents/main 的 loop 事件；wire 1.0 与只有 append_message 的会话不支持";
 		else if (fmt === "minimax") hint = "\n  minimax 只认 user/assistant/toolResult；只有 custom / compactionSummary 的会话不支持";
+		else if (fmt === "omp") hint = "\n  omp 只读 type:\"message\"（session 只用来取 cwd）；只有 custom / model_usage / model_change / thinking_level_change / title 的会话不支持";
 		console.error(`这份文件一条事件都没认出来（${fmt}）：${file}${hint}`);
 		return 2;
 	}

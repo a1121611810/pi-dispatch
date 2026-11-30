@@ -5,6 +5,38 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 变更
+
+- **退出码契约：判「零事件」时忽略 `meta` 事件。** 归一化器只要拿到 `cwd` 就会产一个
+  `meta`（claude 的 init 行、codex 的 `session_meta` 都会）。改前这类文件走判词层得
+  `absent`（退 1），改后退 2（无法解析）。**这条对所有格式生效，不只 omp**——
+  退 2 比退 1 更贴事实：「一条可核对的事都没认出来」不该冒充「有个结论」。
+  用它的破坏点：`scripts/breakpoints.ts` 的「零事件判据忽略 meta」。
+
+### 新增
+
+- `session-audit` 新增 `--format omp`：读 omp 的
+  `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`。入参可以是文件，也可以是会话目录
+  （解析到同名兄弟 `.jsonl`；目录里的 `local/`、`blobs/`、`changes.jsonl` 是 artifact 与子代理轨迹，不是正文）。
+  - omp **退出码只挂在失败上**：成功的命令没有 `details.exitCode`，靠 `details.trace.status`。
+    判定链按「绝对守卫前置」排：`prunedAt` → `timedOut` → 空 `details` → `async` →
+    `details.exitCode` → `details.trace.status` → 无 trace 且 `isError === false` 记 0 → 其余不产。
+    本机 4213 条 bash 出 4098 条命令收据。
+  - 写工具的路径优先 `details`，`arguments` 只是回退：write 走 `resolvedPath` → `path` → `arguments.path`；
+    edit 走 `details.path` → `resolvedPath` → 补丁首行（`[path#HASH]` 与 `¶path#HASH` 两种语法，
+    909/911 可解析）。相对路径在归一化器里用 `session.cwd` 解析成绝对（`normalizePath` 只在含 `..` 时才用 cwd），
+    `local://` 与 `xd://` 不算文件系统路径。
+  - `developer` 角色、`synthetic` 消息、Orca 的 `You are working inside ` / `Orca restarted.` 注入都不算人话；
+    `──── From:` 与 `<file …>` 是真实指令与附件，保留。
+  - 盲区：后台命令（`async` 104 条）永不产收据；`prunedAt` 的记录（38 条）不产；
+    子代理写盘在 `changes.jsonl`，主会话读不到。
+  - 零事件的提示会列出本机真实存在的顶层 type（`custom` / `model_usage` /
+    `model_change` / `thinking_level_change` / `title`）——本机有两份会话只由
+    `session` + `model_change` + `thinking_level_change` 组成，提示若漏列这两个，
+    用户照着排查会找不到原因。
+
 ## [0.4.0] - 2026-11-29
 
 ### 新增

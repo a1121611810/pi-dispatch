@@ -354,3 +354,159 @@ test("CLI：--format minimax 读 claude 夹具 ⇒ 2", () => {
   const result = run([path, "--format", "minimax"]);
   assert.equal(result.status, 2);
 });
+
+// ── omp CLI ────────────────────────────────────────────────────────────────
+
+const ompLines = (): string[] => [
+  JSON.stringify({ type: "session", version: 3, cwd: "/home/dev/proj" }),
+  JSON.stringify({
+    type: "message",
+    message: { role: "user", content: [{ type: "text", text: "改 src/a.ts" }] },
+  }),
+  JSON.stringify({
+    type: "message",
+    message: {
+      role: "assistant",
+      content: [
+        {
+          type: "toolCall",
+          id: "tc1",
+          name: "write",
+          arguments: { path: "src/a.ts", content: "x" },
+        },
+      ],
+    },
+  }),
+  JSON.stringify({
+    type: "message",
+    message: {
+      role: "toolResult",
+      toolCallId: "tc1",
+      toolName: "write",
+      details: {},
+      isError: false,
+    },
+  }),
+  JSON.stringify({
+    type: "message",
+    message: { role: "assistant", content: [{ type: "text", text: "改完了 `src/a.ts`。" }] },
+  }),
+];
+
+test("CLI：`--format omp` 能读 omp 会话文件（退 0 或 1，不是 2）", () => {
+  withFixture(ompLines(), (path) => {
+    const result = run([path, "--format", "omp", "--json"]);
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /"deliverable": "verified"/);
+  });
+});
+
+test("CLI：`--format omp` 收会话目录，解析同名兄弟 <dir>.jsonl", () => {
+  // `~/.omp/agent/sessions/` 里两种形态并存：扁平 `<时间戳>_<uuid>.jsonl` 与目录
+  // `<时间戳>_<uuid>/`。目录里的 local/ blobs/ changes.jsonl 不是正文。
+  const base = mkdtempSync(join(tmpdir(), "session-audit-omp-"));
+  try {
+    const dir = join(base, "2026-01-01T00-00-00-000Z_00000000-0000-4000-8000-000000000000");
+    mkdirSync(join(dir, "local"), { recursive: true });
+    writeFileSync(`${dir}.jsonl`, ompLines().join("\n"), "utf8");
+    writeFileSync(join(dir, "changes.jsonl"), "not json\n", "utf8");
+    const result = run([dir, "--format", "omp", "--json"]);
+    assert.equal(result.status, 0, "目录形式要能解析到同名 .jsonl");
+    assert.match(result.stdout, /"deliverable": "verified"/);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("CLI：`--format omp` 收带尾斜杠的目录也能解析到同名 .jsonl", () => {
+  // tab 补全出来的目录是 `…/某个会话/`：直接拼会得到 `…/.jsonl`。
+  const base = mkdtempSync(join(tmpdir(), "session-audit-omp-"));
+  try {
+    const dir = join(base, "2026-01-01T00-00-00-000Z_00000000-0000-4000-8000-000000000000");
+    mkdirSync(dir);
+    writeFileSync(`${dir}.jsonl`, ompLines().join("\n"), "utf8");
+    const result = run([`${dir}/`, "--format", "omp", "--json"]);
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /"deliverable": "verified"/);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("CLI：`--format omp` 收目录但同名 .jsonl 不存在 ⇒ 2", () => {
+  const base = mkdtempSync(join(tmpdir(), "session-audit-omp-"));
+  try {
+    const dir = join(base, "只有目录");
+    mkdirSync(dir);
+    assert.equal(run([dir, "--format", "omp"]).status, 2);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("CLI：`--format omp` 读 claude 夹具 ⇒ 2（一条事件都认不出来）", () => {
+  const path = join(root, "test/fixtures/session-audit/claude-write.jsonl");
+  assert.equal(run([path, "--format", "omp"]).status, 2);
+});
+
+test("CLI：omp 只有 custom / title 的会话 ⇒ 2（meta 不算事件）", () => {
+  // 归一化器在只有 custom / title 的会话上仍会产一个带 cwd 的 meta。按 `events.length === 0`
+  // 判会漏掉这条，于是走判词层得 `absent`（退 1）——「认不出来」被洗成「有个结论」。
+  // 正确是退 2（无法解析）。这条规则对所有格式生效（claude / codex 也一样）。
+  const lines = [
+    JSON.stringify({ type: "session", version: 3, cwd: "/home/dev/proj" }),
+    JSON.stringify({ type: "title", title: "某个会话" }),
+    JSON.stringify({ type: "custom", customType: "tool_execution_start", data: {} }),
+    JSON.stringify({ type: "model_usage", model: "test/model" }),
+  ];
+  withFixture(lines, (path) => {
+    const result = run([path, "--format", "omp"]);
+    assert.equal(result.status, 2, "认不出事件不能装作判过");
+    assert.match(
+      result.stdout + result.stderr,
+      /omp 只读 type:"message"/,
+      "文案要说清为什么不支持",
+    );
+  });
+});
+
+test("CLI：omp 只有 model_change / thinking_level_change 的会话 ⇒ 2（提示要列出这两种 type）", () => {
+  // 本机真有两份这样的会话（-develop-CD-candao-mp-4-CFB-DQ-wx 等）：内容只有
+  // session + model_change + thinking_level_change。提示若只列 custom / model_usage / title，
+  // 用户照着提示排查会找不到原因。
+  const lines = [
+    JSON.stringify({ type: "session", version: 3, cwd: "/home/dev/proj" }),
+    JSON.stringify({ type: "model_change", model: "test/model", role: "default" }),
+    JSON.stringify({ type: "thinking_level_change", thinkingLevel: "high" }),
+  ];
+  withFixture(lines, (path) => {
+    const result = run([path, "--format", "omp"]);
+    assert.equal(result.status, 2);
+    const out = result.stdout + result.stderr;
+    assert.match(out, /model_change/, "提示要列出 model_change");
+    assert.match(out, /thinking_level_change/, "提示要列出 thinking_level_change");
+  });
+});
+
+test("CLI：claude 只有 init 行的日志 ⇒ 2（meta 不算事件，退出码契约对所有格式一致）", () => {
+  // 2026-11-30 起「零事件」忽略 meta，对所有格式生效。
+  // claude 的归一化器只要拿到 cwd 就产一个 meta；旧行为是判词 absent（退 1）。
+  const lines = [
+    JSON.stringify({ type: "system", subtype: "init", cwd: "/home/dev/proj", session_id: "s" }),
+  ];
+  withFixture(lines, (path) => {
+    const result = run([path, "--format", "claude"]);
+    assert.equal(result.status, 2, "认不出事件不能装作判过");
+  });
+});
+
+test("CLI：omp 真夹具（write）走通端到端", () => {
+  const path = join(root, "test/fixtures/session-audit/omp-write.jsonl");
+  const result = run([path, "--format", "omp", "--json"]);
+  assert.notEqual(result.status, 2);
+  const parsed = JSON.parse(result.stdout) as {
+    receipts: { commands: unknown[]; paths: unknown[] };
+  };
+  assert.equal(parsed.receipts.commands.length, 12);
+  assert.equal(parsed.receipts.paths.length, 7);
+});

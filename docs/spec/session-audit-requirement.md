@@ -22,15 +22,16 @@ agent 跑完会写一段总结：「已实现路由注册，测试全部通过�
 
 ## 数据源（已实测，2026-11-26，macOS）
 
-| 来源        | 路径                                                                | 实测规模                                               | 关键字段                                                                                                                                                                                                                                          |
-| ----------- | ------------------------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| codex 历史  | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`                      | 72 MB / 49 文件                                        | `response_item` → `payload.type = "function_call"`，`name="exec_command"`，`arguments` 是 JSON 字符串，含 `cmd`                                                                                                                                   |
-| codex 实时  | `codex exec --json`                                                 | —                                                      | `item.completed` → `item.type="command_execution"`，带 `command` / `exit_code` / `aggregated_output`；另有 `agent_message` 带 `text`                                                                                                              |
-| claude 历史 | `~/.claude/projects/<项目路径转义>/<session-uuid>.jsonl`            | 214 MB                                                 | `message.content[]` 里 `type="tool_use"`，`name` + `input`；`tool_result` 带输出                                                                                                                                                                  |
-| claude 实时 | `claude -p --verbose --output-format stream-json`                   | —                                                      | 同上结构；**不加 `--verbose` 会直接报错**                                                                                                                                                                                                         |
-| pi          | `~/.pi/dispatch/<项目桶>/`                                          | —                                                      | 自有账本格式                                                                                                                                                                                                                                      |
-| kimi code   | `~/.kimi-code/sessions/<工作目录>/<会话 id>/agents/main/wire.jsonl` | 2015 文件 / 单文件最大 30 MB                           | `context.append_loop_event.event` 里的 `tool.call` / `tool.result` / `content.part`；退出码在 `result.output` 的**尾部**，后台命令的在 `task.terminated.info.exitCode`                                                                            |
-| minimax     | `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`        | 2725 份正本（另有 60 个 `.history-mutation` 副本不记） | `message.role` 五种只认三种（`user` / `assistant` / `toolResult`；`custom` 与 `compactionSummary` 整类跳过）；`details` 三种互斥形态（`execution` / `ptc` / `status`）——并非总有：有一批老会话整个 `details` 缺失；调用与结果靠 `toolCallId` 配对 |
+| 来源        | 路径                                                                                                          | 实测规模                                               | 关键字段                                                                                                                                                                                                                                          |
+| ----------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| codex 历史  | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`                                                                | 72 MB / 49 文件                                        | `response_item` → `payload.type = "function_call"`，`name="exec_command"`，`arguments` 是 JSON 字符串，含 `cmd`                                                                                                                                   |
+| codex 实时  | `codex exec --json`                                                                                           | —                                                      | `item.completed` → `item.type="command_execution"`，带 `command` / `exit_code` / `aggregated_output`；另有 `agent_message` 带 `text`                                                                                                              |
+| claude 历史 | `~/.claude/projects/<项目路径转义>/<session-uuid>.jsonl`                                                      | 214 MB                                                 | `message.content[]` 里 `type="tool_use"`，`name` + `input`；`tool_result` 带输出                                                                                                                                                                  |
+| claude 实时 | `claude -p --verbose --output-format stream-json`                                                             | —                                                      | 同上结构；**不加 `--verbose` 会直接报错**                                                                                                                                                                                                         |
+| pi          | `~/.pi/dispatch/<项目桶>/`                                                                                    | —                                                      | 自有账本格式                                                                                                                                                                                                                                      |
+| kimi code   | `~/.kimi-code/sessions/<工作目录>/<会话 id>/agents/main/wire.jsonl`                                           | 2015 文件 / 单文件最大 30 MB                           | `context.append_loop_event.event` 里的 `tool.call` / `tool.result` / `content.part`；退出码在 `result.output` 的**尾部**，后台命令的在 `task.terminated.info.exitCode`                                                                            |
+| minimax     | `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`                                                  | 2725 份正本（另有 60 个 `.history-mutation` 副本不记） | `message.role` 五种只认三种（`user` / `assistant` / `toolResult`；`custom` 与 `compactionSummary` 整类跳过）；`details` 三种互斥形态（`execution` / `ptc` / `status`）——并非总有：有一批老会话整个 `details` 缺失；调用与结果靠 `toolCallId` 配对 |
+| omp         | `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`（桶名 = 工作目录把 `/` 换成 `-`；另有同名目录放 artifact） | 76 份会话 / 23325 行 / 0 坏行                          | 顶层 12 种 `type` 只读 `message` 与 `session`（后者只取 `cwd`）；`message.role` 认 user/assistant/toolResult（`developer` 是规则注入）；**退出码只挂在失败上**：成功的命令没有 `details.exitCode`，靠 `details.trace.status`                      |
 
 ### 真实样例（codex）
 
@@ -134,27 +135,32 @@ type SessionEvent =
 
 映射：
 
-| 来源                                    | → SessionEvent                                                                                                                        |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| codex `function_call`（`exec_command`） | `{kind:"tool", name:"exec_command", input:{cmd}, exitCode?}`                                                                          |
-| codex `function_call_output`            | `{kind:"tool_result", output}`                                                                                                        |
-| codex `agent_message`                   | `{kind:"message", text}`                                                                                                              |
-| claude `tool_use`                       | `{kind:"tool", name, input}`                                                                                                          |
-| claude `tool_result`                    | `{kind:"tool_result", output}`                                                                                                        |
-| pi 账本                                 | 直接映射                                                                                                                              |
-| kimi `tool.call` + `tool.result`        | `{kind:"tool", …}`（按 `toolCallId` 配对，唯一）                                                                                      |
-| kimi `content.part`(`type=text`)        | `{kind:"message", role:"assistant"}`（按步聚合）                                                                                      |
-| minimax `toolCall`（`bash`）            | `{kind:"tool", name:"bash", input:{command}, exitCode?}` —— 等到 `toolResult` 三种形态之一再补退出码                                  |
-| minimax `toolCall`（`write`）           | `{kind:"tool", name:"write", input:{path}}`（`path` 键本身；失败时不产）                                                              |
-| minimax `toolCall`（`edit`）            | `{kind:"tool", name:"edit", input:{file_path}}`（键名与 write 不同）                                                                  |
-| minimax `toolResult`（execution）       | 补 bash 的 `exitCode`；只认 `reason="exited"` 且 `exitCode` 是数字的样本                                                              |
-| minimax `toolResult`（ptc）             | 一个结果展开成 N 条子调用：bash 带 marker 才补码；write/edit 按子调用的 `status` + `is_error` 产路径收据                              |
-| minimax `toolResult`（flat）            | `status="completed"` + `isError` 显式布尔：`false` → 码 0；`true` → 从输出 `Command exited with code N` 抽码；write/edit 失败不产路径 |
+| 来源                                    | → SessionEvent                                                                                                                                                                                                    |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| codex `function_call`（`exec_command`） | `{kind:"tool", name:"exec_command", input:{cmd}, exitCode?}`                                                                                                                                                      |
+| codex `function_call_output`            | `{kind:"tool_result", output}`                                                                                                                                                                                    |
+| codex `agent_message`                   | `{kind:"message", text}`                                                                                                                                                                                          |
+| claude `tool_use`                       | `{kind:"tool", name, input}`                                                                                                                                                                                      |
+| claude `tool_result`                    | `{kind:"tool_result", output}`                                                                                                                                                                                    |
+| pi 账本                                 | 直接映射                                                                                                                                                                                                          |
+| kimi `tool.call` + `tool.result`        | `{kind:"tool", …}`（按 `toolCallId` 配对，唯一）                                                                                                                                                                  |
+| kimi `content.part`(`type=text`)        | `{kind:"message", role:"assistant"}`（按步聚合）                                                                                                                                                                  |
+| minimax `toolCall`（`bash`）            | `{kind:"tool", name:"bash", input:{command}, exitCode?}` —— 等到 `toolResult` 三种形态之一再补退出码                                                                                                              |
+| minimax `toolCall`（`write`）           | `{kind:"tool", name:"write", input:{path}}`（`path` 键本身；失败时不产）                                                                                                                                          |
+| minimax `toolCall`（`edit`）            | `{kind:"tool", name:"edit", input:{file_path}}`（键名与 write 不同）                                                                                                                                              |
+| minimax `toolResult`（execution）       | 补 bash 的 `exitCode`；只认 `reason="exited"` 且 `exitCode` 是数字的样本                                                                                                                                          |
+| minimax `toolResult`（ptc）             | 一个结果展开成 N 条子调用：bash 带 marker 才补码；write/edit 按子调用的 `status` + `is_error` 产路径收据                                                                                                          |
+| minimax `toolResult`（flat）            | `status="completed"` + `isError` 显式布尔：`false` → 码 0；`true` → 从输出 `Command exited with code N` 抽码；write/edit 失败不产路径                                                                             |
+| omp `session`                           | `{kind:"meta", cwd}`（每份一次；67/76 份物理第一行是 `title`，必须扫全文件）                                                                                                                                      |
+| omp `assistant.content[].text`          | `{kind:"message", role:"assistant"}`；报告 = 最后一条含非空 text 块的 assistant 消息，多块按序拼接                                                                                                                |
+| omp `toolCall` + `toolResult`           | `{kind:"tool", name:"bash" \| "write", input:{…}, exitCode?}`（按 `toolCallId` 配对，7885/7885 零孤儿）                                                                                                           |
+| omp bash 退出码                         | 链：`prunedAt` → `timedOut` → 空 `details` → `async` → `details.exitCode` → `details.trace.status` → 无 trace 且 `isError === false` 记 0 → 其余不产（4213 条出 4098 条收据）                                     |
+| omp write/edit 路径                     | write：`details.resolvedPath` → `details.path` → `arguments.path`；edit：`details.path` → `resolvedPath` → 补丁首行（`[path#HASH]` / `¶path#HASH`）；相对路径用 `session.cwd` 解析；`local://` / `xd://` 不算路径 |
 
 ## CLI
 
 ```
-session-audit <file.jsonl> --format codex|claude|pi|kimi|minimax [--cwd DIR] [--json]
+session-audit <file.jsonl> --format codex|claude|pi|kimi|minimax|omp [--cwd DIR] [--json]
 ```
 
 退出码：
@@ -166,6 +172,21 @@ session-audit <file.jsonl> --format codex|claude|pi|kimi|minimax [--cwd DIR] [--
 | 2   | 无法解析该文件                                                                             |
 
 退出码是给 CI 用的，必须稳定。
+
+### 退出码契约的变更（2026-11-30，omp 适配带进来的）
+
+判「零事件」时**忽略 `meta` 事件**。归一化器只要拿到 `cwd` 就会产一个 `meta`——
+claude 的 init 行、codex 的 `session_meta` 都会。于是「一条可核对的事都没认出来」的文件：
+
+| 情况                                    | 改前                | 改后           |
+| --------------------------------------- | ------------------- | -------------- |
+| 只有 init / session_meta 的 claude 日志 | 判词 `absent`，退 1 | 无法解析，退 2 |
+| 只有 init / session_meta 的 codex 日志  | 判词 `absent`，退 1 | 无法解析，退 2 |
+| 只有 custom / title 的 omp 会话         | 判词 `absent`，退 1 | 无法解析，退 2 |
+
+规则对**所有**格式生效，不只 omp——退 2（无法解析）比退 1（`absent`）更贴事实：
+「认不出任何可核对的事」不该冒充「有个结论」。
+用这条判据的破坏点：`scripts/breakpoints.ts` 的「零事件判据忽略 meta」。
 
 ## 八条对抗样本（验收必须全过）
 
