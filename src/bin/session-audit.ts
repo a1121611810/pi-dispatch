@@ -185,7 +185,7 @@ async function main(argv: string[]): Promise<number> {
       hint =
         "\n  minimax 只认 user/assistant/toolResult；只有 custom / compactionSummary 的会话不支持";
     else if (fmt === "omp")
-      // omp 顶层有 12 种 type，只读 `message`；`session` 只用来取 cwd（不产正文）。
+      // omp 顶层有 13 种 type，只读 `message`；`session` 只用来取 cwd（不产正文）。
       // 本机两份退 2 的会话只有 session + model_change + thinking_level_change——
       // 提示里若只列 custom / model_usage / title，用户照着排查会找不到原因。
       hint =
