@@ -56,8 +56,10 @@
 //
 //   B. `message.attribution === "agent"` 没当非人话。omp 自己判「人话」用
 //      `synthetic || attribution === "agent"`；这里只查 `synthetic`。
-//      本机 131 条 `user` 消息的 `attribution` 全是 `"user"`、0 条 `"agent"`，
-//      所以今天没有可达输入。若将来 agent 自己发 user 消息（`sendUserMessage` 一类），
+//      本机 154 条带 `attribution` 的消息：131 条 `"user"`（全是 user 角色）+
+//      **23 条 `"agent"`（全是 developer 角色）**——那 23 条被「跳过 developer」这条
+//      挡住了，所以这条边界**今天不可达**。
+//      若将来 agent 自己发 user 消息（`sendUserMessage` 一类，attribution="agent"），
 //      会被当转向，可能凭空造出「报告早于转向」。
 import * as posix from "node:path/posix";
 import type { SessionEvent } from "./types.ts";
