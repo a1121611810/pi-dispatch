@@ -5,30 +5,32 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.6.0] - 2026-12-02
 
 ### 新增
 
-- `session-audit` 新增 `--format opencode`：读 opencode 的会话日志。兼容三种落盘形态：
-  v2 的 SQLite（`session_v2` / `session_message` / `session_part`）、v1.19.x 的 SQLite
+- `session-audit` 新增 `--format opencode`。读三种落盘形态：v2 的 SQLite
+  （`session_v2` / `session_message` / `session_part`）、v1.19.x 的 SQLite
   （`session` / `message` / `part`）、v1 早期的 `storage/` JSON 树。
-- opencode 的输入是「一个库 + 一个会话」，所以必须指定会话：`--session <id>`、
+- opencode 的输入是「一个库 + 一个会话」。必须给会话：`--session <id>`、
   `--session latest`，或者先 `--list` 看候选。**没给会话直接退 2，不默认挑一条** ——
-  一个库里有一百多个会话，默认挑等于静默审错账。
+  本机一个库里有 167 个会话，默认挑等于审了另一条会话。
 - 两种数据布局按会话分流。2.4.x 的会话把工具与正文放在 `session_part` 表里；
   2.0.6 / 2.3.2 的会话把同样的东西内联在 `session_message.data.content[]` 里，
   part 表一行都没有（本机 31/167 个会话属于后者）。只读 part 表会静默丢掉 24% 的工具调用。
-- `execute` 里嵌套的工具调用会数出来报进 notes。那些调用没有退出码，不产命令收据，
-  但也不该静默丢掉 —— 否则用户分不清「没有」和「跳过了」。
+- `execute` 里嵌套的工具调用计数报进 notes。那些调用没有退出码，不产命令收据。
+- `scripts/opencode-export.ts`：从库里导出脱敏会话，落成 JSONL 夹具。合成库能测嗅探
+  与分流，测不出上游真实的会话形状；上游改一次 schema，合成样本会跟着一起失效，
+  测试照样绿。真机样本是那条唯一的锚。
 
 ### 修复
 
 - 脱敏脚本的嵌套 `model` 缺口：值是对象时原样赋值，一个字节都脱不掉。
   opencode 的 `data.model` 是 `{id, providerID}`，老的字符串分支碰不到它。
 - `.db` 加进隐私门禁的二进制白名单。不认的话，一个 105 MB 的库会被当文本扫。
-- `scripts/opencode-export.ts`：从库里导出脱敏会话，落成 JSONL 夹具。合成库能测嗅探
-  与分流，但测不了「上游真实形状长什么样」；上游改一次 schema，合成样本会跟着一起
-  失效而测试照样绿。真机样本是那条唯一的锚。
+- opencode 的 `--list` 原来打的是原始毫秒时间戳（`1796038751743`），改成
+  `YYYY-MM-DD HH:mm`。
+- 读非 SQLite 文件时冒的是 SQLite 原文 `file is not a database`，改成中文提示。
 
 ## [0.5.0] - 2026-11-30
 
