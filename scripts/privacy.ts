@@ -212,7 +212,7 @@ export function scanText(text: string, file = "<text>"): Finding[] {
 
 /** 二进制文件（按扩展名）不扫——扫出来也是乱码。 */
 export function isBinaryFile(file: string): boolean {
-  return /\.(png|jpg|jpeg|gif|svg|ico|webp|pdf|zip|gz|woff2?|ttf)$/i.test(file);
+  return /\.(png|jpg|jpeg|gif|svg|ico|webp|pdf|zip|gz|woff2?|ttf|db)$/i.test(file);
 }
 
 /** 这个文件要不要扫（豁免清单里的不扫）。 */

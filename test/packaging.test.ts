@@ -86,3 +86,13 @@ test("打包：审计库面有子路径导出", () => {
     "产物存在且非空",
   );
 });
+
+test("打包：mutate:audit 白名单含 opencode 的测试文件", () => {
+  // 白名单漏文件的后果是静默的：新覆盖对 mutator 完全不可见，幸存点虚高，
+  // 看起来「变异全杀」其实新代码一条都没被扫描到。写成检查，不写成段落。
+  assert.match(
+    scripts["mutate:audit"] ?? "",
+    /test\/session-audit-opencode\.test\.ts/,
+    "package.json 的 mutate:audit 要列出 opencode 的测试文件",
+  );
+});

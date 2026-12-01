@@ -196,7 +196,34 @@ function scrub(value: unknown): unknown {
       // 不带引号，所以按键名改，别指望那条正则。
       if (key === "model" || key === "requestedModel") {
         // 带后缀的也认（形如 group/<名字>[1m]）：按前缀换，别要求整串都是 [a-z-]。
-        out[key] = typeof item === "string" ? item.replace(/^group\/.*$/, "test/model") : item;
+        if (typeof item === "string") {
+          out[key] = item.replace(/^group\/.*$/, "test/model");
+        } else if (item !== null && typeof item === "object" && !Array.isArray(item)) {
+          // **opencode 的 model 是对象**：`{id:"group/…", providerID:"magpie"}`。
+          // 原样赋值一个字节都脱不掉 —— 那是脱敏脚本自己造的假绿（夹具带着真路由名入库）。
+          // 递归处理它自己的 id / providerID。
+          const nested: Record<string, unknown> = {};
+          for (const [inner, value] of Object.entries(item as Record<string, unknown>)) {
+            if (
+              inner === "id" ||
+              inner === "modelID" ||
+              inner === "model" ||
+              inner === "requestedModel"
+            ) {
+              nested[inner] =
+                typeof value === "string"
+                  ? value.replace(/^group\/.*$/, "test/model")
+                  : scrub(value);
+            } else if (inner === "providerID" || inner === "provider") {
+              nested[inner] = typeof value === "string" ? "test/provider" : scrub(value);
+            } else {
+              nested[inner] = scrub(value);
+            }
+          }
+          out[key] = nested;
+        } else {
+          out[key] = item;
+        }
         continue;
       }
       if (key === "provider") {

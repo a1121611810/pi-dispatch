@@ -14,11 +14,13 @@ import {
   normalizeKimi,
   normalizeMinimax,
   normalizeOmp,
+  normalizeOpencode,
   normalizePi,
 } from "../audit/index.ts";
+import { readOpencodeSource } from "./opencode-source.ts";
 import type { AuditResult, SessionEvent } from "../audit/index.ts";
 
-const FORMATS = ["codex", "claude", "pi", "kimi", "minimax", "omp"] as const;
+const FORMATS = ["codex", "claude", "pi", "kimi", "minimax", "omp", "opencode"] as const;
 type Format = (typeof FORMATS)[number];
 
 /** 归一化器的签名：只要 events + report，截断旗由下面的 upstream 嗅探兜。 */
@@ -35,13 +37,19 @@ const NORMALIZERS: Record<Format, Normalizer> = {
   kimi: normalizeKimi,
   minimax: normalizeMinimax,
   omp: normalizeOmp,
+  opencode: normalizeOpencode,
 };
 
-const USAGE = `用法：session-audit <file.jsonl> --format codex|claude|pi|kimi|minimax|omp [--cwd DIR] [--max N] [--json] [--strict]
+const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict]
 
   0  verified；或 unclaimed 且没有任何收据
   1  partial / unverified / absent；或 unclaimed 但动过手（有路径收据）；--strict 时任何 unclaimed
-  2  解析不了这份文件`;
+  2  解析不了这份文件
+
+opencode 还要指定会话（id 是 ses_… 随机串，用 --list 先看一眼）：
+  session-audit <opencode.db> --format opencode --session <id>
+  session-audit <opencode.db> --format opencode --session latest
+  session-audit <opencode.db> --format opencode --list`;
 
 /**
  * kimi 的日志在会话目录四层下面：`<session>/agents/main/wire.jsonl`。
@@ -127,6 +135,8 @@ async function main(argv: string[]): Promise<number> {
         max: { type: "string" },
         json: { type: "boolean", default: false },
         strict: { type: "boolean", default: false },
+        session: { type: "string" },
+        list: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
     });
@@ -151,13 +161,32 @@ async function main(argv: string[]): Promise<number> {
   }
 
   const fmt = format as Format;
-  const target = resolveInput(file, fmt);
   let lines: string[];
-  try {
-    lines = await readLines(target);
-  } catch {
-    console.error(target === file ? `读不了 ${file}` : `读不了 ${target}（来自目录 ${file}）`);
-    return 2;
+  if (fmt === "opencode") {
+    // opencode 的来源是「一个库 + 一个会话选择」，读不成行流 —— 在 readLines 之前分流。
+    // 归一化仍走同一张 NORMALIZERS 表：reader 负责把 db 摊成 JSONL 行。
+    try {
+      const source = await readOpencodeSource(file, {
+        ...(parsed.values.session !== undefined ? { session: parsed.values.session } : {}),
+        list: parsed.values.list === true,
+      });
+      if (source.listText !== undefined) {
+        console.log(source.listText);
+        return 0;
+      }
+      lines = source.lines;
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      return 2;
+    }
+  } else {
+    const target = resolveInput(file, fmt);
+    try {
+      lines = await readLines(target);
+    } catch {
+      console.error(target === file ? `读不了 ${file}` : `读不了 ${target}（来自目录 ${file}）`);
+      return 2;
+    }
   }
 
   const normalized = NORMALIZERS[fmt](lines);
@@ -191,6 +220,10 @@ async function main(argv: string[]): Promise<number> {
       hint =
         '\n  omp 只读 type:"message"（session 只用来取 cwd）；' +
         "只有 custom / model_usage / model_change / thinking_level_change / title 的会话不支持";
+    else if (fmt === "opencode")
+      hint =
+        "\n  opencode 只读 user/assistant 正文与 tool part；" +
+        "空会话、或只有 system / synthetic / idle 的会话不支持";
     console.error(`这份文件一条事件都没认出来（${fmt}）：${file}${hint}`);
     return 2;
   }
@@ -216,6 +249,9 @@ async function main(argv: string[]): Promise<number> {
   // 不透出去的话，一份 90% 是垃圾的文件会像个正经结论——运维在 CLI 上完全看不出来。
   const malformed = (normalized as { malformed?: number }).malformed ?? 0;
   if (malformed > 0) result.notes.push(`${malformed} 行读不了（坏 JSON 或不是记录）`);
+  // 跳过的数据也要报数：否则用户分不清「没有」与「跳过了」。
+  const nested = (normalized as { nestedToolCalls?: number }).nestedToolCalls ?? 0;
+  if (nested > 0) result.notes.push(`execute 内嵌 ${nested} 次工具调用（无退出码，不计收据）`);
 
   if (parsed.values.json === true) console.log(JSON.stringify(result, null, 2));
   else console.log(render(result));

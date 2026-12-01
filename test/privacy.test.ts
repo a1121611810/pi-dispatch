@@ -240,3 +240,19 @@ test("脱敏：仓库里那个 fixture 本身得是干净的", async () => {
     );
   }
 });
+
+test("脱敏：嵌套的 model 对象也要递归剥掉路由名", () => {
+  // opencode 的 `session_message.data.model` 是对象 `{id, providerID}`，
+  // 不是字符串 —— 老的 model 分支在值是对象时原样赋值，一个字节都脱不掉。
+  const raw = JSON.stringify({
+    model: { id: "group/real-route", providerID: "real-vendor" },
+    note: "keep",
+  });
+  const out = JSON.parse(sanitizeJsonl(raw)) as {
+    model: { id: string; providerID: string };
+    note: string;
+  };
+  assert.equal(out.model.id, "test/model", "嵌套 model.id 要脱敏");
+  assert.equal(out.model.providerID, "test/provider", "嵌套 providerID 要脱敏");
+  assert.equal(out.note, "keep", "无关字段不该被动");
+});

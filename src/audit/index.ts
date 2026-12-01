@@ -6,6 +6,7 @@ export { normalizeClaude } from "./normalize-claude.ts";
 export { normalizeKimi } from "./normalize-kimi.ts";
 export { normalizeMinimax } from "./normalize-minimax.ts";
 export { bashExitCode, editPathOf, normalizeOmp, writePathOf } from "./normalize-omp.ts";
+export { nestedCallsIn, normalizeOpencode, opencodeExitCode } from "./normalize-opencode.ts";
 export { normalizePi } from "./normalize-pi.ts";
 export type {
   AuditOptions,
