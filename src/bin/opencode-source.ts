@@ -59,6 +59,19 @@ const LINE = (table: OpencodeLine["table"], data: Record<string, unknown>): stri
 const str = (value: unknown): string | undefined =>
   typeof value === "string" && value !== "" ? value : undefined;
 
+/**
+ * 毫秒时间戳 → `YYYY-MM-DD HH:mm`（本地时区）。
+ *
+ * `--list` 的候选表要给人挑会话用，原始毫秒数（`1796038751743`）看不出先后与远近。
+ * 只到分钟：秒级精度对一个「挑哪条会话」的列表没有意义，反而把行撑宽。
+ */
+function formatStamp(ms: number): string {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 function fail(message: string): never {
   const error = new Error(message) as Error & { exitCode?: number };
   error.exitCode = 2;
@@ -420,17 +433,30 @@ export async function readOpencodeSource(
     const { DatabaseSync } = await loadSqlite();
     const db = new DatabaseSync(`file:${copy}?mode=ro`) as unknown as SqliteLike;
     try {
-      const tables = tableNames(db);
+      // SQLite 是**惰性**打开的：`new DatabaseSync` 对普通文件不报错，
+      // 第一次查询才抛 `file is not a database`。所以「是不是库」只能在这里判。
+      // 别让这句英文原文冒到 CLI —— 同一份代码里其它错误都是中文。
+      let tables: Set<string>;
+      try {
+        tables = tableNames(db);
+      } catch {
+        fail(`读不了 ${input}（不是 SQLite 库）`);
+      }
       const family = detectFamily(tables, input);
 
       if (options.list === true) {
         const rows = listSessions(db, family, options.listLimit ?? 20);
         const width = rows.reduce((max, row) => Math.max(max, row.id.length), 0);
+        // 时间列给人看：上游存的是毫秒时间戳（`1796038751743`），
+        // 候选表有 20 条、用户要在这里挑「哪个是最近的」，原始数字帮不上忙。
         const listText = rows
-          .map(
-            (row) =>
-              `${row.id.padEnd(width)}  ${row.updated ?? ""}  ${row.directory ?? ""}  ${row.title ?? ""}`,
-          )
+          .map((row) => {
+            const when =
+              typeof row.updated === "number" && Number.isFinite(row.updated)
+                ? formatStamp(row.updated)
+                : "";
+            return `${row.id.padEnd(width)}  ${when}  ${row.directory ?? ""}  ${row.title ?? ""}`;
+          })
           .join("\n");
         return { lines: [], listText };
       }

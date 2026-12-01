@@ -4251,6 +4251,15 @@ const CASES: Breakpoint[] = [
     red: "opencode：报告取 seq 最大的 assistant，不是按插入顺序",
     why: "取到最早那条正文 ⇒ 判词基于陈旧报告 ⇒ 对不上/假红",
   },
+  {
+    feature: "opencode 导出器：slim 不能把 part 的 text 丢掉",
+    file: "scripts/opencode-export.ts",
+    from: '        ...(typeof data.text === "string" ? { text: clip(data.text) } : {}),',
+    to: "        ...({}),",
+    test: "test/session-audit-opencode.test.ts",
+    red: "opencode 导出器：导出的样本能被归一化器吃出报告（slim 别把 text 丢掉）",
+    why: "导出的 part 行看着结构完整，但正文全丢 ⇒ 报告恒为 null ⇒ 样本失去意义（真机样本当场抓到过）",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */

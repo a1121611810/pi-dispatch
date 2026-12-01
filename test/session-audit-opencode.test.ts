@@ -13,7 +13,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeOpencode, nestedCallsIn, opencodeExitCode } from "../src/audit/index.ts";
@@ -430,6 +430,7 @@ function makeV2Db(withPart = true): Fixture {
 // 而 CLI 测试如果打 dist 产物，改源码后测试照样绿（4 条破坏点全部 survived —— 实测踩过）。
 // `--experimental-strip-types` 在 Node 22.19 起可用；Node 24 已默认开启，重复传是空操作。
 const CLI = new URL("../src/bin/session-audit.ts", import.meta.url).pathname;
+const EXPORTER = new URL("../scripts/opencode-export.ts", import.meta.url).pathname;
 
 function runCli(args: string[]): { code: number; stdout: string; stderr: string } {
   try {
@@ -884,4 +885,114 @@ test("opencode：三个 assistant 时报告按 seq 取最后一条", () => {
     PART({ type: "text", text: "C", messageId: "m_c", seq: 3 }),
   ];
   assert.equal(normalizeOpencode(lines).report, "B", "seq 5 是最大的");
+});
+
+// ── review 轮抓到的两条（F1 / F3）──────────────────────────────────────
+
+test("opencode CLI：--list 的时间列是人类可读时间，不是原始毫秒数", () => {
+  // 候选表是给人挑会话用的：`1796038751743` 看不出先后与远近。
+  const fx = makeV2Db();
+  try {
+    const out = runCli([fx.db, "--format", "opencode", "--list"]);
+    assert.equal(out.code, 0, out.stderr);
+    assert.match(out.stdout, /\d{4}-\d{2}-\d{2} \d{2}:\d{2}/, "--list 要输出 YYYY-MM-DD HH:mm");
+    assert.doesNotMatch(out.stdout, /\b1796\d{9}\b/, "别把毫秒时间戳原样打出来");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("opencode CLI：不是 SQLite 的文件给中文提示，不是 SQLite 原文", () => {
+  // 同一份代码里其它错误（读不到 / 不是 opencode 的库 / 会话不存在）都是中文，
+  // 只有这里会把 `file is not a database` 直接甩给用户。
+  const dir = mkdtempSync(join(tmpdir(), "oc-notdb-"));
+  const file = join(dir, "not-a-db.txt");
+  writeFileSync(file, "hello\n", "utf8");
+  try {
+    const out = runCli([file, "--format", "opencode", "--session", "x"]);
+    assert.equal(out.code, 2);
+    assert.match(out.stderr, /读不了 .*（不是 SQLite 库）/, "要给中文提示");
+    assert.doesNotMatch(out.stderr, /file is not a database/, "不要把 SQLite 原文甩出去");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ── 真机样本（F2）：钉住上游真实形态 ────────────────────────────────────
+//
+// 合成库测的是「我以为上游长什么样」，这两份是 `scripts/opencode-export.ts`
+// 从真机导出的脱敏样本，钉的是「上游**实际**长什么样」。
+// 上游改 schema 时，合成样本会跟着一起失效而测试照样绿 —— 这条锚不会。
+
+const REAL_INLINE = new URL("./fixtures/session-audit/opencode-inline.jsonl", import.meta.url);
+const REAL_PART = new URL("./fixtures/session-audit/opencode-part.jsonl", import.meta.url);
+
+function realLines(url: URL): string[] {
+  return readFileSync(url, "utf8")
+    .split("\n")
+    .filter((line) => line.trim() !== "");
+}
+
+test("opencode 真机样本：part 表布局（2.4.x）能抽出命令与路径收据", () => {
+  const lines = realLines(REAL_PART);
+  const result = normalizeOpencode(lines);
+  assert.ok(lines.length > 50, "样本要有一份会话的量");
+  assert.equal(result.malformed, 0, "真机样本不该有坏行");
+  const bash = tools(result.events).filter((e) => e.name === "bash");
+  assert.ok(bash.length > 0, "part 表布局要抽出命令收据");
+  assert.ok(
+    bash.some((e) => typeof e.exitCode === "number"),
+    "至少有一条带数字退出码（退出码在 state.metadata.exit）",
+  );
+  assert.ok(result.report !== null && result.report !== "", "报告非空");
+});
+
+test("opencode 真机样本：内联布局（2.0.6）也能抽出工具收据", () => {
+  // 这份的正文与工具都在 session_message.data.content[] 里，源库里 session_part 是空的。
+  // 只读 part 表会把它判成「零事件」。
+  const lines = realLines(REAL_INLINE);
+  const result = normalizeOpencode(lines);
+  assert.equal(result.malformed, 0);
+  assert.ok(
+    tools(result.events).length > 0,
+    "内联布局要抽出工具收据（这是只读 part 表会丢掉的那部分）",
+  );
+  assert.ok(result.report !== null && result.report !== "");
+});
+
+test("opencode 真机样本：session 行带 family 与 directory", () => {
+  for (const url of [REAL_INLINE, REAL_PART]) {
+    const first = JSON.parse(realLines(url)[0]!) as {
+      table: string;
+      data: { family?: string; directory?: string; version?: string };
+    };
+    assert.equal(first.table, "session", "第一行必须是 session");
+    assert.match(first.data.family ?? "", /^(v1|v2)$/, "family 决定归一化层取哪套键名");
+    assert.ok((first.data.directory ?? "").length > 0, "directory 是 cwd 的来源");
+  }
+});
+
+test("opencode 导出器：导出的样本能被归一化器吃出报告（slim 别把 text 丢掉）", () => {
+  // 这条是给导出器自己的：真机样本抓到过一次真 bug —— slim 的字段白名单漏了
+  // `data.text`，导出的 part 行看着结构完整，但报告恒为 null（正文全丢）。
+  // 一份样本能不能用，只有「拿它跑一遍归一化」才知道。
+  const fx = makeV2Db();
+  const out = join(fx.dir, "exported.jsonl");
+  try {
+    execFileSync(
+      process.execPath,
+      ["--experimental-strip-types", EXPORTER, fx.db, "--session", "ses_one", "--out", out],
+      { stdio: "pipe" },
+    );
+    const lines = readFileSync(out, "utf8")
+      .split("\n")
+      .filter((line) => line.trim() !== "");
+    assert.ok(lines.length > 3, "导出要有一份会话的量");
+    const result = normalizeOpencode(lines);
+    assert.equal(result.malformed, 0, "导出的每行都得能被解析");
+    assert.ok(result.report !== null, "导出的样本必须还能抽出报告（slim 丢掉 text 就会是 null）");
+    assert.ok(tools(result.events).length > 0, "导出的样本必须还带工具收据");
+  } finally {
+    fx.cleanup();
+  }
 });

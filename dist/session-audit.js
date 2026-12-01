@@ -2512,6 +2512,18 @@ const LINE = (table, data) => JSON.stringify({
 	data
 });
 const str = (value) => typeof value === "string" && value !== "" ? value : void 0;
+/**
+* 毫秒时间戳 → `YYYY-MM-DD HH:mm`（本地时区）。
+*
+* `--list` 的候选表要给人挑会话用，原始毫秒数（`1796038751743`）看不出先后与远近。
+* 只到分钟：秒级精度对一个「挑哪条会话」的列表没有意义，反而把行撑宽。
+*/
+function formatStamp(ms) {
+	const d = new Date(ms);
+	if (Number.isNaN(d.getTime())) return "";
+	const pad = (n) => String(n).padStart(2, "0");
+	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 function fail(message) {
 	const error = new Error(message);
 	error.exitCode = 2;
@@ -2794,14 +2806,22 @@ async function readOpencodeSource(input, options) {
 		const { DatabaseSync } = await loadSqlite();
 		const db = new DatabaseSync(`file:${copy}?mode=ro`);
 		try {
-			const tables = tableNames(db);
+			let tables;
+			try {
+				tables = tableNames(db);
+			} catch {
+				fail(`读不了 ${input}（不是 SQLite 库）`);
+			}
 			const family = detectFamily(tables, input);
 			if (options.list === true) {
 				const rows = listSessions(db, family, options.listLimit ?? 20);
 				const width = rows.reduce((max, row) => Math.max(max, row.id.length), 0);
 				return {
 					lines: [],
-					listText: rows.map((row) => `${row.id.padEnd(width)}  ${row.updated ?? ""}  ${row.directory ?? ""}  ${row.title ?? ""}`).join("\n")
+					listText: rows.map((row) => {
+						const when = typeof row.updated === "number" && Number.isFinite(row.updated) ? formatStamp(row.updated) : "";
+						return `${row.id.padEnd(width)}  ${when}  ${row.directory ?? ""}  ${row.title ?? ""}`;
+					}).join("\n")
 				};
 			}
 			const wanted = options.session;
