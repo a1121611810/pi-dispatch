@@ -1,6 +1,6 @@
 {
   "name": "@goodali/pi-dispatch",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Programmable subagent dispatch for pi: queue, spawn, watch, stop, and account for child agents",
   "keywords": [
     "agent",
@@ -33,6 +33,7 @@
   "files": [
     "dist/**/*.js",
     "CHANGELOG.md",
+    "CHANGELOG.zh-CN.md",
     "README.md",
     "LICENSE"
   ],

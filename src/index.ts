@@ -16,6 +16,7 @@ import { Storage, findProjectRoot } from "./core/storage.ts";
 import { parseSteerLines, steerWire, type SteerTally } from "./core/steer.ts";
 import type { DispatchInput, DispatchResult, HostMode, SteerRecord } from "./core/types.ts";
 import { attachTuiSurface, currentOwner, runSteerCommand } from "./tui.ts";
+import { changelogTransformer } from "./changelog.ts";
 
 // pi 适配层：注册工具、装事件、投递通知。
 // 不写任何业务规则——业务规则全在 src/core/。
@@ -258,6 +259,10 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
 
   // 命令在工厂层注册一次；放 session_start 会随 /new/resume 重复注册。
   if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) registerSteerCommand(pi, current);
+
+  // 更新面板按语言显示。只读 changelog 面；旧 pi 忽略 options ⇒ ctx 守卫让它原样返回。
+  // 中文文件读不到时 transformer 内部静默降级留英文，不抛 ⇒ 照常注册。
+  pi.registerMarkdownTransformer(changelogTransformer, { messageTypes: ["changelog"] });
 
   // 孩子侧关掉 cache 预热：注册在工厂层（跑一次、进程内长期有效）。
   // 父会话（depth 0）不注册 ⇒ 父会话的预热照旧（父会话长命，预热对它有价值）。

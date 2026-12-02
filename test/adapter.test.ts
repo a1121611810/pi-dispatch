@@ -44,6 +44,10 @@ function fakePi(
   const commands = new Map<string, { handler: (...args: unknown[]) => unknown }>();
   const commandRegistrations: string[] = [];
   const sent: Array<{ content: unknown; options: unknown }> = [];
+  const transformers: Array<{
+    fn: (markdown: string, ctx: unknown) => string;
+    options: unknown;
+  }> = [];
   let failures = options.failSends ?? 0;
   return {
     handlers,
@@ -51,6 +55,7 @@ function fakePi(
     commands,
     commandRegistrations,
     sent,
+    transformers,
     pi: {
       on(event: string, handler: (...args: unknown[]) => unknown) {
         if (options.unknownEvents?.includes(event)) throw new Error(`unknown event: ${event}`); // 老版本 pi 不认识这个事件
@@ -65,6 +70,12 @@ function fakePi(
       registerCommand(name: string, def: { handler: (...args: unknown[]) => unknown }) {
         commands.set(name, def);
         commandRegistrations.push(name);
+      },
+      registerMarkdownTransformer(
+        fn: (markdown: string, ctx: unknown) => string,
+        options: unknown,
+      ) {
+        transformers.push({ fn, options });
       },
       sendMessage() {},
       ...(options.noSendUserMessage
@@ -1663,4 +1674,19 @@ test("适配层：dispatch_list 的空 steers 数组不留键（空数组也不�
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
   }
+});
+
+test("适配层：恰好注册 1 个 changelog transformer，非 changelog 面原样返回", () => {
+  const { pi, transformers } = fakePi();
+  entry(pi as never);
+  assert.deepEqual(
+    transformers.map((t) => t.options),
+    [{ messageTypes: ["changelog"] }],
+  );
+  const markdown = "## @goodali/pi-dispatch [0.7.0] - 2026-12-02\n\nEnglish body.";
+  assert.deepEqual(
+    transformers[0]!.fn(markdown, { messageType: "user" }).split("\n"),
+    markdown.split("\n"),
+  );
+  assert.deepEqual(transformers[0]!.fn(markdown, undefined).split("\n"), markdown.split("\n"));
 });

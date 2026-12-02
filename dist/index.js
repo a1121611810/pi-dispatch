@@ -4495,6 +4495,108 @@ function attachTuiSurface(opts) {
 		} catch {}
 	};
 }
+// src/changelog.ts
+/** 标题里的版本号。pi 的面板标题是 `## @goodali/pi-dispatch [x.y.z] - date`，不能锚定行首。 */
+function versionOf(heading) {
+	const m = /(\d+)\.(\d+)\.(\d+)/.exec(heading);
+	return m ? `${m[1]}.${m[2]}.${m[3]}` : void 0;
+}
+/**
+* 语言判定。显式开关优先；否则按 env 顺序找第一个真正命名了 locale 的值；
+* POSIX/C 语系表示「没意见」，不能盖住后面的 LANG。最后才是宿主 Intl。
+* `intlLocale` 可注入：测试环境把 LC_ALL/LANG 钉成 C.UTF-8，不注入就测不到分支。
+*/
+function resolveLang(env = process.env, intlLocale) {
+	const explicit = (env.PI_DISPATCH_LANG ?? "").trim().toLowerCase();
+	if (explicit.startsWith("zh")) return "zh";
+	if (explicit.startsWith("en")) return "en";
+	for (const key of [
+		"LC_ALL",
+		"LC_MESSAGES",
+		"LANG"
+	]) {
+		const raw = (env[key] ?? "").trim().toLowerCase();
+		if (!raw || /^(?:c|posix)(?:\.utf-?8)?$/.test(raw)) continue;
+		return raw.startsWith("zh") ? "zh" : "en";
+	}
+	let locale = intlLocale;
+	if (locale === void 0) try {
+		locale = new Intl.DateTimeFormat().resolvedOptions().locale;
+	} catch {
+		locale = void 0;
+	}
+	return locale?.toLowerCase().startsWith("zh") ? "zh" : "en";
+}
+/** 中文 changelog 的版本段。三种标题形态都认：`## [x.y.z]`、`## x.y.z - date`、面板形态。 */
+function parseZhSections(text) {
+	const sections = /* @__PURE__ */ new Map();
+	let version;
+	let body = [];
+	const flush = () => {
+		if (version !== void 0) sections.set(version, body.join("\n").trim());
+	};
+	for (const line of text.split("\n")) if (line.startsWith("## ")) {
+		flush();
+		version = versionOf(line);
+		body = [];
+	} else if (version !== void 0) body.push(line);
+	flush();
+	return sections;
+}
+/**
+* 只替换自己的段。面板把所有扩展的段拼成一块，别的扩展原样；标题行保留 pi 原文，
+* 版本/日期永远和 pi 校验过的一致。中文缺版本 ⇒ 原样留英文，不抛。
+*/
+function localizeChangelogMarkdown(markdown, zhMap, ownPrefix) {
+	const lines = markdown.split("\n");
+	const out = [];
+	let i = 0;
+	while (i < lines.length) {
+		if (!lines[i].startsWith("## ")) {
+			out.push(lines[i]);
+			i++;
+			continue;
+		}
+		const start = i;
+		i++;
+		while (i < lines.length && !lines[i].startsWith("## ")) i++;
+		const title = lines[start];
+		if (title.startsWith(`## ${ownPrefix} `)) {
+			const zh = versionOf(title) !== void 0 ? zhMap.get(versionOf(title)) : void 0;
+			if (zh !== void 0 && zh !== "") {
+				out.push(title, "", zh, "");
+				continue;
+			}
+		}
+		out.push(...lines.slice(start, i));
+	}
+	return out.join("\n");
+}
+/** 产物在包根下一层，src 也是；`../` 两边都落包根。 */
+const ZH_URL = new URL("../CHANGELOG.zh-CN.md", import.meta.url);
+/**
+* 读中文 changelog 的缓存工厂。读盘失败时降级留英文，但不把空表写进缓存——
+* 文件晚一点就位或权限临时不对时，下一次调用要能重试；缓存的只是成功的结果。
+*/
+function makeZhReader(read) {
+	let cache;
+	return () => {
+		if (cache === void 0) try {
+			cache = parseZhSections(read());
+		} catch {
+			return /* @__PURE__ */ new Map();
+		}
+		return cache;
+	};
+}
+const zhSections = makeZhReader(() => readFileSync(ZH_URL, "utf8"));
+const OWN_PACKAGE_NAME = "@goodali/pi-dispatch";
+/** 传给 pi 的 transformer。旧 pi 忽略 messageTypes，所以守卫放在第一行。 */
+function changelogTransformer(markdown, ctx) {
+	if (ctx?.messageType !== "changelog") return markdown;
+	if (resolveLang() !== "zh") return markdown;
+	return localizeChangelogMarkdown(markdown, zhSections(), OWN_PACKAGE_NAME);
+}
 // src/index.ts
 /** ctx.mode → 核心层的宿主模式。tui 与 rpc 同属长驻；人看面另挂 src/tui.ts。 */
 function toHostMode(mode) {
@@ -4692,6 +4794,7 @@ function piDispatchEntry(pi) {
 		return engine;
 	};
 	if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) registerSteerCommand(pi, current);
+	pi.registerMarkdownTransformer(changelogTransformer, { messageTypes: ["changelog"] });
 	const depth = parseDepth(process.env.PI_DISPATCH_DEPTH);
 	try {
 		if (depth > 0) pi.on("cache_warming_decision", () => cacheWarmingDecision(depth));

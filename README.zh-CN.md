@@ -63,6 +63,9 @@ pi -p "派一个任务，把它的 taskId 给我"
 - 宿主模式：`rpc` 和 `tui` 异步派发，跑完再通知；`print` 和 `json` 一路等到终态，因为一次性
   宿主进程会先退出，后台跑的子代理就没法把交付物交回来。
 
+pi 更新面板里的版本说明按终端语言显示。启动 pi 前设 `PI_DISPATCH_LANG=zh` 或
+`PI_DISPATCH_LANG=en` 可以自己指定，`zh-CN`、`en-US` 这类写法也认。没有命名语言时用英文。
+
 ## 派
 
 **排队。** 席位从内存池里切：可用内存先扣掉总内存 10% 的预留，每席取 512 MiB 和总内存 2% 里
@@ -219,7 +222,8 @@ review 完自己 `git merge --ff-only pi-dispatch/<taskId>`，然后移除 workt
 
 - [`docs/spec/core-spec.html`](./docs/spec/core-spec.html) —— 设计与交付判词规则
 - [`GLOSSARY.md`](./GLOSSARY.md) —— 记录、收据和规格里用到的术语
-- [`CHANGELOG.md`](./CHANGELOG.md) —— 每个版本改了什么
+- [`CHANGELOG.md`](./CHANGELOG.md) —— 0.7.0 起的英文说明
+- [`CHANGELOG.zh-CN.md`](./CHANGELOG.zh-CN.md) —— 全部中文历史，含 0.7.0 起
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) —— 构建、测试和破坏点纪律
 - [`AGENTS.md`](./AGENTS.md) —— 给编码智能体的工作说明
 - [`workflows/release.md`](./workflows/release.md) —— 发版流程

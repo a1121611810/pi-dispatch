@@ -46,6 +46,19 @@ test("打包：只发运行件——dist 在，src/test/scripts 不在", () => {
   );
 });
 
+test("打包：CHANGELOG.zh-CN.md 进 files，且相对产物路径成立", () => {
+  // 中文文件漏进包 ⇒ 中文用户静默吃英文，本地与 CI 全绿，只有发布后才疼。
+  assert.deepEqual(
+    pkgFiles.filter((f) => f === "CHANGELOG.zh-CN.md"),
+    ["CHANGELOG.zh-CN.md"],
+  );
+  // 运行时在 dist/index.js 里用 new URL("../CHANGELOG.zh-CN.md", import.meta.url) 定位。
+  // 产物在包根下一层，../ 必须落到真文件；路径写错是另一种形式的静默降级。
+  const entryUrl = new URL("dist/index.js", root);
+  const zhUrl = new URL("../CHANGELOG.zh-CN.md", entryUrl);
+  assert.doesNotThrow(() => readFileSync(zhUrl, "utf8"));
+});
+
 test("打包：pi 入口被 files 覆盖（否则装出来是空包）", () => {
   assert.deepEqual(pi.extensions, ["./dist/index.js"]);
   assert.ok(

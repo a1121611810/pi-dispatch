@@ -3179,6 +3179,68 @@
           </li>
         </ol>
       </div>
+
+      <h2><span class="n">20</span>更新说明按语言显示</h2>
+
+      <p>
+        pi 的更新面板只读包根的 <code>CHANGELOG.md</code>，把比上次所见版本新的段拼成一块， 再交给
+        markdown transformer（面名 <code>changelog</code>，pi 1.5.1+）。扩展注册一个
+        transformer，先按 <code>ctx?.messageType !== "changelog"</code> 短路——旧 pi 忽略
+        注册选项，也最多原样返回，不动任何消息。
+      </p>
+
+      <div class="card">
+        <ul>
+          <li>
+            <b>两份文件</b>：<code>CHANGELOG.md</code> 只放 0.7.0 起的英文（pi 默认读它），
+            <code>CHANGELOG.zh-CN.md</code> 放全量中文（0.1.0–0.6.0 的老段按使用者口径重写过 + 0.7.0
+            起镜像）。老段按使用者口径重写过，维护者账目和内部路径不留在用户可见正文里；这条由 C5
+            禁词检查与 C3 内部路径检查持续守住，不再靠人记得清。结构切换随 0.7.0 同次发版，否则
+            0.6.x 补丁版会把「0.7.0」推给用户。
+          </li>
+          <li>
+            <b>语言判定</b>：<code>PI_DISPATCH_LANG</code> 先归一（trim + 小写，认
+            <code>zh*</code>/<code>en*</code> 前缀）；否则按 <code>LC_ALL</code> →
+            <code>LC_MESSAGES</code> → <code>LANG</code> 找第一个命名了 locale 的值（跳过
+            C/POSIX/C.UTF-8）；再否则问 Intl；都没有就英文。繁体 zh*
+            落简体中文，仓库里只有这一份中文。
+          </li>
+          <li>
+            <b>替换范围</b>：面板是所有扩展拼成的一块 ⇒ 只换标题以
+            <code>## @goodali/pi-dispatch </code> 开头的段的正文；标题行保留 pi 原文，
+            版本和日期永远与 pi 校验过的一致。前缀来自 <code>src/changelog.ts</code> 导出的常量
+            <code>OWN_PACKAGE_NAME</code>，由一条测试钉死到 <code>package.json</code> 的
+            <code>name</code>——改名时不会两边脱钩、本地化静默失效。取版本不锚定行首，搜
+            <code>(\d+)\.(\d+)\.(\d+)</code>——面板标题是 pi 拼出来的，pi 自己的正则匹配不到它。
+          </li>
+          <li>
+            <b>降级</b>：中文文件读不到、或缺该版本 ⇒ 留英文，不抛异常。成功读到才缓存：transformer
+            会在流式渲染、改宽度、恢复会话时反复跑，缓存省掉每次读盘的 IO。
+            读盘失败不缓存，下一次调用重试——否则一次失败会把空表钉住，整场会话的中文静默哑掉。
+          </li>
+          <li>
+            <b>打包</b>：<code>CHANGELOG.zh-CN.md</code> 进 <code>files</code>。产物
+            <code>dist/index.js</code> 与源码都在包根下一层，<code>../CHANGELOG.zh-CN.md</code>
+            两边都落包根；路径写错 ⇒ 中文用户永远静默吃英文。
+          </li>
+        </ul>
+      </div>
+
+      <p>
+        内容只写给使用者，不抄 commit：主语是使用者，先行为后机制，要动手给命令，只留用户能
+        对照的事实，内部符号不进。机器只守版本覆盖、行内代码集合、内部路径、标题形状、维护者账目禁词五件事
+        （<code>scripts/changelog.ts</code>，进
+        <code>pnpm test</code>）；内部路径一条扫的是两份文件的全部版本段——EN 与 ZH
+        的版本取并集，各自都扫，中文文件独有的老段也进检查。语气、归类与事实明细
+        留给发版流程的人判自查表。
+      </p>
+
+      <p>
+        0.7.0 的段正文里要自带「更早的记录在哪」的指针。pi 的 <code>parseChangelog</code> 只收
+        <code>## [x.y.z]</code> 之后的行，文件前言在面板上不显示；pi 又只读
+        <code>CHANGELOG.md</code>，0.7.0 之前的记录只在中文文件里。指针不写进 0.7.0
+        正文，跳版本升级的用户就永远看不到旧记录。
+      </p>
     </div>
   </body>
 </html>

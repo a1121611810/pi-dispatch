@@ -64,6 +64,10 @@ appears in the tool list — a missing entry point is the failure this check is 
   wait for the terminal state, because a one-shot host process exits before a background child
   could deliver anything.
 
+Update notes in pi's panel follow your terminal locale. Set `PI_DISPATCH_LANG=zh` or
+`PI_DISPATCH_LANG=en` before starting pi to choose explicitly; `zh-CN` and `en-US` work too.
+Without a named locale, English is used.
+
 ## Dispatch
 
 **Queue.** Seats come from a memory pool: available memory, minus a reserve of 10% of total memory.
@@ -249,7 +253,8 @@ the board is just noise.
 
 - [`docs/spec/core-spec.html`](./docs/spec/core-spec.html) — design and the delivery verdict rules
 - [`GLOSSARY.md`](./GLOSSARY.md) — terms used in records, receipts, and specs
-- [`CHANGELOG.md`](./CHANGELOG.md) — what changed in each version
+- [`CHANGELOG.md`](./CHANGELOG.md) — release notes from 0.7.0 onward, in English
+- [`CHANGELOG.zh-CN.md`](./CHANGELOG.zh-CN.md) — full Chinese history, including 0.7.0 onward
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) — build, test, and the breakpoint discipline
 - [`AGENTS.md`](./AGENTS.md) — working notes for coding agents (in Chinese)
 - [`workflows/release.md`](./workflows/release.md) — release procedure (in Chinese)
