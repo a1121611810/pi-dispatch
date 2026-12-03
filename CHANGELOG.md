@@ -4,6 +4,14 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.7.1] - 2026-12-04
+
+### Fixed
+
+- Session audit no longer treats a `bash` command without an exit code as a successful write. A shell redirect (`>`, `>>`, `tee`) only counts as a path receipt when the command actually exited `0`, so codex and opencode logs can no longer grow "files written" out of unverified commands.
+- MCode (minimax) sessions now produce command receipts for commands that ran cleanly. A `completed` sub-call whose output is present and shows no failure signal is recorded as exit `0`; a receipt is dropped only when the output was replaced (compaction, truncation), the failure marker cannot be attributed, or the command was blocked or cancelled before running.
+- The CLI now reports how many PTC commands had no verifiable exit code, so "not checked" stays distinguishable from "not delivered".
+
 ## [0.7.0] - 2026-12-02
 
 ### Added

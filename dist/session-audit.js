@@ -1019,7 +1019,7 @@ function collectReceipts(events, max = DEFAULT_MAX) {
 		if (event.name === "bash") {
 			const command = event.input.command;
 			if (typeof command !== "string" || command.trim() === "") continue;
-			if (typeof event.exitCode !== "number" || event.exitCode === 0) for (const target of redirectTargets(command)) {
+			if (event.exitCode === 0) for (const target of redirectTargets(command)) {
 				const path = normalizePath(target, event.cwd);
 				if (paths.includes(path)) continue;
 				if (paths.length >= max) {
@@ -1755,6 +1755,22 @@ const NEVER_RAN = [
 	"Operation aborted",
 	"Recoverable-delete effective input"
 ];
+/**
+* PTC 里「命令没跑起来」的原因码：被策略/校验/钩子拦下或被取消的，不是「跑过但失败」。
+* 记成 exit 1 会让一条负评被一条没执行的命令兑现——与 flat 形态的 NEVER_RAN 同一件事。
+*
+* `PTC_TOOL_FAILED` / `PTC_TOOL_EXECUTION_FAILED` 不在里面：那是执行阶段真出错的，
+* 记 1（跑过但失败）。
+*/
+const PTC_NEVER_RAN = /* @__PURE__ */ new Set([
+	"PTC_ARGUMENT_VALIDATION_FAILED",
+	"PTC_BEFORE_TOOL_HOOK_FAILED",
+	"PTC_CANCELLED",
+	"PTC_PERMISSION_DENIED",
+	"PTC_TOOL_BLOCKED"
+]);
+/** 输出整块被换掉的形态：失败信号可能随输出一起没了 ⇒ 不能推断成功。 */
+const PTC_TEXT_ABSENT = [/Earlier tool output removed by context compaction/, /\[run_code result truncated/];
 const str$3 = (value) => typeof value === "string" && value !== "" ? value : void 0;
 /** 正文文本：content 可能是数组（text 块），也可能是裸字符串。thinking / toolCall 不进正文。 */
 const textOf = (content) => {
@@ -1773,15 +1789,78 @@ const textOf = (content) => {
 	}
 	return parts.join("\n");
 };
+/** 正则里要按字面用的字符。 */
+const escapeRe = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /**
 * PTC 子调用的退出码：`PTC Bash child <child_tool_call_id> completed with exit code N`。
 *
 * **必须按 id 匹配**：一个 toolResult 里可能有多条子调用，看到标记就取第一条会张冠李戴。
 */
 function ptcExitCode(text, childId) {
-	const escaped = childId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	const matched = new RegExp(`PTC Bash child ${escaped} completed with exit code (\\d+)`).exec(text);
+	const matched = new RegExp("PTC Bash child " + escapeRe(childId) + " completed with exit code (\\d+)").exec(text);
 	return matched === null ? void 0 : Number(matched[1]);
+}
+/** 这条子调用自己的失败原因码（`failed with PTC_XXX`），没有就 undefined。 */
+function ptcFailureReason(text, childId) {
+	const matched = new RegExp("PTC child bash \\(" + escapeRe(childId) + "\\) failed with ([A-Z_]+)").exec(text);
+	return matched === null ? void 0 : matched[1];
+}
+/** 这条子调用是不是「压根没跑起来」（被拦下 / 被取消）。 */
+function ptcNeverRan(text, childId) {
+	const reason = ptcFailureReason(text, childId);
+	return reason !== void 0 && PTC_NEVER_RAN.has(reason);
+}
+/** 这条子调用自己的终态通知（`finished with failed` / `finished with unknown`）。 */
+function ptcChildFinished(text, childId) {
+	const matched = new RegExp("PTC child bash \\(" + escapeRe(childId) + "\\) finished with (failed|unknown)").exec(text);
+	return matched === null ? void 0 : matched[1];
+}
+/**
+* 输出文本不在场（被压缩/截断/清空）⇒ 失败信号可能随输出一起没了，不能推断成功。
+* 子调用自己的截断通知按 child id 认：兄弟被截断不代表这条也被截断。
+*/
+function ptcTextAbsent(text, childId) {
+	if (text.trim() === "") return true;
+	if (PTC_TEXT_ABSENT.some((re) => re.test(text))) return true;
+	if (childId !== void 0 && new RegExp("PTC child bash \\(" + escapeRe(childId) + "\\) output was truncated").test(text)) return true;
+	return false;
+}
+/**
+* 文本里有没有「归属不了」的非零退出码 marker。
+*
+* marker 里的 child id 不在本 toolResult 的 bash 子调用里 ⇒ 这条失败属于别人（或 id 被脱敏），
+* 这份文本就不能拿来断言「某条子调用是干净的」。
+*/
+function hasUnattributedFailure(text, bashIds) {
+	const re = /PTC Bash child (\S+) completed with exit code (\d+)/g;
+	let matched;
+	while ((matched = re.exec(text)) !== null) {
+		if (matched[2] === "0") continue;
+		if (!bashIds.includes(matched[1])) return true;
+	}
+	return false;
+}
+/**
+* PTC bash 子调用的退出码；`undefined` = 不产收据（不可判定 / 没跑起来）。
+*
+* 判定顺序：自己的 marker → 自己的失败/未知通知 → status/isError → 通用 marker → 干净文本。
+*/
+function ptcBashExitCode(input) {
+	const { text, childId, status, isError, bashIds } = input;
+	if (childId !== void 0) {
+		const marked = ptcExitCode(text, childId);
+		if (marked !== void 0) return marked;
+		if (ptcNeverRan(text, childId)) return void 0;
+		if (ptcFailureReason(text, childId) !== void 0) return 1;
+		const finished = ptcChildFinished(text, childId);
+		if (finished === "failed") return 1;
+		if (finished === "unknown") return void 0;
+	}
+	if (status === "failed" || isError) return 1;
+	if (hasUnattributedFailure(text, bashIds)) return void 0;
+	if (status !== "completed") return void 0;
+	if (ptcTextAbsent(text, childId)) return void 0;
+	return 0;
 }
 /**
 * 一条 user 消息里「真人话」的部分；`null` = 注入（不是人说的话）。
@@ -1812,6 +1891,7 @@ function normalizeMinimax(lines) {
 	const events = [];
 	const pending = /* @__PURE__ */ new Map();
 	let malformed = 0;
+	let uncheckedPtc = 0;
 	let seenUser = false;
 	let report = null;
 	const messages = [];
@@ -1914,6 +1994,13 @@ function normalizeMinimax(lines) {
 		}
 		if (details.ptc !== void 0 && details.ptc !== null) {
 			const children = Array.isArray(details.ptc.child_calls) ? details.ptc.child_calls : [];
+			const bashIds = children.flatMap((raw) => {
+				if (!raw || typeof raw !== "object") return [];
+				const child = raw;
+				if (str$3(child.tool_name) !== "bash") return [];
+				const id = str$3(child.child_tool_call_id);
+				return id === void 0 ? [] : [id];
+			});
 			for (const raw of children) {
 				if (!raw || typeof raw !== "object") continue;
 				const child = raw;
@@ -1936,11 +2023,18 @@ function normalizeMinimax(lines) {
 				const command = str$3(input.command);
 				if (command === void 0) continue;
 				const childId = str$3(child.child_tool_call_id);
-				const marked = childId === void 0 ? void 0 : ptcExitCode(output, childId);
-				let exitCode;
-				if (marked !== void 0) exitCode = marked;
-				else if (str$3(child.status) === "failed" || child.is_error === true) exitCode = 1;
-				if (exitCode === void 0) continue;
+				if (childId !== void 0 && ptcNeverRan(output, childId)) continue;
+				const exitCode = ptcBashExitCode({
+					text: output,
+					...childId === void 0 ? {} : { childId },
+					...str$3(child.status) === void 0 ? {} : { status: str$3(child.status) },
+					isError: child.is_error === true,
+					bashIds
+				});
+				if (exitCode === void 0) {
+					uncheckedPtc++;
+					continue;
+				}
 				events.push({
 					kind: "tool",
 					name: "bash",
@@ -1988,7 +2082,8 @@ function normalizeMinimax(lines) {
 	return {
 		events,
 		report,
-		malformed
+		malformed,
+		uncheckedPtc
 	};
 }
 // src/audit/normalize-omp.ts
@@ -3030,6 +3125,8 @@ async function main(argv) {
 	if (malformed > 0) result.notes.push(`${malformed} 行读不了（坏 JSON 或不是记录）`);
 	const nested = normalized.nestedToolCalls ?? 0;
 	if (nested > 0) result.notes.push(`execute 内嵌 ${nested} 次工具调用（无退出码，不计收据）`);
+	const uncheckedPtc = normalized.uncheckedPtc ?? 0;
+	if (uncheckedPtc > 0) result.notes.push(`${uncheckedPtc} 条 PTC 命令无可核对的退出码，未参与核对`);
 	if (parsed.values.json === true) console.log(JSON.stringify(result, null, 2));
 	else console.log(render(result));
 	return exitCodeOf(result, parsed.values.strict === true);
