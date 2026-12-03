@@ -43,6 +43,9 @@ export type Breakpoint = {
 //   定终态先于还座位 —— 缺陷是语句顺序，文本替换表达不了。
 //   收件四样一起收 —— 顺序无关。
 //   不给 cwd 时 spawn options 里连键都不出现 —— 缺席类：node 的 spawn 收到
+//   PTC 的通用 marker（`Command exited with code N`）不当外层退出码用 —— 缺席类：
+//     没有「读它」的代码路径（该 marker 实测总在嵌套任务的 <bash_status> 里）。
+//     由「minimax：PTC 的通用退出码 marker 不当退出码用（它是嵌套任务的）」守。
 //     `cwd: undefined` 与「没有 cwd」同义（都落在父方目录），单行破坏点打不出差别。
 //     实现仍按规格连键都不给（省掉一个假键）；这条只能靠读代码守。
 //   黑板笔记永不自动注入任何提示词 —— 结构缺席：没有「读板 → 拼提示词」的代码路径。
@@ -3836,19 +3839,10 @@ const CASES: Breakpoint[] = [
     why: "只取第一条会漏掉后半段命令的 exitCode 与写操作，且第一条子调用未必是 bash，写收据会凭空多出错误路径",
   },
   {
-    feature: "minimax：PTC 的 completed 无 marker 不产收据",
-    file: "src/audit/normalize-minimax.ts",
-    from: "        if (exitCode === undefined) continue;",
-    to: "        if (exitCode === undefined) exitCode = 0;",
-    test: "test/session-audit-normalize.test.ts",
-    red: "minimax：PTC 的 completed 无 marker 不产收据",
-    why: "completed 但找不到 marker 的那次 run_code 根本没拿到退出码，强行合成 0 会让失败的命令被当成成功，顺着重定向还会伪造路径收据",
-  },
-  {
     feature: "minimax：PTC 的 failed 记 1",
     file: "src/audit/normalize-minimax.ts",
-    from: '        else if (str(child.status) === "failed" || child.is_error === true) exitCode = 1;',
-    to: '        else if (str(child.status) === "failed" || child.is_error === true) exitCode = 0;',
+    from: '  if (status === "failed" || isError) return 1;',
+    to: '  if (status === "failed" || isError) return 0;',
     test: "test/session-audit-normalize.test.ts",
     red: "minimax：PTC 的 failed 记 1",
     why: "failed 的子调用记 0 等于宣布它跑通了：诚实的负评兑现不了，而说谎的正评反而被兑现",
@@ -3856,8 +3850,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "minimax：PTC 的 marker 只认 child_tool_call_id 对得上的",
     file: "src/audit/normalize-minimax.ts",
-    from: "PTC Bash child ${escaped} completed with exit code (\\\\d+)",
-    to: "PTC Bash child .*? completed with exit code (\\\\d+)",
+    from: '"PTC Bash child " + escapeRe(childId) + " completed with exit code (\\\\d+)"',
+    to: '"PTC Bash child " + ".+?" + " completed with exit code (\\\\d+)"',
     test: "test/session-audit-normalize.test.ts",
     red: "minimax：PTC 的 marker 只认 child_tool_call_id 对得上的",
     why: "一个 toolResult 里有多条子调用时，不按 id 匹配会把第一条的退出码张冠李戴给别的命令",
@@ -4522,6 +4516,105 @@ const CASES: Breakpoint[] = [
     test: "test/changelog.test.ts",
     red: "更新说明：自动链接里的逗号与分号不漏成内部路径",
     why: "[^>]* 跨行把下一行的 src/core/engine.ts 当 URL 吞掉 ⇒ 真内部路径漏报，C3 对用户条目失守",
+  },
+  {
+    feature: "无退出码的命令不产重定向路径收据",
+    file: "src/audit/verdict.ts",
+    from: "      if (event.exitCode === 0) {",
+    to: '      if (typeof event.exitCode !== "number" || event.exitCode === 0) {',
+    test: "test/session-audit.test.ts",
+    red: "没有退出码的命令不算写成功（不可判定 ≠ 成功）",
+    why: "无码 = 不可判定 = 不产证据；放宽后没跑过的命令能凭空长出「写过的文件」",
+  },
+  {
+    feature: "PTC 的 completed + 干净文本记 0",
+    file: "src/audit/normalize-minimax.ts",
+    from: '  if (status !== "completed") return undefined;',
+    to: '  if (status === "completed") return undefined;',
+    test: "test/session-audit-normalize.test.ts",
+    red: "minimax：PTC 的 completed + 干净文本记 0",
+    why: "退出码不变量（运行时只在失败时出声）的补偿：跑通了的命令要能兑现自述",
+  },
+  {
+    feature: "PTC 的文本不在场不产收据",
+    file: "src/audit/normalize-minimax.ts",
+    from: "  if (ptcTextAbsent(text, childId)) return undefined;",
+    to: "  if (false && ptcTextAbsent(text, childId)) return undefined;",
+    test: "test/session-audit-normalize.test.ts",
+    red: "minimax：PTC 的文本不在场不产收据（压缩/截断/空）",
+    why: "输出被压缩/截断时失败信号可能随输出一起没了，不能推断成功",
+  },
+  {
+    feature: "PTC 归属不了的非零 marker 不推断跑通",
+    file: "src/audit/normalize-minimax.ts",
+    from: "  if (hasUnattributedFailure(text, bashIds)) return undefined;",
+    to: "  if (false && hasUnattributedFailure(text, bashIds)) return undefined;",
+    test: "test/session-audit-normalize.test.ts",
+    red: "minimax：PTC 的归属不了的非零 marker ⇒ 不推断跑通",
+    why: "文本里混着别人的失败时不能断言这条干净（假绿：把跑挂的记成跑通）",
+  },
+  {
+    feature: "PTC 被拦下/取消的命令不产收据",
+    file: "src/audit/normalize-minimax.ts",
+    from: "        if (childId !== undefined && ptcNeverRan(output, childId)) continue;",
+    to: "        if (false && childId !== undefined && ptcNeverRan(output, childId)) continue;",
+    test: "test/session-audit-normalize.test.ts",
+    red: "minimax：PTC 被拦下/取消的命令不产收据（压根没跑）",
+    why: "没执行的命令记成「跑过但失败」⇒ 一条负评被一条没跑的命令兑现",
+  },
+  {
+    feature: "不可核对的 PTC 命令条数写进 notes",
+    file: "src/bin/session-audit.ts",
+    from: "  if (uncheckedPtc > 0)",
+    to: "  if (false && uncheckedPtc > 0)",
+    test: "test/session-audit-cli.test.ts",
+    red: "CLI：notes 里报出无可核对的退出码的 PTC 命令条数",
+    why: "用户要看得见「为什么这条没参与核对」，否则「没核对过」与「没兑现」长得一样",
+  },
+  {
+    feature: "不可核对条数 > 0 才算（不是 > 1）",
+    file: "src/bin/session-audit.ts",
+    from: "  if (uncheckedPtc > 0)",
+    to: "  if (uncheckedPtc > 1)",
+    test: "test/session-audit-cli.test.ts",
+    red: "CLI：notes 里报出无可核对的退出码的 PTC 命令条数",
+    why: "> 1 会让恰好 1 条未核对的会话不报数，用户看不出「有 1 条没核对」",
+  },
+  {
+    feature: "不可核对条数只在 > 0 时写进 notes",
+    file: "src/bin/session-audit.ts",
+    from: "  if (uncheckedPtc > 0)",
+    to: "  if (uncheckedPtc >= 0)",
+    test: "test/session-audit-cli.test.ts",
+    red: "CLI：PTC 全部拿到退出码（uncheckedPtc=0）⇒ 不报「无可核对」",
+    why: ">= 0 恒真 ⇒ 0 条也推 note，用户看到虚假的「1 条未核对」",
+  },
+  {
+    feature: "非 minimax 的 uncheckedPtc 缺省记 0 不是 1",
+    file: "src/bin/session-audit.ts",
+    from: ".uncheckedPtc ?? 0;",
+    to: ".uncheckedPtc ?? 1;",
+    test: "test/session-audit-cli.test.ts",
+    red: "CLI：非 minimax 格式没有 uncheckedPtc ⇒ 不报「无可核对」",
+    why: "非 minimax 的 normalized 没有该字段 ⇒ ?? 1 会给出虚假的「1 条 PTC 命令未核对」",
+  },
+  {
+    feature: "探针跳过 .history-mutation 副本",
+    file: "scripts/audit-ptc-exit-probe.mjs",
+    from: '      if (name.startsWith(".history-mutation")) continue;',
+    to: '      if (name.startsWith(".history-mutation-zzz")) continue;',
+    test: "test/audit-ptc-probe.test.ts",
+    red: "探针：按形态分桶，且跳过 .history-mutation 副本",
+    why: "不跳过副本 ⇒ 同一会话被数两遍，探针条数与比例全虚高",
+  },
+  {
+    feature: "探针把压缩/截断记为文本不在场",
+    file: "scripts/audit-ptc-exit-probe.mjs",
+    from: "        if (absent) {",
+    to: "        if (false && absent) {",
+    test: "test/audit-ptc-probe.test.ts",
+    red: "探针：按形态分桶，且跳过 .history-mutation 副本",
+    why: "文本被换掉时失败信号可能一起没了，误记成 clean 会高估「能产收据」",
   },
 ];
 

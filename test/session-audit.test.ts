@@ -829,3 +829,10 @@ test("跑挂的命令即便有重定向也不算写成功", () => {
   assert.deepEqual(result.receipts.paths, []);
   assert.notEqual(result.deliverable, "verified");
 });
+test("没有退出码的命令不算写成功（不可判定 ≠ 成功）", () => {
+  // 共享层的铁律：写盘证据只在 exitCode === 0 时成立。
+  // 没有退出码 = 不可判定，不能凭空长出「写过的文件」。
+  const result = audit([bash("printf x > out.txt")], "已写入 `out.txt`。");
+  assert.deepEqual(result.receipts.paths, [], "无退出码不产路径收据");
+  assert.notEqual(result.deliverable, "verified");
+});

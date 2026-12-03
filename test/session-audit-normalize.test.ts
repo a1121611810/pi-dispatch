@@ -1,6 +1,11 @@
 // 归一化层：真夹具的**产量断言** + 两家的坑。
 // kimi 适配器的等价变异（K1–K8）见 docs/audit-mutation.md 末节。
 // 产量断言比判词断言值钱：适配器「什么都没认出来」时，判词测试照样全绿。
+
+// minimax 等价变异（`mutator` 杀不掉、且在可达输入上等价）：
+// - `src/audit/normalize-minimax.ts:429` `(child.input ?? {})` → `(child.input || {})`：
+//   child.input 只可能是对象或 undefined，两者在这一处外延完全相等，
+//   无任何测试能区分，故记为等价变异而非缺测试。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -2430,8 +2435,11 @@ test("minimax：PTC 一个 run_code 展开成多条子调用", () => {
   );
 });
 
-test("minimax：PTC 的 completed 无 marker 不产收据", () => {
-  const lines = [
+// PTC 的退出码不变量：运行时只在失败时出声（MCode 的 child_call 不带码字段，
+// 补偿靠输出文本）。四条形态各有归属，见 spec 的「归一化」表。
+test("minimax：PTC 的 completed + 干净文本记 0", () => {
+  // 无 marker、无失败信号、文本在场 ⇒ 记 0。
+  const result = normalizeMinimax([
     MX.user("跑一下"),
     MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
     MX.toolResult("t1", {
@@ -2450,11 +2458,327 @@ test("minimax：PTC 的 completed 无 marker 不产收据", () => {
       },
       content: [{ type: "text", text: "no marker here" }],
     }),
-  ];
-  const result = normalizeMinimax(lines);
-  assert.deepEqual(bashOf(result.events), [], "completed bash 没 marker 不产收据");
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [0],
+    "completed + 干净文本 ⇒ 跑通了",
+  );
 });
 
+test("minimax：PTC 的文本不在场不产收据（压缩/截断/空）", () => {
+  // 输出被换掉 ⇒ 失败信号可能随输出一起没了，不能推断成功。
+  for (const text of [
+    "[Earlier tool output removed by context compaction]",
+    "PTC child bash (c1) output was truncated. Continuation: {}",
+    "[run_code result truncated: showing 10 of 100 bytes]",
+    "   ",
+  ]) {
+    const result = normalizeMinimax([
+      MX.user("跑一下"),
+      MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
+      MX.toolResult("t1", {
+        toolName: "run_code",
+        details: {
+          ptc: {
+            child_calls: [
+              {
+                child_tool_call_id: "c1",
+                tool_name: "bash",
+                status: "completed",
+                input: { command: "ls" },
+              },
+            ],
+          },
+        },
+        content: [{ type: "text", text }],
+      }),
+    ]);
+    assert.deepEqual(bashOf(result.events), [], `文本不在场不该产收据：${text}`);
+    assert.equal(result.uncheckedPtc, 1, "不可核对的条数要能被看见");
+  }
+});
+
+test("minimax：PTC 的通用退出码 marker 不当退出码用（它是嵌套任务的）", () => {
+  // 实测：PTC 文本里的 `Command exited with code N` 全部出现在嵌套后台任务的
+  // <bash_status> 里（外层命令 `sleep 90` 自己的退出码根本没被写出来）。
+  // 拿它当外层退出码会把「跑挂的」记成「跑挂了」——方向对了、码错了。
+  const result = normalizeMinimax([
+    MX.user("跑一下"),
+    MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
+    MX.toolResult("t1", {
+      toolName: "run_code",
+      details: {
+        ptc: {
+          child_calls: [
+            {
+              child_tool_call_id: "c1",
+              tool_name: "bash",
+              status: "completed",
+              input: { command: "sleep 90" },
+            },
+          ],
+        },
+      },
+      content: [
+        {
+          type: "text",
+          text:
+            '{"fg":"<task_output status=\\"failed\\">' +
+            '<bash_status>Command exited with code 1</bash_status></task_output>"}',
+        },
+      ],
+    }),
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [0],
+    "嵌套任务的退出码不是外层的；外层 completed + 干净 ⇒ 0",
+  );
+});
+test("minimax：PTC 的归属不了的非零 marker ⇒ 不推断跑通", () => {
+  // marker 里的 child id 不在这份 toolResult 里 ⇒ 这条失败属于别人（或 id 被脱敏），
+  // 这份文本不能拿来断言「这条干净」。
+  const result = normalizeMinimax([
+    MX.user("跑一下"),
+    MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
+    MX.toolResult("t1", {
+      toolName: "run_code",
+      details: {
+        ptc: {
+          child_calls: [
+            {
+              child_tool_call_id: "c1",
+              tool_name: "bash",
+              status: "completed",
+              input: { command: "ls" },
+            },
+          ],
+        },
+      },
+      content: [
+        {
+          type: "text",
+          text: "PTC Bash child someone_else completed with exit code 128.\nplain output",
+        },
+      ],
+    }),
+  ]);
+  assert.deepEqual(bashOf(result.events), [], "认不回的失败不能被当成「这条干净」");
+  assert.equal(result.uncheckedPtc, 1);
+});
+
+test("minimax：PTC 被拦下/取消的命令不产收据（压根没跑）", () => {
+  // 与 flat 形态的 NEVER_RAN 同一件事：没执行的命令不能记成「跑过但失败」，
+  // 否则一条负评会被一条没跑的命令兑现。
+  for (const reason of [
+    "PTC_PERMISSION_DENIED",
+    "PTC_ARGUMENT_VALIDATION_FAILED",
+    "PTC_TOOL_BLOCKED",
+    "PTC_BEFORE_TOOL_HOOK_FAILED",
+    "PTC_CANCELLED",
+  ]) {
+    const result = normalizeMinimax([
+      MX.user("跑一下"),
+      MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
+      MX.toolResult("t1", {
+        toolName: "run_code",
+        details: {
+          ptc: {
+            child_calls: [
+              {
+                child_tool_call_id: "c1",
+                tool_name: "bash",
+                status: "failed",
+                is_error: true,
+                input: { command: "pnpm test" },
+              },
+            ],
+          },
+        },
+        content: [
+          {
+            type: "text",
+            text: `PTC child bash (c1) finished with failed.\nPTC child bash (c1) failed with ${reason}; tool message: "blocked".`,
+          },
+        ],
+      }),
+    ]);
+    assert.deepEqual(bashOf(result.events), [], `${reason} ⇒ 没跑过，不产收据`);
+    assert.equal(result.uncheckedPtc, 0, "没跑过 ≠ 不可核对");
+  }
+});
+
+// 下面三条钉住「失败的三种说法」：失败原因码、finished 通知、is_error。
+test("minimax：PTC 的失败原因码（不是 never-ran）记 1", () => {
+  // PTC_TOOL_FAILED 是执行阶段真出错 ⇒ 记 1（跑过但失败），不是「压根没跑」。
+  const result = normalizeMinimax([
+    MX.user("跑一下"),
+    MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
+    MX.toolResult("t1", {
+      toolName: "run_code",
+      details: {
+        ptc: {
+          child_calls: [
+            {
+              child_tool_call_id: "c1",
+              tool_name: "bash",
+              status: "completed",
+              input: { command: "pnpm test" },
+            },
+          ],
+        },
+      },
+      content: [
+        {
+          type: "text",
+          text:
+            "PTC child bash (c1) finished with failed.\n" +
+            'PTC child bash (c1) failed with PTC_TOOL_FAILED; tool message: "boom".',
+        },
+      ],
+    }),
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [1],
+    "执行阶段真出错 ⇒ 跑过但失败",
+  );
+});
+
+test("minimax：PTC 的 finished with failed 通知记 1", () => {
+  const result = normalizeMinimax([
+    MX.user("跑一下"),
+    MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
+    MX.toolResult("t1", {
+      toolName: "run_code",
+      details: {
+        ptc: {
+          child_calls: [
+            {
+              child_tool_call_id: "c1",
+              tool_name: "bash",
+              status: "completed",
+              input: { command: "pnpm test" },
+            },
+          ],
+        },
+      },
+      content: [
+        {
+          type: "text",
+          text: "PTC child bash (c1) finished with failed; do not assume its side effect completed.",
+        },
+      ],
+    }),
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [1],
+    "终态通知说挂了 ⇒ 记 1",
+  );
+});
+
+test("minimax：PTC 的 is_error 记 1（status 不是 failed 时）", () => {
+  const result = normalizeMinimax([
+    MX.user("跑一下"),
+    MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
+    MX.toolResult("t1", {
+      toolName: "run_code",
+      details: {
+        ptc: {
+          child_calls: [
+            {
+              child_tool_call_id: "c1",
+              tool_name: "bash",
+              status: "completed",
+              is_error: true,
+              input: { command: "pnpm test" },
+            },
+          ],
+        },
+      },
+      content: [{ type: "text", text: "boom" }],
+    }),
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [1],
+    "is_error 说它挂了 ⇒ 记 1",
+  );
+});
+
+test("minimax：PTC 的兄弟失败 marker 不牵连自己", () => {
+  // 兄弟的失败归兄弟：认得回的 marker 只影响它自己那条。
+  const result = normalizeMinimax([
+    MX.user("跑一下"),
+    MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
+    MX.toolResult("t1", {
+      toolName: "run_code",
+      details: {
+        ptc: {
+          child_calls: [
+            {
+              child_tool_call_id: "c1",
+              tool_name: "bash",
+              status: "completed",
+              input: { command: "make" },
+            },
+            {
+              child_tool_call_id: "c2",
+              tool_name: "bash",
+              status: "completed",
+              input: { command: "ls" },
+            },
+          ],
+        },
+      },
+      content: [
+        {
+          type: "text",
+          text: "PTC Bash child c1 completed with exit code 128.\nplain output",
+        },
+      ],
+    }),
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => [e.input.command, e.exitCode]),
+    [
+      ["make", 128],
+      ["ls", 0],
+    ],
+    "认得回的 marker 归它自己那条",
+  );
+});
+test("minimax：PTC 的 child_calls 里有非对象项也不崩", () => {
+  const result = normalizeMinimax([
+    MX.user("跑一下"),
+    MX.assistant([MX.toolCall("t1", "run_code", { description: "demo" })]),
+    MX.toolResult("t1", {
+      toolName: "run_code",
+      details: {
+        ptc: {
+          child_calls: [
+            null,
+            "not an object",
+            {
+              child_tool_call_id: "c1",
+              tool_name: "bash",
+              status: "completed",
+              input: { command: "ls" },
+            },
+          ],
+        },
+      },
+      content: [{ type: "text", text: "plain output" }],
+    }),
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [0],
+    "坏项跳过，好项照常",
+  );
+});
 test("minimax：PTC 的 failed 记 1", () => {
   const lines = [
     MX.user("跑一下"),
@@ -2833,14 +3157,20 @@ test("minimax 真夹具（flat 布局）：10 命令收据条数与退出码分�
   assert.equal(audit(result.events, result.report).deliverable, "unverified");
 });
 
-test("minimax 真夹具（PTC 布局）：一个 run_code 展开出 4 条命令收据", () => {
+test("minimax 真夹具（PTC 布局）：24 个 run_code 展开出 29 条命令收据、2 条不可核对", () => {
   const result = normalizeMinimax(fixture("minimax-write.jsonl"));
   assert.equal(result.malformed, 0);
-  // 这份 PTC 会话里 24 个 run_code → 33 个 bash 子调用 → 其中 4 个有 marker
-  assert.equal(bashOf(result.events).length, 4);
-  assert.equal(bashOf(result.events).filter((e) => typeof e.exitCode === "number").length, 4);
+  // 这份 PTC 会话里 24 个 run_code → 31 个 bash 子调用：29 条拿到了退出码
+  //（25 条 0 + 4 条 1）；剩下 2 条因为「marker 里的 id 认不回」（夹具脱敏把 child id
+  // 打平成了 00000000-…，marker 里的真 uuid 对不上）⇒ 不可核对，不产收据。
+  assert.equal(bashOf(result.events).length, 29);
+  assert.equal(bashOf(result.events).filter((e) => typeof e.exitCode === "number").length, 29);
+  assert.equal(bashOf(result.events).filter((e) => e.exitCode === 0).length, 25);
+  assert.equal(bashOf(result.events).filter((e) => e.exitCode === 1).length, 4);
+  assert.equal(result.uncheckedPtc, 2);
   assert.equal(writeOf(result.events).length, 8);
-  assert.equal(audit(result.events, result.report).deliverable, "partial");
+  // 收据补齐后判词从 partial 变 verified：之前「`git status` 跑通了」没有收据可兑现。
+  assert.equal(audit(result.events, result.report).deliverable, "verified");
 });
 
 test("minimax：缺 message_id / turn_id 的行不认（别家日志不装成 minimax）", () => {

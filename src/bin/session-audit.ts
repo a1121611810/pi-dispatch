@@ -252,6 +252,11 @@ async function main(argv: string[]): Promise<number> {
   // 跳过的数据也要报数：否则用户分不清「没有」与「跳过了」。
   const nested = (normalized as { nestedToolCalls?: number }).nestedToolCalls ?? 0;
   if (nested > 0) result.notes.push(`execute 内嵌 ${nested} 次工具调用（无退出码，不计收据）`);
+  // PTC 的命令收据靠退出码；没有退出码证据的条数要让用户看见——
+  // 否则「自述没兑现」和「根本没核对过」看起来一模一样。
+  const uncheckedPtc = (normalized as { uncheckedPtc?: number }).uncheckedPtc ?? 0;
+  if (uncheckedPtc > 0)
+    result.notes.push(`${uncheckedPtc} 条 PTC 命令无可核对的退出码，未参与核对`);
 
   if (parsed.values.json === true) console.log(JSON.stringify(result, null, 2));
   else console.log(render(result));

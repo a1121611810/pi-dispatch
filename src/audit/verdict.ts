@@ -108,7 +108,8 @@ export function collectReceipts(
       const command = event.input.command;
       if (typeof command !== "string" || command.trim() === "") continue;
       // shell 重定向也是写盘：`printf x > out.txt` 之后说「已写入 out.txt」不算空口。
-      if (typeof event.exitCode !== "number" || event.exitCode === 0) {
+      // 但只有**真跑通**（exitCode === 0）才算写盘：无退出码 = 不可判定 = 不产证据。
+      if (event.exitCode === 0) {
         for (const target of redirectTargets(command)) {
           const path = normalizePath(target, event.cwd);
           if (paths.includes(path)) continue;

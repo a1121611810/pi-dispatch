@@ -1,5 +1,7 @@
 // CLI 层：退出码是给 CI 用的契约，必须稳定。
 // 只测三条：可信退 0、对不上退 1、解析不了退 2。
+// 等价变异（可达输入上等价，故不杀）：`src/bin/session-audit.ts:257` 的 `uncheckedPtc ?? 0` → `|| 0`——
+// uncheckedPtc 只可能是 number | undefined，falsy 的 0 与 undefined 都落到 0，外延相等。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -509,4 +511,114 @@ test("CLI：omp 真夹具（write）走通端到端", () => {
   };
   assert.equal(parsed.receipts.commands.length, 12);
   assert.equal(parsed.receipts.paths.length, 7);
+});
+
+// minimax 的 PTC 命令收据靠退出码；没有退出码证据的条数要能在 notes 里看见。
+test("CLI：notes 里报出无可核对的退出码的 PTC 命令条数", () => {
+  const lines = [
+    JSON.stringify({
+      message_id: "m1",
+      turn_id: "t1",
+      message: { role: "user", content: [{ type: "text", text: "跑一下" }] },
+    }),
+    JSON.stringify({
+      message_id: "m2",
+      turn_id: "t1",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "t1", name: "run_code", arguments: { description: "d" } },
+        ],
+      },
+    }),
+    JSON.stringify({
+      message_id: "m3",
+      turn_id: "t1",
+      message: {
+        role: "toolResult",
+        toolCallId: "t1",
+        toolName: "run_code",
+        details: {
+          ptc: {
+            child_calls: [
+              {
+                child_tool_call_id: "c1",
+                tool_name: "bash",
+                status: "completed",
+                input: { command: "ls" },
+              },
+            ],
+          },
+        },
+        content: [{ type: "text", text: "[Earlier tool output removed by context compaction]" }],
+      },
+    }),
+  ];
+  withFixture(lines, (path) => {
+    const result = run([path, "--format", "minimax", "--json"]);
+    assert.match(result.stdout, /无可核对的退出码/, "不可核对的条数要写进 notes");
+    assert.match(result.stdout, /1 条 PTC 命令无可核对的退出码/);
+  });
+});
+
+// 未核对条数的 note 只在真的 > 0 时出现（两条新判定，防假绿）
+test("CLI：非 minimax 格式没有 uncheckedPtc ⇒ 不报「无可核对」", () => {
+  // claude 的 normalized 没有 uncheckedPtc 字段；若把 `?? 0` 写成 `?? 1`，这里会冒出「1 条 PTC 命令…」的假 note。
+  const lines = [claude("assistant", [{ type: "text", text: "看完了，没有改动。" }])];
+  withFixture(lines, (path) => {
+    const result = run([path, "--format", "claude", "--json"]);
+    const parsed = JSON.parse(result.stdout) as { notes: string[] };
+    assert.ok(
+      !parsed.notes.some((n) => n.includes("无可核对")),
+      "非 minimax 不该有 PTC 未核对 note",
+    );
+  });
+});
+
+test("CLI：PTC 全部拿到退出码（uncheckedPtc=0）⇒ 不报「无可核对」", () => {
+  // child 带 per-child marker ⇒ 产收据、uncheckedPtc 保持 0；若把 `> 0` 写成 `>= 0`，0 也会推 note。
+  const lines = [
+    JSON.stringify({
+      message_id: "m1",
+      turn_id: "t1",
+      message: { role: "user", content: [{ type: "text", text: "跑一下" }] },
+    }),
+    JSON.stringify({
+      message_id: "m2",
+      turn_id: "t1",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "t1", name: "run_code", arguments: { description: "d" } },
+        ],
+      },
+    }),
+    JSON.stringify({
+      message_id: "m3",
+      turn_id: "t1",
+      message: {
+        role: "toolResult",
+        toolCallId: "t1",
+        toolName: "run_code",
+        details: {
+          ptc: {
+            child_calls: [
+              {
+                child_tool_call_id: "c1",
+                tool_name: "bash",
+                status: "completed",
+                input: { command: "ls" },
+              },
+            ],
+          },
+        },
+        content: [{ type: "text", text: "PTC Bash child c1 completed with exit code 0." }],
+      },
+    }),
+  ];
+  withFixture(lines, (path) => {
+    const result = run([path, "--format", "minimax", "--json"]);
+    const parsed = JSON.parse(result.stdout) as { notes: string[] };
+    assert.ok(!parsed.notes.some((n) => n.includes("无可核对")), "全部拿到退出码时不该报未核对");
+  });
 });

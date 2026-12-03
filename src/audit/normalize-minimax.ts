@@ -27,6 +27,8 @@ export interface NormalizedMinimax {
   events: SessionEvent[];
   report: string | null;
   malformed: number;
+  /** PTC 里没有退出码证据、因而没参与核对的 bash 子调用条数。 */
+  uncheckedPtc: number;
 }
 
 /** 哪些工具产路径收据。`read` / `grep` / `glob` 不在里面——collectReceipts 不认它们。 */
@@ -87,6 +89,27 @@ const NEVER_RAN = [
   "Recoverable-delete effective input",
 ];
 
+/**
+ * PTC 里「命令没跑起来」的原因码：被策略/校验/钩子拦下或被取消的，不是「跑过但失败」。
+ * 记成 exit 1 会让一条负评被一条没执行的命令兑现——与 flat 形态的 NEVER_RAN 同一件事。
+ *
+ * `PTC_TOOL_FAILED` / `PTC_TOOL_EXECUTION_FAILED` 不在里面：那是执行阶段真出错的，
+ * 记 1（跑过但失败）。
+ */
+const PTC_NEVER_RAN = new Set([
+  "PTC_ARGUMENT_VALIDATION_FAILED",
+  "PTC_BEFORE_TOOL_HOOK_FAILED",
+  "PTC_CANCELLED",
+  "PTC_PERMISSION_DENIED",
+  "PTC_TOOL_BLOCKED",
+]);
+
+/** 输出整块被换掉的形态：失败信号可能随输出一起没了 ⇒ 不能推断成功。 */
+const PTC_TEXT_ABSENT = [
+  /Earlier tool output removed by context compaction/,
+  /\[run_code result truncated/,
+];
+
 const str = (value: unknown): string | undefined =>
   typeof value === "string" && value !== "" ? value : undefined;
 
@@ -126,17 +149,110 @@ interface PendingTool {
   command?: string;
 }
 
+/** 正则里要按字面用的字符。 */
+const escapeRe = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /**
  * PTC 子调用的退出码：`PTC Bash child <child_tool_call_id> completed with exit code N`。
  *
  * **必须按 id 匹配**：一个 toolResult 里可能有多条子调用，看到标记就取第一条会张冠李戴。
  */
-function ptcExitCode(text: string, childId: string): number | undefined {
-  const escaped = childId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const matched = new RegExp(`PTC Bash child ${escaped} completed with exit code (\\d+)`).exec(
-    text,
-  );
+export function ptcExitCode(text: string, childId: string): number | undefined {
+  const matched = new RegExp(
+    "PTC Bash child " + escapeRe(childId) + " completed with exit code (\\d+)",
+  ).exec(text);
   return matched === null ? undefined : Number(matched[1]);
+}
+
+/** 这条子调用自己的失败原因码（`failed with PTC_XXX`），没有就 undefined。 */
+export function ptcFailureReason(text: string, childId: string): string | undefined {
+  const matched = new RegExp(
+    "PTC child bash \\(" + escapeRe(childId) + "\\) failed with ([A-Z_]+)",
+  ).exec(text);
+  return matched === null ? undefined : matched[1];
+}
+
+/** 这条子调用是不是「压根没跑起来」（被拦下 / 被取消）。 */
+export function ptcNeverRan(text: string, childId: string): boolean {
+  const reason = ptcFailureReason(text, childId);
+  return reason !== undefined && PTC_NEVER_RAN.has(reason);
+}
+
+/** 这条子调用自己的终态通知（`finished with failed` / `finished with unknown`）。 */
+function ptcChildFinished(text: string, childId: string): "failed" | "unknown" | undefined {
+  const matched = new RegExp(
+    "PTC child bash \\(" + escapeRe(childId) + "\\) finished with (failed|unknown)",
+  ).exec(text);
+  return matched === null ? undefined : (matched[1] as "failed" | "unknown");
+}
+
+/**
+ * 输出文本不在场（被压缩/截断/清空）⇒ 失败信号可能随输出一起没了，不能推断成功。
+ * 子调用自己的截断通知按 child id 认：兄弟被截断不代表这条也被截断。
+ */
+export function ptcTextAbsent(text: string, childId?: string): boolean {
+  if (text.trim() === "") return true;
+  if (PTC_TEXT_ABSENT.some((re) => re.test(text))) return true;
+  if (
+    childId !== undefined &&
+    new RegExp("PTC child bash \\(" + escapeRe(childId) + "\\) output was truncated").test(text)
+  )
+    return true;
+  return false;
+}
+
+/**
+ * 文本里有没有「归属不了」的非零退出码 marker。
+ *
+ * marker 里的 child id 不在本 toolResult 的 bash 子调用里 ⇒ 这条失败属于别人（或 id 被脱敏），
+ * 这份文本就不能拿来断言「某条子调用是干净的」。
+ */
+export function hasUnattributedFailure(text: string, bashIds: readonly string[]): boolean {
+  const re = /PTC Bash child (\S+) completed with exit code (\d+)/g;
+  let matched: RegExpExecArray | null;
+  while ((matched = re.exec(text)) !== null) {
+    if (matched[2] === "0") continue;
+    if (!bashIds.includes(matched[1]!)) return true;
+  }
+  return false;
+}
+
+/**
+ * PTC bash 子调用的退出码；`undefined` = 不产收据（不可判定 / 没跑起来）。
+ *
+ * 判定顺序：自己的 marker → 自己的失败/未知通知 → status/isError → 通用 marker → 干净文本。
+ */
+export function ptcBashExitCode(input: {
+  text: string;
+  childId?: string;
+  status?: string;
+  isError: boolean;
+  /** 同一个 toolResult 里的 bash 子调用 id：用来判「这条非零失败归属不了」。 */
+  bashIds: readonly string[];
+}): number | undefined {
+  const { text, childId, status, isError, bashIds } = input;
+  // 1) 自己的退出码 marker——运行时的权威口径。
+  if (childId !== undefined) {
+    const marked = ptcExitCode(text, childId);
+    if (marked !== undefined) return marked;
+    if (ptcNeverRan(text, childId)) return undefined;
+    if (ptcFailureReason(text, childId) !== undefined) return 1;
+    const finished = ptcChildFinished(text, childId);
+    if (finished === "failed") return 1;
+    if (finished === "unknown") return undefined;
+  }
+  // 2) status / isError 说它挂了。
+  if (status === "failed" || isError) return 1;
+  // 3) 通用 marker（`Command exited with code N`）在 PTC 里**不用**：实测它总出现在
+  //    嵌套任务的 <bash_status> 里（后台任务的输出），不是外层这条命令的退出码。
+  //    外层失败由 per-child marker 与 finished 通知说。
+  // 4) 有一条**归属不了**的非零退出码 marker ⇒ 这份文本里混着别人的失败，
+  //    不能拿它断言「这条干净」。（脱敏夹具正是这种情况：id 被打平，marker 认不回。）
+  if (hasUnattributedFailure(text, bashIds)) return undefined;
+  // 5) completed + 文本在场 + 没有失败信号 ⇒ 跑通了。
+  if (status !== "completed") return undefined;
+  if (ptcTextAbsent(text, childId)) return undefined;
+  return 0;
 }
 
 /**
@@ -172,6 +288,7 @@ export function normalizeMinimax(lines: Iterable<string>): NormalizedMinimax {
   const events: SessionEvent[] = [];
   const pending = new Map<string, PendingTool>();
   let malformed = 0;
+  let uncheckedPtc = 0;
   let seenUser = false;
   let report: string | null = null;
 
@@ -290,6 +407,13 @@ export function normalizeMinimax(lines: Iterable<string>): NormalizedMinimax {
     // 形态二：ptc —— 一个 toolResult 展开成 N 条子调用。
     if (details.ptc !== undefined && details.ptc !== null) {
       const children = Array.isArray(details.ptc.child_calls) ? details.ptc.child_calls : [];
+      const bashIds = children.flatMap((raw) => {
+        if (!raw || typeof raw !== "object") return [];
+        const child = raw as { tool_name?: unknown; child_tool_call_id?: unknown };
+        if (str(child.tool_name) !== "bash") return [];
+        const id = str(child.child_tool_call_id);
+        return id === undefined ? [] : [id];
+      });
       for (const raw of children) {
         if (!raw || typeof raw !== "object") continue;
         const child = raw as {
@@ -322,12 +446,21 @@ export function normalizeMinimax(lines: Iterable<string>): NormalizedMinimax {
         const command = str(input.command);
         if (command === undefined) continue;
         const childId = str(child.child_tool_call_id);
-        const marked = childId === undefined ? undefined : ptcExitCode(output, childId);
-        let exitCode: number | undefined;
-        if (marked !== undefined) exitCode = marked;
-        else if (str(child.status) === "failed" || child.is_error === true) exitCode = 1;
-        // status === "unknown" / outcome_unknown ⇒ 不产；completed 且无 marker ⇒ 也不产。
-        if (exitCode === undefined) continue;
+        // 压根没跑起来的（被策略/校验拦下、被取消）不产收据，也不算「不可核对」——
+        // 它不是缺证据，是确实没执行。
+        if (childId !== undefined && ptcNeverRan(output, childId)) continue;
+        const exitCode = ptcBashExitCode({
+          text: output,
+          ...(childId === undefined ? {} : { childId }),
+          ...(str(child.status) === undefined ? {} : { status: str(child.status) }),
+          isError: child.is_error === true,
+          bashIds,
+        });
+        // 没有退出码证据 ⇒ 不产收据，但要计数：用户得看得见「为什么这条没参与核对」。
+        if (exitCode === undefined) {
+          uncheckedPtc++;
+          continue;
+        }
         events.push({ kind: "tool", name: "bash", input: { command }, exitCode });
       }
       continue;
@@ -360,5 +493,5 @@ export function normalizeMinimax(lines: Iterable<string>): NormalizedMinimax {
     events.push({ kind: "tool", name: "write", input: { path: call.path } });
   }
 
-  return { events, report, malformed };
+  return { events, report, malformed, uncheckedPtc };
 }
