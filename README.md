@@ -150,11 +150,14 @@ Known blind spots: a path receipt only comes from a write tool or a shell redire
 Edit files through `vim`, an IDE, or a subagent, and no receipt exists — the report can be honest and
 still come back `unverified`. That is stated, not hidden.
 
-Minimax blind spots (beyond the generic ones above): the PTC layout has `completed` bash sub-calls with
-no exit-code marker in the output (roughly 9 out of 10 PTC bash calls fall into this bucket) — they
-do **not** produce receipts, so a child's "ran through" claim lands in `unverified`. Same for timed-out
-or cancelled bash commands in the flat layout — no exit code, no receipt. In both cases the record says
-"no evidence observed"; it does **not** say the child lied.
+Minimax blind spots (beyond the generic ones above): the PTC layout carries no exit-code field on its
+bash sub-calls, so the audit reconstructs it from the output text — a `completed` sub-call whose output
+is present and shows no failure signal is recorded as exit 0. A sub-call produces **no** receipt only
+when the output was swapped out (context compaction, truncation), the failure marker cannot be attributed
+to it, or the command was blocked/cancelled before running. Same for timed-out or cancelled bash
+commands in the flat layout — no exit code, no receipt. In those cases the record says "no evidence
+observed"; it does **not** say the child lied. The CLI prints how many PTC commands had no verifiable
+exit code, so "not checked" stays distinguishable from "not delivered".
 
 ```ts
 import { audit } from "@goodali/pi-dispatch/audit";

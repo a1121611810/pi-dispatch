@@ -175,15 +175,16 @@
 
 ## minimax 适配器（`src/audit/normalize-minimax.ts`）
 
-`pnpm check:breakpoints minimax` —— **16 / 16 killed**。16 条破坏点覆盖：
+`src/audit/normalize-minimax.ts` 相关破坏点 **17 条**，全仓 `pnpm check:breakpoints` **486/486 killed**（过滤参数按 feature 名选，不按文件，故不写 `minimax` 过滤的条数）。17 条破坏点覆盖：
 execution 形态 reason 闸、flat 形态 completed+isError 双分支、flat 里 started/auto_promoted 后台启动的过滤、
-ptc 一个 run_code 展开多条子调用、ptc completed 无 marker 不产收据、ptc failed 记 1、
+ptc 一个 run_code 展开多条子调用、ptc completed + 干净文本记 0、ptc failed 记 1、
 ptc marker 只认 child_tool_call_id 对得上的、write 走 path / edit 走 file_path 两个不同键、
 失败的 edit 不产路径收据、会话没有 canonicalTextRange 时退回前缀黑名单、
 CLI 的 `--format minimax` 查表接到了 `normalizeMinimax`、
 **无 details 的老布局按 isError 判**（details 整段缺失时 `status` 不存在，靠显式布尔取码）、
 **没跑的命令不产收据**（isError=true 但文本是 Permission denied / not found / aborted 这类拦截标记的整条丢弃）、
 **信封闸挡住别家日志**（minimax 的 envelope 解析 `message.role` 只收 user/assistant/toolResult，`custom` / `compactionSummary` 整类跳过）。
+**PTC 退出码不变量**（completed + 干净文本 ⇒ 记 0）、**文本不在场不产收据**（压缩 / 截断 / 空）、**归属不了的非零 marker 不推断成功**、**被拦下/取消的命令不产收据**（`PTC_PERMISSION_DENIED` 等）、**不可核对条数写进 notes**、**无退出码的命令不产 redirect 路径收据**（`verdict.ts`）。
 
 ### 锚点取错过（写进来，免得下一次走同样的弯路）
 
@@ -208,3 +209,12 @@ CLI 的 `--format minimax` 查表接到了 `normalizeMinimax`、
    旧锚点盯 `edit: "file_path"` 这个字面量（edit 工具的参数键）。把常量 `WRITE_PATH_KEY` 换成
    `writePathOf()` 辅助函数之后，这个字面量消失了，锚点自然「出现 0 次」。锚点跟着挪到
    `if (name === "edit") return …` 那行——工具名判定是稳定的，不管键名怎么换都能咬到。
+
+### L3-1 真机不变量复核（「运行时只在失败时出声」）
+
+L1-2 的「completed + 文本在场 + 无失败信号 ⇒ exit 0」建立在一条不变量上：**MCode 只在子调用失败时往输出里写失败信号（per-child marker 或 finished 通知），成功时沉默**。这条不成立，规则就是猜。复核手段是 `scripts/audit-ptc-exit-probe.mjs`（只读真机数据）＋人工抽样。
+
+- **形态分布**（2026-12-04 快照，跳过 `.history-mutation-*` 副本；约 2738 份会话 / 3445 条 PTC bash 子调用）：干净 3035、per-child marker 229、`status=failed`/`is_error` 72、通用 marker（唯一子调用）11、文本不在场 98、空文本 0。
+- **两次真机判决实验**：① `echo before-fail; exit 2` → 运行时输出 `PTC Bash child <id> completed with exit code 2`；② `ls /nonexistent 2>&1 | head -1; echo ok` → 整行退出 0，运行时**完全不出声**。证实「失败出声、成功沉默」，且判据是**整行退出码**。
+- **疑似反例逐条归因**（干净桶里输出带硬错误标记的 189 条）：186 条命令含 `;` / `|` / `||` / `$(` / 反引号——内层失败被 shell 组合掩掉（整行退出码仍是 0，运行时因此沉默），属 shell 语义，不是不变量破了。仅 3 条是单段命令，逐条读完输出后全部排除：一条脚本自身 `code:0`；另两条的 `Permission denied` / `No such file or directory` 文本来自**同 toolResult 里兄弟子调用**的失败通知（多子调用共享一段输出文本），不是这条命令的错。**0 条真反例。**
+- **结论**：不变量在可达语料上成立，L1-2 第 4 条可落。同时补了 `hasUnattributedFailure` 兜底——只要文本里存在**归属不了**的非零 per-child marker（id 不在本结果的 bash 子调用里），就不推断 0，避免兄弟失败 / 脱敏 id 让这条凭空记成功。

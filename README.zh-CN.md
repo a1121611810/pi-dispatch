@@ -137,7 +137,7 @@ npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 kimi 另有两处已知盲区：**只读主代理**（子代理 `agents/agent-*` 的读写不算主链收据），以及
 **wire 1.0 与只有 `context.append_message` 的会话不支持**（退 `2` 并在文案里点名）。
 
-minimax 的盲区是**没有退出码标记的命令**：PTC 布局里，`completed` 但输出里没写 `PTC Bash child <id> completed with exit code N` 这种 marker 的 bash 子调用（占 PTC bash 子调用的近 9 成）一律不产命令收据，所以这类会话里「跑通了」的自述会落 `unverified` —— 这是**没有观测到证据**，不是判定它在撒谎。另外 flat 布局里超时（`reason!=exited`）/取消的命令同样没有结构化码，也不产收据。
+minimax 的 PTC 布局不在子调用上带退出码字段，审计从输出文本反推：`completed` 且输出在场、没有失败信号的子调用记退出码 0。只有三种情况不产收据——输出被换掉（上下文压缩 / 截断）、失败 marker 归属不到这条、命令压根没跑起来（被拦下或取消）。flat 布局里超时（`reason!=exited`）/取消的命令同样没有结构化码，也不产收据。这些都是**没有观测到证据**，不是判定它在撒谎；CLI 会把「无可核对退出码」的 PTC 命令条数打进 notes，让「没核对」和「没兑现」分得开。
 
 ```ts
 import { audit } from "@goodali/pi-dispatch/audit";
