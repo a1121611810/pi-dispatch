@@ -4461,8 +4461,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "更新说明：URL 要从 C3 扫描里摘掉",
     file: "scripts/changelog.ts",
-    from: '  const withoutLinks = text\n    .replace(AUTOLINK_RE, "")\n    .replace(LINK_TARGET_RE, "]")\n    .replace(URL_RE, "");',
-    to: '  const withoutLinks = text.replace(AUTOLINK_RE, "").replace(LINK_TARGET_RE, "]");',
+    from: '  const withoutLinks = text\n    .replaceAll(AUTOLINK_RE, "")\n    .replaceAll(LINK_TARGET_RE, "]")\n    .replaceAll(URL_RE, "");',
+    to: '  const withoutLinks = text.replaceAll(AUTOLINK_RE, "").replaceAll(LINK_TARGET_RE, "]");',
     test: "test/changelog.test.ts",
     red: "更新说明：URL 里的路径与端口不算内部引用",
     why: "https://example.com:8080/src/foo.ts 被判成 dir:src/ ⇒ 正常外部链接让门禁假红，人学会忽略 C3",
