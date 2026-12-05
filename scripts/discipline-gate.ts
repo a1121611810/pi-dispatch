@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { checkDiscipline, type FileChange, type ChangeSet } from "./discipline.ts";
 
 function git(args: string[], cwd = process.cwd()): string {
-  return execFileSync("git", args, { cwd, encoding: "utf8" });
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
 }
 
 /** base 能不能用；不能就退到与 HEAD 的 merge-base；再不能就 null（⇒ exit 2）。 */
