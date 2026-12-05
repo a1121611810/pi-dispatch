@@ -26,6 +26,20 @@ import { sanitize, sanitizeJsonl, REPLACEMENTS } from "../scripts/sanitize-fixtu
 /** 测试用的"真名样本"——拼出来，文件里没有明文的家目录路径。 */
 const FAKE_HOME = "/Users/" + "real-user";
 
+test("隐私：锁文件里的包名@版本不算邮箱（版本号以数字开头）", () => {
+  const findings = scanText("  '@tsrs/darwin-arm64@7.1.0-beta.tsrs9':", "pnpm-lock.yaml");
+  assert.deepEqual(
+    findings.filter((f) => f.kind === "email"),
+    [],
+    "包名@版本是 spec，不是邮箱——依赖升级不该把隐私门禁打红",
+  );
+});
+
+test("隐私：域名以数字开头的真邮箱照报（不像版本号就还是邮箱）", () => {
+  const findings = scanText("联系 user@7mail.com 取件", "notes.md");
+  assert.equal(findings.filter((f) => f.kind === "email").length, 1);
+});
+
 test("隐私：真名家目录要报出来", () => {
   const findings = scanText(`const p = "${FAKE_HOME}/develop/x";`);
   assert.equal(findings.length, 1);

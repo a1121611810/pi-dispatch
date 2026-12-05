@@ -4683,6 +4683,15 @@ const CASES: Breakpoint[] = [
     red: "纪律检查：AGENTS.md 加规范段落且没加任何检查 ⇒ warning",
     why: "段落检查失效 ⇒ AGENTS.md 可以只长规则不长检查",
   },
+  {
+    feature: "隐私：包名@版本不是邮箱（锁文件里的 spec）",
+    file: "scripts/privacy.ts",
+    from: "      if (VERSION_LIKE_DOMAIN_RE.test(match[1]!)) continue;",
+    to: "      if (false) continue;",
+    test: "test/privacy.test.ts",
+    red: "隐私：锁文件里的包名@版本不算邮箱（版本号以数字开头）",
+    why: "锁文件里的包名@版本被当邮箱 ⇒ 一次依赖升级就能把隐私门禁打红（假红）",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */

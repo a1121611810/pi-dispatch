@@ -127,6 +127,12 @@ export const SECRET_PATTERNS: readonly { name: string; re: RegExp }[] = [
 /** 邮箱：保留域名（.invalid/.example/.test）不算，其余当真邮箱查。 */
 const ALLOWED_EMAIL_DOMAINS = ["invalid", "example", "test", "localhost"];
 
+/**
+ * 域名像版本号（以数字开头且带小数点）⇒ 这是包名@版本的 spec，不是邮箱。
+ * 真邮箱的域名几乎不会以数字开头；「用户名@数字开头域名」这类仍会被报出来。
+ */
+const VERSION_LIKE_DOMAIN_RE = /^\d+\.\d+/;
+
 export type Finding = {
   file: string;
   /** 1 起。 */
@@ -187,6 +193,8 @@ export function scanText(text: string, file = "<text>"): Finding[] {
     emailRe.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = emailRe.exec(line)) !== null) {
+      // 包名@版本（锁文件里的 spec）不是邮箱：版本号以数字开头（tsrs 新方案 7.1.0-beta.tsrs9）。
+      if (VERSION_LIKE_DOMAIN_RE.test(match[1]!)) continue;
       const domain = match[1]!.split(".").pop()!.toLowerCase();
       if (!ALLOWED_EMAIL_DOMAINS.includes(domain)) {
         findings.push({ file, line: index + 1, kind: "email", text: match[0] });
