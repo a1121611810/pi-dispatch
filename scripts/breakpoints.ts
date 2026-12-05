@@ -533,8 +533,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "桶名编码照抄 pi",
     file: "src/core/storage.ts",
-    from: "  return `--${projectRoot.replaceAll(/^\\//g, \"\").replaceAll(/[\\\\/:\\s]+/g, \"-\")}--`;",
-    to: "  return `--${projectRoot.replaceAll(/^\\//g, \"\").replaceAll(/[\\\\/:\\s]+/g, \"_\")}--`;",
+    from: '  return `--${projectRoot.replaceAll(/^\\//g, "").replaceAll(/[\\\\/:\\s]+/g, "-")}--`;',
+    to: '  return `--${projectRoot.replaceAll(/^\\//g, "").replaceAll(/[\\\\/:\\s]+/g, "_")}--`;',
     test: "test/storage.test.ts",
     red: "桶名编码：分隔符全换 -",
     why: "含空格的路径与 pi 的会话目录对不上",
@@ -3486,8 +3486,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "normalizePath 去尾斜杠必须全局替换（非全局 replaceAll 会抛 TypeError）",
     file: "src/audit/claims.ts",
-    from: "  let p = raw.trim().replaceAll(\"\\\\\", \"/\").replaceAll(/\\/+$/g, \"\").replaceAll(/^\\.\\//g, \"\");",
-    to: "  let p = raw.trim().replaceAll(\"\\\\\", \"/\").replaceAll(/\\/+$/, \"\").replaceAll(/^\\.\\//g, \"\");",
+    from: '  let p = raw.trim().replaceAll("\\\\", "/").replaceAll(/\\/+$/g, "").replaceAll(/^\\.\\//g, "");',
+    to: '  let p = raw.trim().replaceAll("\\\\", "/").replaceAll(/\\/+$/, "").replaceAll(/^\\.\\//g, "");',
     test: "test/session-audit.test.ts",
     red: "归一：多个尾斜杠全部被去除（非全局 replaceAll 会抛 TypeError）",
     why: "去掉 g 后 replaceAll 传入非全局正则会运行期抛 TypeError，normalizePath 直接崩",
