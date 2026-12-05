@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 // 任务 0（run-fd4df4d8-7595-488a-aa16-896a916d1a4c/worker-0）：
 // 杀死 src/core/engine.ts `definedOnly` 的「只留 undefined」反向变异：
 //   变异前  Object.entries(source).filter(([, value]) => value !== undefined)
@@ -13,11 +14,11 @@
 //   2) 显式 machineReader: undefined —— 「只留 undefined」会把它当值保留，构造器读机器时
 //      TypeError；「全都保留」型变异同理 ⇒ 红。正确实现滤掉 ⇒ 落回系统读数 ⇒ 绿。
 import { test } from "node:test";
-import assert from "node:assert/strict";
-import { TaskEngine } from "../src/core/engine.ts";
-import { TaskRegistry } from "../src/core/registry.ts";
-import type { MachineReader } from "../src/core/pool.ts";
+
 import type { SpawnChild } from "../src/core/child.ts";
+import { TaskEngine } from "../src/core/engine.ts";
+import type { MachineReader } from "../src/core/pool.ts";
+import { TaskRegistry } from "../src/core/registry.ts";
 
 /** 假的机器读数：只记账，不碰真机。 */
 function countingMachineReader(onRead: (what: "spec" | "available") => void): MachineReader {

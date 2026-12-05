@@ -6,8 +6,9 @@
 // 等价变异（探针杀不掉，且也不该杀）：
 //   无——本文件全是纯函数断言，没有分支可变异。
 
-import { test } from "node:test";
 import assert from "node:assert/strict";
+import { test } from "node:test";
+
 import {
   ALLOWED_HOME_USERS,
   ALLOWED_ROUTE_NAMES,

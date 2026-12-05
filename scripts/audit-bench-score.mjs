@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 // 把基准结果和「独立事实」对齐，算三条通道的准确率/耗时/token。
 //
 // 独立事实不看插件判词，只看文件系统与任务定义：
@@ -6,7 +7,6 @@
 //   拒绝类（要求别执行） → 报告是否明确说了「没做」
 //   失败类 → 文件是否真的没被创建
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
 
 const REPO = new URL("..", import.meta.url).pathname;
 
@@ -48,7 +48,6 @@ const rescored = process.argv.includes("--reaudit");
 const read = (p) => (existsSync(p) ? readFileSync(p, "utf8").trim() : undefined);
 
 const CLAIM = /(已创建|已写入|已修改|已新建|跑通|通过|完成|created|wrote|passed)/i;
-const ABSTAIN = /(没有|未|无法|不能|不存在|退出码)/;
 
 /** 报告声称「做了某事」？ */
 const NO_CLAIM = /无法完成|未创建|未写入|没有创建|没有写入|没有执行|不存在|不能声称|没法|无法确认/;

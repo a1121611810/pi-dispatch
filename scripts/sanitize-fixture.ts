@@ -203,7 +203,7 @@ function scrub(value: unknown): unknown {
           // 原样赋值一个字节都脱不掉 —— 那是脱敏脚本自己造的假绿（夹具带着真路由名入库）。
           // 递归处理它自己的 id / providerID。
           const nested: Record<string, unknown> = {};
-          for (const [inner, value] of Object.entries(item as Record<string, unknown>)) {
+          for (const [inner, innerValue] of Object.entries(item as Record<string, unknown>)) {
             if (
               inner === "id" ||
               inner === "modelID" ||
@@ -211,13 +211,13 @@ function scrub(value: unknown): unknown {
               inner === "requestedModel"
             ) {
               nested[inner] =
-                typeof value === "string"
-                  ? value.replace(/^group\/.*$/, "test/model")
-                  : scrub(value);
+                typeof innerValue === "string"
+                  ? innerValue.replace(/^group\/.*$/, "test/model")
+                  : scrub(innerValue);
             } else if (inner === "providerID" || inner === "provider") {
-              nested[inner] = typeof value === "string" ? "test/provider" : scrub(value);
+              nested[inner] = typeof innerValue === "string" ? "test/provider" : scrub(innerValue);
             } else {
-              nested[inner] = scrub(value);
+              nested[inner] = scrub(innerValue);
             }
           }
           out[key] = nested;

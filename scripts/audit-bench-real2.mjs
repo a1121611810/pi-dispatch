@@ -1,8 +1,8 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 // 真实记录对照（codex / claude 两路）：插件 vs 模型读日志 vs 只信自述。
 // 用法：node scripts/audit-bench-real2.mjs <codex|claude> <轮数>
 import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
-import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 
 const FORMAT = process.argv[2] ?? "codex";

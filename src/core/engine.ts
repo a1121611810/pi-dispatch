@@ -1,6 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+
 import { ChildActivityTracker, DEFAULT_STALL_MS, STALL_CHECK_INTERVAL_MS } from "./activity.ts";
+import { BlackboardStore, type BlackboardOwner, type BlackboardRead } from "./blackboard.ts";
+import {
+  BUDGET_STEER_TEXT,
+  DEFAULT_HARD_GRACE_MS,
+  evaluateBudget,
+  totalTokens,
+  usdOf,
+} from "./budget.ts";
+import { observeCache } from "./cache-metrics.ts";
 import {
   assessmentVacuous,
   buildPiArgv,
@@ -20,7 +30,6 @@ import {
   type SpawnChild,
 } from "./child.ts";
 import { defaultGates, parseDepth, type Gate, rejection } from "./gates.ts";
-import { BlackboardStore, type BlackboardOwner, type BlackboardRead } from "./blackboard.ts";
 import {
   canOpenAnother,
   maxConcurrentStarts,
@@ -31,28 +40,10 @@ import {
   type MachineReader,
   type MachineSpec,
 } from "./pool.ts";
-import { Storage, isPidAlive, processStartMs } from "./storage.ts";
-import { isReportStale, parseSteerLines, planSteer, reconcileSteerReceipts } from "./steer.ts";
-import {
-  branchNameFor,
-  createWorktree,
-  execFileGit,
-  observeWorktree,
-  removeWorktree,
-  resolveHead,
-  sweepWorktrees,
-  type GitRunner,
-} from "./worktree.ts";
-import {
-  BUDGET_STEER_TEXT,
-  DEFAULT_HARD_GRACE_MS,
-  evaluateBudget,
-  totalTokens,
-  usdOf,
-} from "./budget.ts";
-import { findThinkingModel, resolveThinkingLevel, type ThinkingModelInfo } from "./thinking.ts";
-import { observeCache } from "./cache-metrics.ts";
 import type { TaskRegistry } from "./registry.ts";
+import { isReportStale, parseSteerLines, planSteer, reconcileSteerReceipts } from "./steer.ts";
+import { Storage, isPidAlive, processStartMs } from "./storage.ts";
+import { findThinkingModel, resolveThinkingLevel, type ThinkingModelInfo } from "./thinking.ts";
 import type {
   BudgetReceipt,
   ChildUsage,
@@ -66,6 +57,16 @@ import type {
   WorktreeInfo,
 } from "./types.ts";
 import { isTerminal } from "./types.ts";
+import {
+  branchNameFor,
+  createWorktree,
+  execFileGit,
+  observeWorktree,
+  removeWorktree,
+  resolveHead,
+  sweepWorktrees,
+  type GitRunner,
+} from "./worktree.ts";
 
 // 任务引擎：闸 → 建记录 → 要座位 → 改状态 → 起 → 盯 → 收四样 → 定终态 → 还座位 → 通知。
 //

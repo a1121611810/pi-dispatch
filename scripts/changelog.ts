@@ -39,7 +39,7 @@ export function checkVersionCoverage(
   const problems: { version: string; problem: string }[] = [];
   for (const [version, body] of en) {
     if (!zh.has(version)) problems.push({ version, problem: "missing-in-zh" });
-    else if (zh.get(version)! === "") problems.push({ version, problem: "empty-in-zh" });
+    else if (zh.get(version) === "") problems.push({ version, problem: "empty-in-zh" });
     if (body === "") problems.push({ version, problem: "empty-in-en" });
   }
   return problems;

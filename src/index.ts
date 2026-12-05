@@ -1,22 +1,24 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { basename, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
+
+import { changelogTransformer } from "./changelog.ts";
 import { BLACKBOARD_READ, BLACKBOARD_WRITE, BlackboardStore } from "./core/blackboard.ts";
-import { CHILD_REPORT_SCHEMA, CHILD_REPORT_TOOL_NAME, parseChildStream } from "./core/child.ts";
 import { cacheWarmingDecision } from "./core/cache-warming.ts";
-import type { ThinkingModelInfo } from "./core/thinking.ts";
-import { parseDepth } from "./core/gates.ts";
+import { CHILD_REPORT_SCHEMA, CHILD_REPORT_TOOL_NAME, parseChildStream } from "./core/child.ts";
 import { TaskEngine } from "./core/engine.ts";
-import { TaskRegistry } from "./core/registry.ts";
+import { parseDepth } from "./core/gates.ts";
 import { NotificationCenter } from "./core/notifications.ts";
-import { Storage, findProjectRoot } from "./core/storage.ts";
+import { TaskRegistry } from "./core/registry.ts";
 import { parseSteerLines, steerWire, type SteerTally } from "./core/steer.ts";
+import { Storage, findProjectRoot } from "./core/storage.ts";
+import type { ThinkingModelInfo } from "./core/thinking.ts";
 import type { DispatchInput, DispatchResult, HostMode, SteerRecord } from "./core/types.ts";
 import { attachTuiSurface, currentOwner, runSteerCommand } from "./tui.ts";
-import { changelogTransformer } from "./changelog.ts";
 
 // pi 适配层：注册工具、装事件、投递通知。
 // 不写任何业务规则——业务规则全在 src/core/。

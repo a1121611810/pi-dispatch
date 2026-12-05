@@ -15,6 +15,7 @@
 // uuid、会话 id 全换成占位值。**导出后必须再过一遍 `pnpm check:privacy`。**
 import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+
 import { readOpencodeSource } from "../src/bin/opencode-source.ts";
 import { sanitizeJsonl } from "./sanitize-fixture.ts";
 

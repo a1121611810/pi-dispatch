@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 // 会话审计的判词层：五档、八条对抗样本、纯函数性。
 // 每条用例都写明「实现写错时它凭什么红」——判词链是这一层的全部价值。
 //
@@ -16,8 +18,7 @@
 // 空命令自述、分词器的「命令 vs 路径」优先、字段缺省分支。
 // 声称成功/声称跑过两条命中分支、空命令自述。
 import { test } from "node:test";
-import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+
 import { audit, claimHit, extractClaims, normalizePath } from "../src/audit/index.ts";
 import type { CommandClaim, SessionEvent } from "../src/audit/index.ts";
 

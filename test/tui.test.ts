@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 // TUI 常驻面：渲染纯函数 + registry 订阅接线。
 //
 // 等价变异（mutator 杀不掉，且在可达输入上确实等价）：
@@ -18,7 +19,7 @@
 //     `> 0` → `> 1`）——由「tui：行内带预算到点与档位降级提示」守：它同时覆盖
 //     「thinking 键不存在」（`?.` 那条）、「只降档没到点」与「什么都没发生」两种输入。
 import { test } from "node:test";
-import assert from "node:assert/strict";
+
 import { TaskRegistry } from "../src/core/registry.ts";
 import type { SteerOutcome, TaskRecord, TaskStatus } from "../src/core/types.ts";
 import {

@@ -1,11 +1,11 @@
-// PTC 探针的形态分桶 + 跳过 .history-mutation 副本。
-// 作为子进程跑探针，注入合成语料（AUDIT_PROBE_ROOTS），断言各桶计数。
-import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// PTC 探针的形态分桶 + 跳过 .history-mutation 副本。
+// 作为子进程跑探针，注入合成语料（AUDIT_PROBE_ROOTS），断言各桶计数。
+import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));

@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 // 缓存复用可观测：纯函数层（computeCacheMetrics / observeCache / groupKeyOf）。
 // 与 budget.test.ts 同层：不起进程、不碰 pi 运行时。
 //
@@ -6,7 +7,7 @@
 //   firstTurnReuse 是 number | null：0 两向都给 0（`0 || 0 === 0`），null 两向都给 0
 //   ⇒ 可达输入上等价（与 budget.ts totalTokens 的既有条目同型）。
 import { test } from "node:test";
-import assert from "node:assert/strict";
+
 import {
   computeCacheMetrics,
   groupKeyOf,

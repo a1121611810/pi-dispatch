@@ -1,8 +1,9 @@
+import assert from "node:assert/strict";
 // 归一化层的行为指纹：确定性生成的日志，逐份比归一化结果。
 // 补的是手写用例覆盖不到的字段组合（缺 id、两种信封、数组/对象 changes、
 // 退出码错类型、后台与 hook 拦截、侧链）。
 import { test } from "node:test";
-import assert from "node:assert/strict";
+
 import { normalizeClaude, normalizeCodex } from "../src/audit/index.ts";
 
 const ITEM_TYPES = [

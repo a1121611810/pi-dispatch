@@ -6,10 +6,16 @@
 // tui 腿另需 python3 + pyte（缺了跳过不判失败），用真 pty 重建屏幕帧断言常驻面板。
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFileSync } from "node:fs";
+
+import { TaskEngine } from "../src/core/engine.ts";
+import { TaskRegistry } from "../src/core/registry.ts";
+import { Storage } from "../src/core/storage.ts";
+import { isTerminal, type TaskRecord } from "../src/core/types.ts";
+import { scrubbedEnv } from "./test-env.ts";
 import {
   judgeAllowScripts,
   judgeBlackboardExchange,
@@ -26,11 +32,6 @@ import {
   judgeWorktreeRejected,
   type BoardNoteFact,
 } from "./verdicts.ts";
-import { isTerminal, type TaskRecord } from "../src/core/types.ts";
-import { TaskRegistry } from "../src/core/registry.ts";
-import { TaskEngine } from "../src/core/engine.ts";
-import { Storage } from "../src/core/storage.ts";
-import { scrubbedEnv } from "./test-env.ts";
 
 const EXT = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "index.js");
 const RESULTS: Array<{

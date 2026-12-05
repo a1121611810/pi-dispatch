@@ -2,13 +2,14 @@
 // kimi 适配器的等价变异（K1–K8）见 docs/audit-mutation.md 末节。
 // 产量断言比判词断言值钱：适配器「什么都没认出来」时，判词测试照样全绿。
 
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 // minimax 等价变异（`mutator` 杀不掉、且在可达输入上等价）：
 // - `src/audit/normalize-minimax.ts:429` `(child.input ?? {})` → `(child.input || {})`：
 //   child.input 只可能是对象或 undefined，两者在这一处外延完全相等，
 //   无任何测试能区分，故记为等价变异而非缺测试。
 import { test } from "node:test";
-import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+
 import {
   audit,
   bashExitCode,

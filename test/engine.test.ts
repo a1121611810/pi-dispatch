@@ -1,3 +1,17 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 // 阶段 6 探针：通知队列 + 引擎编排。
 // 引擎探针用假 spawn（可控 stdout / 退出码 / 时序），不起真 pi 进程。
 //
@@ -30,20 +44,10 @@
 //     （1970 年）时，活着的进程不可能；可达输入上等价。
 //     （默认谓词 `() => false` → `true` 不等价，已由「没注入 isGitRepo ⇒ 默认不许开隔离」杀掉。）
 import { test } from "node:test";
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import {
-  existsSync,
-  mkdtempSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  utimesSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+
+import { BlackboardStore } from "../src/core/blackboard.ts";
+import { BUDGET_STEER_TEXT } from "../src/core/budget.ts";
+import type { ChildHandle } from "../src/core/child.ts";
 import {
   TaskEngine,
   boardIsActive,
@@ -54,15 +58,12 @@ import {
   ownerProvenDead,
   pinBaseCommit,
 } from "../src/core/engine.ts";
-import { BlackboardStore } from "../src/core/blackboard.ts";
-import { TaskRegistry } from "../src/core/registry.ts";
-import { batchBySize, NotificationCenter } from "../src/core/notifications.ts";
-import { Storage, processStartMs } from "../src/core/storage.ts";
-import { BUDGET_STEER_TEXT } from "../src/core/budget.ts";
-import type { ThinkingModelInfo } from "../src/core/thinking.ts";
-import type { MachineReader, MachineSpec } from "../src/core/pool.ts";
-import type { ChildHandle } from "../src/core/child.ts";
 import type { Gate } from "../src/core/gates.ts";
+import { batchBySize, NotificationCenter } from "../src/core/notifications.ts";
+import type { MachineReader, MachineSpec } from "../src/core/pool.ts";
+import { TaskRegistry } from "../src/core/registry.ts";
+import { Storage, processStartMs } from "../src/core/storage.ts";
+import type { ThinkingModelInfo } from "../src/core/thinking.ts";
 import type { GitRunner } from "../src/core/worktree.ts";
 
 const GiB = 1024 * 1024 * 1024;
@@ -1375,8 +1376,8 @@ test("引擎：重启恢复——owner 活着（自己）的在飞任务不标 l
   mkdirSync(join(project, ".git"), { recursive: true });
   const storage = new Storage(join(root, "dispatch"), project);
   // owner 是自己且启动时刻对得上 ⇒ 别的会话的在飞任务，不装载
-  const { processStartMs } = await import("../src/core/storage.ts");
-  const myStart = processStartMs(process.pid);
+  const { processStartMs: readProcessStartMs } = await import("../src/core/storage.ts");
+  const myStart = readProcessStartMs(process.pid);
   storage.persistRecord({
     id: "alive",
     status: "running",

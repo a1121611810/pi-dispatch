@@ -10,6 +10,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
 import { audit, normalizeClaude, normalizeCodex } from "../src/audit/index.ts";
 
 /** 任务要小、要确定、要写文件，这样两家都会留下可核对的路径收据。 */

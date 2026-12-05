@@ -7,6 +7,7 @@
 import { createReadStream, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+
 import {
   audit,
   normalizeClaude,
@@ -17,8 +18,8 @@ import {
   normalizeOpencode,
   normalizePi,
 } from "../audit/index.ts";
-import { readOpencodeSource } from "./opencode-source.ts";
 import type { AuditResult, SessionEvent } from "../audit/index.ts";
+import { readOpencodeSource } from "./opencode-source.ts";
 
 const FORMATS = ["codex", "claude", "pi", "kimi", "minimax", "omp", "opencode"] as const;
 type Format = (typeof FORMATS)[number];

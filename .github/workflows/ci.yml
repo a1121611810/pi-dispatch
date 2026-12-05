@@ -18,20 +18,23 @@ jobs:
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.19.0
+          node-version: 22.22.1
           cache: pnpm
+      # vite-plus 底座：装 vp（版本从 package.json 的 vite-plus 条目解析）。
+      # node-manager: false —— Node 由上面的 setup-node 管，vp 不要自带一套。
+      - uses: voidzero-dev/setup-vp@v1.21.2
+        with:
+          node-manager: false
       # dist 入库了，但 CI 仍要重建一次：确认入库的产物与源码一致（防陈旧）
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm build:check
-      - run: pnpm fmt:check
-      - run: pnpm lint
-      - run: pnpm check
-      - run: pnpm test
-      # 真机样本和文档示例最会把作者的家目录/密钥带出来——扫入库文件，命中就红
-      - run: pnpm check:privacy
-      # 322 条破坏点逐个改源码再复原：必须单 job 串行，不能和别的变异测试并行
-      - run: pnpm check:breakpoints
+      # 一条命令跑完静态检查 + 单测 + 隐私门禁（与本地同一个入口）
+      - run: pnpm exec vp run gate
+      # 487 条破坏点逐个改源码再复原：必须单 job 串行，不能和别的变异测试并行
+      - run: pnpm exec vp run gate:breakpoints
+      # 纪律检查：src 改了必须有测试与破坏点，规范不许只写成段落
+      - run: pnpm check:discipline -- --base ${{ github.event.before }}
       # 故意不跑 pnpm mutate：本机实测 57 分钟（1291 个位点）。
       # 它是发版前的人工门禁（AGENTS「只能本地」），CI 不替它把关。
 

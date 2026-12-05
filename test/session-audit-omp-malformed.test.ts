@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 // omp 适配器的**畸形输入**用例。
 //
 // 为什么要单独一个文件：这些用例都是「输入形状不对」的防御，
@@ -12,7 +13,7 @@
 //   假红：async:false / prunedAt:null / prunedAt:0 / trace:null 被当成「不产收据」
 //   其它：顶层数组不计 malformed；BOM 丢第一行；file:// 被拼成相对路径；assistant 裸字符串丢报告
 import { test } from "node:test";
-import assert from "node:assert/strict";
+
 import { normalizeOmp } from "../src/audit/index.ts";
 import type { SessionEvent } from "../src/audit/types.ts";
 

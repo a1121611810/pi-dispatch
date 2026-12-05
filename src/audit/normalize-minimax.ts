@@ -411,8 +411,8 @@ export function normalizeMinimax(lines: Iterable<string>): NormalizedMinimax {
         if (!raw || typeof raw !== "object") return [];
         const child = raw as { tool_name?: unknown; child_tool_call_id?: unknown };
         if (str(child.tool_name) !== "bash") return [];
-        const id = str(child.child_tool_call_id);
-        return id === undefined ? [] : [id];
+        const childId = str(child.child_tool_call_id);
+        return childId === undefined ? [] : [childId];
       });
       for (const raw of children) {
         if (!raw || typeof raw !== "object") continue;

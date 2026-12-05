@@ -1,13 +1,13 @@
-// CLI 层：退出码是给 CI 用的契约，必须稳定。
-// 只测三条：可信退 0、对不上退 1、解析不了退 2。
-// 等价变异（可达输入上等价，故不杀）：`src/bin/session-audit.ts:257` 的 `uncheckedPtc ?? 0` → `|| 0`——
-// uncheckedPtc 只可能是 number | undefined，falsy 的 0 与 undefined 都落到 0，外延相等。
-import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// CLI 层：退出码是给 CI 用的契约，必须稳定。
+// 只测三条：可信退 0、对不上退 1、解析不了退 2。
+// 等价变异（可达输入上等价，故不杀）：`src/bin/session-audit.ts:257` 的 `uncheckedPtc ?? 0` → `|| 0`——
+// uncheckedPtc 只可能是 number | undefined，falsy 的 0 与 undefined 都落到 0，外延相等。
+import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));

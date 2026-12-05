@@ -1,11 +1,11 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 // 实验：让模型按「动作块」格式重写真实日志里的工具动作，测两件事——
 //   1) 格式遵从率（能不能稳定吐合法 JSON）
 //   2) 漏记率 / 幻觉率（和日志里真实的收据对账）
 //
 // 这模拟的是「如果当初提示 agent 用这个格式写，审计能拿到什么」。
 import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
-import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 
 const ROUNDS = Number(process.argv[2] ?? 49);

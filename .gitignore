@@ -173,3 +173,6 @@ target/
 
 # Alma 的快照目录（工具产物，不入库）
 .alma-snapshots/
+
+# vite-plus 的 git hook dispatcher（生成物；vp config / vp hooks enable 会重建）
+.vite-hooks/_/

@@ -71,6 +71,7 @@
 //      **若 omp 将来把「没有退出码」写成 `exitCode: null`**，这 10 条瞬时命令会全部不产收据
 //      （漏报）。真机 79 条 exitCode 全是数字、0 条 null，所以今天没有可达输入。
 import * as posix from "node:path/posix";
+
 import type { SessionEvent } from "./types.ts";
 
 export interface NormalizedOmp {

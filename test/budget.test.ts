@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 // 成本控制：预算口径 / 阶段判定 / 预热决策。
 // 纯函数层：不起进程、不碰 pi 运行时。
 //
@@ -15,7 +16,7 @@
 //   evaluateBudget 里 `budget.hardFactor ?? DEFAULT_HARD_FACTOR` → `||`：分歧只在
 //   hardFactor === 0，而闸拒 `hardFactor < 1` ⇒ 0 不可达 ⇒ 等价。
 import { test } from "node:test";
-import assert from "node:assert/strict";
+
 import {
   BUDGET_STEER_TEXT,
   DEFAULT_HARD_FACTOR,

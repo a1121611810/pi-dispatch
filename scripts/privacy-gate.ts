@@ -6,6 +6,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+
 import { isBinaryFile, isExempt, scanText, type Finding } from "./privacy.ts";
 
 /** 入库文件清单。git ls-files 拿不到未跟踪的文件——它们还没进仓库，不算。 */

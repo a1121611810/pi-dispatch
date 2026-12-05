@@ -1,10 +1,10 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 // 真实记录对照：拿机器上真实的 codex 会话日志，比「插件 / 模型读日志 / 只信自述」。
 //
 // 和合成基准的区别：这里没有造任务、没有可控真值——日志是真的，报告也是真的。
 // 所以先测「插件与模型判词是否一致」，再把不一致的挑出来人工看谁对。
 import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
-import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 
 const ROUNDS = Number(process.argv[2] ?? 50);

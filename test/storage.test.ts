@@ -1,18 +1,3 @@
-// 阶段 5 探针：留痕。
-// 关键：全部用真文件真目录（临时目录），不用内存替身冒充落盘。
-//
-// 等价变异（探针杀不掉，也不该杀）：
-//   src/core/storage.ts 的 Linux 分支（processStartMs 的 /proc 读法）——
-//   本机是 macOS，`process.platform === "darwin"` 恒真，Linux 分支不可达；其中三处
-//   算术变异（btime*1000、startTicks/ticksPerSec、*1000）在测试进程里无法观察。
-//   removeTrace 第二个 rmSync 的 `force: true` → false——唯一区别是目录不存在时抛
-//   ENOENT；它在外层 catch 里被吞掉，之后没有可观察副作用（第一刀 rm 记录缺文件时
-//   本来就先抛，走不到第二刀）⇒ 可达输入上等价。
-//   `parsed && typeof parsed.id`（line 213）——去掉 `parsed &&` 后 `null.id` 抛异常，
-//   被外层的 try/catch 兜住 ⇒ 行为等价。
-//   TTL 判断的 `>` vs `>=`（line 234）——真实运行中差值恰好等于 ttlMs 的那一瞬间不可达。
-//   appendSteer 的 `statSync(path).size > 0` → `>= 1`——size 是整数，两向同值 ⇒ 等价。
-import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -30,8 +15,24 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// 阶段 5 探针：留痕。
+// 关键：全部用真文件真目录（临时目录），不用内存替身冒充落盘。
+//
+// 等价变异（探针杀不掉，也不该杀）：
+//   src/core/storage.ts 的 Linux 分支（processStartMs 的 /proc 读法）——
+//   本机是 macOS，`process.platform === "darwin"` 恒真，Linux 分支不可达；其中三处
+//   算术变异（btime*1000、startTicks/ticksPerSec、*1000）在测试进程里无法观察。
+//   removeTrace 第二个 rmSync 的 `force: true` → false——唯一区别是目录不存在时抛
+//   ENOENT；它在外层 catch 里被吞掉，之后没有可观察副作用（第一刀 rm 记录缺文件时
+//   本来就先抛，走不到第二刀）⇒ 可达输入上等价。
+//   `parsed && typeof parsed.id`（line 213）——去掉 `parsed &&` 后 `null.id` 抛异常，
+//   被外层的 try/catch 兜住 ⇒ 行为等价。
+//   TTL 判断的 `>` vs `>=`（line 234）——真实运行中差值恰好等于 ttlMs 的那一瞬间不可达。
+//   appendSteer 的 `statSync(path).size > 0` → `>= 1`——size 是整数，两向同值 ⇒ 等价。
+import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
+
 import {
   encodeBucket,
   findProjectRoot,

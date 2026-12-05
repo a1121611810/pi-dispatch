@@ -1,3 +1,8 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 // 阶段 4 探针：拼命令 / 收件（JSONL）/ 卡住判定 / 报告契约。
 // 关键：JSONL 的断言喂的是**真机抓的样本**，不是手写的假事件。
 // spawn 行为要**真起进程**验（起不来的 / 晚订阅的 / 管道满的 / stderr 超长的）。
@@ -34,12 +39,9 @@
 //   verifyCoverage 过滤器里的 `c.command.trim().length > 0` 0→1——只差「声称了 1 个字符的命令」，
 //   而 1 字符不是 shell 命令，可达输入上没有区别 ⇒ 等价（空串仍被两侧一起滤掉）。
 import { test } from "node:test";
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { ChildActivityTracker, DEFAULT_STALL_MS } from "../src/core/activity.ts";
 import {
   assessmentVacuous,
   buildUserMessage,
@@ -66,7 +68,6 @@ import {
   SUBAGENT_CONTEXT_BLOCK,
   WORKTREE_CONTRACT_BLOCK,
 } from "../src/core/child.ts";
-import { ChildActivityTracker, DEFAULT_STALL_MS } from "../src/core/activity.ts";
 
 /** 真机抓的转向样本（2026-11-22，pi 1.5.2）：sleep 12 期间 steer，孩子改口 STEERED。 */
 const REAL_STEER_STREAM = readFileSync(

@@ -1,6 +1,6 @@
 import type { TaskRegistry } from "./registry.ts";
-import type { ClaimCoverage, Deliverable, ThinkingReceipt } from "./types.ts";
 import { tallySteers, type SteerTally } from "./steer.ts";
+import type { ClaimCoverage, Deliverable, ThinkingReceipt } from "./types.ts";
 
 // 通知：后台任务完成的消息按批发给父方。
 // 事件源 = registry 的终态变迁。100 KB 一批切开，别刷屏。

@@ -1,3 +1,8 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 // worktree 隔离：建 / 观测 / 清扫。
 // 关键：真 git 仓（`git init` 出来的），不是 mkdir .git 的假仓——worktree 只有真仓才有。
 //
@@ -5,11 +10,7 @@
 // 没有杀不掉的等价变异。（`messageOf` 的 `error instanceof Error ? error.message : String(error)`
 // 在本仓只有「抛 Error」这一条可达路径 ⇒ 两支等价；变异器不改写三元分支，本来也不产变异点。）
 import { test } from "node:test";
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+
 import {
   branchNameFor,
   countDirtyLines,

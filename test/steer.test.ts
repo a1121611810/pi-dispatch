@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 // 运行中转向的确定性逻辑：信箱解析、标记、内容归一、退出对账。
 // 变异器只看模块级函数——这些用例就是 steer.ts 的杀手。
 //
@@ -20,7 +21,7 @@
 //   lastDeliveredLine 的 `>` → `>=` —— 行号相等时赋的是同一个值。
 //   reconcileSteerReceipts 的 `deliveredAt ?? now` → `||` —— 时间戳只会是正数，不会用 0。
 import { test } from "node:test";
-import assert from "node:assert/strict";
+
 import {
   isReportStale,
   lastDeliveredLine,

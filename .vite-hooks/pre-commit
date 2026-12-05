@@ -1,0 +1,5 @@
+#!/bin/sh
+# vite-plus 的 dispatcher 调本脚本（项目自有部分）。
+# 纪律检查只看暂存区：src 改了却没补测试/破坏点 ⇒ 挡下这次提交。
+# 已知上限：git commit --no-verify 能绕过 ⇒ CI 才是执法点。
+exec node scripts/discipline-gate.ts --staged

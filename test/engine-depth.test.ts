@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 // 杀死 src/core/engine.ts `childEnvFor` 的「深度不递增」变异：
 //   变异前  PI_DISPATCH_DEPTH: String(Number(baseEnv.PI_DISPATCH_DEPTH ?? 0) + 1)
 //   变异后  PI_DISPATCH_DEPTH: String(Number(baseEnv.PI_DISPATCH_DEPTH ?? 0) + 0)
@@ -9,7 +10,7 @@
 //
 // 两个探针都不起子进程、不落盘：只调纯函数 childEnvFor。
 import { test } from "node:test";
-import assert from "node:assert/strict";
+
 import { childEnvFor } from "../src/core/engine.ts";
 
 test("引擎：childEnvFor——父 depth 显式 0 ⇒ 孩子 1（深度必须递增，不许停在 0）", () => {

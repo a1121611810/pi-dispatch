@@ -1,3 +1,8 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 // opencode 适配器的用例：归一化规则 + 读取层 + CLI 契约。
 //
 // 为什么单独一个文件：opencode 的来源不是「行流」，而是「一个 SQLite 库 + 一个会话选择」。
@@ -11,11 +16,7 @@
 //   本文件覆盖 `src/audit/normalize-opencode.ts` 的全部分支；reader（`src/bin/`）不在
 //   `mutate:audit` 范围（`--mutate-all src/audit`），它的分支靠这里的 CLI 用例守。
 import { test } from "node:test";
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+
 import { normalizeOpencode, nestedCallsIn, opencodeExitCode } from "../src/audit/index.ts";
 import type { SessionEvent } from "../src/audit/types.ts";
 

@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 // 更新说明本地化的假绿测试。每条对应 scripts/breakpoints.ts 的一条破坏点。
 //
 // F8/F9/F10 读仓库根的两份真实文件——今天 CHANGELOG.zh-CN.md 不存在，必红；
@@ -18,16 +20,7 @@
 //     MAINTAINER_PATTERNS 每条都带一个捕获组（名词那个括号就是），match[1] 恒有值且非空，
 //     所以 `??` 的右支永远轮不到 ⇒ 等价。
 import { test } from "node:test";
-import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import {
-  changelogTransformer,
-  localizeChangelogMarkdown,
-  makeZhReader,
-  OWN_PACKAGE_NAME,
-  parseZhSections,
-  resolveLang,
-} from "../src/changelog.ts";
+
 import {
   checkPackageVersion,
   checkTokenParity,
@@ -38,6 +31,14 @@ import {
   findMaintainerTerms,
   splitSections,
 } from "../scripts/changelog.ts";
+import {
+  changelogTransformer,
+  localizeChangelogMarkdown,
+  makeZhReader,
+  OWN_PACKAGE_NAME,
+  parseZhSections,
+  resolveLang,
+} from "../src/changelog.ts";
 
 const root = new URL("../", import.meta.url);
 const enText = readFileSync(new URL("CHANGELOG.md", root), "utf8");

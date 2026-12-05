@@ -1,0 +1,30 @@
+{
+  "enabled": true,
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "edit|write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${MINIMAX_HOOKS_DIR}/hooks/discipline-reminder.mjs\"",
+            "commandWindows": "node \"${MINIMAX_HOOKS_DIR}\\hooks\\discipline-reminder.mjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${MINIMAX_HOOKS_DIR}/hooks/discipline-reminder.mjs\"",
+            "commandWindows": "node \"${MINIMAX_HOOKS_DIR}\\hooks\\discipline-reminder.mjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

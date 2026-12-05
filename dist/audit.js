@@ -1994,8 +1994,8 @@ function normalizeMinimax(lines) {
 				if (!raw || typeof raw !== "object") return [];
 				const child = raw;
 				if (str$2(child.tool_name) !== "bash") return [];
-				const id = str$2(child.child_tool_call_id);
-				return id === void 0 ? [] : [id];
+				const childId = str$2(child.child_tool_call_id);
+				return childId === void 0 ? [] : [childId];
 			});
 			for (const raw of children) {
 				if (!raw || typeof raw !== "object") continue;

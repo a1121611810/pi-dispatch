@@ -8,18 +8,21 @@ pi 的扩展：派子代理（队列 / 座位池 / 生命周期），收四样�
 
 投入优先级是倒金字塔：代码库 > 静态分析 > 验证 > 提示词 > 人审。本文件在最底层——只写环境查不到的东西。
 
+## 收尾
+
+一条功能点 = 一条测试 + 一条破坏点（词见 GLOSSARY）。收尾跑这三条：
+
+```bash
+pnpm exec vp run gate             # fmt:check + lint + 类型检查 + test + privacy
+pnpm exec vp run gate:breakpoints # 破坏点：改源码 → 指名用例必须红 → 复原
+pnpm check:discipline             # 纪律检查：行为改了必须有检查，规范不许只写段落
+```
+
+纪律检查的两条规则（收尾清单 / 段落检查）只在 `scripts/discipline.ts` 里实现一次，钩子与 CI 都调它。
+
 ## 摸代码：先 codegraph，后读文件
 
-结构问题（X 怎么工作 / X 怎么调到 Y / 摸一片区域）先 `codegraph_explore`，返回的源码视为已读，别再开文件复核。改符号前用 `codegraph_callers` / `codegraph_impact` 拉影响面——正好喂「改动收尾」第 1 步的 scope 清单。索引不覆盖 `docs/spec/*.html`：规格对质照旧读文件。MCP 掉线时 `codegraph` CLI 等价；查不到先等几秒再怀疑（新文件约 4s 进图）。
-
-## 改动收尾（按序做完才算完）
-
-1. 代码 + 测试。新行为必须新测试。
-2. `pnpm fmt`——**先格式化，再取破坏点锚点**（oxfmt 折行会折断锚点，仓里踩过）。
-3. `pnpm test` / `check` / `lint` / `fmt:check` 全绿。
-4. 新行为 → `scripts/breakpoints.ts` 加一条破坏点，然后 `pnpm check:breakpoints` 全 killed。一条功能点 = 一条测试 + 一条破坏点（术语见 GLOSSARY「测试纪律」）。
-5. 新分支 / 解析器 / 钱或安全 → `pnpm mutate`：能杀则杀，杀不掉的写进对应测试文件头的「等价变异」段（写明为何在可达输入上等价）。
-6. 行为变了 → `docs/spec/core-spec.html` 同步。
+结构问题（X 怎么工作 / X 怎么调到 Y / 摸一片区域）先 `codegraph_explore`，返回的源码视为已读，别再开文件复核。改符号前用 `codegraph_callers` / `codegraph_impact` 拉影响面——正好喂「改动收尾」的 scope 清单。索引不覆盖 `docs/spec/*.html`：规格对质照旧读文件。MCP 掉线时 `codegraph` CLI 等价；查不到先等几秒再怀疑（新文件约 4s 进图）。
 
 ## 本机的坑
 
@@ -33,6 +36,10 @@ TMPDIR=$(getconf DARWIN_USER_TEMP_DIR) pnpm test
 
 `pnpm check:breakpoints` 和 `pnpm mutate` 同理会跑测试，也带同一个前缀。
 
+- 静态分析不走 `vp check`：它带自己那份 tsrs，和仓里钉的 tsrs 是两个类型检查事实源。lint/fmt 配置在 `.oxlintrc.json` / `.oxfmtrc.json`，格式化器与类型检查器都用仓里钉的版本。
+- 提交钩子由 vite-plus 托管：clone 后跑一次 `pnpm exec vp config`。项目自有部分是 `.vite-hooks/pre-commit`。
+- 改 oxfmt/oxlint 配置或升级 oxfmt 后，顺序恒是：`pnpm fmt` → 重取破坏点锚点 → `pnpm check:breakpoints` 全 killed。
+
 ## 何时跑真机
 
 `pnpm test:mode` 花真模型钱，只在改了这三处后手动跑：拼命令（`buildPiArgv`）、事件流解析（`parseChildStream`）、报告通道 / 用量。外加：TUI 人看面（`src/tui.ts` 的渲染/接线/清面）——完成线含 tui 腿「在飞上过屏、跑完面板即清」全 ✅。其余腿的完成线照旧：全部用例 ✅，含「没交报告账上也有数」（`reportChannel=none` 时用量仍非零）。
@@ -43,9 +50,10 @@ TMPDIR=$(getconf DARWIN_USER_TEMP_DIR) pnpm test
 | -------------------------- | ---------------------------------------------- |
 | `docs/spec/core-spec.html` | 设计说明，写给人看；代码跟它同步               |
 | `GLOSSARY.md`              | 术语表：功能点 / 破坏点 / 假绿 / 验红……        |
-| 测试文件头                 | 等价变异说明（mutator 杀不掉的，写清为何等价） |
-| `scripts/breakpoints.ts`   | 假绿账本，可执行                               |
+| `scripts/breakpoints.ts`   | 破坏点账本 + 写不出单行破坏点的豁免清单        |
+| `scripts/discipline.ts`    | 纪律检查的规则（收尾清单 / 段落检查）          |
 | `scripts/privacy.ts`       | 隐私扫描规则（家目录 / 密钥 / 邮箱）           |
+| 测试文件头                 | 等价变异说明（mutator 杀不掉的，写清为何等价） |
 | 本文件                     | 只写环境查不到的：顺序、坑、约定               |
 
 ## 别把本机的东西带进仓库

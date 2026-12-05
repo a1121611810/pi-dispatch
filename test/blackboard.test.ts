@@ -1,14 +1,3 @@
-// 黑板：一块板上的读写、信封、TTL、owner。
-//
-// 关键：板上的话**不可信**（信封恒 trust=unverified），作者由服务端盖章（参数伪造不了），
-// 笔记原子写（先 .tmp 后 rename），坏文件只记一笔错不毒化整次读。
-//
-// 变异：core.blackboard 命名空间只剩构造函数两处等价变异（其余含读侧大小守卫边界全部被杀）：
-//   `o.now ?? Date.now` / `o.newId ?? randomUUID` → `||`——右值是函数，函数恒真；
-//   未注入时两向都取默认实现，注入时两向都取注入值 ⇒ 可达输入上等价。
-// 板号必填（构造参数 boardId: string）——信封里的板号没有 `??` 兜底，也就没有等价的
-// `??`↔`||` 变异点；板号恒非空 UUID 与空串两种输入各有一条用例钉住。
-import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   existsSync,
@@ -22,6 +11,18 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// 黑板：一块板上的读写、信封、TTL、owner。
+//
+// 关键：板上的话**不可信**（信封恒 trust=unverified），作者由服务端盖章（参数伪造不了），
+// 笔记原子写（先 .tmp 后 rename），坏文件只记一笔错不毒化整次读。
+//
+// 变异：core.blackboard 命名空间只剩构造函数两处等价变异（其余含读侧大小守卫边界全部被杀）：
+//   `o.now ?? Date.now` / `o.newId ?? randomUUID` → `||`——右值是函数，函数恒真；
+//   未注入时两向都取默认实现，注入时两向都取注入值 ⇒ 可达输入上等价。
+// 板号必填（构造参数 boardId: string）——信封里的板号没有 `??` 兜底，也就没有等价的
+// `??`↔`||` 变异点；板号恒非空 UUID 与空串两种输入各有一条用例钉住。
+import { test } from "node:test";
+
 import {
   BLACKBOARD_READ,
   BLACKBOARD_WRITE,

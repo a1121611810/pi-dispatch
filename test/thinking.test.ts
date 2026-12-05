@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 // 思考档位校验：按 pi 的 getSupportedThinkingLevels 口径，只降不升、降级目标是 low、
 // 只发 supported 里的档位（这样 pi 的 clamp 不再插手）。
 // 纯函数层：不 import pi 运行时。模型目录是适配层摊平的纯数据。
@@ -28,7 +29,8 @@
 //   `supported[0] ?? "off"` → `||`：supported 元素是档位字符串（非空）；undefined 两向都给
 //   "off" ⇒ 等价。
 import { test } from "node:test";
-import assert from "node:assert/strict";
+
+import { effectiveModel } from "../src/core/child.ts";
 import {
   COST_ORDER,
   findThinkingModel,
@@ -36,7 +38,6 @@ import {
   supportedThinkingLevels,
   type ThinkingModelInfo,
 } from "../src/core/thinking.ts";
-import { effectiveModel } from "../src/core/child.ts";
 
 /** 本机 vendor-local 的真实档位图：medium / minimal / xhigh 是显式 null（不支持）。 */
 const MAGPIE: ThinkingModelInfo = {

@@ -1,6 +1,7 @@
 // 散文 → 自述。这是本产品唯一没有标准答案的一环，所以规则写死成闭集，
 // 剩下的（比喻、代词、非英文动词）进盲区。
 import { posix } from "node:path";
+
 import type { CommandClaim, ExtractedClaims } from "./types.ts";
 
 /** 命令首 token 的闭集。不在里面的不当命令自述（`ls` / `cat` 这类也不认）。 */

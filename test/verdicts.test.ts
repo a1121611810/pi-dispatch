@@ -1,7 +1,8 @@
+import assert from "node:assert/strict";
 // 验收判断的夹具测试：正反两面各断言一次。
 // 夹具字段照抄真机跑出来的记录（见 ~/.pi/dispatch/<桶>/records/*.json），不自己编形状。
 import { test } from "node:test";
-import assert from "node:assert/strict";
+
 import {
   judgeAllowScripts,
   judgeBlackboardExchange,

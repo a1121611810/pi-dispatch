@@ -1,11 +1,11 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 // 打包契约：README 教用户装的东西，必须就是这个包；tarball 里必须有运行入口。
 //
 // 为什么这些是「假绿测试」：CI 全绿、dist 也构建成功，但 users 照着 README 装到的
 // 是别人的同名包（npm 上 pi-dispatch 归别人），或者 files 漏了入口发出去是空包——
 // 这两种都只有发布之后才疼。锁在这里，第一个红。
 import { test } from "node:test";
-import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 
 const root = new URL("../", import.meta.url);
 const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8")) as Record<

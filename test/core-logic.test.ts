@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 // 阶段 2 探针：安检 / 状态机。
 // 每个 it 对应一个变异点——变异存活 = 对应探针是假绿的（见计划「第四层 · 假绿测试」）。
 //
@@ -14,7 +15,7 @@
 //   `(A && B) || C || D || E`；A（非 number）⇒ B（Number.isFinite 不 coerce，非 number 恒 false）
 //   ⇒ C（Number.isInteger 对非 number / 非有限数恒 false），合取项被 C 吞掉 ⇒ 可达输入同判。
 import { test } from "node:test";
-import assert from "node:assert/strict";
+
 import {
   allowScriptsGate,
   blackboardGate,
@@ -906,8 +907,8 @@ test("状态机：判词取核对结果，不取退出码——空跑退 0 是 s
 test("状态机：判词四档——unclaimed / unverified / partial / verified", () => {
   const delivery = { tools: {}, paths: [], commands: [], errors: 0, textChars: 10 };
   const base: TaskRecord = { id: "v", status: "running", task: "t", startedAt: 1, delivery };
-  const resolve = (record: TaskRecord) =>
-    applyResolveExit(record, { kind: "resolve-exit", id: "v", exitCode: 0 })?.patch.deliverable;
+  const resolve = (rec: TaskRecord) =>
+    applyResolveExit(rec, { kind: "resolve-exit", id: "v", exitCode: 0 })?.patch.deliverable;
   const report = { summary: "s", why: "w", assessment: "有风险" };
 
   assert.equal(resolve({ ...base, report }), "unclaimed", "有报告没自述：只读任务的诚实形态");

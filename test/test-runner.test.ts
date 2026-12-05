@@ -1,16 +1,3 @@
-// 门禁自身的环境卫生：继承来的 NODE_TEST_CONTEXT / PI_DISPATCH_DEPTH 会把门禁变成
-// 假绿（一条用例不跑，退出码 0）或红错地方（适配层按子代理装配）。
-// 端到端用临时夹具跑真跑器——断言「夹具真跑了」，不是「跑器返回 0」。
-//
-// 副作用：最后一条用例真起一次 `scripts/breakpoints.ts`，期间会临时改写
-// scripts/test.ts 再复原（破坏点跑器的正常动作）；挑的是本文件的用例，不碰别人的源文件。
-//
-// 等价变异（变异器杀不掉，也不该杀）：
-//   `plan` 里的 `arg !== "--"` —— `--` 交给 node --test 是「后面当文件」的分隔符，
-//     先摘掉与留着都得到同一份文件清单 ⇒ 等价。
-//   `result.status ?? 1` 的 1 —— spawnSync 只有被子进程信号带走时 status 为 null，
-//     而这里跑的是 node --test，它自己收尾；那条路只有手动 kill 才到得了 ⇒ 等价。
-import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
@@ -25,7 +12,21 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// 门禁自身的环境卫生：继承来的 NODE_TEST_CONTEXT / PI_DISPATCH_DEPTH 会把门禁变成
+// 假绿（一条用例不跑，退出码 0）或红错地方（适配层按子代理装配）。
+// 端到端用临时夹具跑真跑器——断言「夹具真跑了」，不是「跑器返回 0」。
+//
+// 副作用：最后一条用例真起一次 `scripts/breakpoints.ts`，期间会临时改写
+// scripts/test.ts 再复原（破坏点跑器的正常动作）；挑的是本文件的用例，不碰别人的源文件。
+//
+// 等价变异（变异器杀不掉，也不该杀）：
+//   `plan` 里的 `arg !== "--"` —— `--` 交给 node --test 是「后面当文件」的分隔符，
+//     先摘掉与留着都得到同一份文件清单 ⇒ 等价。
+//   `result.status ?? 1` 的 1 —— spawnSync 只有被子进程信号带走时 status 为 null，
+//     而这里跑的是 node --test，它自己收尾；那条路只有手动 kill 才到得了 ⇒ 等价。
+import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+
 import { plan, sweepLeftoverTmp } from "../scripts/test.ts";
 
 test("门禁清扫：只删上一轮遗留的临时桶，本轮的不动（mutate 并行时不许误杀）", () => {

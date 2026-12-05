@@ -11,8 +11,10 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { isDirectInvocation } from "./test.ts";
+
+import type { Uncovered } from "./discipline.ts";
 import { scrubbedEnv } from "./test-env.ts";
+import { isDirectInvocation } from "./test.ts";
 
 export type Breakpoint = {
   /** 功能点（一句话） */
@@ -36,27 +38,73 @@ export type Breakpoint = {
   why: string;
 };
 
-// 写不出单行破坏点的功能点（不静默缺）：
-//   听 close 不听 exit —— 实测 1MB 输出在 exit 事件前已读空；shell 造不出确定性差异。
-//                        实现仍按规格用 close；这条只能靠读代码守。
-//   座位上限不超发 —— 座位数与池子两道上限互为备份，单行破坏点打不破，行为不变。
-//   定终态先于还座位 —— 缺陷是语句顺序，文本替换表达不了。
-//   收件四样一起收 —— 顺序无关。
-//   不给 cwd 时 spawn options 里连键都不出现 —— 缺席类：node 的 spawn 收到
-//   PTC 的通用 marker（`Command exited with code N`）不当外层退出码用 —— 缺席类：
-//     没有「读它」的代码路径（该 marker 实测总在嵌套任务的 <bash_status> 里）。
-//     由「minimax：PTC 的通用退出码 marker 不当退出码用（它是嵌套任务的）」守。
-//     `cwd: undefined` 与「没有 cwd」同义（都落在父方目录），单行破坏点打不出差别。
-//     实现仍按规格连键都不给（省掉一个假键）；这条只能靠读代码守。
-//   黑板笔记永不自动注入任何提示词 —— 结构缺席：没有「读板 → 拼提示词」的代码路径。
-//     靠 test/child.test.ts 的 append 块逐字节 golden 守（开黑板与不开逐字节相等）。
-//   观测先于 resolve-exit、失败不回改终态 —— 顺序 + 缺席：顺序写不出单行差别；
-//     「失败不回改终态」由「引擎：观测失败时 dirty 留空（不填 0）」的 succeeded 断言守。
-//   建盘在启动名额内 —— 顺序类：名额跨 await 持有，单行替换打不出可观测差异；
-//     由「引擎：建盘期间被叫停 ⇒ 不 spawn」与「引擎：创建失败 ⇒ failed 且不 spawn」夹住。
-//   不自动 merge / 不代提交 / 不建消息队列 / 不按孩子数判黑板 / 无跨会话板 —— 缺席类：
-//     没有对应代码路径可改，单行破坏点写不出来。各自靠单测/契约守——孩子契约要求
-//     交付前自行 commit（不代提交、不 merge）、openBoard 不看孩子数、blackboardView 拒别家板号。
+// 写不出单行破坏点的功能点：结构化豁免清单（不静默缺）。
+//
+// 理由与守护都在数据里（不是散文）：纪律检查读这份清单——本次改动新增的豁免条目
+// 覆盖了改动的 src 文件时，豁免「破坏点没长」那条；测试那条仍然要。
+export const UNCOVERABLE: Uncovered[] = [
+  {
+    feature: "听 close 不听 exit",
+    reason: "实测 1MB 输出在 exit 事件前已读空；shell 造不出确定性差异。实现仍按规格用 close。",
+    guard: "test/child.test.ts 的收件用例",
+    files: ["src/core/child.ts"],
+  },
+  {
+    feature: "座位上限不超发",
+    reason: "座位数与池子两道上限互为备份，单行破坏点打不破，行为不变。",
+    guard: "test/pool.test.ts 的座位上限用例",
+    files: ["src/core/pool.ts"],
+  },
+  {
+    feature: "定终态先于还座位",
+    reason: "缺陷是语句顺序，文本替换表达不了。",
+    guard: "test/engine.test.ts 的终态与座位用例",
+    files: ["src/core/engine.ts"],
+  },
+  {
+    feature: "收件四样一起收",
+    reason: "顺序无关。",
+    guard: "test/child.test.ts 的收件用例",
+    files: ["src/core/child.ts"],
+  },
+  {
+    feature: "不给 cwd 时 spawn options 里连键都不出现",
+    reason:
+      "缺席类：node 的 spawn 收到 cwd: undefined 与「没有 cwd」同义（都落在父方目录），单行替换打不出差别。",
+    guard: "test/child.test.ts 的 spawn 选项用例",
+    files: ["src/core/child.ts"],
+  },
+  {
+    feature: "PTC 的通用 marker 不当外层退出码用",
+    reason: "缺席类：没有「读它」的代码路径（该 marker 实测总在嵌套任务的 <bash_status> 里）。",
+    guard: "test/session-audit-normalize.test.ts 的 minimax 退出码用例",
+    files: ["src/audit/normalize-minimax.ts"],
+  },
+  {
+    feature: "黑板笔记永不自动注入任何提示词",
+    reason: "结构缺席：没有「读板 → 拼提示词」的代码路径。",
+    guard: "test/child.test.ts 的 append 块逐字节 golden",
+    files: ["src/core/blackboard.ts"],
+  },
+  {
+    feature: "观测先于 resolve-exit、失败不回改终态",
+    reason: "顺序 + 缺席：顺序写不出单行差别；「失败不回改终态」由 succeeded 断言守。",
+    guard: "test/engine.test.ts 的观测失败 dirty 留空断言",
+    files: ["src/core/engine.ts"],
+  },
+  {
+    feature: "建盘在启动名额内",
+    reason: "顺序类：名额跨 await 持有，单行替换打不出可观测差异。",
+    guard: "test/engine.test.ts 的建盘期间被叫停与创建失败用例",
+    files: ["src/core/engine.ts"],
+  },
+  {
+    feature: "不自动 merge / 不代提交 / 不建消息队列 / 不按孩子数判黑板 / 无跨会话板",
+    reason: "缺席类：没有对应代码路径可改，单行破坏点写不出来。",
+    guard: "test/child.test.ts 与 test/blackboard.test.ts 的契约用例",
+    files: ["src/core/blackboard.ts", "src/core/engine.ts"],
+  },
+];
 //
 // 成本控制（本轮）：
 //   ① 硬门走 stop（SIGTERM → SIGKILL）—— 已落破坏点：把硬门分支的 stop 换成空操作，
@@ -4615,6 +4663,25 @@ const CASES: Breakpoint[] = [
     test: "test/audit-ptc-probe.test.ts",
     red: "探针：按形态分桶，且跳过 .history-mutation 副本",
     why: "文本被换掉时失败信号可能一起没了，误记成 clean 会高估「能产收据」",
+  },
+  // ── 纪律检查 ────────────────────────────────────────────────────────────
+  {
+    feature: "纪律检查：src 行为变了却没补破坏点 ⇒ 判红",
+    file: "scripts/discipline.ts",
+    from: "    if (newBreakpoints < 1 && !exempt) {",
+    to: "    if (false && newBreakpoints < 1 && !exempt) {",
+    test: "test/discipline.test.ts",
+    red: "纪律检查：src 行为变了 + 只加测试 ⇒ error（破坏点表没长）",
+    why: "破坏点没长也不判红 ⇒ 纪律检查自己退化成建议",
+  },
+  {
+    feature: "纪律检查：规范只写成段落（没落检查）⇒ 提醒",
+    file: "scripts/discipline.ts",
+    from: "  if (!addedCheck) {",
+    to: "  if (false) {",
+    test: "test/discipline.test.ts",
+    red: "纪律检查：AGENTS.md 加规范段落且没加任何检查 ⇒ warning",
+    why: "段落检查失效 ⇒ AGENTS.md 可以只长规则不长检查",
   },
 ];
 

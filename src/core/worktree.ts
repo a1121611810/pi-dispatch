@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
+
 import type { WorktreeInfo } from "./types.ts";
 
 // worktree 隔离：把子代理放进独立的 git 工作区。

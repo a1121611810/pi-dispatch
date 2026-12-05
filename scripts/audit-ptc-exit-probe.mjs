@@ -16,8 +16,8 @@
 //   AUDIT_PROBE_ROOTS=/a:/b 注入会话根目录（测试用），缺省扫 ~/.minimax 两处。
 // 只读真机数据，不写任何文件。
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
 import { homedir } from "node:os";
+import { join } from "node:path";
 
 const SAMPLE = Number(process.argv[2] ?? 20);
 const SINGLE_PRINT = Number(process.argv[3] ?? 20);

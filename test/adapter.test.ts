@@ -1,3 +1,8 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 // 适配层探针：session_start 重复触发时不能累积 handler。
 // 假 pi 只做两件事：记 handler、给退订函数——够验证第 5 条修复为止。
 //
@@ -15,11 +20,11 @@
 //   黑板工具的 `process.env.PI_DISPATCH_TASK_ID ?? "unknown"` → `||`——任务编号要么没设
 //   （undefined，两向都给 "unknown"）要么是非空串（恒真，两向同值）⇒ 等价。
 import { test } from "node:test";
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+
+import { NotificationCenter } from "../src/core/notifications.ts";
+import { TaskRegistry } from "../src/core/registry.ts";
+import { encodeBucket, findProjectRoot, Storage } from "../src/core/storage.ts";
+import type { TaskRecord } from "../src/core/types.ts";
 import entry, {
   anchoredRead,
   deliver,
@@ -30,10 +35,6 @@ import entry, {
   textResult,
   toHostMode,
 } from "../src/index.ts";
-import { NotificationCenter } from "../src/core/notifications.ts";
-import { TaskRegistry } from "../src/core/registry.ts";
-import { encodeBucket, findProjectRoot, Storage } from "../src/core/storage.ts";
-import type { TaskRecord } from "../src/core/types.ts";
 
 /** 最小假 pi：只实现本扩展用到的 API。 */
 function fakePi(
@@ -73,9 +74,9 @@ function fakePi(
       },
       registerMarkdownTransformer(
         fn: (markdown: string, ctx: unknown) => string,
-        options: unknown,
+        transformerOptions: unknown,
       ) {
-        transformers.push({ fn, options });
+        transformers.push({ fn, options: transformerOptions });
       },
       sendMessage() {},
       ...(options.noSendUserMessage

@@ -1,11 +1,113 @@
-import { VERSION } from "@earendil-works/pi-coding-agent";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { basename, dirname, join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { VERSION } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:os";
 import { gunzipSync, gzipSync } from "node:zlib";
+// src/changelog.ts
+/** 标题里的版本号。pi 的面板标题是 `## @goodali/pi-dispatch [x.y.z] - date`，不能锚定行首。 */
+function versionOf(heading) {
+	const m = /(\d+)\.(\d+)\.(\d+)/.exec(heading);
+	return m ? `${m[1]}.${m[2]}.${m[3]}` : void 0;
+}
+/**
+* 语言判定。显式开关优先；否则按 env 顺序找第一个真正命名了 locale 的值；
+* POSIX/C 语系表示「没意见」，不能盖住后面的 LANG。最后才是宿主 Intl。
+* `intlLocale` 可注入：测试环境把 LC_ALL/LANG 钉成 C.UTF-8，不注入就测不到分支。
+*/
+function resolveLang(env = process.env, intlLocale) {
+	const explicit = (env.PI_DISPATCH_LANG ?? "").trim().toLowerCase();
+	if (explicit.startsWith("zh")) return "zh";
+	if (explicit.startsWith("en")) return "en";
+	for (const key of [
+		"LC_ALL",
+		"LC_MESSAGES",
+		"LANG"
+	]) {
+		const raw = (env[key] ?? "").trim().toLowerCase();
+		if (!raw || /^(?:c|posix)(?:\.utf-?8)?$/.test(raw)) continue;
+		return raw.startsWith("zh") ? "zh" : "en";
+	}
+	let locale = intlLocale;
+	if (locale === void 0) try {
+		locale = new Intl.DateTimeFormat().resolvedOptions().locale;
+	} catch {
+		locale = void 0;
+	}
+	return locale?.toLowerCase().startsWith("zh") ? "zh" : "en";
+}
+/** 中文 changelog 的版本段。三种标题形态都认：`## [x.y.z]`、`## x.y.z - date`、面板形态。 */
+function parseZhSections(text) {
+	const sections = /* @__PURE__ */ new Map();
+	let version;
+	let body = [];
+	const flush = () => {
+		if (version !== void 0) sections.set(version, body.join("\n").trim());
+	};
+	for (const line of text.split("\n")) if (line.startsWith("## ")) {
+		flush();
+		version = versionOf(line);
+		body = [];
+	} else if (version !== void 0) body.push(line);
+	flush();
+	return sections;
+}
+/**
+* 只替换自己的段。面板把所有扩展的段拼成一块，别的扩展原样；标题行保留 pi 原文，
+* 版本/日期永远和 pi 校验过的一致。中文缺版本 ⇒ 原样留英文，不抛。
+*/
+function localizeChangelogMarkdown(markdown, zhMap, ownPrefix) {
+	const lines = markdown.split("\n");
+	const out = [];
+	let i = 0;
+	while (i < lines.length) {
+		if (!lines[i].startsWith("## ")) {
+			out.push(lines[i]);
+			i++;
+			continue;
+		}
+		const start = i;
+		i++;
+		while (i < lines.length && !lines[i].startsWith("## ")) i++;
+		const title = lines[start];
+		if (title.startsWith(`## ${ownPrefix} `)) {
+			const zh = versionOf(title) !== void 0 ? zhMap.get(versionOf(title)) : void 0;
+			if (zh !== void 0 && zh !== "") {
+				out.push(title, "", zh, "");
+				continue;
+			}
+		}
+		out.push(...lines.slice(start, i));
+	}
+	return out.join("\n");
+}
+/** 产物在包根下一层，src 也是；`../` 两边都落包根。 */
+const ZH_URL = new URL("../CHANGELOG.zh-CN.md", import.meta.url);
+/**
+* 读中文 changelog 的缓存工厂。读盘失败时降级留英文，但不把空表写进缓存——
+* 文件晚一点就位或权限临时不对时，下一次调用要能重试；缓存的只是成功的结果。
+*/
+function makeZhReader(read) {
+	let cache;
+	return () => {
+		if (cache === void 0) try {
+			cache = parseZhSections(read());
+		} catch {
+			return /* @__PURE__ */ new Map();
+		}
+		return cache;
+	};
+}
+const zhSections = makeZhReader(() => readFileSync(ZH_URL, "utf8"));
+const OWN_PACKAGE_NAME = "@goodali/pi-dispatch";
+/** 传给 pi 的 transformer。旧 pi 忽略 messageTypes，所以守卫放在第一行。 */
+function changelogTransformer(markdown, ctx) {
+	if (ctx?.messageType !== "changelog") return markdown;
+	if (resolveLang() !== "zh") return markdown;
+	return localizeChangelogMarkdown(markdown, zhSections(), OWN_PACKAGE_NAME);
+}
 // src/core/blackboard.ts
 /** 孩子的读工具名。 */
 const BLACKBOARD_READ = "blackboard_read";
@@ -266,6 +368,11 @@ var BlackboardStore = class {
 		};
 	}
 };
+// src/core/cache-warming.ts
+/** 预热决策：depth > 0 ⇒ 停；depth === 0 ⇒ 不表态（undefined）。 */
+function cacheWarmingDecision(depth) {
+	return depth > 0 ? { action: "stop" } : void 0;
+}
 // src/core/types.ts
 const TERMINAL_STATUSES = [
 	"succeeded",
@@ -1632,10 +1739,174 @@ function segmentsMatch(claim, observed, claimTruncated) {
 	}
 	return j === claim.length;
 }
-// src/core/cache-warming.ts
-/** 预热决策：depth > 0 ⇒ 停；depth === 0 ⇒ 不表态（undefined）。 */
-function cacheWarmingDecision(depth) {
-	return depth > 0 ? { action: "stop" } : void 0;
+// src/core/activity.ts
+/** 停滞阈值默认 5 分钟 */
+const DEFAULT_STALL_MS = 3e5;
+/** 护栏的检查间隔（秒级问一次就够——阈值本身是分钟量级） */
+const STALL_CHECK_INTERVAL_MS = 1e3;
+var ChildActivityTracker = class {
+	#buffer = "";
+	#lastActivityAt;
+	/** 在飞的工具调用计数（嵌套调用靠计数，不靠集合——start/end 成对进出） */
+	#toolOpen = 0;
+	#now;
+	constructor(now = Date.now) {
+		this.#now = now;
+		this.#lastActivityAt = now();
+	}
+	/** 喂一段 stdout 增量（chunk 边界不按行切 ⇒ 自己攒半行） */
+	push(chunk) {
+		this.#lastActivityAt = this.#now();
+		this.#buffer += chunk;
+		let index = this.#buffer.indexOf("\n");
+		while (index >= 0) {
+			this.#consume(this.#buffer.slice(0, index));
+			this.#buffer = this.#buffer.slice(index + 1);
+			index = this.#buffer.indexOf("\n");
+		}
+	}
+	/** 两条都成立 ⇒ 孩子什么都没在做 */
+	isStalled(now, thresholdMs) {
+		if (this.#toolOpen > 0) return false;
+		return now - this.#lastActivityAt >= thresholdMs;
+	}
+	/** 在飞的工具调用数——诊断用 */
+	get openTools() {
+		return this.#toolOpen;
+	}
+	#consume(line) {
+		const trimmed = line.trim();
+		if (!trimmed.includes("\"tool_execution_start\"") && !trimmed.includes("\"tool_execution_end\"")) return;
+		let event;
+		try {
+			event = JSON.parse(trimmed);
+		} catch {
+			return;
+		}
+		if (event.type === "tool_execution_start") this.#toolOpen++;
+		else if (event.type === "tool_execution_end") this.#toolOpen = Math.max(0, this.#toolOpen - 1);
+	}
+};
+/** 累计处理过的 token：input + output + cacheRead + cacheWrite。 */
+function totalTokens(usage) {
+	return (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+}
+/** 累计成本（美元）。没有 cost 时按 0 算——那时美元上限失效，token 上限仍然有效。 */
+function usdOf(usage) {
+	return usage.cost ?? 0;
+}
+/**
+* 判预算到了哪一步。
+* 硬门优先：已经硬收过、或用量超过硬门倍数、或软门后过了宽限期 ⇒ hard；
+* 否则到点 ⇒ soft；没到点 ⇒ ok。
+*/
+function evaluateBudget(input) {
+	const budget = input.budget;
+	if (!budget) return { phase: "ok" };
+	if (input.hard) return {
+		phase: "hard",
+		reason: "已经硬收过"
+	};
+	const factor = budget.hardFactor ?? 2;
+	const grace = budget.hardGraceMs ?? 12e4;
+	const overUsd = budget.maxUsd !== void 0 && input.spentUsd >= budget.maxUsd;
+	const overTokens = budget.maxTokens !== void 0 && input.spentTokens >= budget.maxTokens;
+	const hardByUsd = budget.maxUsd !== void 0 && input.spentUsd >= budget.maxUsd * factor;
+	const hardByTokens = budget.maxTokens !== void 0 && input.spentTokens >= budget.maxTokens * factor;
+	const hardByTime = input.softAt !== void 0 && input.now - input.softAt >= grace;
+	if (hardByUsd || hardByTokens || hardByTime) return {
+		phase: "hard",
+		reason: hardReason(budget, input, factor)
+	};
+	if (overUsd || overTokens) return {
+		phase: "soft",
+		reason: softReason(budget, input)
+	};
+	return { phase: "ok" };
+}
+/** 软门理由：说清是哪条线越了。 */
+function softReason(budget, input) {
+	if (budget.maxUsd !== void 0 && input.spentUsd >= budget.maxUsd) return `已达美元上限 ${budget.maxUsd}（已花 ${input.spentUsd}）`;
+	return `已达 token 上限 ${budget.maxTokens}（已处理 ${input.spentTokens}）`;
+}
+/** 硬门理由：说清是哪条线越了（时间兜底也写明）。 */
+function hardReason(budget, input, factor) {
+	if (budget.maxUsd !== void 0 && input.spentUsd >= budget.maxUsd * factor) return `超美元硬门 ${budget.maxUsd * factor}（已花 ${input.spentUsd}）`;
+	if (budget.maxTokens !== void 0 && input.spentTokens >= budget.maxTokens * factor) return `超 token 硬门 ${budget.maxTokens * factor}（已处理 ${input.spentTokens}）`;
+	return `软门后宽限期已过（${input.now - (input.softAt ?? input.now)}ms）`;
+}
+/**
+* 软门写给孩子的收尾指令。
+* 措辞是「交付指令」不是「通知」——不然孩子可能只是「知道了」然后继续干。
+*/
+const BUDGET_STEER_TEXT = [
+	"预算到点：停止扩展工作。",
+	"不要再开新工具、不要继续调研或改写；用你手上已有的结果收尾。",
+	"按报告契约交付（summary / why / assessment / findings / files_touched / verified / usage），",
+	"正文里写清「因预算到点而降级交付」，以及哪些部分没做完。"
+].join("\n");
+/**
+* 从逐轮明细算缓存复用指标。
+*
+* 口径（依据 cache-strategy-2026-11-25.md 附七）：
+*   - firstTurnReuse 只看第 0 轮。后续轮天然会升高，混在一起会互相抵消。
+*   - 增量命中率的上限是 min(上一轮 prompt, 本轮 prompt)：
+*     本轮 prompt 可能比上轮短（compaction 截断），此时上轮全部都可能被复用。
+*   - verdict 判的是「机制有没有生效」，不是「这次省了多少钱」。
+*/
+function computeCacheMetrics(turns) {
+	if (turns.length === 0) return {
+		firstTurnReuse: null,
+		incremental: [],
+		verdict: "not-reusing",
+		reason: "没有任何轮次观测"
+	};
+	const first = turns[0];
+	const reuse = first.promptTokens > 0 ? first.cacheRead / first.promptTokens : 0;
+	const incremental = turns.slice(1).map((cur, index) => {
+		const prev = turns[index];
+		const maxReusable = Math.min(prev.promptTokens, cur.promptTokens);
+		const rate = maxReusable > 0 ? cur.cacheRead / maxReusable : 0;
+		return {
+			turn: index + 1,
+			rate,
+			maxReusable
+		};
+	});
+	let verdict;
+	let reason;
+	if (reuse >= .5) {
+		verdict = "healthy";
+		reason = `首轮复用率 ${toPercent(reuse)}，前缀机制生效`;
+	} else if (reuse >= .05) {
+		verdict = "partial";
+		reason = `首轮复用率 ${toPercent(reuse)}，部分共享（可能落在块边界）`;
+	} else {
+		verdict = "not-reusing";
+		reason = `首轮复用率 ${toPercent(reuse)}，首轮几乎没共享`;
+	}
+	return {
+		firstTurnReuse: reuse,
+		incremental,
+		verdict,
+		reason
+	};
+}
+/** 百分比文案：理由与提示共用一处，别各写各的。 */
+function toPercent(rate) {
+	return `${(rate * 100).toFixed(1)}%`;
+}
+/**
+* 从逐轮明细 + 形状合成父方回执。
+* 没有轮次时 reuse 按 0 计：「没观测到」与「观测到没共享」对父方同为机制未生效。
+*/
+function observeCache(turns, shape) {
+	const metrics = computeCacheMetrics(turns);
+	return {
+		verdict: metrics.verdict,
+		reuse: metrics.firstTurnReuse ?? 0,
+		shape
+	};
 }
 // src/core/gates.ts
 const rejection = (errorMessage) => ({
@@ -1780,54 +2051,6 @@ const messageBytesGate = (input) => {
 	if (message.startsWith("@")) return rejection("user message 不能以 @ 开头：pi 会把它当文件读，正文被丢弃");
 	if (Buffer.byteLength(message, "utf8") > 65536) return rejection(`user message 超过 ${MAX_TEXT_BYTES} 字节上限（argv 装不下）`);
 	return null;
-};
-// src/core/activity.ts
-/** 停滞阈值默认 5 分钟 */
-const DEFAULT_STALL_MS = 3e5;
-/** 护栏的检查间隔（秒级问一次就够——阈值本身是分钟量级） */
-const STALL_CHECK_INTERVAL_MS = 1e3;
-var ChildActivityTracker = class {
-	#buffer = "";
-	#lastActivityAt;
-	/** 在飞的工具调用计数（嵌套调用靠计数，不靠集合——start/end 成对进出） */
-	#toolOpen = 0;
-	#now;
-	constructor(now = Date.now) {
-		this.#now = now;
-		this.#lastActivityAt = now();
-	}
-	/** 喂一段 stdout 增量（chunk 边界不按行切 ⇒ 自己攒半行） */
-	push(chunk) {
-		this.#lastActivityAt = this.#now();
-		this.#buffer += chunk;
-		let index = this.#buffer.indexOf("\n");
-		while (index >= 0) {
-			this.#consume(this.#buffer.slice(0, index));
-			this.#buffer = this.#buffer.slice(index + 1);
-			index = this.#buffer.indexOf("\n");
-		}
-	}
-	/** 两条都成立 ⇒ 孩子什么都没在做 */
-	isStalled(now, thresholdMs) {
-		if (this.#toolOpen > 0) return false;
-		return now - this.#lastActivityAt >= thresholdMs;
-	}
-	/** 在飞的工具调用数——诊断用 */
-	get openTools() {
-		return this.#toolOpen;
-	}
-	#consume(line) {
-		const trimmed = line.trim();
-		if (!trimmed.includes("\"tool_execution_start\"") && !trimmed.includes("\"tool_execution_end\"")) return;
-		let event;
-		try {
-			event = JSON.parse(trimmed);
-		} catch {
-			return;
-		}
-		if (event.type === "tool_execution_start") this.#toolOpen++;
-		else if (event.type === "tool_execution_end") this.#toolOpen = Math.max(0, this.#toolOpen - 1);
-	}
 };
 // src/core/pool.ts
 const DEFAULT_POOL_OPTIONS = {
@@ -2320,6 +2543,139 @@ function processStartMs(pid) {
 		return;
 	}
 }
+// src/core/thinking.ts
+/** 成本序：越往后越贵。xhigh ≈ max（两者预算相同）。 */
+const COST_ORDER = [
+	"off",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max"
+];
+/**
+* 这个模型支持哪些档位（pi 的 getSupportedThinkingLevels 口径）。
+*   reasoning=false ⇒ 只有 off；
+*   thinkingLevelMap[档位] === null ⇒ 不支持；
+*   xhigh / max 缺键 ⇒ 也不支持（模型压根没提这一档）。
+*/
+function supportedThinkingLevels(model) {
+	if (!model.reasoning) return ["off"];
+	return COST_ORDER.filter((level) => {
+		const mapped = model.thinkingLevelMap?.[level];
+		if (mapped === null) return false;
+		if (level === "xhigh" || level === "max") return mapped !== void 0;
+		return true;
+	});
+}
+/**
+* 在目录里找模型：provider/id 精确命中；裸 id 唯一命中也算。
+* 命中不了（或裸 id 撞多个）⇒ undefined ⇒ 不校验、原样透传。
+*/
+function findThinkingModel(catalog, reference) {
+	if (!reference) return void 0;
+	const exact = catalog.find((m) => `${m.provider}/${m.id}` === reference);
+	if (exact) return exact;
+	const hits = catalog.filter((m) => m.id === reference);
+	if (hits.length === 1) return hits[0];
+	if (hits.length > 1) return void 0;
+}
+/** 档位在成本序里的下标；不在序里（认不出的档位）当最贵（不许升）。 */
+function costIndex(level) {
+	const index = COST_ORDER.indexOf(level);
+	return index < 0 ? COST_ORDER.length - 1 : index;
+}
+/**
+* 降级目标：比请求档位更便宜（或同价）里最贵的一档。
+* 规则：先试 low；low 不可用退 off；再不行取目录里最便宜的一档。
+* 例外：请求档位本身比 low 还便宜（off / minimal）时，不能「降级」反而更贵。
+*/
+function downgradeTarget(supported, requested) {
+	const requestedIndex = costIndex(requested);
+	const cheaper = supported.filter((level) => costIndex(level) <= requestedIndex);
+	if (cheaper.length === 0) return supported[0] ?? "off";
+	if (cheaper.includes("low")) return "low";
+	if (cheaper.includes("off")) return "off";
+	return cheaper[0];
+}
+/**
+* 解析思考档位。
+* 请求档位没给 ⇒ 不拼后缀（沿用会话默认），不擅自替父方降档。
+* 模型不在目录里 ⇒ 原样透传（modelKnown: false）。
+*/
+function resolveThinkingLevel(args) {
+	const requested = args.requested?.trim() || void 0;
+	if (!requested) return {
+		adjusted: false,
+		modelKnown: args.model !== void 0,
+		reason: "没给档位 ⇒ 沿用会话默认"
+	};
+	const model = args.model;
+	if (!model) return {
+		requested,
+		effective: requested,
+		adjusted: false,
+		modelKnown: false,
+		reason: "模型不在目录里 ⇒ 未校验，原样发"
+	};
+	if (!model.reasoning) return {
+		requested,
+		effective: "off",
+		adjusted: requested !== "off",
+		modelKnown: true,
+		reason: "该模型不支持思考 ⇒ off"
+	};
+	const supported = supportedThinkingLevels(model);
+	if (supported.includes(requested)) return {
+		requested,
+		effective: requested,
+		adjusted: false,
+		modelKnown: true,
+		reason: "模型支持该档"
+	};
+	if (!COST_ORDER.includes(requested)) {
+		const effective = downgradeTarget(supported, requested);
+		return {
+			requested,
+			effective,
+			adjusted: effective !== requested,
+			modelKnown: true,
+			reason: `认不出的档位 ${requested} ⇒ 降到 ${effective}`
+		};
+	}
+	if (model.thinkingLevelMap?.[requested] === null) {
+		const effective = downgradeTarget(supported, requested);
+		return {
+			requested,
+			effective,
+			adjusted: effective !== requested,
+			modelKnown: true,
+			reason: `该模型没有 ${requested} 档（thinkingLevelMap=null）⇒ 降到 ${effective}`
+		};
+	}
+	const nearest = nearestLevel(supported, requested);
+	return {
+		requested,
+		effective: nearest,
+		adjusted: nearest !== requested,
+		modelKnown: true,
+		reason: `该模型没有 ${requested} 档 ⇒ 按 pi 口径落到 ${nearest}`
+	};
+}
+/** 最接近的一档：先往更便宜的找，再往更贵的找（pi 的 clamp 口径）。 */
+function nearestLevel(supported, requested) {
+	const requestedIndex = costIndex(requested);
+	for (let i = requestedIndex; i < COST_ORDER.length; i++) {
+		const candidate = COST_ORDER[i];
+		if (supported.includes(candidate)) return candidate;
+	}
+	for (let i = requestedIndex - 1; i >= 0; i--) {
+		const candidate = COST_ORDER[i];
+		if (supported.includes(candidate)) return candidate;
+	}
+	return supported[0] ?? "off";
+}
 // src/core/worktree.ts
 /** git 调用的超时（毫秒）：挂死的 git 不许拖住整个流程。 */
 const GIT_TIMEOUT_MS = 3e4;
@@ -2585,260 +2941,6 @@ async function sweepWorktrees(options) {
 /** 异常消息（只抛 Error 时就是 message）。 */
 function messageOf(error) {
 	return error instanceof Error ? error.message : String(error);
-}
-/** 累计处理过的 token：input + output + cacheRead + cacheWrite。 */
-function totalTokens(usage) {
-	return (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
-}
-/** 累计成本（美元）。没有 cost 时按 0 算——那时美元上限失效，token 上限仍然有效。 */
-function usdOf(usage) {
-	return usage.cost ?? 0;
-}
-/**
-* 判预算到了哪一步。
-* 硬门优先：已经硬收过、或用量超过硬门倍数、或软门后过了宽限期 ⇒ hard；
-* 否则到点 ⇒ soft；没到点 ⇒ ok。
-*/
-function evaluateBudget(input) {
-	const budget = input.budget;
-	if (!budget) return { phase: "ok" };
-	if (input.hard) return {
-		phase: "hard",
-		reason: "已经硬收过"
-	};
-	const factor = budget.hardFactor ?? 2;
-	const grace = budget.hardGraceMs ?? 12e4;
-	const overUsd = budget.maxUsd !== void 0 && input.spentUsd >= budget.maxUsd;
-	const overTokens = budget.maxTokens !== void 0 && input.spentTokens >= budget.maxTokens;
-	const hardByUsd = budget.maxUsd !== void 0 && input.spentUsd >= budget.maxUsd * factor;
-	const hardByTokens = budget.maxTokens !== void 0 && input.spentTokens >= budget.maxTokens * factor;
-	const hardByTime = input.softAt !== void 0 && input.now - input.softAt >= grace;
-	if (hardByUsd || hardByTokens || hardByTime) return {
-		phase: "hard",
-		reason: hardReason(budget, input, factor)
-	};
-	if (overUsd || overTokens) return {
-		phase: "soft",
-		reason: softReason(budget, input)
-	};
-	return { phase: "ok" };
-}
-/** 软门理由：说清是哪条线越了。 */
-function softReason(budget, input) {
-	if (budget.maxUsd !== void 0 && input.spentUsd >= budget.maxUsd) return `已达美元上限 ${budget.maxUsd}（已花 ${input.spentUsd}）`;
-	return `已达 token 上限 ${budget.maxTokens}（已处理 ${input.spentTokens}）`;
-}
-/** 硬门理由：说清是哪条线越了（时间兜底也写明）。 */
-function hardReason(budget, input, factor) {
-	if (budget.maxUsd !== void 0 && input.spentUsd >= budget.maxUsd * factor) return `超美元硬门 ${budget.maxUsd * factor}（已花 ${input.spentUsd}）`;
-	if (budget.maxTokens !== void 0 && input.spentTokens >= budget.maxTokens * factor) return `超 token 硬门 ${budget.maxTokens * factor}（已处理 ${input.spentTokens}）`;
-	return `软门后宽限期已过（${input.now - (input.softAt ?? input.now)}ms）`;
-}
-/**
-* 软门写给孩子的收尾指令。
-* 措辞是「交付指令」不是「通知」——不然孩子可能只是「知道了」然后继续干。
-*/
-const BUDGET_STEER_TEXT = [
-	"预算到点：停止扩展工作。",
-	"不要再开新工具、不要继续调研或改写；用你手上已有的结果收尾。",
-	"按报告契约交付（summary / why / assessment / findings / files_touched / verified / usage），",
-	"正文里写清「因预算到点而降级交付」，以及哪些部分没做完。"
-].join("\n");
-// src/core/thinking.ts
-/** 成本序：越往后越贵。xhigh ≈ max（两者预算相同）。 */
-const COST_ORDER = [
-	"off",
-	"minimal",
-	"low",
-	"medium",
-	"high",
-	"xhigh",
-	"max"
-];
-/**
-* 这个模型支持哪些档位（pi 的 getSupportedThinkingLevels 口径）。
-*   reasoning=false ⇒ 只有 off；
-*   thinkingLevelMap[档位] === null ⇒ 不支持；
-*   xhigh / max 缺键 ⇒ 也不支持（模型压根没提这一档）。
-*/
-function supportedThinkingLevels(model) {
-	if (!model.reasoning) return ["off"];
-	return COST_ORDER.filter((level) => {
-		const mapped = model.thinkingLevelMap?.[level];
-		if (mapped === null) return false;
-		if (level === "xhigh" || level === "max") return mapped !== void 0;
-		return true;
-	});
-}
-/**
-* 在目录里找模型：provider/id 精确命中；裸 id 唯一命中也算。
-* 命中不了（或裸 id 撞多个）⇒ undefined ⇒ 不校验、原样透传。
-*/
-function findThinkingModel(catalog, reference) {
-	if (!reference) return void 0;
-	const exact = catalog.find((m) => `${m.provider}/${m.id}` === reference);
-	if (exact) return exact;
-	const hits = catalog.filter((m) => m.id === reference);
-	if (hits.length === 1) return hits[0];
-	if (hits.length > 1) return void 0;
-}
-/** 档位在成本序里的下标；不在序里（认不出的档位）当最贵（不许升）。 */
-function costIndex(level) {
-	const index = COST_ORDER.indexOf(level);
-	return index < 0 ? COST_ORDER.length - 1 : index;
-}
-/**
-* 降级目标：比请求档位更便宜（或同价）里最贵的一档。
-* 规则：先试 low；low 不可用退 off；再不行取目录里最便宜的一档。
-* 例外：请求档位本身比 low 还便宜（off / minimal）时，不能「降级」反而更贵。
-*/
-function downgradeTarget(supported, requested) {
-	const requestedIndex = costIndex(requested);
-	const cheaper = supported.filter((level) => costIndex(level) <= requestedIndex);
-	if (cheaper.length === 0) return supported[0] ?? "off";
-	if (cheaper.includes("low")) return "low";
-	if (cheaper.includes("off")) return "off";
-	return cheaper[0];
-}
-/**
-* 解析思考档位。
-* 请求档位没给 ⇒ 不拼后缀（沿用会话默认），不擅自替父方降档。
-* 模型不在目录里 ⇒ 原样透传（modelKnown: false）。
-*/
-function resolveThinkingLevel(args) {
-	const requested = args.requested?.trim() || void 0;
-	if (!requested) return {
-		adjusted: false,
-		modelKnown: args.model !== void 0,
-		reason: "没给档位 ⇒ 沿用会话默认"
-	};
-	const model = args.model;
-	if (!model) return {
-		requested,
-		effective: requested,
-		adjusted: false,
-		modelKnown: false,
-		reason: "模型不在目录里 ⇒ 未校验，原样发"
-	};
-	if (!model.reasoning) return {
-		requested,
-		effective: "off",
-		adjusted: requested !== "off",
-		modelKnown: true,
-		reason: "该模型不支持思考 ⇒ off"
-	};
-	const supported = supportedThinkingLevels(model);
-	if (supported.includes(requested)) return {
-		requested,
-		effective: requested,
-		adjusted: false,
-		modelKnown: true,
-		reason: "模型支持该档"
-	};
-	if (!COST_ORDER.includes(requested)) {
-		const effective = downgradeTarget(supported, requested);
-		return {
-			requested,
-			effective,
-			adjusted: effective !== requested,
-			modelKnown: true,
-			reason: `认不出的档位 ${requested} ⇒ 降到 ${effective}`
-		};
-	}
-	if (model.thinkingLevelMap?.[requested] === null) {
-		const effective = downgradeTarget(supported, requested);
-		return {
-			requested,
-			effective,
-			adjusted: effective !== requested,
-			modelKnown: true,
-			reason: `该模型没有 ${requested} 档（thinkingLevelMap=null）⇒ 降到 ${effective}`
-		};
-	}
-	const nearest = nearestLevel(supported, requested);
-	return {
-		requested,
-		effective: nearest,
-		adjusted: nearest !== requested,
-		modelKnown: true,
-		reason: `该模型没有 ${requested} 档 ⇒ 按 pi 口径落到 ${nearest}`
-	};
-}
-/** 最接近的一档：先往更便宜的找，再往更贵的找（pi 的 clamp 口径）。 */
-function nearestLevel(supported, requested) {
-	const requestedIndex = costIndex(requested);
-	for (let i = requestedIndex; i < COST_ORDER.length; i++) {
-		const candidate = COST_ORDER[i];
-		if (supported.includes(candidate)) return candidate;
-	}
-	for (let i = requestedIndex - 1; i >= 0; i--) {
-		const candidate = COST_ORDER[i];
-		if (supported.includes(candidate)) return candidate;
-	}
-	return supported[0] ?? "off";
-}
-/**
-* 从逐轮明细算缓存复用指标。
-*
-* 口径（依据 cache-strategy-2026-11-25.md 附七）：
-*   - firstTurnReuse 只看第 0 轮。后续轮天然会升高，混在一起会互相抵消。
-*   - 增量命中率的上限是 min(上一轮 prompt, 本轮 prompt)：
-*     本轮 prompt 可能比上轮短（compaction 截断），此时上轮全部都可能被复用。
-*   - verdict 判的是「机制有没有生效」，不是「这次省了多少钱」。
-*/
-function computeCacheMetrics(turns) {
-	if (turns.length === 0) return {
-		firstTurnReuse: null,
-		incremental: [],
-		verdict: "not-reusing",
-		reason: "没有任何轮次观测"
-	};
-	const first = turns[0];
-	const reuse = first.promptTokens > 0 ? first.cacheRead / first.promptTokens : 0;
-	const incremental = turns.slice(1).map((cur, index) => {
-		const prev = turns[index];
-		const maxReusable = Math.min(prev.promptTokens, cur.promptTokens);
-		const rate = maxReusable > 0 ? cur.cacheRead / maxReusable : 0;
-		return {
-			turn: index + 1,
-			rate,
-			maxReusable
-		};
-	});
-	let verdict;
-	let reason;
-	if (reuse >= .5) {
-		verdict = "healthy";
-		reason = `首轮复用率 ${toPercent(reuse)}，前缀机制生效`;
-	} else if (reuse >= .05) {
-		verdict = "partial";
-		reason = `首轮复用率 ${toPercent(reuse)}，部分共享（可能落在块边界）`;
-	} else {
-		verdict = "not-reusing";
-		reason = `首轮复用率 ${toPercent(reuse)}，首轮几乎没共享`;
-	}
-	return {
-		firstTurnReuse: reuse,
-		incremental,
-		verdict,
-		reason
-	};
-}
-/** 百分比文案：理由与提示共用一处，别各写各的。 */
-function toPercent(rate) {
-	return `${(rate * 100).toFixed(1)}%`;
-}
-/**
-* 从逐轮明细 + 形状合成父方回执。
-* 没有轮次时 reuse 按 0 计：「没观测到」与「观测到没共享」对父方同为机制未生效。
-*/
-function observeCache(turns, shape) {
-	const metrics = computeCacheMetrics(turns);
-	return {
-		verdict: metrics.verdict,
-		reuse: metrics.firstTurnReuse ?? 0,
-		shape
-	};
 }
 // src/core/engine.ts
 const DEFAULT_STOP_GRACE_MS = 5e3;
@@ -3962,6 +4064,65 @@ function exitDetail(exitCode, stderrTail) {
 	if (exitCode === -1) return clipped || "exit code -1（信号不明或起不来）";
 	return clipped ? `exit code ${exitCode} — ${clipped}` : `exit code ${exitCode}`;
 }
+// src/core/notifications.ts
+const NOTIFICATION_BATCH_MAX_BYTES = 102400;
+/**
+* 按 JSON 字节数分批：一批的总字节不超过 maxBytes，单条超限也自成一批（不丢）。
+* 抽成纯函数是因为边界（正好等于上限、bytes 初值）只能用手工构造的条目测准。
+*/
+function batchBySize(items, maxBytes) {
+	const batches = [];
+	let current = [];
+	let bytes = 0;
+	for (const item of items) {
+		const size = Buffer.byteLength(JSON.stringify(item), "utf8");
+		if (current.length > 0 && bytes + size > maxBytes) {
+			batches.push(current);
+			current = [];
+			bytes = 0;
+		}
+		current.push(item);
+		bytes += size;
+	}
+	if (current.length > 0) batches.push(current);
+	return batches;
+}
+/** 待投递队列。drain 取走即清。 */
+var NotificationCenter = class {
+	#pending = [];
+	/** 挂到 registry：终态变迁进待投递队列。 */
+	attach(registry) {
+		registry.subscribe((next, prev) => {
+			if (prev?.status === next.status) return;
+			if (!isTerminalStatus(next.status)) return;
+			this.#pending.push({
+				taskId: next.id,
+				status: next.status,
+				at: next.finishedAt ?? Date.now(),
+				...next.deliverable ? { deliverable: next.deliverable } : {},
+				...next.deliveryPartial ? { deliveryPartial: next.deliveryPartial } : {},
+				...next.verifyPartial ? { verifyPartial: next.verifyPartial } : {},
+				...next.deliveryUnverified ? { deliveryUnverified: true } : {},
+				...next.verifyUnverified ? { verifyUnverified: true } : {},
+				...next.receiptTruncated ? { receiptTruncated: true } : {},
+				...next.reportStale ? { reportStale: true } : {},
+				...next.steers && next.steers.length > 0 ? { steers: tallySteers(next.steers) } : {},
+				...next.budgetExhausted ? { budgetExhausted: true } : {},
+				...next.thinking ? { thinking: next.thinking } : {}
+			});
+		});
+	}
+	pendingCount() {
+		return this.#pending.length;
+	}
+	/** 取走全部待投递，按 100 KB 分批。空 = 无事发生。 */
+	drain() {
+		return batchBySize(this.#pending.splice(0), NOTIFICATION_BATCH_MAX_BYTES);
+	}
+};
+function isTerminalStatus(status) {
+	return status === "succeeded" || status === "failed" || status === "canceled" || status === "lost";
+}
 // src/core/registry.ts
 /** 收据只能前进：迟到的 sent 不许把 seen 降回去。 */
 const STEER_ORDER = {
@@ -4282,65 +4443,6 @@ var TaskRegistry = class {
 		};
 	}
 };
-// src/core/notifications.ts
-const NOTIFICATION_BATCH_MAX_BYTES = 102400;
-/**
-* 按 JSON 字节数分批：一批的总字节不超过 maxBytes，单条超限也自成一批（不丢）。
-* 抽成纯函数是因为边界（正好等于上限、bytes 初值）只能用手工构造的条目测准。
-*/
-function batchBySize(items, maxBytes) {
-	const batches = [];
-	let current = [];
-	let bytes = 0;
-	for (const item of items) {
-		const size = Buffer.byteLength(JSON.stringify(item), "utf8");
-		if (current.length > 0 && bytes + size > maxBytes) {
-			batches.push(current);
-			current = [];
-			bytes = 0;
-		}
-		current.push(item);
-		bytes += size;
-	}
-	if (current.length > 0) batches.push(current);
-	return batches;
-}
-/** 待投递队列。drain 取走即清。 */
-var NotificationCenter = class {
-	#pending = [];
-	/** 挂到 registry：终态变迁进待投递队列。 */
-	attach(registry) {
-		registry.subscribe((next, prev) => {
-			if (prev?.status === next.status) return;
-			if (!isTerminalStatus(next.status)) return;
-			this.#pending.push({
-				taskId: next.id,
-				status: next.status,
-				at: next.finishedAt ?? Date.now(),
-				...next.deliverable ? { deliverable: next.deliverable } : {},
-				...next.deliveryPartial ? { deliveryPartial: next.deliveryPartial } : {},
-				...next.verifyPartial ? { verifyPartial: next.verifyPartial } : {},
-				...next.deliveryUnverified ? { deliveryUnverified: true } : {},
-				...next.verifyUnverified ? { verifyUnverified: true } : {},
-				...next.receiptTruncated ? { receiptTruncated: true } : {},
-				...next.reportStale ? { reportStale: true } : {},
-				...next.steers && next.steers.length > 0 ? { steers: tallySteers(next.steers) } : {},
-				...next.budgetExhausted ? { budgetExhausted: true } : {},
-				...next.thinking ? { thinking: next.thinking } : {}
-			});
-		});
-	}
-	pendingCount() {
-		return this.#pending.length;
-	}
-	/** 取走全部待投递，按 100 KB 分批。空 = 无事发生。 */
-	drain() {
-		return batchBySize(this.#pending.splice(0), NOTIFICATION_BATCH_MAX_BYTES);
-	}
-};
-function isTerminalStatus(status) {
-	return status === "succeeded" || status === "failed" || status === "canceled" || status === "lost";
-}
 // src/tui.ts
 const TUI_WIDGET_KEY = "pi-dispatch";
 const TUI_STATUS_KEY = "pi-dispatch";
@@ -4494,108 +4596,6 @@ function attachTuiSurface(opts) {
 			opts.ui.setStatus(TUI_STATUS_KEY, void 0);
 		} catch {}
 	};
-}
-// src/changelog.ts
-/** 标题里的版本号。pi 的面板标题是 `## @goodali/pi-dispatch [x.y.z] - date`，不能锚定行首。 */
-function versionOf(heading) {
-	const m = /(\d+)\.(\d+)\.(\d+)/.exec(heading);
-	return m ? `${m[1]}.${m[2]}.${m[3]}` : void 0;
-}
-/**
-* 语言判定。显式开关优先；否则按 env 顺序找第一个真正命名了 locale 的值；
-* POSIX/C 语系表示「没意见」，不能盖住后面的 LANG。最后才是宿主 Intl。
-* `intlLocale` 可注入：测试环境把 LC_ALL/LANG 钉成 C.UTF-8，不注入就测不到分支。
-*/
-function resolveLang(env = process.env, intlLocale) {
-	const explicit = (env.PI_DISPATCH_LANG ?? "").trim().toLowerCase();
-	if (explicit.startsWith("zh")) return "zh";
-	if (explicit.startsWith("en")) return "en";
-	for (const key of [
-		"LC_ALL",
-		"LC_MESSAGES",
-		"LANG"
-	]) {
-		const raw = (env[key] ?? "").trim().toLowerCase();
-		if (!raw || /^(?:c|posix)(?:\.utf-?8)?$/.test(raw)) continue;
-		return raw.startsWith("zh") ? "zh" : "en";
-	}
-	let locale = intlLocale;
-	if (locale === void 0) try {
-		locale = new Intl.DateTimeFormat().resolvedOptions().locale;
-	} catch {
-		locale = void 0;
-	}
-	return locale?.toLowerCase().startsWith("zh") ? "zh" : "en";
-}
-/** 中文 changelog 的版本段。三种标题形态都认：`## [x.y.z]`、`## x.y.z - date`、面板形态。 */
-function parseZhSections(text) {
-	const sections = /* @__PURE__ */ new Map();
-	let version;
-	let body = [];
-	const flush = () => {
-		if (version !== void 0) sections.set(version, body.join("\n").trim());
-	};
-	for (const line of text.split("\n")) if (line.startsWith("## ")) {
-		flush();
-		version = versionOf(line);
-		body = [];
-	} else if (version !== void 0) body.push(line);
-	flush();
-	return sections;
-}
-/**
-* 只替换自己的段。面板把所有扩展的段拼成一块，别的扩展原样；标题行保留 pi 原文，
-* 版本/日期永远和 pi 校验过的一致。中文缺版本 ⇒ 原样留英文，不抛。
-*/
-function localizeChangelogMarkdown(markdown, zhMap, ownPrefix) {
-	const lines = markdown.split("\n");
-	const out = [];
-	let i = 0;
-	while (i < lines.length) {
-		if (!lines[i].startsWith("## ")) {
-			out.push(lines[i]);
-			i++;
-			continue;
-		}
-		const start = i;
-		i++;
-		while (i < lines.length && !lines[i].startsWith("## ")) i++;
-		const title = lines[start];
-		if (title.startsWith(`## ${ownPrefix} `)) {
-			const zh = versionOf(title) !== void 0 ? zhMap.get(versionOf(title)) : void 0;
-			if (zh !== void 0 && zh !== "") {
-				out.push(title, "", zh, "");
-				continue;
-			}
-		}
-		out.push(...lines.slice(start, i));
-	}
-	return out.join("\n");
-}
-/** 产物在包根下一层，src 也是；`../` 两边都落包根。 */
-const ZH_URL = new URL("../CHANGELOG.zh-CN.md", import.meta.url);
-/**
-* 读中文 changelog 的缓存工厂。读盘失败时降级留英文，但不把空表写进缓存——
-* 文件晚一点就位或权限临时不对时，下一次调用要能重试；缓存的只是成功的结果。
-*/
-function makeZhReader(read) {
-	let cache;
-	return () => {
-		if (cache === void 0) try {
-			cache = parseZhSections(read());
-		} catch {
-			return /* @__PURE__ */ new Map();
-		}
-		return cache;
-	};
-}
-const zhSections = makeZhReader(() => readFileSync(ZH_URL, "utf8"));
-const OWN_PACKAGE_NAME = "@goodali/pi-dispatch";
-/** 传给 pi 的 transformer。旧 pi 忽略 messageTypes，所以守卫放在第一行。 */
-function changelogTransformer(markdown, ctx) {
-	if (ctx?.messageType !== "changelog") return markdown;
-	if (resolveLang() !== "zh") return markdown;
-	return localizeChangelogMarkdown(markdown, zhSections(), OWN_PACKAGE_NAME);
 }
 // src/index.ts
 /** ctx.mode → 核心层的宿主模式。tui 与 rpc 同属长驻；人看面另挂 src/tui.ts。 */

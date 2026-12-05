@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 // 行为指纹：60 条确定性生成的报告 × 固定事件集，逐条比 claims / 判词 / mismatch / notes。
 //
 // 为什么要有它：手写用例只能钉住想得到的情况，变异测试里死不掉的那批（索引挪一位、
@@ -8,7 +9,7 @@
 // 行为**故意**变了（改判词规则）时，重新生成指纹：把 EXPECTED 换成打印出来的新值，
 // 并在提交信息里写清为什么变。
 import { test } from "node:test";
-import assert from "node:assert/strict";
+
 import { audit, extractClaims } from "../src/audit/index.ts";
 import type { SessionEvent } from "../src/audit/index.ts";
 
