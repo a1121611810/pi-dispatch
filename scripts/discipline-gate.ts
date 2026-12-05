@@ -3,10 +3,16 @@
 //
 // 与 scripts/privacy-gate.ts 同一形状：纯逻辑在 discipline.ts，这里只做 git 收集与退出码。
 //
+// base 怎么定（决定「这次改动」的范围）：
+//   --base <ref>   显式基线；解析不出来 ⇒ 判红（不退化成 HEAD，那会假绿）
+//   --target <ref> 不给 --base 时：取「与目标分支的 merge-base」= 本次改动的起点。
+//                  PR 与 push 走同一套逻辑。默认 origin/main。
+//   --staged       预提交路径：基线恒为 HEAD（比的是暂存区，不是 merge-base）
+//
 // 退出码：
 //   0 = 没有 error（warning 只打印）
 //   1 = 有 error
-//   2 = 用法错或 base 解析失败 ⇒ 判红（宁可红，别假绿）
+//   2 = 用法错或 base/target 解析失败 ⇒ 判红（宁可红，别假绿）
 
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -19,25 +25,43 @@ function git(args: string[], cwd = process.cwd()): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
 }
 
-/** base 能不能用；不能就退到与 HEAD 的 merge-base；再不能就 null（⇒ exit 2）。 */
+/** 显式基线能不能用。不能就 null（⇒ exit 2 判红）。 */
 export function resolveBase(base: string, cwd = process.cwd()): string | null {
-  for (const candidate of [base, "HEAD"]) {
+  try {
+    git(["rev-parse", "--verify", `${base}^{commit}`], cwd);
+    return base;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 目标分支的候选 ref：checkout 只建被触发 ref 的 remote-tracking，origin/main 未必在。
+ * 显式给了 --target 就只认它——认不出就判红，不悄悄换个目标。
+ */
+export const TARGET_CANDIDATES: readonly string[] = [
+  "origin/main",
+  "main",
+  "refs/remotes/origin/main",
+];
+
+/** 目标分支的共同祖先 = 本次改动的起点。算不出就 null（⇒ exit 2 判红）。 */
+export function resolveMergeBase(
+  target: string,
+  cwd = process.cwd(),
+): { base: string | null; tried: string[] } {
+  const tried: string[] = [];
+  for (const candidate of target === "" ? TARGET_CANDIDATES : [target]) {
+    tried.push(candidate);
+    if (resolveBase(candidate, cwd) === null) continue;
     try {
-      git(["rev-parse", "--verify", `${candidate}^{commit}`], cwd);
-      return candidate;
+      const merged = git(["merge-base", candidate, "HEAD"], cwd).trim();
+      if (merged !== "") return { base: merged, tried };
     } catch {
-      // 试下一个
+      // 没有共同祖先，试下一个候选
     }
   }
-  if (base !== "HEAD") {
-    try {
-      const merged = git(["merge-base", base, "HEAD"], cwd).trim();
-      if (merged !== "") return merged;
-    } catch {
-      // 没有共同祖先
-    }
-  }
-  return null;
+  return { base: null, tried };
 }
 
 /** 一份文件在 base 与当前之间的内容。 */
@@ -110,15 +134,41 @@ function main(): void {
   const strict = argv.includes("--strict");
   const json = argv.includes("--json");
   const baseIndex = argv.indexOf("--base");
-  const base = baseIndex >= 0 ? (argv[baseIndex + 1] ?? "") : "HEAD";
-  if (base === "") {
-    console.error("用法：pnpm check:discipline [--base <ref>] [--staged] [--strict]");
+  const targetIndex = argv.indexOf("--target");
+  const base = baseIndex >= 0 ? (argv[baseIndex + 1] ?? "") : null;
+  const target = targetIndex >= 0 ? (argv[targetIndex + 1] ?? "") : "";
+  if (baseIndex >= 0 && base === "") {
+    console.error(
+      "用法：pnpm check:discipline [--base <ref>] [--target <ref>] [--staged] [--strict]",
+    );
     process.exit(2);
   }
-  const resolved = resolveBase(base);
-  if (resolved === null) {
-    console.error(`纪律检查：base 解析失败（${base}）⇒ 判红，不当成通过`);
+  if (targetIndex >= 0 && target === "") {
+    console.error(
+      "用法：pnpm check:discipline [--base <ref>] [--target <ref>] [--staged] [--strict]",
+    );
     process.exit(2);
+  }
+  // 三条路径：显式 base ＞ 暂存区（基线=HEAD）＞ 与目标分支的 merge-base。
+  // 每条解析不出来都判红——退化成 HEAD 会让「0 个文件有差异」变成静默假绿。
+  let resolved: string | null;
+  if (base !== null) {
+    resolved = resolveBase(base);
+    if (resolved === null) {
+      console.error(`纪律检查：base 解析失败（${base}）⇒ 判红，不当成通过`);
+      process.exit(2);
+    }
+  } else if (staged) {
+    resolved = "HEAD";
+  } else {
+    const found = resolveMergeBase(target || "origin/main");
+    resolved = found.base;
+    if (resolved === null) {
+      console.error(
+        `纪律检查：算不出与目标分支（${target || "origin/main"}）的共同祖先（试过 ${found.tried.join(", ")}）⇒ 判红，不当成通过`,
+      );
+      process.exit(2);
+    }
   }
   const changeSet = collectChanges(resolved, staged);
   const violations = checkDiscipline(changeSet);

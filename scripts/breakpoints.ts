@@ -4692,6 +4692,24 @@ const CASES: Breakpoint[] = [
     red: "隐私：锁文件里的包名@版本不算邮箱（版本号以数字开头）",
     why: "锁文件里的包名@版本被当邮箱 ⇒ 一次依赖升级就能把隐私门禁打红（假红）",
   },
+  {
+    feature: "纪律检查：base 解析不出 ⇒ 判红（不退化成 HEAD）",
+    file: "scripts/discipline-gate.ts",
+    from: "      console.error(`纪律检查：base 解析失败（${base}）⇒ 判红，不当成通过`);\n      process.exit(2);",
+    to: "      console.error(`纪律检查：base 解析失败（${base}）⇒ 判红，不当成通过`);",
+    test: "test/discipline.test.ts",
+    red: "纪律检查：--base 指向不存在的 ref ⇒ exit 2 判红",
+    why: "base 认不出却放行 ⇒ 纪律检查退化成「0 个文件有差异」的静默假绿",
+  },
+  {
+    feature: "纪律检查：不给 base 时按 merge-base 自动取基线",
+    file: "scripts/discipline-gate.ts",
+    from: '      const merged = git(["merge-base", candidate, "HEAD"], cwd).trim();',
+    to: '      const merged = "HEAD";',
+    test: "test/discipline.test.ts",
+    red: "纪律检查：不给 --base 时按 merge-base 自动取基线",
+    why: "不取共同祖先 ⇒ CI 上 base 落在 HEAD，改动范围算错（PR 场景会把别人的改动算进来）",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */

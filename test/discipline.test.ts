@@ -192,3 +192,93 @@ test("纪律检查：门禁入口在临时仓里真判红（真跑 git，不信�
   });
   assert.equal(good.status, 0, good.stdout + good.stderr);
 });
+
+test("纪律检查：--base 指向不存在的 ref ⇒ exit 2 判红", () => {
+  const dir = mkdtempSync(join(tmpdir(), "discipline-base-"));
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+  mkdirSync(join(dir, "src", "core"), { recursive: true });
+  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
+  git(["init"]);
+  git(["add", "."]);
+  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
+
+  // 基线认不出 ⇒ 判红。退化成 HEAD 会变成「0 个文件有差异」的静默假绿。
+  const r = spawnSync(process.execPath, [GATE, "--base", "nope-not-a-ref"], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.match(r.stderr, /base/);
+});
+
+test("纪律检查：--target 指向不解析的目标 ⇒ exit 2（不退化成 0 差异通过）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "discipline-target-"));
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+  mkdirSync(join(dir, "src", "core"), { recursive: true });
+  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
+  git(["init"]);
+  git(["add", "."]);
+  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
+
+  const r = spawnSync(process.execPath, [GATE, "--target", "nope-not-a-ref"], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.match(r.stderr, /共同祖先/);
+});
+
+test("纪律检查：不给 --base 时按 merge-base 自动取基线", () => {
+  const dir = mkdtempSync(join(tmpdir(), "discipline-mergebase-"));
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+  mkdirSync(join(dir, "src", "core"), { recursive: true });
+  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
+  git(["init"]);
+  git(["add", "."]);
+  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
+  const baseSha = git(["rev-parse", "HEAD"]).trim();
+  // 特性分支上改了 src（没补测试/破坏点 ⇒ 该判红）
+  git(["checkout", "-b", "feature"]);
+  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_AFTER);
+  git(["add", "."]);
+  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "feature"]);
+  const headSha = git(["rev-parse", "HEAD"]).trim();
+
+  const r = spawnSync(process.execPath, [GATE, "--target", "main"], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  // 基线 = 共同祖先，不是 HEAD：共同祖先是 base 那个 commit，HEAD 是 feature 那个
+  assert.ok(r.stdout.includes("base=" + baseSha), r.stdout);
+  assert.ok(!r.stdout.includes("base=" + headSha), r.stdout);
+  // 共同祖先到 HEAD 之间改了 src ⇒ D1 判红
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+});
+
+test("纪律检查：与目标分支没有共同祖先 ⇒ exit 2", () => {
+  const dir = mkdtempSync(join(tmpdir(), "discipline-nobase-"));
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+  mkdirSync(join(dir, "src", "core"), { recursive: true });
+  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
+  git(["init"]);
+  git(["add", "."]);
+  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
+  git(["checkout", "--orphan", "unrelated"]);
+  git([
+    "-c",
+    "user.email=t@example.com",
+    "-c",
+    "user.name=t",
+    "commit",
+    "--allow-empty",
+    "-m",
+    "orphan",
+  ]);
+
+  const r = spawnSync(process.execPath, [GATE, "--target", "main"], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.match(r.stderr, /共同祖先/);
+});
