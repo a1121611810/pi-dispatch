@@ -94,14 +94,45 @@ test("纪律检查：只有格式化差异 ⇒ 不算行为变更（pnpm fmt 不
   assert.deepEqual(errorsOf(cs, spacingOnly), []);
 });
 
-test("纪律检查：AGENTS.md 加规范段落且没加任何检查 ⇒ warning", () => {
+test("纪律检查：AGENTS.md 加规范段落且没加任何检查 ⇒ 判红", () => {
   const cs: ChangeSet = {
     base: "HEAD",
     files: [change("AGENTS.md", "# 标题\n", "# 标题\n\n必须先跑门禁。\n")],
   };
   const violations = checkDiscipline(cs, { normalizer: passthrough });
-  assert.equal(violations.filter((v) => v.severity === "error").length, 0);
   assert.equal(violations.filter((v) => v.rule === "D2").length, 1);
+  assert.equal(violations.filter((v) => v.severity === "error").length, 1);
+});
+
+test("纪律检查：AGENTS.md 写环境事实（点名了命令）且没落地基 ⇒ 不报", () => {
+  const cs: ChangeSet = {
+    base: "HEAD",
+    files: [
+      change(
+        "AGENTS.md",
+        "# 标题\n",
+        "# 标题\n\n跑门禁前必须钉死：`TMPDIR=$(getconf DARWIN_USER_TEMP_DIR) pnpm test`。\n",
+      ),
+    ],
+  };
+  assert.deepEqual(
+    checkDiscipline(cs, { normalizer: passthrough }).filter((v) => v.rule === "D2"),
+    [],
+  );
+});
+
+test("纪律检查：AGENTS.md 加规范段落的同时改了 src/ ⇒ 不报（src 也是地基）", () => {
+  const cs: ChangeSet = {
+    base: "HEAD",
+    files: [
+      change("AGENTS.md", "# 标题\n", "# 标题\n\n必须先跑门禁。\n"),
+      change("src/core/x.ts", SRC_BEFORE, SRC_AFTER),
+    ],
+  };
+  assert.deepEqual(
+    checkDiscipline(cs, { normalizer: passthrough }).filter((v) => v.rule === "D2"),
+    [],
+  );
 });
 
 test("纪律检查：AGENTS.md 加规范段落的同时加了检查 ⇒ 不报", () => {
