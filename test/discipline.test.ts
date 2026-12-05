@@ -34,6 +34,7 @@ function change(path: string, before: string, after: string): FileChange {
 
 const SRC_BEFORE = "export const a = 1;\n";
 const SRC_AFTER = "export const a = 2;\n";
+const SRC_AFTER2 = "export const a = 3;\n";
 const BP_BEFORE = 'const CASES = [\n  {\n    feature: "旧的一条",\n  },\n];\n';
 const BP_AFTER =
   'const CASES = [\n  {\n    feature: "旧的一条",\n  },\n  {\n    feature: "新的一条",\n  },\n];\n';
@@ -166,6 +167,48 @@ test("纪律检查：CHANGELOG 与规格文档的规范措辞不触发段落检�
   );
 });
 
+/** 门禁子进程的环境：默认清掉事件载荷（CI 里 GITHUB_EVENT_PATH 是真事件）。 */
+function gateEnv(event?: unknown): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, GITHUB_EVENT_PATH: "" };
+  if (event !== undefined) {
+    const file = join(mkdtempSync(join(tmpdir(), "discipline-event-")), "event.json");
+    writeFileSync(file, JSON.stringify(event));
+    env.GITHUB_EVENT_PATH = file;
+  }
+  return env;
+}
+
+/** 跑一次门禁。 */
+function runGate(args: string[], dir: string, env: NodeJS.ProcessEnv) {
+  return spawnSync(process.execPath, [GATE, ...args], { cwd: dir, encoding: "utf8", env });
+}
+
+/**
+ * 隔离仓：main 停在 fork，特性分支上再两个提交（mid → head）。
+ * fork ≠ mid 是关键：候选分支的共同祖先是 fork，事件基线是 mid，两者要能区分开。
+ */
+function makeScenario(prefix: string) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+  mkdirSync(join(dir, "src", "core"), { recursive: true });
+  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
+  git(["init"]);
+  git(["branch", "-m", "main"]);
+  git(["add", "."]);
+  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
+  const fork = git(["rev-parse", "HEAD"]).trim();
+  git(["checkout", "-b", "feature"]);
+  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_AFTER);
+  git(["add", "."]);
+  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "mid"]);
+  const mid = git(["rev-parse", "HEAD"]).trim();
+  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_AFTER2);
+  git(["add", "."]);
+  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "tip"]);
+  const head = git(["rev-parse", "HEAD"]).trim();
+  return { dir, git, fork, mid, head };
+}
+
 test("纪律检查：门禁入口在临时仓里真判红（真跑 git，不信回传路径）", () => {
   const dir = mkdtempSync(join(tmpdir(), "discipline-repo-"));
   const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
@@ -211,19 +254,17 @@ test("纪律检查：--base 指向不存在的 ref ⇒ exit 2 判红", () => {
   assert.match(r.stderr, /base/);
 });
 
-test("纪律检查：--target 指向不解析的目标 ⇒ exit 2（不退化成 0 差异通过）", () => {
+test("纪律检查：候选分支都认不出 ⇒ exit 2（不退化成 0 差异通过）", () => {
   const dir = mkdtempSync(join(tmpdir(), "discipline-target-"));
   const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
   mkdirSync(join(dir, "src", "core"), { recursive: true });
   writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
   git(["init"]);
+  git(["branch", "-m", "other"]); // 没有 main，也没有 origin/main ⇒ 候选全认不出
   git(["add", "."]);
   git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
 
-  const r = spawnSync(process.execPath, [GATE, "--target", "nope-not-a-ref"], {
-    cwd: dir,
-    encoding: "utf8",
-  });
+  const r = runGate([], dir, gateEnv());
   assert.equal(r.status, 2, r.stdout + r.stderr);
   assert.match(r.stderr, /共同祖先/);
 });
@@ -234,6 +275,7 @@ test("纪律检查：不给 --base 时按 merge-base 自动取基线", () => {
   mkdirSync(join(dir, "src", "core"), { recursive: true });
   writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
   git(["init"]);
+  git(["branch", "-m", "main"]);
   git(["add", "."]);
   git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
   const baseSha = git(["rev-parse", "HEAD"]).trim();
@@ -244,10 +286,7 @@ test("纪律检查：不给 --base 时按 merge-base 自动取基线", () => {
   git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "feature"]);
   const headSha = git(["rev-parse", "HEAD"]).trim();
 
-  const r = spawnSync(process.execPath, [GATE, "--target", "main"], {
-    cwd: dir,
-    encoding: "utf8",
-  });
+  const r = runGate([], dir, gateEnv());
   // 基线 = 共同祖先，不是 HEAD：共同祖先是 base 那个 commit，HEAD 是 feature 那个
   assert.ok(r.stdout.includes("base=" + baseSha), r.stdout);
   assert.ok(!r.stdout.includes("base=" + headSha), r.stdout);
@@ -261,6 +300,7 @@ test("纪律检查：与目标分支没有共同祖先 ⇒ exit 2", () => {
   mkdirSync(join(dir, "src", "core"), { recursive: true });
   writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
   git(["init"]);
+  git(["branch", "-m", "main"]);
   git(["add", "."]);
   git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
   git(["checkout", "--orphan", "unrelated"]);
@@ -275,10 +315,55 @@ test("纪律检查：与目标分支没有共同祖先 ⇒ exit 2", () => {
     "orphan",
   ]);
 
-  const r = spawnSync(process.execPath, [GATE, "--target", "main"], {
-    cwd: dir,
-    encoding: "utf8",
-  });
+  const r = runGate([], dir, gateEnv());
   assert.equal(r.status, 2, r.stdout + r.stderr);
   assert.match(r.stderr, /共同祖先/);
+});
+
+test("纪律检查：push 到分支用事件里的 before 当基线", () => {
+  const s = makeScenario("discipline-push-");
+  const r = runGate([], s.dir, gateEnv({ ref: "refs/heads/feature", before: s.mid }));
+  // 基线是事件给的 before，不是候选分支的共同祖先（fork），也不是 HEAD
+  assert.ok(r.stdout.includes("base=" + s.mid), r.stdout);
+  assert.ok(!r.stdout.includes("base=" + s.fork), r.stdout);
+  assert.ok(!r.stdout.includes("base=" + s.head), r.stdout);
+  // 基线到 HEAD 之间改了 src ⇒ D1 判红
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+});
+
+test("纪律检查：PR 用事件里的 pull_request.base.sha 当基线", () => {
+  const s = makeScenario("discipline-pr-");
+  const r = runGate([], s.dir, gateEnv({ pull_request: { base: { sha: s.mid } } }));
+  assert.ok(r.stdout.includes("base=" + s.mid), r.stdout);
+  assert.ok(!r.stdout.includes("base=" + s.fork), r.stdout);
+});
+
+test("纪律检查：push 到 tag 不用 before，走候选分支的共同祖先", () => {
+  const s = makeScenario("discipline-tag-");
+  const r = runGate([], s.dir, gateEnv({ ref: "refs/tags/v1.0.0", before: s.mid }));
+  assert.ok(r.stdout.includes("base=" + s.fork), r.stdout);
+  assert.ok(!r.stdout.includes("base=" + s.mid), r.stdout);
+});
+
+test("纪律检查：事件给的基线认不出 ⇒ exit 2 判红", () => {
+  const s = makeScenario("discipline-badevent-");
+  const r = runGate([], s.dir, gateEnv({ ref: "refs/heads/feature", before: "f".repeat(40) }));
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.match(r.stderr, /事件给的基线/);
+});
+
+test("纪律检查：事件在、却给不出基线 ⇒ exit 2（不许退回候选分支假绿）", () => {
+  const s = makeScenario("discipline-nobefore-");
+  const r = runGate([], s.dir, gateEnv({ ref: "refs/heads/feature", before: "0".repeat(40) }));
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.match(r.stderr, /before/);
+});
+
+test("纪律检查：事件载荷读不出来 ⇒ exit 2 判红", () => {
+  const s = makeScenario("discipline-badfile-");
+  const file = join(mkdtempSync(join(tmpdir(), "discipline-badfile-")), "event.json");
+  writeFileSync(file, "not json");
+  const r = runGate([], s.dir, { ...process.env, GITHUB_EVENT_PATH: file });
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.match(r.stderr, /事件载荷读不出来/);
 });

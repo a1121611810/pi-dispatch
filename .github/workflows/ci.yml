@@ -37,13 +37,16 @@ jobs:
       - run: pnpm build:check
       # 一条命令跑完静态检查 + 单测 + 隐私门禁（与本地同一个入口）
       - run: pnpm exec vp run gate
-      # 491 条破坏点逐个改源码再复原：必须单 job 串行，不能和别的变异测试并行
+      # 497 条破坏点逐个改源码再复原：必须单 job 串行，不能和别的变异测试并行
       - run: pnpm exec vp run gate:breakpoints
       # 纪律检查：src 改了必须有测试与破坏点，规范不许只写成段落。
-      # base 交给脚本算：取「与 origin/main 的共同祖先」= 本次改动的起点，
-      # PR 与 push 同一套逻辑。别用 github.event.before——新 ref 上它是全 0，
-      # 浅克隆里也常常不在本地，会退化成 HEAD 变成静默假绿。
-      - run: pnpm check:discipline -- --target origin/main
+      # base 交给脚本算，脚本自己读 GITHUB_EVENT_PATH（runner 上的事件载荷）：
+      #   PR           ⇒ pull_request.base.sha
+      #   push 到分支  ⇒ before（push 前的那个 tip）
+      #   push 到 tag  ⇒ 不用 before（tag 是新 ref），走候选分支的共同祖先
+      # 为什么必须读事件：push 之后 origin/main == HEAD，只看分支名算 merge-base
+      # 会算到 HEAD ⇒「0 个文件有差异」⇒ 静默假绿。只有事件知道 push 前那个 tip。
+      - run: pnpm check:discipline
       # 故意不跑 pnpm mutate：本机实测 57 分钟（1291 个位点）。
       # 它是发版前的人工门禁（AGENTS「只能本地」），CI 不替它把关。
 
