@@ -5,6 +5,12 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.7.2] - 2026-12-05
+
+### 变更
+
+- 现在要求 Node.js 22.22.1 或更新版本。用 `node -v` 查当前版本；如果在 22.19.0 到 22.22.0 之间，先升级 Node。
+
 ## [0.7.1] - 2026-12-04
 
 ### 修复

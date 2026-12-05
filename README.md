@@ -58,7 +58,7 @@ appears in the tool list — a missing entry point is the failure this check is 
 
 ## Compatibility
 
-- Node.js >= 22.19.0
+- Node.js >= 22.22.1
 - `@earendil-works/pi-coding-agent` >= 1.0.0 (peer)
 - Host modes: `rpc` and `tui` dispatch asynchronously and notify on completion; `print` and `json`
   wait for the terminal state, because a one-shot host process exits before a background child

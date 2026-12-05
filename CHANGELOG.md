@@ -4,6 +4,12 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.7.2] - 2026-12-05
+
+### Changed
+
+- Node.js 22.22.1 or newer is now required. Check your version with `node -v`; if it is between 22.19.0 and 22.22.0, update Node first.
+
 ## [0.7.1] - 2026-12-04
 
 ### Fixed
