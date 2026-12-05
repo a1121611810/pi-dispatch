@@ -408,16 +408,16 @@ function makeV2Db(withPart = true): Fixture {
                 input: { command: "pnpm test" },
                 metadata: { status: "completed", exit: 0 },
               },
-            }).replace(/'/g, "''")}');
+            }).replaceAll("'", "''")}');
              insert into session_part values('m2','ses_one',1,'tool','c2','${JSON.stringify({
                type: "tool",
                name: "write",
                state: { status: "completed", input: { path: "/home/dev/proj/a.ts" } },
-             }).replace(/'/g, "''")}');
+             }).replaceAll("'", "''")}');
              insert into session_part values('m2','ses_one',2,'text',null,'${JSON.stringify({
                type: "text",
                text: "已改 a.ts，pnpm test 通过。",
-             }).replace(/'/g, "''")}');`,
+             }).replaceAll("'", "''")}');`,
           )});`
         : ""
     }
@@ -552,7 +552,7 @@ test("opencode CLI：缺 session_part 表的库（v2.0.x–v2.2.x）走内联分
 test("opencode CLI：v1-era 的库（session / message / part）也能审", () => {
   const dir = mkdtempSync(join(tmpdir(), "oc-v1-"));
   const db = join(dir, "opencode.db");
-  const part = (o: Record<string, unknown>) => JSON.stringify(o).replace(/'/g, "''");
+  const part = (o: Record<string, unknown>) => JSON.stringify(o).replaceAll("'", "''");
   const script = `
     create table session(id text primary key, directory text, version text, title text, time_updated integer);
     create table message(id text primary key, session_id text, time_created integer, data text);

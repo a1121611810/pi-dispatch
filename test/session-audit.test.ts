@@ -229,6 +229,10 @@ test("归一：尾斜杠、`./` 前缀、反斜杠都消掉", () => {
   assert.equal(normalizePath("src\\a.ts"), "src/a.ts");
 });
 
+test("归一：多个尾斜杠全部被去除（非全局 replaceAll 会抛 TypeError）", () => {
+  assert.equal(normalizePath("a/b//"), "a/b");
+});
+
 test("归一：相对 cwd 一律当 `/`，不偷用 process.cwd()", () => {
   assert.equal(normalizePath("../lib/a.ts", "repo/sub"), "/lib/a.ts");
   assert.equal(normalizePath("../lib/a.ts", "/repo/sub"), "/repo/lib/a.ts");

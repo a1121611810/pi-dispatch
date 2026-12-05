@@ -638,7 +638,7 @@ const SUBAGENT_CONTEXT_BLOCK = [
 ].join("\n");
 /** 块内吞用户原文的地方做实体转义——未转义的 <> 会伪造标签、破坏块边界。 */
 function escapeXmlText(text) {
-	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+	return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 /** 回执工具名——契约块与解析器共用，别写两处。 */
 const CHILD_REPORT_TOOL_NAME = "child_report";
@@ -1418,9 +1418,9 @@ function pathClaims(report) {
 function claimSatisfied(claim, observed, failed) {
 	const wantOk = claim.exitCode === 0;
 	const claimTruncated = claim.command.length >= VERIFIED_COMMAND_MAX_CHARS && claim.command.endsWith("…");
-	const claimText = claim.command.replace(/\s+/g, " ").trim();
+	const claimText = claim.command.replaceAll(/\s+/g, " ").trim();
 	const usable = (command) => !wantOk || !failed.includes(command);
-	if (observed.some((command) => usable(command) && command.replace(/\s+/g, " ").trim() === claimText)) return true;
+	if (observed.some((command) => usable(command) && command.replaceAll(/\s+/g, " ").trim() === claimText)) return true;
 	const claimSegs = scanCommand(claim.command, true);
 	if (claimSegs.length === 0) return false;
 	const observedSegs = observed.filter(usable).map((command) => scanCommand(command, false));
@@ -1527,7 +1527,7 @@ function scanCommand(command, splitNewlines) {
 	const hasHeredoc = command.includes("<<");
 	let current = "";
 	const takeTokens = () => {
-		const tokens = current.trim().replace(/\s+/g, " ").split(" ").filter(Boolean);
+		const tokens = current.trim().replaceAll(/\s+/g, " ").split(" ").filter(Boolean);
 		while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) tokens.shift();
 		current = "";
 		return tokens;
@@ -2169,7 +2169,7 @@ function maxConcurrentStarts(cpus) {
 // src/core/storage.ts
 /** 桶名编码：`--` + 根路径去首斜杠 + / \ : → - + `--`。 */
 function encodeBucket(projectRoot) {
-	return `--${projectRoot.replace(/^\//, "").replace(/[\\/:\s]+/g, "-")}--`;
+	return `--${projectRoot.replaceAll(/^\//g, "").replaceAll(/[\\/:\s]+/g, "-")}--`;
 }
 /** 项目根：向上找 .git 或 .pi（不是裸 cwd）。 */
 function findProjectRoot(start, hasMarker = (dir) => existsSync(join(dir, ".git")) || existsSync(join(dir, ".pi"))) {
@@ -5029,7 +5029,7 @@ function registerTools(pi, current) {
 			properties: {},
 			required: []
 		},
-		execute: async () => {
+		execute: () => {
 			const records = current().registry.list().map((r) => ({
 				id: r.id,
 				status: r.status,
@@ -5058,11 +5058,11 @@ function registerTools(pi, current) {
 				...r.reportStale ? { reportStale: r.reportStale } : {}
 			}));
 			const skipped = current().skippedRecords;
-			return textResult({
+			return Promise.resolve(textResult({
 				total: records.length,
 				records,
 				...skipped > 0 ? { skippedRecords: skipped } : {}
-			});
+			}));
 		}
 	});
 	pi.registerTool({
@@ -5087,13 +5087,13 @@ function registerTools(pi, current) {
 			},
 			required: []
 		},
-		execute: async (_id, args) => {
+		execute: (_id, args) => {
 			const a = args;
-			return textResult(current().blackboardView({
+			return Promise.resolve(textResult(current().blackboardView({
 				boardId: a.boardId,
 				after: a.after,
 				limit: a.limit
-			}));
+			})));
 		}
 	});
 	pi.registerTool({
@@ -5225,7 +5225,7 @@ function registerChildReportTool(pi) {
 		label: "交报告",
 		description: "把四样结构化回执交给父方（summary / findings / files_touched / usage）。报告只是摘要，交付物仍是你最终消息的正文。",
 		parameters: CHILD_REPORT_SCHEMA,
-		execute: async (_id, args) => ({
+		execute: (_id, args) => Promise.resolve({
 			content: [{
 				type: "text",
 				text: "child report received"
@@ -5290,19 +5290,20 @@ function registerBlackboardTools(pi) {
 			} },
 			required: ["text"]
 		},
-		execute: async (_id, args) => {
+		execute: (_id, args) => {
 			const a = args;
 			const author = process.env.PI_DISPATCH_TASK_ID ?? "unknown";
 			try {
-				return textResult({
+				const note = store.append(author, typeof a.text === "string" ? a.text : "");
+				return Promise.resolve(textResult({
 					ok: true,
-					note: store.append(author, typeof a.text === "string" ? a.text : "")
-				});
+					note
+				}));
 			} catch (error) {
-				return textResult({
+				return Promise.resolve(textResult({
 					ok: false,
 					error: error instanceof Error ? error.message : String(error)
-				});
+				}));
 			}
 		}
 	});
@@ -5324,15 +5325,15 @@ function registerBlackboardTools(pi) {
 			},
 			required: []
 		},
-		execute: async (_id, args) => {
+		execute: (_id, args) => {
 			const a = args;
 			try {
-				return textResult(store.read({
+				return Promise.resolve(textResult(store.read({
 					after: a.after,
 					limit: a.limit
-				}));
+				})));
 			} catch (error) {
-				return textResult({ error: error instanceof Error ? error.message : String(error) });
+				return Promise.resolve(textResult({ error: error instanceof Error ? error.message : String(error) }));
 			}
 		}
 	});

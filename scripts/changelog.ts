@@ -99,9 +99,9 @@ const URL_RE = /https?:\/\/[A-Za-z0-9\-._~:/?#@!$&()*=%[\]]+/g;
  */
 export function findInternalPaths(text: string): string[] {
   const withoutLinks = text
-    .replace(AUTOLINK_RE, "")
-    .replace(LINK_TARGET_RE, "]")
-    .replace(URL_RE, "");
+    .replaceAll(AUTOLINK_RE, "")
+    .replaceAll(LINK_TARGET_RE, "]")
+    .replaceAll(URL_RE, "");
   const hits = new Set<string>();
   for (const [re, kind] of [
     [DIR_RE, "dir"],

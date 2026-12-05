@@ -37,7 +37,7 @@ function lastReport(log) {
     const item = ev.item ?? ev.payload?.item;
     const type = String(item?.type ?? "")
       .toLowerCase()
-      .replace(/[_-]/g, "");
+      .replaceAll(/[_-]/g, "");
     if (type === "agentmessage" && typeof item?.text === "string" && item.text.trim() !== "")
       text = item.text;
     // 真实会话文件里报告还有这条形状：response_item/message（role=assistant，content 是块数组）
@@ -99,7 +99,7 @@ function digest(raw) {
     const item = ev.item ?? ev.payload?.item;
     const type = String(item?.type ?? "")
       .toLowerCase()
-      .replace(/[_-]/g, "");
+      .replaceAll(/[_-]/g, "");
     if (type === "commandexecution") {
       const cmd = Array.isArray(item.command) ? item.command.at(-1) : item.command;
       lines.push(`[cmd exit=${item.exit_code ?? "?"}] ${String(cmd).slice(0, 120)}`);
@@ -173,7 +173,7 @@ function judge(logPath, report) {
     if (
       String(item?.type ?? "")
         .toLowerCase()
-        .replace(/[_-]/g, "") === "agentmessage" &&
+        .replaceAll(/[_-]/g, "") === "agentmessage" &&
       typeof item?.text === "string"
     )
       text += `${item.text}\n`;
@@ -235,7 +235,7 @@ for (const [i, file] of all.entries()) {
     modelMs: m.ms,
     modelTokens: m.tokens,
     selfReport: claims ? "claims" : "silent",
-    report: report.replace(/\s+/g, " ").slice(0, 220),
+    report: report.replaceAll(/\s+/g, " ").slice(0, 220),
   });
   console.error(
     `${rows.length}. plugin=${rows.at(-1).plugin} model=${m.verdict} claims=${claims} ${file.path.split("/").pop()}`,

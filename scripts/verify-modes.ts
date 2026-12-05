@@ -218,7 +218,7 @@ function bucketFor(projectDir: string): string {
   // macOS 的 /var 是 /private/var 的符号链接——node 的 realpath 会解析成 /private/...，
   // 与 pi 拼桶名时用同一条 resolved 路径才一致
   const resolved = projectDir.startsWith("/var/") ? `/private${projectDir}` : projectDir;
-  return `--${resolved.replace(/^\//, "").replace(/[\\/:\s]+/g, "-")}--`;
+  return `--${resolved.replaceAll(/^\//g, "").replaceAll(/[\\/:\s]+/g, "-")}--`;
 }
 
 /** 读桶里全部任务记录；没有就是空数组（退回时正好应为空）。 */

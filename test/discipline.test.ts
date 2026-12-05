@@ -26,7 +26,10 @@ const GATE = fileURLToPath(new URL("../scripts/discipline-gate.ts", import.meta.
 const passthrough: Normalizer = (_path, text) => ({ text, ok: true });
 
 /** 只吃掉空白与缩进：只有排版差异的两次内容规范化后相同。 */
-const spacingOnly: Normalizer = (_path, text) => ({ text: text.replace(/[ \t]+/g, ""), ok: true });
+const spacingOnly: Normalizer = (_path, text) => ({
+  text: text.replaceAll(/[ \t]+/g, ""),
+  ok: true,
+});
 
 function change(path: string, before: string, after: string): FileChange {
   return { path, status: "modified", before, after };

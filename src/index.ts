@@ -554,7 +554,7 @@ function registerTools(pi: ExtensionAPI, current: () => TaskEngine): void {
     label: "查任务",
     description: "查派发记录：状态、时长、用量、报告通道、收据。",
     parameters: { type: "object", properties: {}, required: [] } as never,
-    execute: async () => {
+    execute: () => {
       const records = current()
         .registry.list()
         .map((r) => ({
@@ -586,11 +586,13 @@ function registerTools(pi: ExtensionAPI, current: () => TaskEngine): void {
         }));
       // 坏记录被跳过时明说条数：父方要知道账上少了几笔
       const skipped = current().skippedRecords;
-      return textResult({
-        total: records.length,
-        records,
-        ...(skipped > 0 ? { skippedRecords: skipped } : {}),
-      });
+      return Promise.resolve(
+        textResult({
+          total: records.length,
+          records,
+          ...(skipped > 0 ? { skippedRecords: skipped } : {}),
+        }),
+      );
     },
   });
 
@@ -608,10 +610,12 @@ function registerTools(pi: ExtensionAPI, current: () => TaskEngine): void {
       },
       required: [],
     } as never,
-    execute: async (_id, args) => {
+    execute: (_id, args) => {
       const a = args as { boardId?: string; after?: string; limit?: number };
-      return textResult(
-        current().blackboardView({ boardId: a.boardId, after: a.after, limit: a.limit }),
+      return Promise.resolve(
+        textResult(
+          current().blackboardView({ boardId: a.boardId, after: a.after, limit: a.limit }),
+        ),
       );
     },
   });
@@ -724,11 +728,12 @@ function registerChildReportTool(pi: ExtensionAPI): void {
     description:
       "把四样结构化回执交给父方（summary / findings / files_touched / usage）。报告只是摘要，交付物仍是你最终消息的正文。",
     parameters: CHILD_REPORT_SCHEMA as never,
-    execute: async (_id, args) => ({
-      content: [{ type: "text", text: "child report received" }],
-      structuredContent: args,
-      details: { report: args },
-    }),
+    execute: (_id, args) =>
+      Promise.resolve({
+        content: [{ type: "text", text: "child report received" }],
+        structuredContent: args,
+        details: { report: args },
+      }),
   });
 }
 
@@ -794,18 +799,20 @@ function registerBlackboardTools(pi: ExtensionAPI): void {
       },
       required: ["text"],
     } as never,
-    execute: async (_id, args) => {
+    execute: (_id, args) => {
       const a = args as { text?: string };
       // 作者服务端盖章：参数里没有作者字段，作者取自环境（任务编号）
       const author = process.env.PI_DISPATCH_TASK_ID ?? "unknown";
       try {
         const note = store.append(author, typeof a.text === "string" ? a.text : "");
-        return textResult({ ok: true, note });
+        return Promise.resolve(textResult({ ok: true, note }));
       } catch (error) {
-        return textResult({
-          ok: false,
-          error: error instanceof Error ? error.message : String(error),
-        });
+        return Promise.resolve(
+          textResult({
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
       }
     },
   });
@@ -823,12 +830,14 @@ function registerBlackboardTools(pi: ExtensionAPI): void {
       },
       required: [],
     } as never,
-    execute: async (_id, args) => {
+    execute: (_id, args) => {
       const a = args as { after?: string; limit?: number };
       try {
-        return textResult(store.read({ after: a.after, limit: a.limit }));
+        return Promise.resolve(textResult(store.read({ after: a.after, limit: a.limit })));
       } catch (error) {
-        return textResult({ error: error instanceof Error ? error.message : String(error) });
+        return Promise.resolve(
+          textResult({ error: error instanceof Error ? error.message : String(error) }),
+        );
       }
     },
   });

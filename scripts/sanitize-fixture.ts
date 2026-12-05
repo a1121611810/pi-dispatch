@@ -77,7 +77,10 @@ export const PROJECT_CONTEXT_REPLACEMENT = String.raw`<project_context>\nProject
 export function sanitize(text: string): string {
   let out = text;
   for (const { from, to } of REPLACEMENTS) out = out.replace(from, to);
-  out = out.replace(/<project_context>[\s\S]*?<\/project_context>/g, PROJECT_CONTEXT_REPLACEMENT);
+  out = out.replaceAll(
+    /<project_context>[\s\S]*?<\/project_context>/g,
+    PROJECT_CONTEXT_REPLACEMENT,
+  );
   return out;
 }
 
@@ -287,7 +290,7 @@ function scrub(value: unknown): unknown {
 function scrubString(text: string): string {
   // JSON 里嵌 JSON 时斜杠会被转义成 `\/`，正则匹配不到家目录前缀。两者在 JSON 字符串里
   // 等价，先还原再脱——否则「引号里塞了一份日志」这种字段会把家目录原样带出去。
-  let out = text.replace(/\\\//g, "/");
+  let out = text.replaceAll("\\/", "/");
   for (const { from, to } of REPLACEMENTS) out = out.replace(from, to);
   // 正文里的路由组名也要脱：`model` 键上的那个分支只管结构化字段，
   // 散文（推理、工具输出、报告正文）里出现路由组形态同样会命中隐私门禁
@@ -299,7 +302,7 @@ function scrubString(text: string): string {
   // ⚠️ 前缀是**拼出来**的：这个文件自己会被 `check:privacy` 扫，
   // 字面量写在这里等于把路由形态再写一遍（privacy.ts 里的 patternOf 是同样的道理）。
   const routePrefix = ["gr", "oup"].join("");
-  out = out.replace(new RegExp(`\\b${routePrefix}/[a-z0-9][a-z0-9-]*`, "g"), "test/route");
+  out = out.replaceAll(new RegExp(`\\b${routePrefix}/[a-z0-9][a-z0-9-]*`, "g"), "test/route");
   return out;
 }
 

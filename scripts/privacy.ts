@@ -48,7 +48,7 @@ export const KNOWN_ROUTE_GROUP_NAMES: readonly string[] = ["cheap" + "-first", "
 
 /** 从数据构造正则：名字里可能有正则元字符，一律转义。 */
 function patternOf(literal: string): string {
-  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return literal.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**

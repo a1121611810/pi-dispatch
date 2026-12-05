@@ -118,7 +118,7 @@ export function normalizeCodex(lines: Iterable<string>): NormalizedCodex {
     if (item !== undefined) {
       // 历史是 PascalCase，实时是 snake_case——统一去掉分隔符再比，
       // 否则 `file_change` / `agent_message` 全部认不出来（真机重跑门逮到过）。
-      const type = (item.type ?? "").toLowerCase().replace(/[_-]/g, "");
+      const type = (item.type ?? "").toLowerCase().replaceAll(/[_-]/g, "");
       if (type === "commandexecution") {
         const command = unwrapShell(item.command);
         if (command !== undefined) {

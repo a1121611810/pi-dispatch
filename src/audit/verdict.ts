@@ -24,7 +24,7 @@ import type {
 
 const DEFAULT_MAX = Number.POSITIVE_INFINITY;
 
-const squash = (text: string): string => text.replace(/\s+/g, " ").trim();
+const squash = (text: string): string => text.replaceAll(/\s+/g, " ").trim();
 
 /** 命令自述有没有被某条收据兑现。 */
 export function claimHit(claim: CommandClaim, receipts: CommandReceipt[]): boolean {
@@ -63,7 +63,7 @@ export function claimHitIn(claim: CommandClaim, receipt: CommandReceipt): boolea
 /** 这条 shell 命令把内容写进了哪些文件（`>` / `>>` / `tee`）。 */
 function redirectTargets(command: string): string[] {
   // 引号里的 `>` 不是重定向：先把引号内容抹成空串再扫。
-  const bare = command.replace(/'[^']*'/g, "''").replace(/"[^"]*"/g, '""');
+  const bare = command.replaceAll(/'[^']*'/g, "''").replaceAll(/"[^"]*"/g, '""');
   const out: string[] = [];
   const push = (target: string): void => {
     if (target.startsWith("&") || target.startsWith("/dev/") || target === "") return;

@@ -31,7 +31,7 @@ import { hasC0, TASK_STATUSES, type TaskRecord } from "./types.ts";
 
 /** 桶名编码：`--` + 根路径去首斜杠 + / \ : → - + `--`。 */
 export function encodeBucket(projectRoot: string): string {
-  return `--${projectRoot.replace(/^\//, "").replace(/[\\/:\s]+/g, "-")}--`;
+  return `--${projectRoot.replaceAll(/^\//g, "").replaceAll(/[\\/:\s]+/g, "-")}--`;
 }
 
 /** 项目根：向上找 .git 或 .pi（不是裸 cwd）。 */

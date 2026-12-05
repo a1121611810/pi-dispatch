@@ -533,8 +533,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "桶名编码照抄 pi",
     file: "src/core/storage.ts",
-    from: '  return `--${projectRoot.replace(/^\\//, "").replace(/[\\\\/:\\s]+/g, "-")}--`;',
-    to: '  return `--${projectRoot.replace(/^\\//, "").replace(/[\\\\/:]+/g, "-")}--`;',
+    from: "  return `--${projectRoot.replaceAll(/^\\//g, \"\").replaceAll(/[\\\\/:\\s]+/g, \"-\")}--`;",
+    to: "  return `--${projectRoot.replaceAll(/^\\//g, \"\").replaceAll(/[\\\\/:\\s]+/g, \"_\")}--`;",
     test: "test/storage.test.ts",
     red: "桶名编码：分隔符全换 -",
     why: "含空格的路径与 pi 的会话目录对不上",
@@ -3484,6 +3484,16 @@ const CASES: Breakpoint[] = [
     why: "「没有修改 X」里的「修改」被当成改动动词 ⇒ 只读报告被判 unverified",
   },
   {
+    feature: "normalizePath 去尾斜杠必须全局替换（非全局 replaceAll 会抛 TypeError）",
+    file: "src/audit/claims.ts",
+    from: "  let p = raw.trim().replaceAll(\"\\\\\", \"/\").replaceAll(/\\/+$/g, \"\").replaceAll(/^\\.\\//g, \"\");",
+    to: "  let p = raw.trim().replaceAll(\"\\\\\", \"/\").replaceAll(/\\/+$/, \"\").replaceAll(/^\\.\\//g, \"\");",
+    test: "test/session-audit.test.ts",
+    red: "归一：多个尾斜杠全部被去除（非全局 replaceAll 会抛 TypeError）",
+    why: "去掉 g 后 replaceAll 传入非全局正则会运行期抛 TypeError，normalizePath 直接崩",
+    redKeyword: "TypeError",
+  },
+  {
     feature: "完成词绑到「跑过但失败」要降档",
     file: "src/audit/verdict.ts",
     from: "    return !bound.wantOk || !commandHits.includes(bound);",
@@ -4782,7 +4792,7 @@ function isRed(tap: string, title: string): boolean {
 }
 
 function escapeRe(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return text.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** TAP 里指名用例的失败块（not ok 段）。找不到就返回空串。 */

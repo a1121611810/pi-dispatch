@@ -959,7 +959,7 @@ async function withChildTools<T>(
 }
 
 test("适配层：depth>0 时有黑板 env 才注册黑板工具", async () => {
-  const plain = await withChildTools({ PI_DISPATCH_DEPTH: "1" }, async (tools) => tools);
+  const plain = await withChildTools({ PI_DISPATCH_DEPTH: "1" }, (tools) => Promise.resolve(tools));
   assert.deepEqual([...plain.keys()], ["child_report"], "没开黑板 ⇒ 孩子的工具表不变");
 
   const boardRoot = mkdtempSync(join(tmpdir(), "dispatch-board-"));
@@ -971,7 +971,7 @@ test("适配层：depth>0 时有黑板 env 才注册黑板工具", async () => {
       PI_DISPATCH_BLACKBOARD_ID: boardId,
       PI_DISPATCH_TASK_ID: "task-123",
     },
-    async (t) => t,
+    (t) => Promise.resolve(t),
   );
   assert.deepEqual(
     [...tools.keys()].sort(),

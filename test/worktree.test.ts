@@ -65,19 +65,19 @@ function fakeGit(handlers: { [key: string]: { code: number; stdout?: string; std
   calls: string[][];
 } {
   const calls: string[][] = [];
-  const runner: GitRunner = async (args) => {
+  const runner: GitRunner = (args) => {
     calls.push(args);
     for (const [key, result] of Object.entries(handlers)) {
       const [cmd, sub] = key.split(" ");
       if (args[0] === cmd && args[1] === sub) {
-        return {
+        return Promise.resolve({
           code: result.code,
           stdout: result.stdout ?? "",
           stderr: result.stderr ?? "",
-        };
+        });
       }
     }
-    return { code: 0, stdout: "", stderr: "" };
+    return Promise.resolve({ code: 0, stdout: "", stderr: "" });
   };
   return { runner, calls };
 }
@@ -271,7 +271,7 @@ test("观测：孩子换了分支 ⇒ onExpectedBranch false", async () => {
 });
 
 test("worktree：观测失败只记 captureError，不回改终态", async () => {
-  const boom: GitRunner = async () => {
+  const boom: GitRunner = () => {
     throw new Error("git 炸了");
   };
   const info = await observeWorktree(boom, {
@@ -286,9 +286,9 @@ test("worktree：观测失败只记 captureError，不回改终态", async () =>
 
 test("观测：四连 git 各自 5s 超时、建盘仍 30s（不拖住座位归还）", async () => {
   const timeouts: Array<number | undefined> = [];
-  const runner: GitRunner = async (_args, _cwd, timeoutMs) => {
+  const runner: GitRunner = (_args, _cwd, timeoutMs) => {
     timeouts.push(timeoutMs);
-    return { code: 0, stdout: "", stderr: "" };
+    return Promise.resolve({ code: 0, stdout: "", stderr: "" });
   };
   await observeWorktree(runner, { path: tmpdir(), branch: branchNameFor("t"), baseCommit: "abc" });
   assert.deepEqual(

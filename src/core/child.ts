@@ -106,7 +106,7 @@ export const SUBAGENT_CONTEXT_BLOCK = [
 
 /** 块内吞用户原文的地方做实体转义——未转义的 <> 会伪造标签、破坏块边界。 */
 function escapeXmlText(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
 /** 回执工具名——契约块与解析器共用，别写两处。 */
@@ -1159,13 +1159,15 @@ function claimSatisfied(
   const wantOk = claim.exitCode === 0;
   const claimTruncated =
     claim.command.length >= VERIFIED_COMMAND_MAX_CHARS && claim.command.endsWith("…");
-  const claimText = claim.command.replace(/\s+/g, " ").trim();
+  const claimText = claim.command.replaceAll(/\s+/g, " ").trim();
   const usable = (command: string): boolean => !wantOk || !failed.includes(command);
 
   // 照实抄整串（含多行）永远算兑现——「commands exactly as run」写的就该认，
   // 不该因为观测侧不按换行切而冤枉它。
   if (
-    observed.some((command) => usable(command) && command.replace(/\s+/g, " ").trim() === claimText)
+    observed.some(
+      (command) => usable(command) && command.replaceAll(/\s+/g, " ").trim() === claimText,
+    )
   ) {
     return true;
   }
@@ -1367,7 +1369,7 @@ export function scanCommand(command: string, splitNewlines: boolean): CommandSeg
   let current = "";
 
   const takeTokens = (): string[] => {
-    const tokens = current.trim().replace(/\s+/g, " ").split(" ").filter(Boolean);
+    const tokens = current.trim().replaceAll(/\s+/g, " ").split(" ").filter(Boolean);
     // 环境变量前缀（FOO=1 cmd）不是命令本体：声称 `pnpm test` 不该被 `FOO=1` 挡住。
     while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0]!)) tokens.shift();
     current = "";

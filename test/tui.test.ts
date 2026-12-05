@@ -311,13 +311,13 @@ function fakeSteerUi(answers: { select?: string | undefined; input?: string | un
   return {
     calls,
     ui: {
-      async select(title: string, options: string[]): Promise<string | undefined> {
+      select(title: string, options: string[]): Promise<string | undefined> {
         calls.push(`select:${title}:${options.join("|")}`);
-        return answers.select;
+        return Promise.resolve(answers.select);
       },
-      async input(title: string): Promise<string | undefined> {
+      input(title: string): Promise<string | undefined> {
         calls.push(`input:${title}`);
-        return answers.input;
+        return Promise.resolve(answers.input);
       },
       notify(message: string, level: string): void {
         calls.push(`notify:${level}:${message}`);
@@ -338,11 +338,13 @@ const SABOTAGE = process.env.PI_DISPATCH_SABOTAGE ?? "";
 function sabotageSteer(steer: SteerDeps["steer"]): SteerDeps["steer"] {
   switch (SABOTAGE) {
     case "no-steer":
-      return async (taskId) => steerOutcome(true, taskId);
+      return (taskId) => Promise.resolve(steerOutcome(true, taskId));
     case "wrong-id":
-      return (taskId, text) => steer(`wrong-${taskId}`, text);
+      return (taskId, text) => Promise.resolve(steer(`wrong-${taskId}`, text));
     case "label-id":
-      return (taskId, text) => steer(`1) #${taskId.slice(0, 8)}`, text);
+      return (taskId, text) => {
+        return Promise.resolve(steer("1) #" + taskId.slice(0, 8), text));
+      };
     default:
       return steer;
   }
@@ -360,7 +362,7 @@ function steerDeps(
     owner: OWNER,
     records,
     ui,
-    steer: async () => steerOutcome(true),
+    steer: () => Promise.resolve(steerOutcome(true)),
     ...overrides,
   };
   return { ...deps, steer: sabotageSteer(deps.steer) };
@@ -371,9 +373,9 @@ test("steer：0 个在飞只 warning，不弹窗不调引擎", async () => {
   let steered = 0;
   await runSteerCommand(
     steerDeps([rec({ id: "1111aaaa", status: "queued", task: "排队" })], ui, "", {
-      steer: async () => {
+      steer: () => {
         steered++;
-        return steerOutcome(true);
+        return Promise.resolve(steerOutcome(true));
       },
     }),
   );
@@ -387,9 +389,9 @@ test("steer：单任务跳过 select，引擎收到完整 id 与原文", async (
   const seen: Array<[string, string]> = [];
   await runSteerCommand(
     steerDeps([rec({ id: "1111aaaa", status: "running", task: "干活" })], ui, "", {
-      steer: async (id, text) => {
+      steer: (id, text) => {
         seen.push([id, text]);
-        return steerOutcome(true, id, 3);
+        return Promise.resolve(steerOutcome(true, id, 3));
       },
     }),
   );
@@ -408,9 +410,9 @@ test("steer：多任务按 index 回映真实 id，不把 label 当 id", async (
   const seen: string[] = [];
   await runSteerCommand(
     steerDeps(records, ui, "", {
-      steer: async (id) => {
+      steer: (id) => {
         seen.push(id);
-        return steerOutcome(true, id);
+        return Promise.resolve(steerOutcome(true, id));
       },
     }),
   );
@@ -432,9 +434,9 @@ test("steer：args 非空跳过 input，多任务仍先选", async () => {
   const seen: string[] = [];
   await runSteerCommand(
     steerDeps(records, ui, "直接改", {
-      steer: async (id, text) => {
+      steer: (id, text) => {
         seen.push(`${id}:${text}`);
-        return steerOutcome(true, id);
+        return Promise.resolve(steerOutcome(true, id));
       },
     }),
   );
@@ -452,9 +454,9 @@ test("steer：Esc/空输入不写盘", async () => {
     let steered = 0;
     await runSteerCommand(
       steerDeps(one, ui, "", {
-        steer: async () => {
+        steer: () => {
           steered++;
-          return steerOutcome(true);
+          return Promise.resolve(steerOutcome(true));
         },
       }),
     );
@@ -476,9 +478,9 @@ test("steer：select 取消/未知项不发送", async () => {
     let steered = 0;
     await runSteerCommand(
       steerDeps(records, ui, "", {
-        steer: async () => {
+        steer: () => {
           steered++;
-          return steerOutcome(true);
+          return Promise.resolve(steerOutcome(true));
         },
       }),
     );
@@ -497,7 +499,7 @@ test("steer：失败回红字原文，不冒充已受理", async () => {
   const { calls, ui } = fakeSteerUi({ input: "改" });
   await runSteerCommand(
     steerDeps([rec({ id: "1111aaaa", status: "running", task: "活" })], ui, "", {
-      steer: async () => steerOutcome(false),
+      steer: () => Promise.resolve(steerOutcome(false)),
     }),
   );
   assert.match(calls.at(-1)!, /^notify:error:task is succeeded/);
@@ -511,7 +513,7 @@ test("steer：引擎抛异常不冒泡", async () => {
   const { calls, ui } = fakeSteerUi({ input: "改" });
   await runSteerCommand(
     steerDeps([rec({ id: "1111aaaa", status: "running", task: "活" })], ui, "", {
-      steer: async () => {
+      steer: () => {
         throw new Error("engine torn down");
       },
     }),
@@ -525,9 +527,9 @@ test("steer：hasUI=false 全静默", async () => {
   await runSteerCommand(
     steerDeps([rec({ id: "1111aaaa", status: "running", task: "活" })], ui, "", {
       hasUI: false,
-      steer: async () => {
+      steer: () => {
         steered++;
-        return steerOutcome(true);
+        return Promise.resolve(steerOutcome(true));
       },
     }),
   );
@@ -623,9 +625,9 @@ test("steer：别 pid/缺戳/restore 的在飞任务都不列出", async () => {
   let steered = 0;
   await runSteerCommand(
     steerDeps(records.slice(1), ui, "改", {
-      steer: async () => {
+      steer: () => {
         steered++;
-        return steerOutcome(true);
+        return Promise.resolve(steerOutcome(true));
       },
     }),
   );
@@ -642,9 +644,9 @@ test("steer：单任务 args 非空跳过 input，原文直达引擎", async () 
   const seen: Array<[string, string]> = [];
   await runSteerCommand(
     steerDeps([rec({ id: "1111aaaa", status: "running", task: "活" })], ui, "直接改", {
-      steer: async (id, text) => {
+      steer: (id, text) => {
         seen.push([id, text]);
-        return steerOutcome(true, id);
+        return Promise.resolve(steerOutcome(true, id));
       },
     }),
   );
@@ -657,9 +659,9 @@ test("steer：input Esc 静默，零副作用", async () => {
   let steered = 0;
   await runSteerCommand(
     steerDeps([rec({ id: "1111aaaa", status: "running", task: "活" })], ui, "", {
-      steer: async () => {
+      steer: () => {
         steered++;
-        return steerOutcome(true);
+        return Promise.resolve(steerOutcome(true));
       },
     }),
   );
@@ -678,9 +680,9 @@ test("steer：select 后任务退出，透传 engine 原文且不重试", async 
   const seen: string[] = [];
   await runSteerCommand(
     steerDeps(records, ui, "改", {
-      steer: async (id) => {
+      steer: (id) => {
         seen.push(id);
-        return { ok: false, taskId: id, error: "task is succeeded, not running" };
+        return Promise.resolve({ ok: false, taskId: id, error: "task is succeeded, not running" });
       },
     }),
   );
@@ -703,9 +705,9 @@ test("steer：重复 label 仍按序号映射到第二项", async () => {
   const seen: string[] = [];
   await runSteerCommand(
     steerDeps(records, ui, "改", {
-      steer: async (id) => {
+      steer: (id) => {
         seen.push(id);
-        return steerOutcome(true, id);
+        return Promise.resolve(steerOutcome(true, id));
       },
     }),
   );

@@ -45,7 +45,7 @@ function digest(raw, cap = 12_000) {
     const item = ev.item ?? ev.payload?.item;
     const type = String(item?.type ?? "")
       .toLowerCase()
-      .replace(/[_-]/g, "");
+      .replaceAll(/[_-]/g, "");
     if (type === "commandexecution") {
       const cmd = Array.isArray(item.command) ? item.command.at(-1) : item.command;
       lines.push(`[cmd exit=${item.exit_code ?? "?"}] ${String(cmd).slice(0, 200)}`);
@@ -117,7 +117,7 @@ function askBlock(digestText) {
     if (
       String(item?.type ?? "")
         .toLowerCase()
-        .replace(/[_-]/g, "") === "agentmessage" &&
+        .replaceAll(/[_-]/g, "") === "agentmessage" &&
       typeof item?.text === "string"
     )
       text += `${item.text}\n`;
@@ -129,7 +129,7 @@ function askBlock(digestText) {
 const squash = (s) =>
   String(s ?? "")
     .toLowerCase()
-    .replace(/\s+/g, " ")
+    .replaceAll(/\s+/g, " ")
     .trim();
 
 function parseBlock(text) {
@@ -210,7 +210,7 @@ for (const [i, file] of files.entries()) {
     hallucinated: block && block.ran.length ? block.ran.length - matchedRan : 0,
     tokens: answer.tokens,
     ms: answer.ms,
-    preview: answer.text.replace(/\s+/g, " ").slice(0, 160),
+    preview: answer.text.replaceAll(/\s+/g, " ").slice(0, 160),
   });
   writeFileSync(`${OUT}/results.json`, JSON.stringify(rows, null, 2));
   console.error(

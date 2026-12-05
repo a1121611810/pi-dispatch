@@ -490,7 +490,7 @@ function scanCommand(command, splitNewlines) {
 	const hasHeredoc = command.includes("<<");
 	let current = "";
 	const takeTokens = () => {
-		const tokens = current.trim().replace(/\s+/g, " ").split(" ").filter(Boolean);
+		const tokens = current.trim().replaceAll(/\s+/g, " ").split(" ").filter(Boolean);
 		while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) tokens.shift();
 		current = "";
 		return tokens;
@@ -791,7 +791,7 @@ function splitClauses(sentence) {
 /** 把四个失败短语抹成等长空格：算否定辖域时它们不算否定。 */
 function maskFailPhrases(text) {
 	let out = text;
-	for (const phrase of FAIL_PHRASES) out = out.replace(new RegExp(phrase, "gi"), (m) => " ".repeat(m.length));
+	for (const phrase of FAIL_PHRASES) out = out.replaceAll(new RegExp(phrase, "gi"), (m) => " ".repeat(m.length));
 	return out;
 }
 /** 位置 `at` 是否落在某个否定辖域里（否定词后 12 字以内）。 */
@@ -882,7 +882,7 @@ function looksLikePath(raw) {
 }
 /** 相对路径只归一写法；带 `..` 的才按 cwd 解析成绝对路径。 */
 function normalizePath(raw, cwd) {
-	let p = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "").replace(/^\.\//, "");
+	let p = raw.trim().replaceAll("\\", "/").replaceAll(/\/+$/g, "").replaceAll(/^\.\//g, "");
 	if (!p.includes("..")) return p;
 	const base = typeof cwd === "string" && posix$1.isAbsolute(cwd) ? cwd : "/";
 	p = posix$1.resolve(base, p);
@@ -956,7 +956,7 @@ function extractClaims(report) {
 }
 // src/audit/verdict.ts
 const DEFAULT_MAX = Number.POSITIVE_INFINITY;
-const squash = (text) => text.replace(/\s+/g, " ").trim();
+const squash = (text) => text.replaceAll(/\s+/g, " ").trim();
 /** 命令自述有没有被某条收据兑现。 */
 function claimHit(claim, receipts) {
 	return receipts.some((receipt) => claimHitIn(claim, receipt));
@@ -981,7 +981,7 @@ function claimHitIn(claim, receipt) {
 /** 从事件里收收据。路径保最先 N 条、命令保最近 N 条——与 core 一致。 */
 /** 这条 shell 命令把内容写进了哪些文件（`>` / `>>` / `tee`）。 */
 function redirectTargets(command) {
-	const bare = command.replace(/'[^']*'/g, "''").replace(/"[^"]*"/g, "\"\"");
+	const bare = command.replaceAll(/'[^']*'/g, "''").replaceAll(/"[^"]*"/g, "\"\"");
 	const out = [];
 	const push = (target) => {
 		if (target.startsWith("&") || target.startsWith("/dev/") || target === "") return;
@@ -1229,7 +1229,7 @@ function normalizeCodex(lines) {
 		const topItem = topType === "item.completed" ? record.item ?? void 0 : void 0;
 		const item = envelopeItem ?? topItem;
 		if (item !== void 0) {
-			const type = (item.type ?? "").toLowerCase().replace(/[_-]/g, "");
+			const type = (item.type ?? "").toLowerCase().replaceAll(/[_-]/g, "");
 			if (type === "commandexecution") {
 				const command = unwrapShell(item.command);
 				if (command !== void 0) commands.push({
@@ -1537,7 +1537,7 @@ function normalizeKimi(lines) {
 	let bufferStep = null;
 	const flush = () => {
 		if (buffer.length === 0) return;
-		const text = buffer.join("\n").replace(THINK_BLOCK, "").trim();
+		const text = buffer.join("\n").replaceAll(THINK_BLOCK, "").trim();
 		buffer = [];
 		bufferStep = null;
 		lastSteerText = null;
@@ -1790,7 +1790,7 @@ const textOf = (content) => {
 	return parts.join("\n");
 };
 /** 正则里要按字面用的字符。 */
-const escapeRe = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const escapeRe = (value) => value.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /**
 * PTC 子调用的退出码：`PTC Bash child <child_tool_call_id> completed with exit code N`。
 *

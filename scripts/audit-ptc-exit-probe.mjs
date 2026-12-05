@@ -90,7 +90,7 @@ const textOf = (content) => {
   return out;
 };
 
-const escapeRe = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const escapeRe = (value) => value.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** PTC 专属 marker 按 child id 配对：一条结果里多条子调用时不会张冠李戴。 */
 const ptcMarkerOf = (output, childId) =>
   childId === undefined
@@ -165,7 +165,7 @@ for (const root of ROOTS) {
         counts.clean++;
         const command =
           child.input && typeof child.input.command === "string" ? child.input.command : "";
-        const item = { file, command, tail: output.slice(-300).replace(/\s+/g, " ").trim() };
+        const item = { file, command, tail: output.slice(-300).replaceAll(/\s+/g, " ").trim() };
         if (HARD_ERROR.some((re) => re.test(output))) suspect.push(item);
         else clean.push(item);
       }

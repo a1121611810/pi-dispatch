@@ -14,7 +14,9 @@
     "typescript/no-extraneous-class": "off",
     "unicorn/consistent-function-scoping": "off",
     "unicorn/no-array-sort": "off",
-    "unicorn/no-array-reverse": "off"
+    "unicorn/no-array-reverse": "off",
+    "unicorn/prefer-string-replace-all": "error",
+    "eslint/require-await": "error"
   },
   "ignorePatterns": ["dist/**"],
   "overrides": [

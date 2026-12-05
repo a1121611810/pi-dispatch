@@ -106,7 +106,7 @@ function splitClauses(sentence: string): string[] {
 function maskFailPhrases(text: string): string {
   let out = text;
   for (const phrase of FAIL_PHRASES) {
-    out = out.replace(new RegExp(phrase, "gi"), (m) => " ".repeat(m.length));
+    out = out.replaceAll(new RegExp(phrase, "gi"), (m) => " ".repeat(m.length));
   }
   return out;
 }
@@ -182,7 +182,7 @@ function looksLikePath(raw: string): boolean {
 
 /** 相对路径只归一写法；带 `..` 的才按 cwd 解析成绝对路径。 */
 export function normalizePath(raw: string, cwd?: string): string {
-  let p = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "").replace(/^\.\//, "");
+  let p = raw.trim().replaceAll("\\", "/").replaceAll(/\/+$/g, "").replaceAll(/^\.\//g, "");
   if (!p.includes("..")) return p;
   const base = typeof cwd === "string" && posix.isAbsolute(cwd) ? cwd : "/";
   p = posix.resolve(base, p);

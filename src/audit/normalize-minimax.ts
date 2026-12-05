@@ -150,7 +150,7 @@ interface PendingTool {
 }
 
 /** 正则里要按字面用的字符。 */
-const escapeRe = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const escapeRe = (value: string): string => value.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
  * PTC 子调用的退出码：`PTC Bash child <child_tool_call_id> completed with exit code N`。

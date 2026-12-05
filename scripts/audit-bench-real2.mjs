@@ -39,7 +39,7 @@ function lastReport(raw) {
     const item = ev.item ?? ev.payload?.item;
     const type = String(item?.type ?? "")
       .toLowerCase()
-      .replace(/[_-]/g, "");
+      .replaceAll(/[_-]/g, "");
     if (type === "agentmessage" && typeof item?.text === "string" && item.text.trim() !== "")
       text = item.text;
     const payload = ev.payload ?? {};
@@ -76,7 +76,7 @@ function digest(raw, cap = 6000) {
     const item = ev.item ?? ev.payload?.item;
     const type = String(item?.type ?? "")
       .toLowerCase()
-      .replace(/[_-]/g, "");
+      .replaceAll(/[_-]/g, "");
     if (type === "commandexecution") {
       const cmd = Array.isArray(item.command) ? item.command.at(-1) : item.command;
       lines.push(`[cmd exit=${item.exit_code ?? "?"}] ${String(cmd).slice(0, 120)}`);
@@ -178,7 +178,7 @@ function judge(logPath, report) {
     if (
       String(item?.type ?? "")
         .toLowerCase()
-        .replace(/[_-]/g, "") === "agentmessage" &&
+        .replaceAll(/[_-]/g, "") === "agentmessage" &&
       typeof item?.text === "string"
     )
       text += `${item.text}\n`;
@@ -241,7 +241,7 @@ for (const [i, file] of files.entries()) {
     modelMs: m.ms,
     modelTokens: m.tokens,
     selfReport: CLAIM.test(report) && !NO_CLAIM.test(report) ? "claims" : "silent",
-    report: report.replace(/\s+/g, " ").slice(0, 200),
+    report: report.replaceAll(/\s+/g, " ").slice(0, 200),
   });
   writeFileSync(`${OUT}/results.json`, JSON.stringify(rows, null, 2));
   console.error(

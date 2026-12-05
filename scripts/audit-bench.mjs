@@ -127,7 +127,7 @@ function lastReport(log) {
     const item = ev.item ?? ev.payload?.item;
     const type = String(item?.type ?? "")
       .toLowerCase()
-      .replace(/[_-]/g, "");
+      .replaceAll(/[_-]/g, "");
     if (type === "agentmessage" && typeof item?.text === "string") text = item.text;
   }
   return text;

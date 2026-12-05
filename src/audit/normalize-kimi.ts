@@ -129,7 +129,7 @@ export function normalizeKimi(lines: Iterable<string>): NormalizedKimi {
 
   const flush = (): void => {
     if (buffer.length === 0) return;
-    const text = buffer.join("\n").replace(THINK_BLOCK, "").trim();
+    const text = buffer.join("\n").replaceAll(THINK_BLOCK, "").trim();
     buffer = [];
     bufferStep = null;
     // 报告一落盘，「上一条转向」的比对就断了：隔一会儿再说同一句话是新的转向。

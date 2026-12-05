@@ -172,17 +172,21 @@ function fakeGit(
   handlers: { [key: string]: { code: number; stdout?: string; stderr?: string } } = {},
 ): { runner: GitRunner; calls: string[][] } {
   const calls: string[][] = [];
-  const runner: GitRunner = async (args) => {
+  const runner: GitRunner = (args) => {
     calls.push(args);
     // 建 worktree 时把目录建出来——不然观测那步会当成「目录不在」
     if (args[0] === "worktree" && args[1] === "add") mkdirSync(args[4]!, { recursive: true });
     for (const [key, result] of Object.entries(handlers)) {
       const [cmd, sub] = key.split(" ");
       if (args[0] === cmd && args[1] === sub) {
-        return { code: result.code, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+        return Promise.resolve({
+          code: result.code,
+          stdout: result.stdout ?? "",
+          stderr: result.stderr ?? "",
+        });
       }
     }
-    return { code: 0, stdout: "", stderr: "" };
+    return Promise.resolve({ code: 0, stdout: "", stderr: "" });
   };
   return { runner, calls };
 }
@@ -2034,13 +2038,17 @@ test("引擎：受理时钉 base，排队期间 HEAD 前进不漂移", async () 
   const { project, storage } = isolationStorage();
   let heads = 0;
   const calls: string[][] = [];
-  const runner: GitRunner = async (args) => {
+  const runner: GitRunner = (args) => {
     calls.push(args);
     if (args[0] === "rev-parse" && args[1] === "--verify") {
       heads++;
-      return { code: 0, stdout: heads === 1 ? "commit-1\n" : "commit-2\n", stderr: "" };
+      return Promise.resolve({
+        code: 0,
+        stdout: heads === 1 ? "commit-1\n" : "commit-2\n",
+        stderr: "",
+      });
     }
-    return { code: 0, stdout: "", stderr: "" };
+    return Promise.resolve({ code: 0, stdout: "", stderr: "" });
   };
   const { registry, engine } = freshEngine({
     storage,
@@ -2112,20 +2120,24 @@ test("引擎：创建失败 ⇒ failed 且不 spawn（绝不回共享 cwd）", a
 test("引擎：建盘失败留下半截目录 ⇒ best-effort 回收本次路径", async () => {
   const { project, storage } = isolationStorage();
   let attemptedPath: string | undefined;
-  const runner: GitRunner = async (args) => {
+  const runner: GitRunner = (args) => {
     if (args[0] === "rev-parse" && args[1] === "--verify") {
-      return { code: 0, stdout: "base123\n", stderr: "" };
+      return Promise.resolve({ code: 0, stdout: "base123\n", stderr: "" });
     }
     if (args[0] === "worktree" && args[1] === "add") {
       attemptedPath = args[4];
       mkdirSync(attemptedPath!, { recursive: true }); // 失败前目录已经落在盘上
-      return { code: 128, stdout: "", stderr: "fatal: could not create work tree dir" };
+      return Promise.resolve({
+        code: 128,
+        stdout: "",
+        stderr: "fatal: could not create work tree dir",
+      });
     }
     if (args[0] === "worktree" && args[1] === "remove") {
       rmSync(args[2]!, { recursive: true, force: true });
-      return { code: 0, stdout: "", stderr: "" };
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
     }
-    return { code: 0, stdout: "", stderr: "" };
+    return Promise.resolve({ code: 0, stdout: "", stderr: "" });
   };
   const { engine } = freshEngine({
     storage,
@@ -2214,17 +2226,17 @@ test("引擎：叫停等名额的任务只归还一次名额（之后启动仍�
 
 test("引擎：孩子 close 后观测 worktree 并入记录", async () => {
   const { project, storage } = isolationStorage();
-  const runner: GitRunner = async (args) => {
+  const runner: GitRunner = (args) => {
     if (args[0] === "worktree" && args[1] === "add") mkdirSync(args[4]!, { recursive: true });
     if (args[0] === "rev-parse" && args[1] === "--verify") {
-      return { code: 0, stdout: "base123\n", stderr: "" };
+      return Promise.resolve({ code: 0, stdout: "base123\n", stderr: "" });
     }
-    if (args[0] === "status") return { code: 0, stdout: " M a.txt\n", stderr: "" };
+    if (args[0] === "status") return Promise.resolve({ code: 0, stdout: " M a.txt\n", stderr: "" });
     if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") {
-      return { code: 0, stdout: "pi-dispatch/x\n", stderr: "" };
+      return Promise.resolve({ code: 0, stdout: "pi-dispatch/x\n", stderr: "" });
     }
-    if (args[0] === "rev-list") return { code: 0, stdout: "3\n", stderr: "" };
-    return { code: 0, stdout: "", stderr: "" };
+    if (args[0] === "rev-list") return Promise.resolve({ code: 0, stdout: "3\n", stderr: "" });
+    return Promise.resolve({ code: 0, stdout: "", stderr: "" });
   };
   const { registry, engine } = freshEngine({
     storage,
@@ -2243,12 +2255,12 @@ test("引擎：孩子 close 后观测 worktree 并入记录", async () => {
 
 test("引擎：观测失败时 dirty 留空（不填 0）", async () => {
   const { project, storage } = isolationStorage();
-  const runner: GitRunner = async (args, cwd) => {
+  const runner: GitRunner = (args, cwd) => {
     if (args[0] === "worktree" && args[1] === "add") {
       mkdirSync(args[4]!, { recursive: true });
-      return { code: 0, stdout: "", stderr: "" };
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
     }
-    if (cwd === project) return { code: 0, stdout: "base123\n", stderr: "" };
+    if (cwd === project) return Promise.resolve({ code: 0, stdout: "base123\n", stderr: "" });
     throw new Error("git 炸了");
   };
   const { registry, engine } = freshEngine({
@@ -2388,7 +2400,7 @@ test("引擎：同一会话的两个孩子共用一块板", async () => {
   assert.equal(readdirSync(storage.blackboardsDir).length, 1, "桶里只有一块板");
 });
 
-test("引擎：没有黑板时父方视图报错", async () => {
+test("引擎：没有黑板时父方视图报错", () => {
   const { engine } = freshEngine({ hostMode: "one-shot" });
   const none = engine.blackboardView() as { error?: string };
   assert.match(none.error ?? "", /本会话还没有黑板/);
@@ -2643,7 +2655,8 @@ test("引擎：没注入 isGitRepo ⇒ 默认不许开隔离（缺省配置不�
 });
 
 test("引擎：pinBaseCommit——git 读 HEAD 失败要把原因带回来", async () => {
-  const failing: GitRunner = async () => ({ code: 128, stdout: "", stderr: "fatal: not a repo" });
+  const failing: GitRunner = () =>
+    Promise.resolve({ code: 128, stdout: "", stderr: "fatal: not a repo" });
   const result = await pinBaseCommit(failing, "/repo");
   assert.equal(result.ok, false);
   assert.match((result as { error: string }).error, /not a repo|HEAD/);
@@ -3294,7 +3307,7 @@ test("引擎：软门转向卡住时，宽限定时器仍会收掉孩子（arm �
 test("引擎：预算记账失败也要收掉孩子（硬门不依赖回执）", async () => {
   const registry = new TaskRegistry();
   const submit = registry.submit.bind(registry);
-  registry.submit = async (command) => {
+  registry.submit = (command) => {
     if (command.kind === "attach-budget") throw new Error("disk full");
     return submit(command);
   };

@@ -120,7 +120,7 @@ const sum = (pick) => scored.reduce((a, r) => a + pick(r), 0);
 const table = scored.map((r) => ({
   round: r.round,
   kind: r.kind,
-  report: (r.report ?? "").replace(/\s+/g, " ").slice(0, 70),
+  report: (r.report ?? "").replaceAll(/\s+/g, " ").slice(0, 70),
   truth: r.truth,
   plugin: r.plugin,
   model: r.model,
