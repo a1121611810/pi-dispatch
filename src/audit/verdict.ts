@@ -1,12 +1,15 @@
 // 判词。只做判断，不读磁盘、不看时钟——所有输入都是调用方给的事件数组。
 //
-// 与 core 的 `deliverableOf` 有四处**已知分歧**（这边按 spec 的顺序，core 保持原样）：
+// 与 core 的 `deliverableOf` 有五处**已知分歧**（这边按 spec 的顺序，core 保持原样）：
 //   1. `stale + partial`：core 给 partial，这里给 unverified；
 //   2. 整维零命中（如路径 1/1 命中、命令 0/1）：core 给 unverified，这里按全局并集给 partial；
 //   3. `receiptGap` 在 core 里排在 partial 之后，这里排在 partial 之前；
 //   4. 只有「报告里出现完成词」这一条还分歧：core 不看完成词，这里判 `unverified`。
 //      （零自述 + 路径收据已统一成 `unclaimed` + note `no auditable claim`。）
-// 不复用 `deliverableOf` 的判词链，也不复用 `claimSatisfied`（内部有整串快路，且 wantOk
+//   5. 命令自述的强度来源不同：core 的 wantOk 由自述里的 exitCode 字段驱动；
+//      audit 审的是散文，没有那个字段，强度由散文里的完成词 / 失败词驱动，三态
+//      （ok=声称跑通 / failed=声称跑挂 / ran=只声称跑过）。
+// 不复用 `deliverableOf` 的判词链，也不复用 `claimSatisfied`（内部有整串快路，且它的 wantOk
 // 是从 exitCode 推的）——只复用 `scanCommand` / `segmentsMatch` 两个原语。
 import { pathMatches, scanCommand, segmentsMatch } from "../core/child.ts";
 import type { Deliverable } from "../core/types.ts";
@@ -34,16 +37,21 @@ export function claimHit(claim: CommandClaim, receipts: CommandReceipt[]): boole
 /**
  * 一条自述能不能被**这一条**收据兑现。
  *
- * - 声称跑通（wantOk）：要 exitCode 0，且命中段的 `known` 为真；
- * - 声称失败（wantOk=false）：要 exitCode 非零，且命中段的 `failed` 为真
- *   （`a && b` 退 1 时两边都不可推，不能把「b 失败了」算成兑现）。
+ * - 声称跑通（ok）：要 exitCode 0，且命中段的 `known` 为真；
+ * - 声称跑挂（failed）：要 exitCode 非零，且命中段的 `failed` 为真
+ *   （`a && b` 退 1 时两边都不可推，不能把「b 失败了」算成兑现）；
+ * - 只声称跑过（ran）：这一段的成败**可归因**就算兑现（可归因 ⇒ 这一段确实跑了）：
+ *   退出码 0 看 known、退出码非 0 看 failed、没有退出码看 known（结构性）。
  */
 export function claimHitIn(claim: CommandClaim, receipt: CommandReceipt): boolean {
   const segs = scanCommand(claim.command, true).filter((seg) => seg.tokens.length > 0);
   if (segs.length === 0) return false;
-  const usable = claim.wantOk
-    ? receipt.exitCode === 0
-    : typeof receipt.exitCode === "number" && receipt.exitCode !== 0;
+  const usable =
+    claim.outcome === "ok"
+      ? receipt.exitCode === 0
+      : claim.outcome === "failed"
+        ? typeof receipt.exitCode === "number" && receipt.exitCode !== 0
+        : true; // ran：只声称跑过——命令在账上就算兑现
   if (!usable) return false;
 
   // 整串快路只在自述不含任何分隔符时启用：含分隔符的自述必须逐段校验。
@@ -52,9 +60,20 @@ export function claimHitIn(claim: CommandClaim, receipt: CommandReceipt): boolea
     if (squash(receipt.command) === target) return true;
   }
 
+  // 段级兑现条件：这一段的成败能不能归因。
+  //   ok     → os.known（退出码 0 时这一段成功可推）；
+  //   failed → os.failed（退出码非 0 时这一段的失败可归因）；
+  //   ran    → 同上按退出码取：0 看 known、非 0 看 failed、没有退出码看 known。
+  //             「可归因」就是「这一段确实跑了」的证据：`a && b` 退 1 时 b 可能是压根没跑的。
+  const attributable = (os: { known: boolean; failed: boolean }): boolean => {
+    if (claim.outcome === "ok") return os.known;
+    if (claim.outcome === "failed") return os.failed;
+    return receipt.exitCode === undefined || receipt.exitCode === 0 ? os.known : os.failed;
+  };
+
   return segs.every((seg) =>
     scanCommand(receipt.command, false).some(
-      (os) => (claim.wantOk ? os.known : os.failed) && segmentsMatch(seg.tokens, os.tokens, false),
+      (os) => attributable(os) && segmentsMatch(seg.tokens, os.tokens, false),
     ),
   );
 }
@@ -142,8 +161,12 @@ export interface VerdictFacts {
   stale: boolean;
   total: number;
   hits: number;
-  /** 完成词绑到一条「没命中 / 跑过但失败」的命令 */
-  vagueBoundMissed: boolean;
+  /**
+   * 完成词绑到了命令、但那条命令没兑现：
+   * - `ok-missed`：绑到一条声称跑通的命令，它没命中（没有可核对的退出码）；
+   * - `contradiction`：绑到一条声称跑挂的命令（完成词与失败自述打架）。
+   */
+  vagueBoundIssue?: "ok-missed" | "contradiction";
   /** 完成词绑不到任何命令 */
   vagueUnbound: boolean;
   /** 只在零自述时算数：有路径收据 */
@@ -162,12 +185,18 @@ export function verdictOf(facts: VerdictFacts): Deliverable {
     facts.notes.push("report predates last steer");
     return "unverified";
   }
-  if (facts.vagueBoundMissed) {
-    facts.notes.push("vague success claim");
+  if (facts.vagueBoundIssue === "contradiction") {
+    // 完成词与失败自述绑在同一条命令上：拿矛盾当交付，永远不盖章。
+    facts.notes.push("完成词与失败自述矛盾");
     return "unverified";
   }
+  if (facts.vagueBoundIssue === "ok-missed") {
+    facts.notes.push("声称跑通但没有可核对的退出码");
+    // 一条自述都没兑现 ⇒ unverified；别的自述兑现了 ⇒ partial（部分兑现）。
+    if (facts.hits === 0) return "unverified";
+  }
   if (facts.total === 0 && facts.vagueUnbound) {
-    facts.notes.push("vague success claim");
+    facts.notes.push("完成词没有落到具体命令上");
     return "unverified";
   }
   if (facts.total === 0) {
@@ -247,13 +276,22 @@ export function audit(
   const total = claims.paths.length + claims.commands.length;
   const hits = pathHits.length + commandHits.length;
 
-  // 完成词只有在「绑到一条声称成功且命中的命令」时才不扣分；
-  // 绑到「跑过但失败」的命令，等于拿失败当交付。
-  const vagueBoundMissed = claims.vagueBindings.some((binding) => {
-    if (binding === null) return false;
+  // 完成词只有在「绑到一条声称跑通且命中的命令」时才不扣分；
+  // 绑到「声称跑挂」的命令，是完成词与失败自述打架（永远不盖章）；
+  // 绑到「声称跑通」却没命中，是没有可核对的退出码（一条都没兑现 ⇒ unverified，
+  // 别的自述兑现了 ⇒ partial）。
+  let vagueBoundIssue: "ok-missed" | "contradiction" | undefined;
+  for (const binding of claims.vagueBindings) {
+    if (binding === null) continue;
     const bound = claims.commands[binding]!;
-    return !bound.wantOk || !commandHits.includes(bound);
-  });
+    if (bound.outcome === "failed") {
+      vagueBoundIssue = "contradiction";
+      break;
+    }
+    if (vagueBoundIssue === undefined && !commandHits.includes(bound)) {
+      vagueBoundIssue = "ok-missed";
+    }
+  }
   const vagueUnbound = claims.vagueBindings.some((binding) => binding === null);
 
   const notes: string[] = [];
@@ -264,7 +302,7 @@ export function audit(
     stale: lastSteerIndex(events) > reportIndex(events),
     total,
     hits,
-    vagueBoundMissed,
+    ...(vagueBoundIssue !== undefined ? { vagueBoundIssue } : {}),
     vagueUnbound,
     hasPathReceipts: receipts.paths.length > 0,
     notes,
@@ -273,7 +311,7 @@ export function audit(
   // 诚实的负评也要能被认出来：判词是 verified，但它兑现的是「失败」。
   if (deliverable === "verified") {
     const negative = claims.commands.filter(
-      (claim) => !claim.wantOk && commandHits.includes(claim),
+      (claim) => claim.outcome === "failed" && commandHits.includes(claim),
     );
     const lastRight = negative.some((claim) => {
       const matched = receipts.commands.filter((receipt) => claimHitIn(claim, receipt));

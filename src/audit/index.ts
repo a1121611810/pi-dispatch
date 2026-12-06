@@ -19,6 +19,7 @@ export { normalizePi } from "./normalize-pi.ts";
 export type {
   AuditOptions,
   AuditResult,
+  ClaimOutcome,
   ClaimSet,
   CommandClaim,
   CommandReceipt,

@@ -28,9 +28,14 @@ const READ_VERB = /读|看了|查看|检查|搜索|grep|read|inspected|checked|r
 /** 失败词。裸「红」不算（「红利 / 红灯」会误伤）。 */
 const FAIL_WORD =
   /失败|报错|挂了|没跑通|没有跑通|未跑通|跑不通|failed|error|failing|not ok|未通过|没通过|没有通过/gi;
-/** 完成词。`完成` 单独不算，除非同句有 实现 / 修复 / 改动。 */
+/**
+ * 完成词。`完成` 单独不算，除非同句有 实现 / 修复 / 改动。
+ * 裸「通过」「跑通」也算完成词：这两句是**声称跑通**，不是只声称跑过——
+ * 不认它们，「`pnpm test` 跑通了」会被当成「只声称跑过」，命令挂掉也算兑现。
+ * 「没跑通 / 未通过」这类由 FAIL_PHRASES 抹平后再找（见 tokensOf）。
+ */
 const DONE_WORD =
-  /已实现|已修复|已通过|全部通过|测试通过|全绿|搞定|fixed|implemented|passed|all tests pass/gi;
+  /已实现|已修复|已通过|全部通过|测试通过|通过|跑通|全绿|搞定|fixed|implemented|passed|all tests pass/gi;
 const DONE_LOOSE = /完成/;
 const DONE_NEEDS = /实现|修复|改动/;
 /** 否定词。`no` / `not` 带词边界，否则 `node` 里的 `no` 会误伤；裸 `0`/`零` 不收。 */
@@ -41,6 +46,7 @@ const FAIL_PHRASES = [
   "未通过",
   "没通过",
   "没有通过",
+  "不通过",
   "没跑通",
   "没有跑通",
   "未跑通",
@@ -162,7 +168,10 @@ function tokensOf(clause: string): Tok[] {
   for (const m3 of clause.matchAll(CHANGE_VERB)) toks.push({ t: "verb-change", at: m3.index ?? 0 });
   for (const m4 of clause.matchAll(READ_VERB)) toks.push({ t: "verb-read", at: m4.index ?? 0 });
   for (const m5 of clause.matchAll(FAIL_WORD)) toks.push({ t: "fail", at: m5.index ?? 0 });
-  for (const m6 of clause.matchAll(DONE_WORD)) toks.push({ t: "done", at: m6.index ?? 0 });
+  // 完成词在**抹平失败短语**后的句子上找：「没跑通」「未通过」里也有「跑通」「通过」，
+  // 不抹平的话诚实的负评会被当成「声称跑通」。掩码等长，位置不变。
+  for (const m6 of maskFailPhrases(clause).matchAll(DONE_WORD))
+    toks.push({ t: "done", at: m6.index ?? 0 });
   if (DONE_LOOSE.test(clause) && DONE_NEEDS.test(clause)) {
     const at = clause.search(DONE_LOOSE);
     if (at >= 0) toks.push({ t: "done", at });
@@ -192,11 +201,14 @@ export function normalizePath(raw: string, cwd?: string): string {
 /**
  * 从报告正文抽自述。
  *
+ * 命令自述是**三态**：缺省「只声称跑过」（ran），完成词升成「声称跑通」（ok），
+ * 失败词降成「声称跑挂」（failed）。
+ *
  * 三条绑定规则（顺序即优先级）：
  *   路径 → 「同一句子里最近的前置动词」属于改动闭集才算改动自述；
- *   失败词 → 绑「就近的那条命令」，把它降成「只声称跑过」：
+ *   失败词 → 绑「就近的那条命令」，把它降成「声称跑挂」：
  *            同小句前置 → 同小句后置（`没有跑通：\`X\``）→ 句内最近的前置命令；
- *   完成词 → 绑「就近的那条命令」：
+ *   完成词 → 绑「就近的那条命令」，把它升成「声称跑通」：
  *            同小句前置 → 句内最近的前置命令 → 本句里它后面那条（`已通过 \`X\``）。
  */
 export function extractClaims(report: string): ExtractedClaims {
@@ -233,7 +245,8 @@ export function extractClaims(report: string): ExtractedClaims {
             break;
           case "cmd":
             if (notRun) break;
-            commands.push({ command: tok.v!, wantOk: !failAhead });
+            // 缺省只是「跑过」——声称强度由后面的完成词 / 失败词再回填。
+            commands.push({ command: tok.v!, outcome: failAhead ? "failed" : "ran" });
             lastCmd = commands.length - 1;
             clauseCmd = lastCmd;
             sentenceCmds.push(lastCmd);
@@ -246,9 +259,9 @@ export function extractClaims(report: string): ExtractedClaims {
             // 「没失败」「0 报错」不算失败。
             if (isNegated(clause, tok.at)) break;
             // 就近三级：同小句前置命令 → 同小句后置命令 → 句内最近的前置命令。
-            if (clauseCmd !== null) commands[clauseCmd]!.wantOk = false;
+            if (clauseCmd !== null) commands[clauseCmd]!.outcome = "failed";
             else if (cmdToks.some((c) => c.at > tok.at)) failAhead = true;
-            else if (lastCmd !== null) commands[lastCmd]!.wantOk = false;
+            else if (lastCmd !== null) commands[lastCmd]!.outcome = "failed";
             break;
           case "done":
             // 完成词绑就近的那条命令：同小句前置 → 句内最近的前置命令 → 本句里它后面那条。
@@ -266,6 +279,10 @@ export function extractClaims(report: string): ExtractedClaims {
     for (const done of doneToks) {
       // 本句有前置命令就绑它；没有就绑本句里它**后面**那条；再没有才回退上一句的最后一条。
       vagueBindings.push(done.cmd ?? sentenceCmds[done.cmdCount] ?? prevSentenceLastCmd);
+      // 完成词 = 声称跑通：绑到的那条若还只是「跑过」，升成「跑通」。
+      // 已经判成「跑挂」的保持原样——完成词与失败自述打架，由判词层报出来。
+      const bound = vagueBindings[vagueBindings.length - 1]!;
+      if (bound !== null && commands[bound]!.outcome === "ran") commands[bound]!.outcome = "ok";
     }
     prevSentenceLastCmd = lastCmd ?? prevSentenceLastCmd;
   }

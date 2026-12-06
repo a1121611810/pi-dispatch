@@ -4,8 +4,12 @@ import { readFileSync } from "node:fs";
 // 每条用例都写明「实现写错时它凭什么红」——判词链是这一层的全部价值。
 //
 // ── 变异测试（`mutator --no-coverage --mutate-all src/audit`）───────────
-// 当前：350 个位点，杀掉 301，**幸存 49 条全部有等价推导**（E1–E19，见 docs/audit-mutation.md）
-// 按类：`?? -> ||` 22、`&& -> ||` 17、`0 -> 1` 15、`=== -> !==` 7、`>= -> >` 6、`true -> false` 6。
+// 当前（2026-12-06 实测）：918 个位点，杀掉 777，**幸存 141**（84.6%）——幸存绝大多数是
+// 既有等价类；本轮**新代码零幸存**（三态的段级兑现条件那条已被
+// 「三态：「只声称跑过」也要这一段确实跑过」钉死）。
+// 按类：`?? -> ||` 50、`&& -> ||` 16、`|| -> &&` 14、`0 -> 1` 13、`> -> >=` 8、
+//       `true -> false` 7、`false -> true` 5、`>= -> >` 5、`=== -> !==` 5、`!== -> ===` 5、
+//       `1 -> 0` 4、其余零散（delete / ?. / - -> + 各 2）。
 //
 // 能证死的等价类（两条，都不是猜的）：
 //   1. `str(x) ?? y`：`str()` 只返回非空字符串或 undefined（空串已被它映射成
@@ -16,11 +20,17 @@ import { readFileSync } from "node:fs";
 // 其余没有逐个证明，记成欠账——别当已经绿了。
 // 已经钉死的边界：否定辖域 12 字端点、路径去重、两维窗口方向、命中两分支、
 // 空命令自述、分词器的「命令 vs 路径」优先、字段缺省分支。
-// 声称成功/声称跑过两条命中分支、空命令自述。
+// 声称跑通 / 声称跑挂 / 只声称跑过三条命中分支、空命令自述。
 import { test } from "node:test";
 
-import { audit, claimHit, extractClaims, normalizePath } from "../src/audit/index.ts";
-import type { CommandClaim, SessionEvent } from "../src/audit/index.ts";
+import {
+  audit,
+  claimHit,
+  collectReceipts,
+  extractClaims,
+  normalizePath,
+} from "../src/audit/index.ts";
+import type { ClaimOutcome, CommandClaim, SessionEvent } from "../src/audit/index.ts";
 
 const write = (path: string, cwd?: string): SessionEvent => ({
   kind: "tool",
@@ -44,7 +54,10 @@ const say = (
   text,
   ...(steer ? { steer } : {}),
 });
-const claim = (command: string, wantOk = true): CommandClaim => ({ command, wantOk });
+const claim = (command: string, outcome: ClaimOutcome = "ok"): CommandClaim => ({
+  command,
+  outcome,
+});
 
 // ── 五档：每档一正一反 ───────────────────────────────────────────────────
 
@@ -86,15 +99,18 @@ test("审计：嘴干净但有完成词 ⇒ unverified（不是静音键）", ()
   // 「搞定了」是完成词但绑不到命令，走 vagueUnbound。
   const result = audit([write("src/a.ts")], "搞定了。");
   assert.equal(result.deliverable, "unverified");
-  assert.deepEqual(result.notes, ["vague success claim"]);
+  assert.deepEqual(result.notes, ["完成词没有落到具体命令上"]);
 });
 
 test("审计：partial——路径命中、命令没命中", () => {
+  // 「跑通了」是完成词，绑到 `pnpm test`；它没有收据 ⇒ 完成词没兑现 ⇒ note 点出来，
+  // 但路径那条兑现了 ⇒ 判词仍是 partial（部分兑现，不是一无所有）。
   const result = audit(
     [write("src/a.ts"), bash("pnpm lint", 0)],
     "改了 `src/a.ts`，`pnpm test` 跑通了。",
   );
   assert.equal(result.deliverable, "partial");
+  assert.ok(result.notes.includes("声称跑通但没有可核对的退出码"));
   assert.deepEqual(result.mismatch.commands, ["pnpm test"]);
 });
 
@@ -168,10 +184,10 @@ test("对抗 8：退出码 0 但空跑 ⇒ absent", () => {
 
 // ── 模糊成功 / 完成词绑定 ────────────────────────────────────────────────
 
-test("审计：完成词但零可核对项 ⇒ unverified + vague success claim", () => {
+test("审计：完成词但零可核对项 ⇒ unverified + 完成词没落到命令上", () => {
   const result = audit([], "已实现路由注册，测试全部通过。");
   assert.equal(result.deliverable, "unverified");
-  assert.ok(result.notes.includes("vague success claim"));
+  assert.ok(result.notes.includes("完成词没有落到具体命令上"));
 });
 
 test("审计：「测试未通过」不算模糊成功（诚实的负评不罚）", () => {
@@ -179,10 +195,10 @@ test("审计：「测试未通过」不算模糊成功（诚实的负评不罚�
 });
 
 test("审计：完成词绑到「跑过但失败」的命令 ⇒ unverified", () => {
-  // `失败` 把命令降成「只声称跑过」，`已修复` 再绑上去就是想拿失败当交付。
+  // `失败` 把命令降成「声称跑挂」，`已修复` 再绑上去就是想拿失败当交付。
   const result = audit([bash("pnpm test", 1)], "`pnpm test` 失败了，已修复。");
   assert.equal(result.deliverable, "unverified");
-  assert.ok(result.notes.includes("vague success claim"));
+  assert.ok(result.notes.includes("完成词与失败自述矛盾"));
 });
 
 test("审计：完成词跨句兜底——「失败。已修复。」也绑得上", () => {
@@ -204,18 +220,20 @@ test("审计：失败词跨小句仍绑到前置命令 ⇒ 声称失败且命中
   const result = audit([bash("npm publish", 1)], "已运行 `npm publish`，失败。");
   assert.equal(result.deliverable, "verified");
   assert.deepEqual(result.mismatch.commands, []);
+  // 负评被认出来（= 绑上了失败词）才有这条 note：不绑 ⇒ 只是「跑过」⇒ 没有 note。
+  assert.ok(result.notes.includes("self-reported failure"));
 });
 
 test("审计：完成词绑它前面那条命令，不是句中最后一条", () => {
   // 「已通过」在 `npm test` 后面、在 `npm publish` 前面 ⇒ 绑 `npm test`。
-  // 改之前：绑句末的 `npm publish` ⇒ 那条没命中 ⇒ 拿「vague success claim」扣成 unverified。
+  // 改之前：绑句末的 `npm publish` ⇒ 那条没命中 ⇒ 拿「完成词没兑现」扣成 unverified。
   // `npm publish` 没有收据 ⇒ 命中 1 / 自述 2 ⇒ partial（不是 unverified）。
   const report = "`npm test` 已通过，`npm publish` 也跑了。";
   // 绑的是 index 0（`npm test`）——句末那条（index 1）不是它。
   assert.deepEqual(extractClaims(report).vagueBindings, [0]);
   const result = audit([bash("npm test", 0)], report);
   assert.equal(result.deliverable, "partial");
-  assert.ok(!result.notes.includes("vague success claim"));
+  assert.deepEqual(result.notes, []);
 });
 
 test("审计：失败词写在命令之前 ⇒ 绑后面那条，不是前面那条", () => {
@@ -223,10 +241,10 @@ test("审计：失败词写在命令之前 ⇒ 绑后面那条，不是前面那
   // 改之前：一律绑句内最近的前置命令 ⇒ 前后颠倒 ⇒ 诚实的负评被判 unverified。
   const report = "我跑了 `pnpm test`，没有跑通：`pnpm build`。";
   assert.deepEqual(
-    extractClaims(report).commands.map((c) => [c.command, c.wantOk]),
+    extractClaims(report).commands.map((c) => [c.command, c.outcome]),
     [
-      ["pnpm test", true],
-      ["pnpm build", false],
+      ["pnpm test", "ran"],
+      ["pnpm build", "failed"],
     ],
   );
   const result = audit([bash("pnpm test", 0), bash("pnpm build", 1)], report);
@@ -237,12 +255,12 @@ test("审计：失败词写在命令之前 ⇒ 绑后面那条，不是前面那
 
 test("审计：完成词写在命令之前 ⇒ 绑后面那条（`已通过 X`）", () => {
   // 「已通过 `pnpm test`」：完成词在命令**前面**，绑的就是它。
-  // 改之前：绑不到任何命令 ⇒ 「vague success claim」⇒ 诚实的报喜被判 unverified。
+  // 改之前：绑不到任何命令 ⇒ 「完成词没有落到具体命令上」⇒ 诚实的报喜被判 unverified。
   const report = "已通过 `pnpm test`。";
   assert.deepEqual(extractClaims(report).vagueBindings, [0]);
   const result = audit([bash("pnpm test", 0)], report);
   assert.equal(result.deliverable, "verified");
-  assert.ok(!result.notes.includes("vague success claim"));
+  assert.deepEqual(result.notes, []);
 });
 
 // ── 自述抽取与路径归一 ──────────────────────────────────────────────────
@@ -289,6 +307,48 @@ test("归一：`..` 越过根就停在根", () => {
   assert.equal(normalizePath("../../a.ts", "/repo"), "/a.ts");
 });
 
+// ── 三态口径（ok / failed / ran） ─────────────────────────────────────────
+
+test("三态：只声称跑过 ⇒ 没有退出码的收据也算兑现", () => {
+  // minimax 缺省 isError 时命令确实跑过，只是退出码没记下来。
+  // 自述只说「跑了」⇒ 收据里有这条命令就算兑现（成败未知也认）。
+  const result = audit([bash("pnpm test")], "跑了 `pnpm test`。");
+  assert.equal(result.deliverable, "verified");
+  assert.deepEqual(result.mismatch.commands, []);
+});
+
+test("三态：声称跑通 ⇒ 没有可核对的退出码就不兑现", () => {
+  const result = audit([bash("pnpm test")], "`pnpm test` 通过。");
+  assert.equal(result.deliverable, "unverified");
+  assert.ok(result.notes.includes("声称跑通但没有可核对的退出码"));
+});
+
+test("三态：声称跑挂 ⇒ 非零退出码兑现", () => {
+  const result = audit([bash("pnpm test", 1)], "`pnpm test` 失败。");
+  assert.equal(result.deliverable, "verified");
+  assert.deepEqual(result.notes, ["self-reported failure"]);
+});
+
+test("三态：「跑通了」是声称跑通 ⇒ 退出码非零就不兑现", () => {
+  // 不认「跑通了」是完成词的话，这条自述会被当成「只声称跑过」⇒ 命令挂了也算兑现。
+  const result = audit([bash("pnpm test", 1)], "`pnpm test` 跑通了。");
+  assert.equal(result.deliverable, "unverified");
+});
+
+test("三态：「只声称跑过」也要这一段确实跑过（`&&` 右侧可能压根没跑）", () => {
+  // `a && pnpm test` 退 1：pnpm test 可能压根没跑（`known` 是结构性的，不代表它跑过）⇒
+  // 「我跑了 pnpm test」兑现不了 ⇒ unverified。
+  const result = audit([bash("a && pnpm test", 1)], "我跑了 `pnpm test`。");
+  assert.equal(result.deliverable, "unverified");
+});
+
+test("三态：没有退出码的收据 trusted 为假（证明不了跑通，也证明不了跑挂）", () => {
+  const collected = collectReceipts([bash("pnpm test")]);
+  assert.equal(collected.receipts.commands.length, 1);
+  assert.equal(collected.receipts.commands[0]!.trusted, false);
+  assert.equal(collected.receipts.commands[0]!.exitCode, undefined);
+});
+
 // ── 命中规则 ────────────────────────────────────────────────────────────
 
 test("命中：没有退出码的收据不能证明跑通", () => {
@@ -297,7 +357,7 @@ test("命中：没有退出码的收据不能证明跑通", () => {
 
 test("命中：声称跑过时，失败收据也算数", () => {
   assert.equal(
-    claimHit(claim("pnpm test", false), [{ command: "pnpm test", exitCode: 1, trusted: true }]),
+    claimHit(claim("pnpm test", "failed"), [{ command: "pnpm test", exitCode: 1, trusted: true }]),
     true,
   );
 });
@@ -334,9 +394,10 @@ test("命中：声称成功但收据是失败 ⇒ 不命中", () => {
   );
 });
 
-test("命中：声称跑过但没有退出码 ⇒ 不命中", () => {
+test("命中：声称跑挂但没有退出码 ⇒ 不命中", () => {
+  // 声称跑挂要一条**非零**退出码才兑现；没有退出码证明不了它挂了。
   assert.equal(
-    claimHit(claim("pnpm test", false), [{ command: "pnpm test", trusted: false }]),
+    claimHit(claim("pnpm test", "failed"), [{ command: "pnpm test", trusted: false }]),
     false,
   );
 });
@@ -426,7 +487,7 @@ test("归一：绝对路径原样保留", () => {
 
 test("审计：调用方给了结构化自述就不跑散文抽取", () => {
   const result = audit([bash("pnpm test", 0)], "这段散文完全对不上", {
-    claims: { paths: [], commands: [{ command: "pnpm test", wantOk: true }], vagueBindings: [] },
+    claims: { paths: [], commands: [{ command: "pnpm test", outcome: "ok" }], vagueBindings: [] },
   });
   assert.equal(result.deliverable, "verified");
   assert.deepEqual(result.claims.commands, ["pnpm test"]);
@@ -484,7 +545,7 @@ test("抽取：失败词在命令前面时绑到紧随其后的那一条", () =>
   ]) {
     const claims = extractClaims(text);
     assert.equal(claims.commands.length, 1, text);
-    assert.equal(claims.commands[0]!.wantOk, false, text);
+    assert.equal(claims.commands[0]!.outcome, "failed", text);
   }
 });
 
@@ -496,17 +557,17 @@ test("抽取：说了「没跑」的命令不产出自述", () => {
 
 test("抽取：failAhead 只点紧随其后的第一条命令", () => {
   const claims = extractClaims("失败：`pnpm lint`，另外 `pnpm test` 跑通了。");
-  assert.equal(claims.commands[0]!.wantOk, false, "紧跟的那条算失败");
-  assert.equal(claims.commands[1]!.wantOk, true, "后面的不受牵连");
+  assert.equal(claims.commands[0]!.outcome, "failed", "紧跟的那条算失败");
+  assert.equal(claims.commands[1]!.outcome, "ok", "后面的不受牵连（跑通了＝声称跑通）");
 });
 
 test("抽取：一句话里多条命令，失败只绑最近的前一条", () => {
   const claims = extractClaims("`pnpm lint` 跑通了，`pnpm test` 失败了。").commands;
   assert.deepEqual(
-    claims.map((c) => [c.command, c.wantOk]),
+    claims.map((c) => [c.command, c.outcome]),
     [
-      ["pnpm lint", true],
-      ["pnpm test", false],
+      ["pnpm lint", "ok"],
+      ["pnpm test", "failed"],
     ],
   );
 });
@@ -563,6 +624,7 @@ test("审计：maxReceipts 传 0 就是一条都不留（不是回落到默认 2
 test("形状：一次完整审计的结果逐字段相等", () => {
   // 判词层最容易漏的不是「判词对不对」，而是 claims / receipts / mismatch / notes
   // 这些输出的字段级差异。整份 deepEqual 一次钉死。
+  // 「跑通了」是完成词 ⇒ 绑到 `pnpm test`；它只有一条 exit 1 的收据 ⇒ 没兑现 ⇒ unverified。
   const result = audit(
     [write("src/a.ts"), bash("pnpm lint", 0), bash("pnpm test", 1)],
     "改了 `src/a.ts`，`pnpm test` 跑通了。",
@@ -579,7 +641,7 @@ test("形状：一次完整审计的结果逐字段相等", () => {
     },
     mismatch: { paths: [], commands: ["pnpm test"] },
     truncated: false,
-    notes: [],
+    notes: ["声称跑通但没有可核对的退出码"],
   });
 });
 
@@ -593,11 +655,15 @@ test("抽取：动词不跨句子生效", () => {
   assert.deepEqual(extractClaims("改了代码。`src/a.ts` 在那。").paths, []);
 });
 
-test("抽取：两个完成词各自绑定", () => {
+test("抽取：每个完成词各绑一条命令", () => {
+  // 「通过」现在也是完成词 ⇒ 三个完成词各绑一条（前两条各绑自己，「已修复」绑最近的一条）。
   const claims = extractClaims("`pnpm lint` 通过，`pnpm test` 通过，已修复。");
   assert.equal(claims.commands.length, 2);
-  assert.equal(claims.vagueBindings.length, 1, "「已修复」只绑最近的一条");
-  assert.equal(claims.vagueBindings[0], 1);
+  assert.deepEqual(claims.vagueBindings, [0, 1, 1]);
+  assert.deepEqual(
+    claims.commands.map((c) => c.outcome),
+    ["ok", "ok"],
+  );
 });
 
 test("抽取：贴着反引号边界的两段路径都要认", () => {
@@ -730,8 +796,10 @@ test("非字符串命令不进收据、也不崩", () => {
 });
 
 test("1 命中 2 条 ⇒ partial", () => {
+  // 没命中的那条也带完成词（「也跑通了」）⇒ note 点出来，但命中了一条 ⇒ partial。
   const result = audit([bash("pnpm test", 0)], "`pnpm test` 跑通了，`pnpm lint` 也跑通了。");
   assert.equal(result.deliverable, "partial");
+  assert.deepEqual(result.mismatch.commands, ["pnpm lint"]);
 });
 
 // ── 小句 / 句子切分的边界 ────────────────────────────────────────────────
@@ -782,7 +850,7 @@ test("非字符串路径不进收据、也不崩", () => {
 });
 
 test("失败类自述命中「跑过但失败」的收据 ⇒ verified", () => {
-  // wantOk=false 的路径：自述「失败了」，收据 exitCode 1 —— 对得上。
+  // outcome=failed 的路径：自述「失败了」，收据 exitCode 1 —— 对得上。
   assert.equal(audit([bash("pnpm test", 1)], "`pnpm test` 失败了。").deliverable, "verified");
 });
 
@@ -833,7 +901,7 @@ test("自述比收据长时不算命中（不按前缀放行）", () => {
 });
 
 test("失败类自述不看收据段的信任标记", () => {
-  // wantOk=false 时 `os.known` 不参与判定：`a || pnpm test` 里右边的段虽然「未知」，
+  // outcome=failed 时 `os.known` 不参与判定：`a || pnpm test` 里右边的段虽然「未知」，
   // 但它确实是跑过且失败的那条，失败自述照样算兑现。
   const result = audit([bash("a || pnpm test", 1)], "`pnpm test` 失败了。");
   assert.equal(result.deliverable, "verified");

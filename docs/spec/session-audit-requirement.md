@@ -83,13 +83,13 @@ audit(events: SessionEvent[], report: string | null, opts?: {
 
 ## 五档判词（顺序即优先级）
 
-| 值           | 条件                                                                                                                            |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------- |
-| `absent`     | 无 report、正文为空、无路径收据，且收据未被截断                                                                                 |
-| `unverified` | 以下任一：有正文但无 report；无收据；自述零命中；自评空转；报告早于最后一次转向；收据截断**且**仍有自述对不上；完成词绑不到命令 |
-| `partial`    | 有自述，只对上一部分（`mismatch` 非空且 `matched` 非空）                                                                        |
-| `unclaimed`  | 有 report，但没声称任何路径或命令（只读分析的诚实形态）。有路径收据时附 note `no auditable claim`，CLI 退 1                     |
-| `verified`   | 有自述，且全部对上                                                                                                              |
+| 值           | 条件                                                                                                                                                                          |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `absent`     | 无 report、正文为空、无路径收据，且收据未被截断                                                                                                                               |
+| `unverified` | 以下任一：有正文但无 report；无收据；自述零命中；自评空转；报告早于最后一次转向；收据截断**且**仍有自述对不上；完成词绑不到命令；完成词绑到了命令但没兑现、且没有别的自述兑现 |
+| `partial`    | 有自述，只对上一部分（`mismatch` 非空且 `matched` 非空）                                                                                                                      |
+| `unclaimed`  | 有 report，但没声称任何路径或命令（只读分析的诚实形态）。有路径收据时附 note `no auditable claim`，CLI 退 1                                                                   |
+| `verified`   | 有自述，且全部对上                                                                                                                                                            |
 
 **判定要点**：`absent` 要排除「改了文件但没写正文」——只看正文会把动过手的孩子误判成空跑。但**也不要拿命令收据当豁免**：跑一句 `ls` 不算有交付。
 
@@ -107,6 +107,30 @@ audit(events: SessionEvent[], report: string | null, opts?: {
 
 **2b. 重定向写盘证据只在真跑通时成立。**
 `>` / `>>` / `tee` 的目标算路径收据，但**只有该命令 `exitCode === 0`** 才算写成功。没有退出码 = 不可判定 = 不产写盘证据（否则 codex / opencode 的无码 bash 会凭空长出「写过的文件」）。
+
+**2c. 命令自述三态（ok / failed / ran）。**
+
+散文里对一条命令的声称强度是**三态**，不是两态：
+
+| 状态     | 什么时候是它                                                                                        | 兑现条件                                                                                                  |
+| -------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `ok`     | 句子里有完成词（`已通过` / `全部通过` / `通过` / `跑通` / `全绿` / `搞定` / `已实现` / `已修复` …） | 该段 `exitCode === 0`，且该段成败可推（`known`）                                                          |
+| `failed` | 句子里有失败词（`失败` / `报错` / `未通过` / `没跑通` …）                                           | 该段退出码非零，且失败可归因（`failed`）                                                                  |
+| `ran`    | 其它（只提了这条命令，没说成没成）                                                                  | 该段成败**可归因**：退出码 0 看 `known`、非 0 看 `failed`、没有退出码看 `known`——可归因即说明这段确实跑了 |
+
+缺省是 `ran`：既没有完成词也没有失败词时，句子只声称「跑过」，不声称「跑通」。
+
+- 完成词与失败词的**就近绑定**规则不变（见规则 3 之后的绑定说明）；失败短语（`未通过` / `没通过` / `没有通过` / `不通过` / `没跑通` / `未跑通` / `跑不通`）先抹成等长空格再找完成词——否则「测试未通过」里的「通过」会被当成完成词，把诚实的负评读成声称跑通。
+- 完成词绑到一条 `ran` 的命令 ⇒ 那条升成 `ok`；绑到一条 `failed` 的命令 ⇒ 保持 `failed`（矛盾，见 2d）。
+
+**2d. 完成词没兑现时的判词与 note。**
+
+| 情形                                             | 判词                  | note                           |
+| ------------------------------------------------ | --------------------- | ------------------------------ |
+| 绑到 `failed` 的命令（完成词与失败自述矛盾）     | `unverified`          | `完成词与失败自述矛盾`         |
+| 绑到 `ok` 的命令但没兑现，且**没有别的自述兑现** | `unverified`          | `声称跑通但没有可核对的退出码` |
+| 绑到 `ok` 的命令但没兑现，别的自述兑现了         | `partial`（部分兑现） | 同上（note 仍写）              |
+| 完成词绑不到任何命令（且零自述）                 | `unverified`          | `完成词没有落到具体命令上`     |
 
 **3. 命令按段切，信任逐段传播。**
 
@@ -154,7 +178,7 @@ type SessionEvent =
 | minimax `toolCall`（`edit`）            | `{kind:"tool", name:"edit", input:{file_path}}`（键名与 write 不同）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | minimax `toolResult`（execution）       | 补 bash 的 `exitCode`；只认 `reason="exited"` 且 `exitCode` 是数字的样本                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | minimax `toolResult`（ptc）             | 一个结果展开成 N 条子调用。**bash 退出码判定顺序**：① 自己的 marker `PTC Bash child <id> completed with exit code N` ⇒ N；② 自己的 `PTC child bash (<id>) failed with PTC_XXX`：`PTC_PERMISSION_DENIED` / `PTC_ARGUMENT_VALIDATION_FAILED` / `PTC_TOOL_BLOCKED` / `PTC_BEFORE_TOOL_HOOK_FAILED` / `PTC_CANCELLED` 属「压根没跑」⇒ 不产，其余码记 1；③ `finished with failed` ⇒ 1、`finished with unknown` ⇒ 不产；④ 子调用 `is_error` / `status=failed` ⇒ 1；⑤ 有一条**归属不了**的非零 marker（id 不在本结果的 bash 子调用里）⇒ 不产；⑥ 文本不在场（压缩占位 / 该子调用 `output was truncated` / `[run_code result truncated` / 空文本）⇒ 不产；⑦ `completed` 且文本在场、无失败信号 ⇒ 0。**通用 `Command exited with code N` 不用**（实测总在嵌套任务的 `<bash_status>` 里，不是外层命令的码）。write/edit 按子调用的 `status` + `is_error` 产路径收据 |
-| minimax `toolResult`（flat）            | `status="completed"` + `isError` 显式布尔：`false` → 码 0；`true` → 从输出 `Command exited with code N` 抽码；write/edit 失败不产路径                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| minimax `toolResult`（flat）            | `status="completed"` + `isError` 显式布尔：`false` → 码 0；`true` → 从输出 `Command exited with code N` 抽码；write/edit 失败不产路径。**`isError` 缺省**（这次调用没记完整）→ 输出里有 `Command exited with code N` 就按该码记；没有也**照记一条无退出码的收据**（命令确实发起过 ⇒ 跑过；成败未知 ⇒ `trusted: false`，证明不了跑通/跑挂，但证明得了跑过；无码不产路径收据）                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | omp `session`                           | `{kind:"meta", cwd}`（每份一次；67/76 份物理第一行是 `title`，必须扫全文件）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | omp `assistant.content[].text`          | `{kind:"message", role:"assistant"}`；报告 = 最后一条含非空 text 块的 assistant 消息，多块按序拼接                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | omp `toolCall` + `toolResult`           | `{kind:"tool", name:"bash" \| "write", input:{…}, exitCode?}`（按 `toolCallId` 配对，7885/7885 零孤儿）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |

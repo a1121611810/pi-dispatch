@@ -14,9 +14,10 @@
 //   ptc        一个 toolResult 展开成 N 条子调用，退出码在结果文本的标记里
 //   flat       `status` + 显式布尔 `isError`
 //
-// 铁律：**任何 bash 事件都必须带数字 exitCode**，否则整条不产。
-// 无码事件会被 collectReceipts 当成成功，顺着 `>`/`>>`/`tee` 伪造路径收据——
-// PTC 里近一半的命令带重定向，那条路会凭空长出一批「写过的文件」。
+// 铁律：**bash 事件要么带数字 exitCode，要么是 flat 缺省分支的无码事件**。
+// 无码事件不会被 collectReceipts 当成成功——写盘证据只在 exitCode === 0 时成立，
+// 顺着 `>`/`>>`/`tee` 伪造路径收据这条路是关的（PTC 里近一半的命令带重定向，
+// 开着就会凭空长出一批「写过的文件」）。无码只降级成「跑过，成败未知」。
 //
 // 路径只从 toolCall.arguments / child.input 取，**不从 details 取**：
 // details 里的路径字段大面积缺省（实测 details 为空率：grep 79%、read 7%、edit 3%），
@@ -486,8 +487,9 @@ export function normalizeMinimax(lines: Iterable<string>): NormalizedMinimax {
         events.push({ kind: "tool", name: "bash", input: { command: call.command }, exitCode });
         continue;
       }
-      // 缺省：这次调用没记完整 —— 输出里有失败码就按失败码记（失败证据不能被抹掉），
-      // 没有就不产收据（证据不全 ≠ 没做过，也不能冒充成功）。
+      // 缺省：这次调用没记完整 —— 输出里有失败码就按失败码记（失败证据不能被抹掉）；
+      // 没有也照样记一条**无退出码**的收据：命令确实发起过（跑过），只是成败未知。
+      // 无码 ⇒ collectReceipts 给 trusted:false ⇒ 证明不了「跑通」，但证明得了「跑过」。
       const missing = EXIT_CODE_MARKER.exec(output);
       if (missing !== null) {
         events.push({
@@ -496,7 +498,9 @@ export function normalizeMinimax(lines: Iterable<string>): NormalizedMinimax {
           input: { command: call.command },
           exitCode: Number(missing[1]),
         });
+        continue;
       }
+      events.push({ kind: "tool", name: "bash", input: { command: call.command } });
       continue;
     }
     if (!WRITE_TOOLS.has(call.name)) continue;

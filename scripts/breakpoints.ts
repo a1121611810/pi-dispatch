@@ -3486,8 +3486,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "`||` 的右段不可推（段级校验看 known）",
     file: "src/audit/verdict.ts",
-    from: "(claim.wantOk ? os.known : os.failed) && segmentsMatch(seg.tokens, os.tokens, false),",
-    to: "segmentsMatch(seg.tokens, os.tokens, false),",
+    from: "      (os) => attributable(os) && segmentsMatch(seg.tokens, os.tokens, false),",
+    to: "      (os) => segmentsMatch(seg.tokens, os.tokens, false),",
     test: "test/session-audit.test.ts",
     red: "对抗 1：`||` 掩码不能证明跑通",
     why: "`pnpm test || true` 整条成功就被当成 pnpm test 跑通了",
@@ -3523,8 +3523,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "完成词绑到「跑过但失败」要降档",
     file: "src/audit/verdict.ts",
-    from: "    return !bound.wantOk || !commandHits.includes(bound);",
-    to: "    return !commandHits.includes(bound);",
+    from: '    if (bound.outcome === "failed") {',
+    to: "    if (false) {",
     test: "test/session-audit.test.ts",
     red: "审计：完成词绑到「跑过但失败」的命令 ⇒ unverified",
     why: "「pnpm test 失败，已修复」被当成交付",
@@ -4795,8 +4795,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "失败词跨小句绑到句内最近的前置命令",
     file: "src/audit/claims.ts",
-    from: "            else if (lastCmd !== null) commands[lastCmd]!.wantOk = false;",
-    to: "            else if (false && lastCmd !== null) commands[lastCmd]!.wantOk = false;",
+    from: '            else if (lastCmd !== null) commands[lastCmd]!.outcome = "failed";',
+    to: '            else if (false && lastCmd !== null) commands[lastCmd]!.outcome = "failed";',
     test: "test/session-audit.test.ts",
     red: "审计：失败词跨小句仍绑到前置命令 ⇒ 声称失败且命中失败收据",
     why: "失败词只认同小句的前置命令 ⇒ 标点决定判词——诚实的负评被判成「声称跑通但没兑现」",
@@ -4834,7 +4834,7 @@ const CASES: Breakpoint[] = [
     from: "      if (message.isError === false) {",
     to: "      if (message.isError !== true) {",
     test: "test/session-audit-normalize.test.ts",
-    red: "minimax：缺省 isError 且无失败码 ⇒ 不产收据（不当成功）",
+    red: "minimax：缺省 isError 且无失败码 ⇒ 产一条无退出码收据（不当成功）",
     why: "缺省的 isError 被当成显式 false ⇒ 没记完整的调用被算成跑通 ⇒ 审计假绿",
   },
   {
@@ -4936,6 +4936,24 @@ const CASES: Breakpoint[] = [
     test: "test/child.test.ts",
     red: "收件：末尾没有换行的半行照样解析（末尾空段不算畸形）",
     why: "末尾半行不冲刷 ⇒ 孩子最后一条事件（常常就是报告与用量）丢掉",
+  },
+  {
+    feature: "audit：只声称跑过的命令也要能被收据兑现",
+    file: "src/audit/verdict.ts",
+    from: "    return receipt.exitCode === undefined || receipt.exitCode === 0 ? os.known : os.failed;",
+    to: "    return true;",
+    test: "test/session-audit.test.ts",
+    red: "对抗 2：两条只对上一条 ⇒ partial",
+    why: "「只声称跑过」被判成「声称跑通」⇒ 成败被掩码的段（分号左侧）也算兑现 ⇒ 判词虚高",
+  },
+  {
+    feature: "minimax：缺省 isError 也产一条无退出码的收据（跑过，成败未知）",
+    file: "src/audit/normalize-minimax.ts",
+    from: '      events.push({ kind: "tool", name: "bash", input: { command: call.command } });',
+    to: '      if (false) events.push({ kind: "tool", name: "bash", input: { command: call.command } });',
+    test: "test/session-audit-normalize.test.ts",
+    red: "minimax：缺省 isError 且无失败码 ⇒ 产一条无退出码收据（不当成功）",
+    why: "缺省 isError 的调用从账上消失 ⇒ 孩子明明跑过却查无此事 ⇒ 诚实的自述被判 unverified",
   },
 ];
 

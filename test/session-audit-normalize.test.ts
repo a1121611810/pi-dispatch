@@ -2525,8 +2525,9 @@ test("minimax：缺省 isError 且输出带失败码 ⇒ 按失败码记收据",
   );
 });
 
-test("minimax：缺省 isError 且无失败码 ⇒ 不产收据（不当成功）", () => {
-  // 缺省且读不到失败码：证据不全，既不冒充成功也不冒充失败 —— 不产收据。
+test("minimax：缺省 isError 且无失败码 ⇒ 产一条无退出码收据（不当成功）", () => {
+  // 缺省且读不到失败码：命令确实发起过（跑过），但成败未知 ⇒ 产一条**无退出码**的收据。
+  // 它证明不了「跑通」，也证明不了「跑挂」——但证明得了「跑过」。
   const result = normalizeMinimax([
     MX.user("跑 pnpm test"),
     MX.assistant([MX.toolCall("t1", "bash", { command: "pnpm test" })]),
@@ -2536,7 +2537,8 @@ test("minimax：缺省 isError 且无失败码 ⇒ 不产收据（不当成功�
       content: [{ type: "text", text: "all green" }],
     }),
   ]);
-  assert.equal(bashOf(result.events).length, 0);
+  assert.equal(bashOf(result.events).length, 1);
+  assert.equal(bashOf(result.events)[0]!.exitCode, undefined);
 });
 
 test("minimax：flat 的 started / auto_promoted 不产收据", () => {
@@ -3402,7 +3404,9 @@ test("minimax 真夹具（flat 布局）：10 命令收据条数与退出码分�
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
   );
   assert.equal(writeOf(result.events).length, 8);
-  assert.equal(audit(result.events, result.report).deliverable, "unverified");
+  // 三态口径后判词从 unverified 变 partial：路径那条（`eval/field-judging.ts`）兑现了，
+  // 命令那条没有（报告里命令名拼错 + `pnpm test` 没有收据）⇒ 部分兑现。
+  assert.equal(audit(result.events, result.report).deliverable, "partial");
 });
 
 test("minimax 真夹具（PTC 布局）：24 个 run_code 展开出 29 条命令收据、2 条不可核对", () => {

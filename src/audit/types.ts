@@ -2,10 +2,19 @@
 // 判词枚举直接复用 core 的那一份——五档只许有一个定义处。
 import type { Deliverable } from "../core/types.ts";
 
-/** 一条命令自述。`wantOk` = 这句话声称的是「跑通了」还是只声称「跑过」。 */
+/**
+ * 命令自述的声称强度，三态：
+ * - `ok`：声称跑通——要 exit 0 才算兑现；
+ * - `failed`：声称跑挂——要非零退出码才算兑现；
+ * - `ran`：只声称「跑过」——该段的成败可归因就算兑现（可归因 ⇒ 这一段确实跑了；
+ *   没有退出码的收据也算——命令发起过，成败未知）。
+ */
+export type ClaimOutcome = "ok" | "failed" | "ran";
+
+/** 一条命令自述。`outcome` = 这句话声称的是「跑通了」「跑挂了」还是只声称「跑过」。 */
 export interface CommandClaim {
   command: string;
-  wantOk: boolean;
+  outcome: ClaimOutcome;
 }
 
 /** 从散文里抽出来的自述。 */
@@ -19,7 +28,10 @@ export interface ExtractedClaims {
   vagueBindings: Array<number | null>;
 }
 
-/** 一条带退出码的命令收据。没有退出码的收据 `trusted: false`，永远不能证明「跑通」。 */
+/**
+ * 一条命令收据。没有退出码的收据 `trusted: false`：证明不了「跑通」，但证明得了「跑过」
+ * （命令确实发起过，成败未知）。
+ */
 export interface CommandReceipt {
   command: string;
   exitCode?: number;
