@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  rmSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -13,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 // 黑板：一块板上的读写、信封、TTL、owner。
 //
-// 关键：板上的话**不可信**（信封恒 trust=unverified），作者由服务端盖章（参数伪造不了），
+// 关键：板上的话**不可信**（信封恒 trust=unverified），作者只是自称来源（兄弟可起进程伪造），
 // 笔记原子写（先 .tmp 后 rename），坏文件只记一笔错不毒化整次读。
 //
 // 变异：core.blackboard 命名空间只剩构造函数两处等价变异（其余含读侧大小守卫边界全部被杀）：
@@ -45,6 +46,52 @@ function withBoard(
   const store = new BlackboardStore({ root, boardId: BOARD_ID, ...options });
   fn(store, root, BOARD_ID);
 }
+
+// ── 符号链接：兄弟能建链接把任意文件塞进父方上下文 ──────────────────────
+
+test("黑板：笔记是符号链接 ⇒ 读不到，计入 errors", () => {
+  withBoard((store, root, boardId) => {
+    store.ensureOwner({ pid: 1, startMs: 2 });
+    const secret = join(root, "secret.json");
+    writeFileSync(
+      secret,
+      JSON.stringify({ noteId: "x", author: "a", createdAt: 1, text: "父方上下文不该拿到这段" }),
+    );
+    symlinkSync(secret, join(root, boardId, "notes", "0000000000001-x.json"));
+    const read = store.read();
+    assert.equal(read.notes.length, 0, "链接不是普通文件 ⇒ 不当笔记读");
+    assert.equal(read.errors, 1);
+  });
+});
+
+test("黑板：owner.json 是符号链接 ⇒ 判不了活，清扫整板跳过", () => {
+  const root = mkdtempSync(join(tmpdir(), "dispatch-board-"));
+  const store = new BlackboardStore({ root, boardId: BOARD_ID });
+  store.ensureOwner({ pid: 111, startMs: 222 });
+  const ownerPath = join(root, BOARD_ID, "owner.json");
+  rmSync(ownerPath);
+  const fake = join(root, "fake-owner.json");
+  writeFileSync(fake, JSON.stringify({ boardId: BOARD_ID, pid: 111, startMs: 222, createdAt: 1 }));
+  symlinkSync(fake, ownerPath);
+  assert.equal(store.ownerInfo(BOARD_ID), undefined);
+  // 判不了活 ⇒ 可能还活着 ⇒ 整板跳过，不清（fail-safe，不误删证据）。
+  const result = store.purgeExpired({ ttlMs: 0, isActive: () => false, isOwnerDead: () => true });
+  assert.equal(result.skippedUnknown, 1);
+  assert.equal(result.boards, 0);
+});
+
+test("黑板：owner.json 恰好 64 KiB 仍然读得到（上限是「超过 64 KiB 才拒」）", () => {
+  // 大小上限的边界钉在这里：恰好等于上限不算超（与仓里其它大小上限同一口径）。
+  const root = mkdtempSync(join(tmpdir(), "dispatch-board-"));
+  const store = new BlackboardStore({ root, boardId: BOARD_ID });
+  store.ensureOwner({ pid: 111, startMs: 222 });
+  const head = { boardId: BOARD_ID, pid: 111, startMs: 222, createdAt: 1 } as const;
+  const base = JSON.stringify({ ...head, pad: "" });
+  const raw = JSON.stringify({ ...head, pad: "x".repeat(64 * 1024 - base.length) });
+  assert.equal(Buffer.byteLength(raw), 64 * 1024, "夹具要正好 64 KiB");
+  writeFileSync(join(root, BOARD_ID, "owner.json"), raw);
+  assert.equal(store.ownerInfo(BOARD_ID)?.pid, 111);
+});
 
 // ── 读写往返 ──────────────────────────────────────────────────────────────
 

@@ -4955,6 +4955,33 @@ const CASES: Breakpoint[] = [
     red: "minimax：缺省 isError 且无失败码 ⇒ 产一条无退出码收据（不当成功）",
     why: "缺省 isError 的调用从账上消失 ⇒ 孩子明明跑过却查无此事 ⇒ 诚实的自述被判 unverified",
   },
+  {
+    feature: "黑板：笔记只认普通文件（不跟符号链接）",
+    file: "src/core/blackboard.ts",
+    from: "    const info = lstatSync(path);\n    if (!info.isFile()) return undefined;\n    if (info.size > NOTE_MAX_BYTES * 6 + 1024) return undefined;",
+    to: "    const info = statSync(path);\n    if (info.size > NOTE_MAX_BYTES * 6 + 1024) return undefined;",
+    test: "test/blackboard.test.ts",
+    red: "黑板：笔记是符号链接 ⇒ 读不到，计入 errors",
+    why: "兄弟能建符号链接把任意文件读进父方上下文",
+  },
+  {
+    feature: "黑板：owner.json 只认普通文件（不跟符号链接）",
+    file: "src/core/blackboard.ts",
+    from: "    const info = lstatSync(path);\n    if (!info.isFile()) return undefined;\n    if (info.size > OWNER_MAX_BYTES) return undefined;",
+    to: "    const info = statSync(path);\n    if (info.size > OWNER_MAX_BYTES) return undefined;",
+    test: "test/blackboard.test.ts",
+    red: "黑板：owner.json 是符号链接 ⇒ 判不了活，清扫整板跳过",
+    why: "链接顶替 owner.json ⇒ 判活与关板读到的是别人写的身份",
+  },
+  {
+    feature: "信箱：steer.jsonl 只认普通文件（不跟符号链接）",
+    file: "src/core/storage.ts",
+    from: '    const info = lstatSync(path);\n    if (!info.isFile()) throw new Error("steering inbox is not a regular file");',
+    to: '    const info = statSync(path);\n    if (!info.isFile()) throw new Error("steering inbox is not a regular file");',
+    test: "test/storage.test.ts",
+    red: "信箱：steer.jsonl 是符号链接 ⇒ 读不到（不跟随链接）",
+    why: "孩子能建符号链接把任意文件塞进父方上下文",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */

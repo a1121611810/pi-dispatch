@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -19,7 +20,8 @@ import { join } from "node:path";
 // 三条硬规矩：
 //   ① 板上的话**不可信**——兄弟子代理自己写的，可能是假的。读信封恒带 trust=unverified，
 //      文件里自报的 trust 一律不认。
-//   ② 作者服务端盖章——写工具的参数里没有作者字段，作者取自环境（任务编号），参数伪造不了。
+//   ② 作者只是**自称来源**——写工具的参数里没有作者字段，作者取自环境（任务编号），
+//      但兄弟可以起进程自己写文件顶替别人的身份 ⇒ 这个字段不可信，只当线索。
 //   ③ 板的内容永不自动进任何提示词——契约全在工具描述里，读的人才知道该多疑。
 
 /** 孩子的读工具名。 */
@@ -30,6 +32,8 @@ export const BLACKBOARD_WRITE = "blackboard_write";
 export const TRUST = "unverified" as const;
 /** 单条笔记的上限（字节）。 */
 export const NOTE_MAX_BYTES = 8 * 1024;
+/** owner.json 的上限（字节）——它只有 pid + 时刻 + 板号，64 KiB 绰绰有余。 */
+const OWNER_MAX_BYTES = 64 * 1024;
 /**
  * 单次读的字节预算（正文累计）：一次读最多把这些字节装进父方上下文。
  * 写侧限 8KiB/条，但兄弟可以用 bash 直接写巨型文件绕过写侧——读侧自己再守一道。
@@ -48,7 +52,7 @@ export function isSafeBoardId(boardId: string): boolean {
 /** 板上的一条留言。 */
 export interface BlackboardNote {
   noteId: string;
-  /** 作者（服务端盖章来的，参数伪造不了） */
+  /** 自称来源（兄弟可起进程伪造 ⇒ 不可信，只当线索） */
   author: string;
   createdAt: number;
   text: string;
@@ -84,14 +88,17 @@ function writeJsonAtomic(final: string, value: unknown): void {
 
 /**
  * 读一个笔记文件；坏文件（含形状不对、正文超 8KiB）返回 undefined——计入 errors 跳过。
- * 先 stat：大到怎么也不止 8KiB 正文的（手写巨型文件）连读都不读。
+ * 先 lstat：大到怎么也不止 8KiB 正文的（手写巨型文件）连读都不读。
  * 阈值按 JSON 转义的最坏情况留量（控制字符转义成 \uXXXX = 6 字节）：写侧收下的 8KiB 正文
  * 落盘可能近 48KiB——拿 32KiB 读预算当阈值，会把写侧合法写入的笔记误判成坏文件。
  * 大小只挡「装不进任何一次读」的；单条上限按解析出的正文再判。
+ * lstat + 只认普通文件：兄弟能建符号链接把任意文件读进父方上下文（链接本身不是普通文件）。
  */
 function readNoteFile(path: string): BlackboardNote | undefined {
   try {
-    if (statSync(path).size > NOTE_MAX_BYTES * 6 + 1024) return undefined;
+    const info = lstatSync(path);
+    if (!info.isFile()) return undefined;
+    if (info.size > NOTE_MAX_BYTES * 6 + 1024) return undefined;
     const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<BlackboardNote>;
     if (typeof parsed.noteId !== "string" || typeof parsed.author !== "string") return undefined;
     if (typeof parsed.createdAt !== "number" || typeof parsed.text !== "string") return undefined;
@@ -109,9 +116,16 @@ function readNoteFile(path: string): BlackboardNote | undefined {
   }
 }
 
-/** 读 owner.json；没有或坏了就 undefined（判不了活就当没这个板）。 */
+/**
+ * 读 owner.json；没有或坏了就 undefined（判不了活就当没这个板）。
+ * lstat + 只认普通文件 + 大小上限：owner.json 由父方写，但兄弟能建符号链接顶替它——
+ * 判活、关板都靠这个文件，读到链接内容不可信。读不到就当判不了活（fail-safe）。
+ */
 function readOwnerFile(path: string): BlackboardOwner | undefined {
   try {
+    const info = lstatSync(path);
+    if (!info.isFile()) return undefined;
+    if (info.size > OWNER_MAX_BYTES) return undefined;
     const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<BlackboardOwner>;
     if (typeof parsed.pid !== "number" || typeof parsed.startMs !== "number") return undefined;
     return {

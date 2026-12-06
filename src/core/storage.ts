@@ -269,7 +269,8 @@ export class Storage {
     const path = this.steerPath(taskId);
     if (!existsSync(path)) return "";
     // 信箱由父方写，但文件落在孩子可写的任务目录里：读前限长，坏文件不拖垮整个任务。
-    const info = statSync(path);
+    // lstat：符号链接不跟——孩子能建链接把任意文件塞进父方上下文（链接本身不是普通文件）。
+    const info = lstatSync(path);
     if (!info.isFile()) throw new Error("steering inbox is not a regular file");
     if (info.size > MAX_STEER_INBOX_BYTES) {
       throw new Error(`steering inbox exceeds ${MAX_STEER_INBOX_BYTES} bytes`);

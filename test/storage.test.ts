@@ -9,12 +9,13 @@ import {
   openSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 // 阶段 5 探针：留痕。
 // 关键：全部用真文件真目录（临时目录），不用内存替身冒充落盘。
 //
@@ -59,6 +60,19 @@ function freshStorage(): { root: string; project: string; storage: Storage } {
 function record(id: string, status: TaskRecord["status"] = "succeeded"): TaskRecord {
   return { id, status, task: "t" };
 }
+
+// ── 转向信箱 ──────────────────────────────────────────────────────────────
+
+test("信箱：steer.jsonl 是符号链接 ⇒ 读不到（不跟随链接）", () => {
+  // 信箱落在孩子可写的任务目录里：孩子能建链接把任意文件塞进父方上下文。
+  const { root, storage } = freshStorage();
+  const secret = join(root, "secret.txt");
+  writeFileSync(secret, "父方上下文不该拿到这段");
+  const path = storage.steerPath("task-1");
+  mkdirSync(dirname(path), { recursive: true });
+  symlinkSync(secret, path);
+  assert.throws(() => storage.readSteer("task-1"), /not a regular file/);
+});
 
 // ── 桶名编码 ──────────────────────────────────────────────────────────────
 
