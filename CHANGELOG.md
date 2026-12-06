@@ -4,6 +4,17 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.7.4] - 2026-12-06
+
+### Changed
+
+- `session-audit` now tells three command claims apart: a command said to have passed, a command said to have failed, and a command that was only mentioned. A claim only counts as delivered when its outcome can be checked against the log, so a command that ran and failed no longer counts as work.
+- A report that calls the same command both passed and failed is no longer stamped as `verified`: the auditor records the contradiction and stops at `partial`.
+- The reason attached to a verdict now says what happened instead of one generic note, and the new reasons are written in Chinese.
+- Minimax transcripts now record a command that ran without an exit code as such, instead of dropping it from the record.
+- Blackboard notes, the board owner file, and the steering inbox are no longer read through symbolic links, so a link planted by a child agent cannot pull arbitrary files into the parent's context.
+- The blackboard "author" field is now labeled as a self-reported source, because that is all it ever was.
+
 ## [0.7.3] - 2026-12-05
 
 ### Changed

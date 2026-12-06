@@ -128,8 +128,8 @@ npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 它不调模型、不开网络，就是对你已有的日志做正则匹配。50 份真实会话实测：每次约 100 ms（纯 CPU），
 同样的问题丢给模型是约 13 秒、1.9 万 token。
 
-判词会带 note：`self-reported failure`、`no auditable claim`、`vague success claim`、
-`report predates last steer`。
+判词会带 note：`self-reported failure`、`no auditable claim`、`report predates last steer`，
+另外还有三条中文理由，说明完成词没被日志兑现时到底发生了什么。
 
 已知盲区：路径收据只来自写盘工具或 shell 重定向（`>`、`>>`、`tee`）。用 `vim`、IDE 或子代理改的文件
 没有收据——报告再诚实也会落在 `unverified`。这条写在明面上，不藏。

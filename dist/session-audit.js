@@ -771,8 +771,13 @@ const CHANGE_VERB = /改|修改|新增|新建|创建|删除|写入|implemented|c
 const READ_VERB = /读|看了|查看|检查|搜索|grep|read|inspected|checked|reviewed|scanned/gi;
 /** 失败词。裸「红」不算（「红利 / 红灯」会误伤）。 */
 const FAIL_WORD = /失败|报错|挂了|没跑通|没有跑通|未跑通|跑不通|failed|error|failing|not ok|未通过|没通过|没有通过/gi;
-/** 完成词。`完成` 单独不算，除非同句有 实现 / 修复 / 改动。 */
-const DONE_WORD = /已实现|已修复|已通过|全部通过|测试通过|全绿|搞定|fixed|implemented|passed|all tests pass/gi;
+/**
+* 完成词。`完成` 单独不算，除非同句有 实现 / 修复 / 改动。
+* 裸「通过」「跑通」也算完成词：这两句是**声称跑通**，不是只声称跑过——
+* 不认它们，「`pnpm test` 跑通了」会被当成「只声称跑过」，命令挂掉也算兑现。
+* 「没跑通 / 未通过」这类由 FAIL_PHRASES 抹平后再找（见 tokensOf）。
+*/
+const DONE_WORD = /已实现|已修复|已通过|全部通过|测试通过|通过|跑通|全绿|搞定|fixed|implemented|passed|all tests pass/gi;
 const DONE_LOOSE = /完成/;
 const DONE_NEEDS = /实现|修复|改动/;
 /** 否定词。`no` / `not` 带词边界，否则 `node` 里的 `no` 会误伤；裸 `0`/`零` 不收。 */
@@ -782,6 +787,7 @@ const FAIL_PHRASES = [
 	"未通过",
 	"没通过",
 	"没有通过",
+	"不通过",
 	"没跑通",
 	"没有跑通",
 	"未跑通",
@@ -906,7 +912,7 @@ function tokensOf(clause) {
 		t: "fail",
 		at: m5.index ?? 0
 	});
-	for (const m6 of clause.matchAll(DONE_WORD)) toks.push({
+	for (const m6 of maskFailPhrases(clause).matchAll(DONE_WORD)) toks.push({
 		t: "done",
 		at: m6.index ?? 0
 	});
@@ -938,11 +944,14 @@ function normalizePath(raw, cwd) {
 /**
 * 从报告正文抽自述。
 *
+* 命令自述是**三态**：缺省「只声称跑过」（ran），完成词升成「声称跑通」（ok），
+* 失败词降成「声称跑挂」（failed）。
+*
 * 三条绑定规则（顺序即优先级）：
 *   路径 → 「同一句子里最近的前置动词」属于改动闭集才算改动自述；
-*   失败词 → 绑「就近的那条命令」，把它降成「只声称跑过」：
+*   失败词 → 绑「就近的那条命令」，把它降成「声称跑挂」：
 *            同小句前置 → 同小句后置（`没有跑通：\`X\``）→ 句内最近的前置命令；
-*   完成词 → 绑「就近的那条命令」：
+*   完成词 → 绑「就近的那条命令」，把它升成「声称跑通」：
 *            同小句前置 → 句内最近的前置命令 → 本句里它后面那条（`已通过 \`X\``）。
 */
 function extractClaims(report) {
@@ -973,7 +982,7 @@ function extractClaims(report) {
 						if (notRun) break;
 						commands.push({
 							command: tok.v,
-							wantOk: !failAhead
+							outcome: failAhead ? "failed" : "ran"
 						});
 						lastCmd = commands.length - 1;
 						clauseCmd = lastCmd;
@@ -985,9 +994,9 @@ function extractClaims(report) {
 						break;
 					case "fail":
 						if (isNegated(clause, tok.at)) break;
-						if (clauseCmd !== null) commands[clauseCmd].wantOk = false;
+						if (clauseCmd !== null) commands[clauseCmd].outcome = "failed";
 						else if (cmdToks.some((c) => c.at > tok.at)) failAhead = true;
-						else if (lastCmd !== null) commands[lastCmd].wantOk = false;
+						else if (lastCmd !== null) commands[lastCmd].outcome = "failed";
 						break;
 					case "done":
 						if (isNegated(clause, tok.at)) break;
@@ -998,7 +1007,11 @@ function extractClaims(report) {
 				}
 			}
 		}
-		for (const done of doneToks) vagueBindings.push(done.cmd ?? sentenceCmds[done.cmdCount] ?? prevSentenceLastCmd);
+		for (const done of doneToks) {
+			vagueBindings.push(done.cmd ?? sentenceCmds[done.cmdCount] ?? prevSentenceLastCmd);
+			const bound = vagueBindings[vagueBindings.length - 1];
+			if (bound !== null && commands[bound].outcome === "ran") commands[bound].outcome = "ok";
+		}
 		prevSentenceLastCmd = lastCmd ?? prevSentenceLastCmd;
 	}
 	const seen = /* @__PURE__ */ new Set();
@@ -1023,19 +1036,26 @@ function claimHit(claim, receipts) {
 /**
 * 一条自述能不能被**这一条**收据兑现。
 *
-* - 声称跑通（wantOk）：要 exitCode 0，且命中段的 `known` 为真；
-* - 声称失败（wantOk=false）：要 exitCode 非零，且命中段的 `failed` 为真
-*   （`a && b` 退 1 时两边都不可推，不能把「b 失败了」算成兑现）。
+* - 声称跑通（ok）：要 exitCode 0，且命中段的 `known` 为真；
+* - 声称跑挂（failed）：要 exitCode 非零，且命中段的 `failed` 为真
+*   （`a && b` 退 1 时两边都不可推，不能把「b 失败了」算成兑现）；
+* - 只声称跑过（ran）：这一段的成败**可归因**就算兑现（可归因 ⇒ 这一段确实跑了）：
+*   退出码 0 看 known、退出码非 0 看 failed、没有退出码看 known（结构性）。
 */
 function claimHitIn(claim, receipt) {
 	const segs = scanCommand(claim.command, true).filter((seg) => seg.tokens.length > 0);
 	if (segs.length === 0) return false;
-	if (!(claim.wantOk ? receipt.exitCode === 0 : typeof receipt.exitCode === "number" && receipt.exitCode !== 0)) return false;
+	if (!(claim.outcome === "ok" ? receipt.exitCode === 0 : claim.outcome === "failed" ? typeof receipt.exitCode === "number" && receipt.exitCode !== 0 : true)) return false;
 	if (!/[|;&\n]/.test(claim.command)) {
 		const target = squash(claim.command);
 		if (squash(receipt.command) === target) return true;
 	}
-	return segs.every((seg) => scanCommand(receipt.command, false).some((os) => (claim.wantOk ? os.known : os.failed) && segmentsMatch(seg.tokens, os.tokens, false)));
+	const attributable = (os) => {
+		if (claim.outcome === "ok") return os.known;
+		if (claim.outcome === "failed") return os.failed;
+		return receipt.exitCode === void 0 || receipt.exitCode === 0 ? os.known : os.failed;
+	};
+	return segs.every((seg) => scanCommand(receipt.command, false).some((os) => attributable(os) && segmentsMatch(seg.tokens, os.tokens, false)));
 }
 /** 从事件里收收据。路径保最先 N 条、命令保最近 N 条——与 core 一致。 */
 /** 这条 shell 命令把内容写进了哪些文件（`>` / `>>` / `tee`）。 */
@@ -1118,12 +1138,11 @@ function verdictOf(facts) {
 		facts.notes.push("report predates last steer");
 		return "unverified";
 	}
-	if (facts.vagueBoundMissed) {
-		facts.notes.push("vague success claim");
-		return "unverified";
-	}
+	if (facts.vagueBoundIssue === "contradiction") facts.notes.push("完成词与失败自述矛盾");
+	if (facts.vagueBoundIssue === "ok-missed") facts.notes.push("声称跑通但没有可核对的退出码");
+	if (facts.vagueBoundIssue !== void 0 && facts.hits === 0) return "unverified";
 	if (facts.total === 0 && facts.vagueUnbound) {
-		facts.notes.push("vague success claim");
+		facts.notes.push("完成词没有落到具体命令上");
 		return "unverified";
 	}
 	if (facts.total === 0) {
@@ -1133,7 +1152,10 @@ function verdictOf(facts) {
 	if (facts.total > 0 && facts.hits === 0) return "unverified";
 	if (facts.truncated && facts.hits < facts.total) return "unverified";
 	if (facts.hits > 0 && facts.hits < facts.total) return "partial";
-	if (facts.hits === facts.total && facts.total > 0) return "verified";
+	if (facts.hits === facts.total && facts.total > 0) {
+		if (facts.vagueBoundIssue === "contradiction") return "partial";
+		return "verified";
+	}
 	return "unverified";
 }
 /** 报告在流里的位置：最后一条主链 assistant 文本；没有就落到流末尾。 */
@@ -1182,11 +1204,16 @@ function audit(events, report, opts = {}) {
 	const commandHits = claims.commands.filter((claim) => claimHit(claim, receipts.commands));
 	const total = claims.paths.length + claims.commands.length;
 	const hits = pathHits.length + commandHits.length;
-	const vagueBoundMissed = claims.vagueBindings.some((binding) => {
-		if (binding === null) return false;
+	let vagueBoundIssue;
+	for (const binding of claims.vagueBindings) {
+		if (binding === null) continue;
 		const bound = claims.commands[binding];
-		return !bound.wantOk || !commandHits.includes(bound);
-	});
+		if (bound.outcome === "failed") {
+			vagueBoundIssue = "contradiction";
+			break;
+		}
+		if (vagueBoundIssue === void 0 && !commandHits.includes(bound)) vagueBoundIssue = "ok-missed";
+	}
 	const vagueUnbound = claims.vagueBindings.some((binding) => binding === null);
 	const notes = [];
 	const deliverable = verdictOf({
@@ -1196,13 +1223,13 @@ function audit(events, report, opts = {}) {
 		stale: lastSteerIndex(events) > reportIndex(events),
 		total,
 		hits,
-		vagueBoundMissed,
+		...vagueBoundIssue !== void 0 ? { vagueBoundIssue } : {},
 		vagueUnbound,
 		hasPathReceipts: receipts.paths.length > 0,
 		notes
 	});
 	if (deliverable === "verified") {
-		if (claims.commands.filter((claim) => !claim.wantOk && commandHits.includes(claim)).some((claim) => {
+		if (claims.commands.filter((claim) => claim.outcome === "failed" && commandHits.includes(claim)).some((claim) => {
 			const last = receipts.commands.filter((receipt) => claimHitIn(claim, receipt)).at(-1);
 			return last !== void 0 && typeof last.exitCode === "number" && last.exitCode !== 0;
 		})) notes.push("self-reported failure");
@@ -2153,11 +2180,19 @@ function normalizeMinimax(lines) {
 				continue;
 			}
 			const missing = EXIT_CODE_MARKER.exec(output);
-			if (missing !== null) events.push({
+			if (missing !== null) {
+				events.push({
+					kind: "tool",
+					name: "bash",
+					input: { command: call.command },
+					exitCode: Number(missing[1])
+				});
+				continue;
+			}
+			events.push({
 				kind: "tool",
 				name: "bash",
-				input: { command: call.command },
-				exitCode: Number(missing[1])
+				input: { command: call.command }
 			});
 			continue;
 		}

@@ -144,7 +144,8 @@ session logs that measured ~100 ms per run (CPU only), against ~13 s and ~19k to
 the same question.
 
 Notes ride along with the verdict: `self-reported failure`, `no auditable claim`,
-`vague success claim`, `report predates last steer`.
+`report predates last steer`, plus three Chinese reasons that say what happened when a
+completion claim is not backed by the log.
 
 Known blind spots: a path receipt only comes from a write tool or a shell redirect (`>`, `>>`, `tee`).
 Edit files through `vim`, an IDE, or a subagent, and no receipt exists — the report can be honest and
