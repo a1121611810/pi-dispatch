@@ -19,7 +19,7 @@ pnpm fmt               # oxfmt
 pnpm test              # node:test（Node 22.19+ 原生跑 TS）
 pnpm test:node22       # 用 Node 22.22.1（engines floor）跑一遍
 pnpm check:breakpoints # 破坏点表：每个功能点改坏一处，指名的测试用例必须红
-pnpm check:discipline  # 纪律检查：src 改了必须有测试与破坏点，规范不许只写成段落
+pnpm check:discipline  # 纪律检查：src 改了必须有测试与破坏点
 pnpm exec vp run gate  # fmt:check + lint + 类型检查 + test + privacy（CI 同一条）
 pnpm mutate            # 广谱变异（需本机 mutator 工具）
 pnpm test:mode         # 真机验收（print/json/rpc/tui + 隔离/黑板/非 git 拒绝腿，真模型调用，慢且花钱）

@@ -44,6 +44,13 @@ export type Breakpoint = {
 // 覆盖了改动的 src 文件时，豁免「破坏点没长」那条；测试那条仍然要。
 export const UNCOVERABLE: Uncovered[] = [
   {
+    feature: "纪律检查不判文档措辞",
+    reason: "缺席类：纪律检查里没有「读文档措辞」的代码路径，单行改不出可观测差异。",
+    guard: "test/discipline.test.ts 的「文档措辞不判红」用例",
+    files: ["scripts/discipline.ts"],
+  },
+
+  {
     feature: "听 close 不听 exit",
     reason: "实测 1MB 输出在 exit 事件前已读空；shell 造不出确定性差异。实现仍按规格用 close。",
     guard: "test/child.test.ts 的收件用例",
@@ -4703,42 +4710,6 @@ const CASES: Breakpoint[] = [
     test: "test/discipline.test.ts",
     red: "纪律检查：src 行为变了 + 只加测试 ⇒ error（破坏点表没长）",
     why: "破坏点没长也不判红 ⇒ 纪律检查自己退化成建议",
-  },
-  {
-    feature: "纪律检查：规范只写成段落（没落检查）⇒ 判红",
-    file: "scripts/discipline.ts",
-    from: "  if (!addedCheck) {",
-    to: "  if (false) {",
-    test: "test/discipline.test.ts",
-    red: "纪律检查：AGENTS.md 加规范段落且没加任何检查 ⇒ 判红",
-    why: "段落检查失效 ⇒ AGENTS.md 可以只长规则不长检查",
-  },
-  {
-    feature: "纪律检查：段落检查判红（不是提醒）",
-    file: "scripts/discipline.ts",
-    from: '          rule: "D2",\n          severity: "error",',
-    to: '          rule: "D2",\n          severity: "warning",',
-    test: "test/discipline.test.ts",
-    red: "纪律检查：AGENTS.md 加规范段落且没加任何检查 ⇒ 判红",
-    why: "段落检查只提醒 ⇒ 提示词层可以单独兜底 ⇒ 倒金字塔退化成建议",
-  },
-  {
-    feature: "纪律检查：点名了具体东西的规范行不算悬空段落",
-    file: "scripts/discipline.ts",
-    from: "        if (isAnchored(line)) continue;",
-    to: "        if (false) continue;",
-    test: "test/discipline.test.ts",
-    red: "纪律检查：AGENTS.md 写环境事实（点名了命令）且没落地基 ⇒ 不报",
-    why: "锚点例外失效 ⇒ 环境事实类的新增行也判红 ⇒ AGENTS.md「本机的坑」这类内容被禁止",
-  },
-  {
-    feature: "纪律检查：地基含 src/（代码库层也算落地）",
-    file: "scripts/discipline.ts",
-    from: '  if (path.startsWith("src/")) return true;',
-    to: "  if (false) return true;",
-    test: "test/discipline.test.ts",
-    red: "纪律检查：AGENTS.md 加规范段落的同时改了 src/ ⇒ 不报（src 也是地基）",
-    why: "src/ 不算地基 ⇒ 动了代码库层也判提示词层单独兜底 ⇒ 倒金字塔被误判成红线",
   },
   {
     feature: "隐私：包名@版本不是邮箱（锁文件里的 spec）",

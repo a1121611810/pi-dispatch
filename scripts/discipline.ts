@@ -3,8 +3,10 @@
 // 规则只有一份。入口（scripts/discipline-gate.ts）与 agent 钩子都调它，不各写一套。
 //
 //   D1 收尾清单（error）：src 有行为变更 ⇒ 必须同时长出破坏点条目与测试用例。
-//   D2 段落检查（error）：指令层文件新增规范措辞，而这次改动没落地地基 ⇒ 判红。
 //
+// 文档措辞不参与判定：AGENTS.md / GLOSSARY.md 是给使用者的参考，不是铁律。
+// 同一约束该沉到代码与检查里，而不是靠文档兜底。
+
 // 「行为变更」按 oxfmt 规范化后判：规范化后相同就是纯格式化（折行、import 排序），
 // 不算新行为——这条是本仓 487 条破坏点锚点不被格式化打断的前提。
 
@@ -25,7 +27,7 @@ export type FileChange = {
 export type ChangeSet = { base: string; files: FileChange[] };
 
 export type Violation = {
-  rule: "D1" | "D2";
+  rule: "D1";
   severity: Severity;
   message: string;
   paths: string[];
@@ -36,36 +38,6 @@ export type Uncovered = { feature: string; reason: string; guard: string; files:
 
 /** 只有这些后缀走 oxfmt 规范化。 */
 const SOURCE_RE = /\.(ts|tsx|js|mjs|cjs)$/;
-
-/** 指令层文件：只有这些的规范性措辞算 D2（规格与历史记录允许写规范）。 */
-export const NORMATIVE_FILES = ["AGENTS.md", "GLOSSARY.md"];
-
-/** 地基：倒金字塔里提示词层下面的那几层（代码库 / 静态分析 / 验证）。 */
-export const GROUND_FLOOR_CONFIGS = [
-  ".oxlintrc.json",
-  ".oxfmtrc.json",
-  "package.json",
-  "tsconfig.json",
-];
-
-/** 这个路径是不是地基（提示词层以外、沉得下去的那几层）。 */
-export function isGroundFloor(path: string): boolean {
-  if (path.startsWith("src/")) return true;
-  if (path.startsWith("scripts/") || path.startsWith("test/")) return true;
-  return GROUND_FLOOR_CONFIGS.includes(path);
-}
-
-/** 规范性措辞：写成段落而不是检查，就会命中这里。 */
-const NORMATIVE_RE = /必须|不许|不准|禁止|应当|应该|不要|切勿|一律/;
-
-/**
- * 这行有没有点名它针对的东西（命令 / 路径 / 配置项）：反引号里的内容，或全大写标识符。
- * 点名了 = 它压在一个具体事实上（环境事实，或某条真检查），不算悬空段落。
- */
-export function isAnchored(line: string): boolean {
-  if (/`[^`]+`/.test(line)) return true;
-  return /\b[A-Z][A-Z0-9_]{2,}\b/.test(line);
-}
 
 /** 规范化器：把一份源码规范化。ok=false 表示工具跑不动（调用方要退回逐行比）。 */
 export type Normalizer = (path: string, text: string) => { text: string; ok: boolean };
@@ -130,25 +102,6 @@ export function uncoveredFilesFromDiff(added: string[]): string[] {
 /** 测试用例数。 */
 export function countTestCases(text: string): number {
   return (text.match(/\b(?:test|it)\s*\(/g) ?? []).length;
-}
-
-/** 新增行里的规范性措辞（跳过代码块内行与表格分隔行）。 */
-export function findNormativeLines(path: string, lines: string[]): string[] {
-  if (!NORMATIVE_FILES.includes(path)) return [];
-  const out: string[] = [];
-  let inFence = false;
-  for (const line of lines) {
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
-    const trimmed = line.trim();
-    if (trimmed === "") continue;
-    if (/^\|?[\s:|-]+\|?$/.test(trimmed) && trimmed.includes("-")) continue;
-    if (NORMATIVE_RE.test(trimmed)) out.push(trimmed);
-  }
-  return out;
 }
 
 /** 逐行 trim 后比较（oxfmt 跑不动时的回落口径）。 */
@@ -231,21 +184,6 @@ export function checkDiscipline(
     }
   }
 
-  // ── D2：规范写成了段落，而不是检查（倒金字塔：提示词层不许单独兜底） ──
-  const addedCheck = cs.files.some((f) => isGroundFloor(f.path) && f.after !== f.before);
-  if (!addedCheck) {
-    for (const f of cs.files) {
-      for (const line of findNormativeLines(f.path, addedLines(f.before, f.after))) {
-        if (isAnchored(line)) continue;
-        violations.push({
-          rule: "D2",
-          severity: "error",
-          message: `提示词层单独兜底：${f.path} ——「${line}」。这段规范既没点名它针对的东西（命令 / 路径 / 配置项），这次改动也没落地地基（src/ 代码、scripts/ 检查、test/ 用例、lint/fmt 配置）。倒金字塔：同一约束只兜底一层，先沉到代码库/静态分析/验证层。`,
-          paths: [f.path],
-        });
-      }
-    }
-  }
   return violations;
 }
 

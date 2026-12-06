@@ -15,7 +15,7 @@ export default defineConfig({
       },
       // 破坏点：改源码 → 指名用例必须红 → 复原。一次只能跑一个。
       "gate:breakpoints": { command: "pnpm check:breakpoints", cache: false },
-      // 纪律检查：比工作区与 base 的差（D1 收尾清单 / D2 段落检查）。
+      // 纪律检查：比工作区与 base 的差（收尾清单：src 行为变了要有测试与破坏点）。
       "gate:discipline": { command: "pnpm check:discipline", cache: false },
     },
   },
