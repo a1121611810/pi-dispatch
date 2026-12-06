@@ -8,6 +8,10 @@ import { readFileSync } from "node:fs";
 // - `src/audit/normalize-minimax.ts:429` `(child.input ?? {})` → `(child.input || {})`：
 //   child.input 只可能是对象或 undefined，两者在这一处外延完全相等，
 //   无任何测试能区分，故记为等价变异而非缺测试。
+// - codex 转向识别里 `let sawAssistant = false` → `true`：
+//   转向条件要求 `userCount > 1`，而首条 user 处理完 userCount 恰为 1
+//   （codex 的重复输入不计数）⇒ 首条 user 恒不满足条件 ⇒ sawAssistant 的初值
+//   在任何可达输入上都不可观测 ⇒ 等价。
 import { test } from "node:test";
 
 import {
@@ -315,6 +319,199 @@ test("跨流：同一份任务在 codex 与 claude 两条流上判词相同", ()
   const b = normalizeClaude(claudeLines);
   assert.equal(audit(a.events, a.report).deliverable, audit(b.events, b.report).deliverable);
   assert.equal(audit(a.events, a.report).deliverable, "verified");
+});
+
+test("claude：转向在报告之后 ⇒ unverified + notes", () => {
+  // 事件必须按流里的顺序进数组：转向（user）排在报告（assistant）之后，
+  // 「报告早于最后一次转向」这条判定才看得见转向。
+  const lines = [
+    claudeLine("user", [{ type: "text", text: "跑一下测试" }]),
+    claudeLine("assistant", [
+      { type: "tool_use", id: "t1", name: "Bash", input: { command: "pnpm test" } },
+    ]),
+    claudeLine("user", [
+      { type: "tool_result", tool_use_id: "t1", content: "Exit code 0\nall pass" },
+    ]),
+    claudeLine("assistant", [{ type: "text", text: "`pnpm test` 跑通了。" }]),
+    claudeLine("user", [{ type: "text", text: "等一下，先别写报告" }]),
+  ];
+  const result = normalizeClaude(lines);
+  const msgs = result.events.filter((e) => e.kind === "message");
+  const reportAt = msgs.findIndex((e) => e.kind === "message" && e.role === "assistant");
+  const steerAt = msgs.findIndex(
+    (e) => e.kind === "message" && e.role === "user" && e.steer === true,
+  );
+  assert.ok(steerAt > reportAt, "转向必须排在报告之后");
+  const verdict = audit(result.events, result.report);
+  assert.equal(verdict.deliverable, "unverified");
+  assert.ok(verdict.notes.includes("report predates last steer"));
+});
+
+test("codex：转向在报告之后 ⇒ unverified + notes", () => {
+  const lines = [
+    JSON.stringify({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        item: { type: "UserMessage", content: [{ type: "text", text: "跑一下测试" }] },
+      },
+    }),
+    JSON.stringify({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        item: {
+          type: "CommandExecution",
+          id: "c1",
+          command: ["/bin/zsh", "-lc", "pnpm test"],
+          exit_code: 0,
+        },
+      },
+    }),
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: "`pnpm test` 跑通了。" }],
+      },
+    }),
+    JSON.stringify({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        item: { type: "UserMessage", content: [{ type: "text", text: "等一下，先别写报告" }] },
+      },
+    }),
+  ];
+  const result = normalizeCodex(lines);
+  const msgs = result.events.filter((e) => e.kind === "message");
+  const reportAt = msgs.findIndex((e) => e.kind === "message" && e.role === "assistant");
+  const steerAt = msgs.findIndex(
+    (e) => e.kind === "message" && e.role === "user" && e.steer === true,
+  );
+  assert.ok(steerAt > reportAt, "转向必须排在报告之后");
+  const verdict = audit(result.events, result.report);
+  assert.equal(verdict.deliverable, "unverified");
+  assert.ok(verdict.notes.includes("report predates last steer"));
+});
+
+test("codex：同一条输入落两次（两种形态）⇒ 不算转向", () => {
+  // codex 把一次输入记在 UserMessage item 与 response_item message 两处 ⇒ 两条 user 事件。
+  // 去重后只有一条 user ⇒ 不产 steer ⇒ 不会假 stale。
+  const userItem = (text: string): string =>
+    JSON.stringify({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        item: { type: "UserMessage", content: [{ type: "text", text }] },
+      },
+    });
+  const userMessage = (text: string): string =>
+    JSON.stringify({
+      type: "response_item",
+      payload: { type: "message", role: "user", content: [{ type: "text", text }] },
+    });
+  const result = normalizeCodex([userItem("跑一下测试"), userMessage("跑一下测试")]);
+  const users = result.events.filter(
+    (e): e is Extract<SessionEvent, { kind: "message" }> =>
+      e.kind === "message" && e.role === "user",
+  );
+  // 两条事件都还在（消息条数是既有契约），但同一条输入不算转向。
+  assert.equal(users.length, 2);
+  assert.equal(users.filter((u) => u.steer === true).length, 0);
+});
+
+test("codex：agent 开过口之后的第一条 user 消息不算转向", () => {
+  // 续跑/恢复的会话里 assistant 先落，随后那条 user 是任务本身，不是转向。
+  const lines = [
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: "我在。" }],
+      },
+    }),
+    JSON.stringify({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        item: { type: "UserMessage", content: [{ type: "text", text: "跑一下测试" }] },
+      },
+    }),
+  ];
+  const result = normalizeCodex(lines);
+  const users = result.events.filter(
+    (e): e is Extract<SessionEvent, { kind: "message" }> =>
+      e.kind === "message" && e.role === "user",
+  );
+  assert.equal(users.length, 1);
+  assert.equal(users[0]!.steer, undefined, "首条 user 消息不是转向");
+});
+
+test("codex：agent 开过口之后用户重复同一句 ⇒ 算转向", () => {
+  // 用户把同一句又说一遍（催一句）是真的转向，不是「同一条输入的两种形态」。
+  // 改之前：同文一律当重复落库 ⇒ 转向被吞 ⇒ 报告早于转向判不出来。
+  const userItem = (text: string): string =>
+    JSON.stringify({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        item: { type: "UserMessage", content: [{ type: "text", text }] },
+      },
+    });
+  const lines = [
+    userItem("继续"),
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: "我在。" }],
+      },
+    }),
+    userItem("继续"),
+  ];
+  const result = normalizeCodex(lines);
+  const users = result.events.filter(
+    (e): e is Extract<SessionEvent, { kind: "message" }> =>
+      e.kind === "message" && e.role === "user",
+  );
+  assert.equal(users.length, 2);
+  assert.equal(users[1]!.steer, true, "重复同一句是转向");
+});
+
+test("codex：以 `<` 开头的合成消息不算转向（注入的上下文不是人话）", () => {
+  // codex 把注入的上下文记成 `<environment_context>…` 这种 user 消息。
+  // 改之前：它占了「第一条 user」的名额 ⇒ 真实任务被标成转向 ⇒ 报告被判 stale。
+  const userItem = (text: string): string =>
+    JSON.stringify({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        item: { type: "UserMessage", content: [{ type: "text", text }] },
+      },
+    });
+  const lines = [
+    userItem("<environment_context>cwd: /repo</environment_context>"),
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: "好的。" }],
+      },
+    }),
+    userItem("跑一下测试"),
+  ];
+  const result = normalizeCodex(lines);
+  const users = result.events.filter(
+    (e): e is Extract<SessionEvent, { kind: "message" }> =>
+      e.kind === "message" && e.role === "user",
+  );
+  assert.equal(users.length, 2);
+  assert.equal(users[1]!.steer, undefined, "合成消息不算 user 输入 ⇒ 真实任务不是转向");
 });
 
 test("claude：非 Bash 的 result 里出现 `Exit code` 不会被当退出码", () => {
@@ -855,11 +1052,13 @@ test("形状：claude 一次会话归一化后逐字段相等", () => {
       { type: "tool_result", tool_use_id: "t2", content: "Exit code 0\nok" },
     ]),
   ];
+  // 事件按流里的顺序进数组：assistant 的正文（第一行）排在它的工具收据（第二行）之前。
+  // 改之前 assistant 事件被统一挪到数组末尾 ⇒ 转向永远排在报告后面 ⇒ stale 判不出来。
   assert.deepEqual(normalizeClaude(lines), {
     events: [
+      { kind: "message", role: "assistant", text: "做完了" },
       { kind: "tool", name: "write", input: { path: "/repo/a.ts" } },
       { kind: "tool", name: "bash", input: { command: "pnpm test" }, exitCode: 0 },
-      { kind: "message", role: "assistant", text: "做完了" },
     ],
     report: "做完了",
     malformed: 0,
@@ -2290,6 +2489,54 @@ test("minimax：flat 的 completed + isError=true 从 bash_status 读码", () =>
     bashOf(result.events).map((e) => e.exitCode),
     [42],
   );
+});
+
+test("minimax：flat 的 completed + isError=true 且读不到失败码 ⇒ 记 1（不许当成功）", () => {
+  const result = normalizeMinimax([
+    MX.user("跑 pnpm test"),
+    MX.assistant([MX.toolCall("t1", "bash", { command: "pnpm test" })]),
+    MX.toolResult("t1", {
+      toolName: "bash",
+      details: { status: "completed" },
+      isError: true,
+      content: [{ type: "text", text: "跑挂了" }],
+    }),
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [1],
+  );
+});
+
+test("minimax：缺省 isError 且输出带失败码 ⇒ 按失败码记收据", () => {
+  // isError 缺省 = 这次调用没记完整：有失败码就按失败码记，不许冒充成功。
+  const result = normalizeMinimax([
+    MX.user("跑 pnpm test"),
+    MX.assistant([MX.toolCall("t1", "bash", { command: "pnpm test" })]),
+    MX.toolResult("t1", {
+      toolName: "bash",
+      details: { status: "completed" },
+      content: [{ type: "text", text: "Command exited with code 3\nFAIL src/a.test.ts" }],
+    }),
+  ]);
+  assert.deepEqual(
+    bashOf(result.events).map((e) => e.exitCode),
+    [3],
+  );
+});
+
+test("minimax：缺省 isError 且无失败码 ⇒ 不产收据（不当成功）", () => {
+  // 缺省且读不到失败码：证据不全，既不冒充成功也不冒充失败 —— 不产收据。
+  const result = normalizeMinimax([
+    MX.user("跑 pnpm test"),
+    MX.assistant([MX.toolCall("t1", "bash", { command: "pnpm test" })]),
+    MX.toolResult("t1", {
+      toolName: "bash",
+      details: { status: "completed" },
+      content: [{ type: "text", text: "all green" }],
+    }),
+  ]);
+  assert.equal(bashOf(result.events).length, 0);
 });
 
 test("minimax：flat 的 started / auto_promoted 不产收据", () => {

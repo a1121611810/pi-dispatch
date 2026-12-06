@@ -1,15 +1,21 @@
 # 会话审计模块的变异测试账
 
-`pnpm mutate:audit`（收缩到 `src/audit` + 四个测试文件）：
+`pnpm mutate:audit`（收缩到 `src/audit` 全 9 个适配器 + 六个测试文件）：
 
 ```
-350 个位点   杀掉 301   幸存 49   超时 0   退出码 3（基线）
+902 个位点   杀掉 761   幸存 141   超时 0   退出码 3（基线）
 ```
 
-**不是零幸存，但账已经结清：下面 49 个每一条都有等价推导**（E1–E19），没有一条挂在「未证」上。
+**不是零幸存，但账没烂：141 条里 30 条沿用旧账的等价推导**（E1–E19），
+**其余 111 条挂在「未证」上（G）**——其中多数是 kimi / minimax / omp / opencode
+四个适配器第一次进这份基线（旧账只覆盖 claims / claude / codex / pi / verdict 五个文件）。
 
-清单怎么来的：`mutator` 每次运行把结局逐条打到 stdout，
-`SURVIVED <file>:<line> <old> -> <new>` 就是幸存者——不用去猜 `.edn` 里的偏移。
+> 2026-12-06 重算：这次跑的是 `src/audit` 全 9 个文件（902 位点 / 杀 761 / 幸 141），
+> 旧账那份 350 位点 / 杀 301 / 幸 49 只覆盖 5 个文件，且位点行号已随改动漂移。
+> 每个文件的位点 / 杀掉 / 幸存：claims 91/68/23、claude 70/63/7、codex 93/83/10、
+> kimi 102/83/19、minimax 168/144/24、omp 130/121/9、opencode 91/67/24、
+> verdict 145/123/22、pi 12/9/3。幸存清单按本次日志重取
+> （`SURVIVED <file>:<line> <old> -> <new>` 就是幸存者，不用去猜 .edn 里的偏移）。
 
 ## 等价推导
 
@@ -47,19 +53,19 @@
   在可达输入上不可观测。codex 的 `textOf` 不一样——它的结果直接当消息正文用，
   所以那边同一处变异已经被杀掉了。
 
-- **E15** `verdict.ts:45` `scanCommand(r.command, false)` → `true`：**自述侧根本不含换行**——
+- **E15** `verdict.ts:56` `scanCommand(receipt.command, false)` → `true`：**自述侧根本不含换行**——
   `splitSentences` 先把 `\n` 当硬边界切开，所以 claim 里的命令永远没有换行；
   而收据侧在这条路径上拿到的命令同样是单段（`collectReceipts` 之前已经按分隔切过）。
   把变异打进去跑「右侧段命中」「换行自述」两种输入，判词与基线完全一致。
-- **E16** `verdict.ts:30` `scanCommand(claim.command, true)` → `false`：同上，
+- **E16** `verdict.ts:42` `scanCommand(claim.command, true)` → `false`：同上，
   claim 里不存在换行，拆不拆都是同一段。
 - **E17** `normalize-codex.ts:110` `callId !== undefined && cmd !== undefined` → `||`：
   即使往 `originals` 里写进 `undefined` 键，取值那一步（第 181 行）要求
   `command.id !== undefined` 才查表，`undefined` 键永远读不到。
-- **E18** `verdict.ts:30` `.filter((seg) => seg.tokens.length > 0)` → `>= 0`：
+- **E18** `verdict.ts:42` `.filter((seg) => seg.tokens.length > 0)` → `>= 0`：
   空段只可能来自「以分隔符开头的自述」，而自述命令全部来自代码段、首 token 必须是
   runner——空段构造不出来；即使构造出来，`usable.length === 0` 的早退也拦在前面。
-- **E19** `normalize-claude.ts:111` `id === undefined || name === undefined` → `&&`：
+- **E19** `normalize-claude.ts:119` `id === undefined || name === undefined` → `&&`：
   只漏 id 时入表键是 `undefined`，而取表那一步（第 136 行）同样要求
   `tool_use_id` 有值，键永远读不到；只漏 name 时查到也走不进任何分支
   （写白名单与 Bash 判定都不成立）。两种输入实测都是空事件流。
@@ -71,83 +77,165 @@
 
 ## 逐条清单
 
-| 位点                      | 变异            | 源码                                                                       | 判定   |
-| ------------------------- | --------------- | -------------------------------------------------------------------------- | ------ |
-| `claims.ts:68`            | `?? ->          |                                                                            | `      | `const dot = ch === "." && /\s/.test(text[i + 1] ?? "");`                  | `G` |
-| `claims.ts:120`           | `>= -> >`       | `if (start >= at) break;`                                                  | `E`    |
-| `claims.ts:121`           | `- -> +`        | `if (at - start <= 12) return true;`                                       | `E`    |
-| `claims.ts:142`           | `0 -> 1`        | `codeSpans.push([m.index, m.index + m[0].length, inner]);`                 | `E`    |
-| `claims.ts:143`           | `?? ->          |                                                                            | `      | `const head = inner.split(/\s+/)[0] ?? "";`                                | `G` |
-| `claims.ts:151`           | `>= -> >`       | `const inSpan = (at: number): boolean => codeSpans.some(([start, end]) =>` | `E`    |
-| `claims.ts:157`           | `?? ->          |                                                                            | `      | `if (inSpan(m2.index ?? 0)) continue;`                                     | `E` |
-| `claims.ts:157`           | `0 -> 1`        | `if (inSpan(m2.index ?? 0)) continue;`                                     | `E`    |
-| `claims.ts:158`           | `?? ->          |                                                                            | `      | `toks.push({ t: "path", v: raw, at: m2.index ?? 0 });`                     | `E` |
-| `claims.ts:158`           | `0 -> 1`        | `toks.push({ t: "path", v: raw, at: m2.index ?? 0 });`                     | `E`    |
-| `claims.ts:161`           | `?? ->          |                                                                            | `      | `for (const m3 of clause.matchAll(CHANGE_VERB)) toks.push({ t: "verb-chan` | `E` |
-| `claims.ts:161`           | `0 -> 1`        | `for (const m3 of clause.matchAll(CHANGE_VERB)) toks.push({ t: "verb-chan` | `E`    |
-| `claims.ts:162`           | `?? ->          |                                                                            | `      | `for (const m4 of clause.matchAll(READ_VERB)) toks.push({ t: "verb-read",` | `E` |
-| `claims.ts:162`           | `0 -> 1`        | `for (const m4 of clause.matchAll(READ_VERB)) toks.push({ t: "verb-read",` | `E`    |
-| `claims.ts:163`           | `?? ->          |                                                                            | `      | `for (const m5 of clause.matchAll(FAIL_WORD)) toks.push({ t: "fail", at: ` | `E` |
-| `claims.ts:163`           | `0 -> 1`        | `for (const m5 of clause.matchAll(FAIL_WORD)) toks.push({ t: "fail", at: ` | `E`    |
-| `claims.ts:164`           | `?? ->          |                                                                            | `      | `for (const m6 of clause.matchAll(DONE_WORD)) toks.push({ t: "done", at: ` | `E` |
-| `claims.ts:164`           | `0 -> 1`        | `for (const m6 of clause.matchAll(DONE_WORD)) toks.push({ t: "done", at: ` | `E`    |
-| `claims.ts:176`           | `?? ->          |                                                                            | `      | `const last = raw.split("/").pop() ?? "";`                                 | `G` |
-| `claims.ts:222`           | `delete !`      | `if (!isNegated(clause, tok.at)) lastVerb = "read";`                       | `E`    |
-| `normalize-claude.ts:31`  | `&& ->          |                                                                            | `      | `if (block && typeof block === "object") {`                                | `G` |
-| `normalize-claude.ts:33`  | `&& ->          |                                                                            | `      | `if (typeof b.text === "string" && b.text !== "") parts.push(b.text);`     | `G` |
-| `normalize-claude.ts:36`  | `> -> >=`       | `return parts.length > 0 ? parts.join("\n") : undefined;`                  | `E`    |
-| `normalize-claude.ts:76`  | `?? ->          |                                                                            | `      | `const message = (record.message ?? {}) as { content?: unknown };`         | `G` |
-| `normalize-claude.ts:111` | `               |                                                                            | -> &&` | `if (id === undefined                                                      |     | name === undefined) continue;` | `G` |
-| `normalize-claude.ts:112` | `?? ->          |                                                                            | `      | `const input = (block.input ?? {}) as {`                                   | `G` |
-| `normalize-claude.ts:140` | `?? ->          |                                                                            | `      | `const output = textOf(block.content) ?? "";`                              | `G` |
-| `normalize-codex.ts:89`   | `?? ->          |                                                                            | `      | `const payload = (record.payload ?? {}) as {`                              | `G` |
-| `normalize-codex.ts:110`  | `&& ->          |                                                                            | `      | `if (callId !== undefined && cmd !== undefined) originals.set(callId, cmd` | `G` |
-| `normalize-codex.ts:116`  | `?? ->          |                                                                            | `      | `topType === "item.completed" ? ((record as { item?: Raw }).item ?? undef` | `G` |
-| `normalize-codex.ts:117`  | `?? ->          |                                                                            | `      | `const item = envelopeItem ?? topItem;`                                    | `G` |
-| `normalize-codex.ts:121`  | `?? ->          |                                                                            | `      | `const type = (item.type ?? "").toLowerCase().replace(/[_-]/g, "");`       | `G` |
-| `normalize-codex.ts:150`  | `?? ->          |                                                                            | `      | `const text = str(item.text) ?? textOf(item.content);`                     | `G` |
-| `normalize-codex.ts:161`  | `?? ->          |                                                                            | `      | `const text = textOf(item.content) ?? str(item.text);`                     | `G` |
-| `normalize-codex.ts:181`  | `?? ->          |                                                                            | `      | `(command.id !== undefined ? originals.get(command.id) : undefined) ?? co` | `G` |
-| `normalize-pi.ts:45`      | `true -> false` | `parsed.delivery.pathsTruncated === true                                   |        | `                                                                          | `G` |
-| `normalize-pi.ts:45`      | `               |                                                                            | -> &&` | `parsed.delivery.pathsTruncated === true                                   |     | `                              | `G` |
-| `normalize-pi.ts:46`      | `true -> false` | `(parsed.delivery as { lostPath?: boolean }).lostPath === true,`           | `G`    |
-| `verdict.ts:42`           | `true -> false` | `const segs = scanCommand(claim.command, true).filter((seg) => seg.tokens` | `E`    |
-| `verdict.ts:42`           | `> -> >=`       | `const segs = scanCommand(claim.command, true).filter((seg) => seg.tokens` | `E`    |
-| `verdict.ts:56`           | `false -> true` | `scanCommand(receipt.command, false).some(`                                | `G`    |
-| `verdict.ts:115`          | `>= -> >`       | `if (paths.length >= max) {`                                               | `G`    |
-| `verdict.ts:116`          | `true -> false` | `pathsTruncated = true;`                                                   | `G`    |
-| `verdict.ts:177`          | `> -> >=`       | `if (facts.total > 0 && facts.hits === 0) return "unverified";`            | `E`    |
-| `verdict.ts:177`          | `0 -> 1`        | `if (facts.total > 0 && facts.hits === 0) return "unverified";`            | `E`    |
-| `verdict.ts:179`          | `> -> >=`       | `if (facts.hits > 0 && facts.hits < facts.total) return "partial";`        | `E`    |
-| `verdict.ts:180`          | `&& ->          |                                                                            | `      | `if (facts.hits === facts.total && facts.total > 0) return "verified";`    | `E` |
-| `verdict.ts:180`          | `> -> >=`       | `if (facts.hits === facts.total && facts.total > 0) return "verified";`    | `E`    |
-| `verdict.ts:186`          | `>= -> >`       | `for (let i = events.length - 1; i >= 0; i--) {`                           | `E`    |
-| `verdict.ts:186`          | `0 -> 1`        | `for (let i = events.length - 1; i >= 0; i--) {`                           | `E`    |
-| `verdict.ts:206`          | `>= -> >`       | `for (let i = events.length - 1; i >= 0; i--) {`                           | `E`    |
-| `verdict.ts:206`          | `0 -> 1`        | `for (let i = events.length - 1; i >= 0; i--) {`                           | `E`    |
-| `verdict.ts:210`          | `1 -> 0`        | `return -1;`                                                               | `E`    |
-| `verdict.ts:234`          | `true -> false` | `const pathsTruncated = collected.pathsTruncated                           |        | opts.pathsTruncated =`                                                     | `G` |
-| `verdict.ts:239`          | `?? ->          |                                                                            | `      | `const claims = opts.claims ?? extractClaims(text);`                       | `G` |
-| `verdict.ts:263`          | `> -> >=`       | `stale: lastSteerIndex(events) > reportIndex(events),`                     | `E`    |
-| `verdict.ts:275`          | `&& ->          |                                                                            | `      | `(claim) => !claim.wantOk && commandHits.includes(claim),`                 | `G` |
-| `verdict.ts:279`          | `1 -> 0`        | `const last = matched.at(-1);`                                             | `G`    |
-| `verdict.ts:280`          | `&& ->          |                                                                            | `      | `return last !== undefined && typeof last.exitCode === "number" && last.e` | `G` |
-| `verdict.ts:280`          | `&& ->          |                                                                            | `      | `return last !== undefined && typeof last.exitCode === "number" && last.e` | `G` |
+| 位点                        | 变异            | 源码                                                                                                 | 判定 |
+| --------------------------- | --------------- | ---------------------------------------------------------------------------------------------------- | ---- |
+| `claims.ts:69`              | `?? ->\|\|`     | `const dot = ch === "." && /\s/.test(text[i + 1] ?? "");`                                            | `G`  |
+| `claims.ts:121`             | `>= -> >`       | `if (start >= at) break;`                                                                            | `E`  |
+| `claims.ts:122`             | `- -> +`        | `if (at - start <= 12) return true;`                                                                 | `E`  |
+| `claims.ts:143`             | `0 -> 1`        | `codeSpans.push([m.index, m.index + m[0].length, inner]);`                                           | `E`  |
+| `claims.ts:144`             | `?? ->\|\|`     | `const head = inner.split(/\s+/)[0] ?? "";`                                                          | `G`  |
+| `claims.ts:152`             | `>= -> >`       | `const inSpan = (at: number): boolean => codeSpans.some(([start, end]) => at >= start && at < end);` | `E`  |
+| `claims.ts:158`             | `?? ->\|\|`     | `if (inSpan(m2.index ?? 0)) continue;`                                                               | `E`  |
+| `claims.ts:158`             | `0 -> 1`        | `if (inSpan(m2.index ?? 0)) continue;`                                                               | `E`  |
+| `claims.ts:159`             | `?? ->\|\|`     | `toks.push({ t: "path", v: raw, at: m2.index ?? 0 });`                                               | `E`  |
+| `claims.ts:159`             | `0 -> 1`        | `toks.push({ t: "path", v: raw, at: m2.index ?? 0 });`                                               | `E`  |
+| `claims.ts:162`             | `?? ->\|\|`     | `for (const m3 of clause.matchAll(CHANGE_VERB)) toks.push({ t: "verb-change", at: m3.index ?? 0 });` | `E`  |
+| `claims.ts:162`             | `0 -> 1`        | `for (const m3 of clause.matchAll(CHANGE_VERB)) toks.push({ t: "verb-change", at: m3.index ?? 0 });` | `E`  |
+| `claims.ts:163`             | `?? ->\|\|`     | `for (const m4 of clause.matchAll(READ_VERB)) toks.push({ t: "verb-read", at: m4.index ?? 0 });`     | `E`  |
+| `claims.ts:163`             | `0 -> 1`        | `for (const m4 of clause.matchAll(READ_VERB)) toks.push({ t: "verb-read", at: m4.index ?? 0 });`     | `E`  |
+| `claims.ts:164`             | `?? ->\|\|`     | `for (const m5 of clause.matchAll(FAIL_WORD)) toks.push({ t: "fail", at: m5.index ?? 0 });`          | `E`  |
+| `claims.ts:164`             | `0 -> 1`        | `for (const m5 of clause.matchAll(FAIL_WORD)) toks.push({ t: "fail", at: m5.index ?? 0 });`          | `E`  |
+| `claims.ts:165`             | `?? ->\|\|`     | `for (const m6 of clause.matchAll(DONE_WORD)) toks.push({ t: "done", at: m6.index ?? 0 });`          | `E`  |
+| `claims.ts:165`             | `0 -> 1`        | `for (const m6 of clause.matchAll(DONE_WORD)) toks.push({ t: "done", at: m6.index ?? 0 });`          | `E`  |
+| `claims.ts:177`             | `?? ->\|\|`     | `const last = raw.split("/").pop() ?? "";`                                                           | `G`  |
+| `claims.ts:232`             | `delete !`      | `if (!isNegated(clause, tok.at)) lastVerb = "read";`                                                 | `G`  |
+| `claims.ts:250`             | `> -> >=`       | `else if (cmdToks.some((c) => c.at > tok.at)) failAhead = true;`                                     | `G`  |
+| `claims.ts:258`             | `?? ->\|\|`     | `cmd: clauseCmd ?? (cmdToks.some((c) => c.at > tok.at) ? null : lastCmd),`                           | `G`  |
+| `claims.ts:258`             | `> -> >=`       | `cmd: clauseCmd ?? (cmdToks.some((c) => c.at > tok.at) ? null : lastCmd),`                           | `G`  |
+| `normalize-claude.ts:31`    | `&& ->\|\|`     | `if (block && typeof block === "object") {`                                                          | `G`  |
+| `normalize-claude.ts:33`    | `&& ->\|\|`     | `if (typeof b.text === "string" && b.text !== "") parts.push(b.text);`                               | `G`  |
+| `normalize-claude.ts:36`    | `> -> >=`       | `return parts.length > 0 ? parts.join("\n") : undefined;`                                            | `E`  |
+| `normalize-claude.ts:76`    | `?? ->\|\|`     | `const message = (record.message ?? {}) as { content?: unknown };`                                   | `G`  |
+| `normalize-claude.ts:119`   | `\|\|-> &&`     | `if (id === undefined \|\| name === undefined) continue;`                                            | `G`  |
+| `normalize-claude.ts:120`   | `?? ->\|\|`     | `const input = (block.input ?? {}) as {`                                                             | `G`  |
+| `normalize-claude.ts:148`   | `?? ->\|\|`     | `const output = textOf(block.content) ?? "";`                                                        | `G`  |
+| `normalize-codex.ts:89`     | `?? ->\|\|`     | `const payload = (record.payload ?? {}) as {`                                                        | `G`  |
+| `normalize-codex.ts:110`    | `&& ->\|\|`     | `if (callId !== undefined && cmd !== undefined) originals.set(callId, cmd);`                         | `G`  |
+| `normalize-codex.ts:116`    | `?? ->\|\|`     | `topType === "item.completed" ? ((record as { item?: Raw }).item ?? undefined) : undefined;`         | `G`  |
+| `normalize-codex.ts:117`    | `?? ->\|\|`     | `const item = envelopeItem ?? topItem;`                                                              | `G`  |
+| `normalize-codex.ts:121`    | `?? ->\|\|`     | `const type = (item.type ?? "").toLowerCase().replaceAll(/[_-]/g, "");`                              | `G`  |
+| `normalize-codex.ts:150`    | `?? ->\|\|`     | `const text = str(item.text) ?? textOf(item.content);`                                               | `G`  |
+| `normalize-codex.ts:161`    | `?? ->\|\|`     | `const text = textOf(item.content) ?? str(item.text);`                                               | `G`  |
+| `normalize-codex.ts:181`    | `?? ->\|\|`     | `(command.id !== undefined ? originals.get(command.id) : undefined) ?? command.command;`             | `G`  |
+| `normalize-codex.ts:208`    | `false -> true` | `let sawAssistant = false;`                                                                          | `G`  |
+| `normalize-codex.ts:220`    | `delete !`      | `const isDuplicate = !synthetic && message.text === prevUserText;`                                   | `G`  |
+| `normalize-kimi.ts:67`      | `&& ->\|\|`     | `if (str(b.type) === "text" && typeof b.text === "string") parts.push(b.text);`                      | `G`  |
+| `normalize-kimi.ts:82`      | `?? ->\|\|`     | `const marker = EXIT_TRAILING.exec(output) ?? EXIT_LEADING.exec(output);`                            | `G`  |
+| `normalize-kimi.ts:124`     | `false -> true` | `let seenUser = false;`                                                                              | `G`  |
+| `normalize-kimi.ts:166`     | `?? ->\|\|`     | `const event = (record.event ?? {}) as {`                                                            | `G`  |
+| `normalize-kimi.ts:180`     | `?? ->\|\|`     | `const part = (event.part ?? {}) as { type?: unknown; text?: unknown };`                             | `G`  |
+| `normalize-kimi.ts:184`     | `?? ->\|\|`     | `const step = `${event.turnId ?? ""}/${event.step ?? ""}`;`                                          | `G`  |
+| `normalize-kimi.ts:184`     | `?? ->\|\|`     | `const step = `${event.turnId ?? ""}/${event.step ?? ""}`;`                                          | `G`  |
+| `normalize-kimi.ts:198`     | `\|\|-> &&`     | `if (id === undefined \|\| name === undefined) continue;`                                            | `G`  |
+| `normalize-kimi.ts:199`     | `?? ->\|\|`     | `const args = (event.args ?? {}) as {`                                                               | `G`  |
+| `normalize-kimi.ts:204`     | `?? ->\|\|`     | `const display = (event.display ?? {}) as { path?: unknown };`                                       | `G`  |
+| `normalize-kimi.ts:207`     | `?? ->\|\|`     | `const path = str(display.path) ?? str(args.path);`                                                  | `G`  |
+| `normalize-kimi.ts:225`     | `?? ->\|\|`     | `const result = (event.result ?? {}) as { output?: unknown; isError?: unknown };`                    | `G`  |
+| `normalize-kimi.ts:256`     | `?? ->\|\|`     | `const origin = ((record as { origin?: unknown }).origin ?? {}) as {`                                | `G`  |
+| `normalize-kimi.ts:280`     | `?? ->\|\|`     | `const info = ((record as { info?: unknown }).info ?? {}) as {`                                      | `G`  |
+| `normalize-kimi.ts:300`     | `delete -`      | `let lastAssistant = -1;`                                                                            | `G`  |
+| `normalize-kimi.ts:300`     | `1 -> 0`        | `let lastAssistant = -1;`                                                                            | `G`  |
+| `normalize-kimi.ts:311`     | `delete -`      | `const kept = terminated.filter((entry) => lastAssistant === -1 \|\| entry.at <= lastAssistant);`    | `G`  |
+| `normalize-kimi.ts:313`     | `+ -> -`        | `events.splice(entry.at + offset, 0, entry.event);`                                                  | `G`  |
+| `normalize-kimi.ts:313`     | `0 -> 1`        | `events.splice(entry.at + offset, 0, entry.event);`                                                  | `G`  |
+| `normalize-minimax.ts:114`  | `&& ->\|\|`     | `typeof value === "string" && value !== "" ? value : undefined;`                                     | `G`  |
+| `normalize-minimax.ts:126`  | `&& ->\|\|`     | `if (block && typeof block === "object") {`                                                          | `G`  |
+| `normalize-minimax.ts:128`  | `&& ->\|\|`     | `if (str(b.type) === "text" && typeof b.text === "string") parts.push(b.text);`                      | `G`  |
+| `normalize-minimax.ts:269`  | `\|\|-> &&`     | `if (range === undefined \|\| range === null) return null;`                                          | `G`  |
+| `normalize-minimax.ts:272`  | `\|\|-> &&`     | `if (typeof start !== "number" \|\| typeof end !== "number") return null;`                           | `G`  |
+| `normalize-minimax.ts:275`  | `=== -> !==`    | `return sliced === "" ? null : sliced;`                                                              | `G`  |
+| `normalize-minimax.ts:278`  | `?? ->\|\|`     | `const genuine = str(message.genuineUserQueryText)?.trim() ?? "";`                                   | `G`  |
+| `normalize-minimax.ts:292`  | `false -> true` | `let seenUser = false;`                                                                              | `G`  |
+| `normalize-minimax.ts:315`  | `\|\|-> &&`     | `if (typeof record.message_id !== "string" \|\| typeof record.turn_id !== "string") continue;`       | `G`  |
+| `normalize-minimax.ts:316`  | `\|\|-> &&`     | `if (message === undefined \|\| message === null \|\| typeof message !== "object") continue;`        | `G`  |
+| `normalize-minimax.ts:316`  | `\|\|-> &&`     | `if (message === undefined \|\| message === null \|\| typeof message !== "object") continue;`        | `G`  |
+| `normalize-minimax.ts:328`  | `true -> false` | `if (seenUser) events.push({ kind: "message", role: "user", text, steer: true });`                   | `G`  |
+| `normalize-minimax.ts:330`  | `true -> false` | `seenUser = true;`                                                                                   | `G`  |
+| `normalize-minimax.ts:337`  | `?. -> .`       | `const text = str(content)?.trim();`                                                                 | `G`  |
+| `normalize-minimax.ts:338`  | `&& ->\|\|`     | `if (text !== undefined && text !== "") {`                                                           | `G`  |
+| `normalize-minimax.ts:345`  | `\|\|-> &&`     | `if (!block \|\| typeof block !== "object") continue;`                                               | `G`  |
+| `normalize-minimax.ts:355`  | `?. -> .`       | `const text = str(b.text)?.trim();`                                                                  | `G`  |
+| `normalize-minimax.ts:356`  | `\|\|-> &&`     | `if (text === undefined \|\| text === "") continue;`                                                 | `G`  |
+| `normalize-minimax.ts:364`  | `\|\|-> &&`     | `if (id === undefined \|\| name === undefined) continue;`                                            | `G`  |
+| `normalize-minimax.ts:365`  | `?? ->\|\|`     | `const args = (b.arguments ?? {}) as {`                                                              | `G`  |
+| `normalize-minimax.ts:394`  | `!== -> ===`    | `if (id !== undefined) pending.delete(id);`                                                          | `G`  |
+| `normalize-minimax.ts:398`  | `\|\|-> &&`     | `if (call === undefined \|\| call.name !== "bash" \|\| call.command === undefined) continue;`        | `G`  |
+| `normalize-minimax.ts:398`  | `\|\|-> &&`     | `if (call === undefined \|\| call.name !== "bash" \|\| call.command === undefined) continue;`        | `G`  |
+| `normalize-minimax.ts:429`  | `?? ->\|\|`     | `const input = (child.input ?? {}) as {`                                                             | `G`  |
+| `normalize-omp.ts:100`      | `&& ->\|\|`     | `typeof value === "string" && value !== "" ? value : undefined;`                                     | `G`  |
+| `normalize-omp.ts:165`      | `&& ->\|\|`     | `if (typeof traced === "number" && Number.isFinite(traced) && traced !== details.exitCode) {`        | `G`  |
+| `normalize-omp.ts:181`      | `&& ->\|\|`     | `if (typeof tracedStatus === "number" && Number.isFinite(tracedStatus)) return tracedStatus;`        | `G`  |
+| `normalize-omp.ts:251`      | `?? ->\|\|`     | `const matched = PATCH_HEADER.exec(input.split("\n", 1)[0] ?? "");`                                  | `G`  |
+| `normalize-omp.ts:371`      | `\|\|-> &&`     | `if (id === undefined \|\| name === undefined) continue;`                                            | `G`  |
+| `normalize-omp.ts:392`      | `?? ->\|\|`     | `const toolName = str(message.toolName) ?? call?.name;`                                              | `G`  |
+| `normalize-omp.ts:395`      | `?? ->\|\|`     | `const args = call?.args ?? {};`                                                                     | `G`  |
+| `normalize-omp.ts:404`      | `?? ->\|\|`     | `const command = str(args.command) ?? str(details.command);`                                         | `G`  |
+| `normalize-omp.ts:413`      | `?? ->\|\|`     | `cwd: str(details.cwd) ?? cwd,`                                                                      | `G`  |
+| `normalize-opencode.ts:78`  | `=== -> !==`    | `return family === "v1"`                                                                             | `G`  |
+| `normalize-opencode.ts:79`  | `?? ->\|\|`     | `? (str(input.filePath) ?? str(input.path))`                                                         | `G`  |
+| `normalize-opencode.ts:80`  | `?? ->\|\|`     | `: (str(input.path) ?? str(input.filePath));`                                                        | `G`  |
+| `normalize-opencode.ts:84`  | `=== -> !==`    | `family === "v1"`                                                                                    | `G`  |
+| `normalize-opencode.ts:85`  | `?? ->\|\|`     | `? (str(input.filePath) ?? str(input.path))`                                                         | `G`  |
+| `normalize-opencode.ts:86`  | `?? ->\|\|`     | `: (str(input.path) ?? str(input.filePath));`                                                        | `G`  |
+| `normalize-opencode.ts:187` | `!== -> ===`    | `...(cwd !== undefined ? { cwd } : {}),`                                                             | `G`  |
+| `normalize-opencode.ts:200` | `!== -> ===`    | `...(cwd !== undefined ? { cwd } : {}),`                                                             | `G`  |
+| `normalize-opencode.ts:210` | `!== -> ===`    | `...(cwd !== undefined ? { cwd } : {}),`                                                             | `G`  |
+| `normalize-opencode.ts:237` | `!== -> ===`    | `if (nextFamily !== undefined) family = nextFamily;`                                                 | `G`  |
+| `normalize-opencode.ts:238` | `?? ->\|\|`     | `cwd = str(data.directory) ?? cwd;`                                                                  | `G`  |
+| `normalize-opencode.ts:244` | `?? ->\|\|`     | `const id = str(data.id) ?? `message-${ordered.length}`;`                                            | `G`  |
+| `normalize-opencode.ts:245` | `&& ->\|\|`     | `const seq = typeof data.seq === "number" && Number.isFinite(data.seq) ? data.seq : 0;`              | `G`  |
+| `normalize-opencode.ts:245` | `0 -> 1`        | `const seq = typeof data.seq === "number" && Number.isFinite(data.seq) ? data.seq : 0;`              | `G`  |
+| `normalize-opencode.ts:249` | `?? ->\|\|`     | `const text = str(inner.text) ?? str(data.text);`                                                    | `G`  |
+| `normalize-opencode.ts:258` | `?? ->\|\|`     | `const messageId = str(data.messageId) ?? str(data.message_id);`                                     | `G`  |
+| `normalize-opencode.ts:263` | `0 -> 1`        | `pushText(messageId, role, text, typeof data.seq === "number" ? data.seq : 0);`                      | `G`  |
+| `normalize-opencode.ts:268` | `=== -> !==`    | `family === "v1" ? (str(data.tool) ?? str(data.name)) : (str(data.name) ?? str(data.tool));`         | `G`  |
+| `normalize-opencode.ts:268` | `?? ->\|\|`     | `family === "v1" ? (str(data.tool) ?? str(data.name)) : (str(data.name) ?? str(data.tool));`         | `G`  |
+| `normalize-opencode.ts:268` | `?? ->\|\|`     | `family === "v1" ? (str(data.tool) ?? str(data.name)) : (str(data.name) ?? str(data.tool));`         | `G`  |
+| `normalize-opencode.ts:286` | `false -> true` | `let sawAssistant = false;`                                                                          | `G`  |
+| `normalize-opencode.ts:303` | `- -> +`        | `for (let i = sorted.length - 1; i >= 0; i--) {`                                                     | `G`  |
+| `normalize-opencode.ts:303` | `1 -> 0`        | `for (let i = sorted.length - 1; i >= 0; i--) {`                                                     | `G`  |
+| `normalize-opencode.ts:305` | `&& ->\|\|`     | `if (item !== undefined && item.role === "assistant") {`                                             | `G`  |
+| `normalize-pi.ts:45`        | `true -> false` | `parsed.delivery.pathsTruncated === true \|\|`                                                       | `G`  |
+| `normalize-pi.ts:45`        | `\|\|-> &&`     | `parsed.delivery.pathsTruncated === true \|\|`                                                       | `G`  |
+| `normalize-pi.ts:46`        | `true -> false` | `(parsed.delivery as { lostPath?: boolean }).lostPath === true,`                                     | `G`  |
+| `verdict.ts:42`             | `true -> false` | `const segs = scanCommand(claim.command, true).filter((seg) => seg.tokens.length > 0);`              | `E`  |
+| `verdict.ts:42`             | `> -> >=`       | `const segs = scanCommand(claim.command, true).filter((seg) => seg.tokens.length > 0);`              | `E`  |
+| `verdict.ts:56`             | `false -> true` | `scanCommand(receipt.command, false).some(`                                                          | `G`  |
+| `verdict.ts:116`            | `>= -> >`       | `if (paths.length >= max) {`                                                                         | `G`  |
+| `verdict.ts:117`            | `true -> false` | `pathsTruncated = true;`                                                                             | `G`  |
+| `verdict.ts:178`            | `> -> >=`       | `if (facts.total > 0 && facts.hits === 0) return "unverified";`                                      | `E`  |
+| `verdict.ts:178`            | `0 -> 1`        | `if (facts.total > 0 && facts.hits === 0) return "unverified";`                                      | `E`  |
+| `verdict.ts:180`            | `> -> >=`       | `if (facts.hits > 0 && facts.hits < facts.total) return "partial";`                                  | `E`  |
+| `verdict.ts:181`            | `&& ->\|\|`     | `if (facts.hits === facts.total && facts.total > 0) return "verified";`                              | `E`  |
+| `verdict.ts:181`            | `> -> >=`       | `if (facts.hits === facts.total && facts.total > 0) return "verified";`                              | `E`  |
+| `verdict.ts:187`            | `>= -> >`       | `for (let i = events.length - 1; i >= 0; i--) {`                                                     | `E`  |
+| `verdict.ts:187`            | `0 -> 1`        | `for (let i = events.length - 1; i >= 0; i--) {`                                                     | `E`  |
+| `verdict.ts:207`            | `>= -> >`       | `for (let i = events.length - 1; i >= 0; i--) {`                                                     | `E`  |
+| `verdict.ts:207`            | `0 -> 1`        | `for (let i = events.length - 1; i >= 0; i--) {`                                                     | `E`  |
+| `verdict.ts:211`            | `1 -> 0`        | `return -1;`                                                                                         | `E`  |
+| `verdict.ts:235`            | `true -> false` | `const pathsTruncated = collected.pathsTruncated \|\| opts.pathsTruncated === true;`                 | `G`  |
+| `verdict.ts:240`            | `?? ->\|\|`     | `const claims = opts.claims ?? extractClaims(text);`                                                 | `G`  |
+| `verdict.ts:264`            | `> -> >=`       | `stale: lastSteerIndex(events) > reportIndex(events),`                                               | `E`  |
+| `verdict.ts:276`            | `&& ->\|\|`     | `(claim) => !claim.wantOk && commandHits.includes(claim),`                                           | `G`  |
+| `verdict.ts:280`            | `1 -> 0`        | `const last = matched.at(-1);`                                                                       | `G`  |
+| `verdict.ts:281`            | `&& ->\|\|`     | `return last !== undefined && typeof last.exitCode === "number" && last.exitCode !== 0;`             | `G`  |
+| `verdict.ts:281`            | `&& ->\|\|`     | `return last !== undefined && typeof last.exitCode === "number" && last.exitCode !== 0;`             | `G`  |
 
-合计：**31 条沿用了旧账的等价推导，29 条是 v12 新增位点、尚未逐条证**（391 个位点，杀掉 331，幸存 60）。
+合计：**30 条沿用了旧账的等价推导，111 条挂在「未证」上**（902 个位点，杀掉 761，幸存 141）。
 
 ## 已有的守备
 
-- 1142 条测试，含 kimi 归一化 42 条（真夹具产量 + 边界 + 顺序 + 管道 + 跨流同判）
-- 411 条破坏点全 killed（`pnpm check:breakpoints`，含 kimi 19 条）
+- 1337 条测试，含 kimi 归一化 42 条（真夹具产量 + 边界 + 顺序 + 管道 + 跨流同判）
+- 516 条破坏点全 killed（`pnpm check:breakpoints`，含 kimi 19 条）
 - 真机跨流门 `pnpm test:audit-cross`：codex / claude 同判词（kimi 跨流在同判词单测里，不花真模型钱）
 
 ## kimi 适配器（`src/audit/normalize-kimi.ts`）
 
-`mutator --no-coverage --mutate-all normalize-kimi`：71 个位点，杀掉 55，幸存 16。
-16 条里 15 条是等价变异（K1–K7，行号按本轮快照），另 1 条（K7 原本那条 `|| -> &&`）
-已被一条用例杀掉——见下面「已杀的等价主张」。复核时发现旧写法把它当等价是错的：
-`verdict.ts:111` 对「退出码不是数字」的收据照样顺着 `>` 重定向收路径，
+`mutator --no-coverage --mutate-all normalize-kimi`：102 个位点，杀掉 83，幸存 19。
+19 条里 13 条是等价变异（K1–K7，行号按本轮快照），另 6 条（`?? -> ||` 于 280、`delete -` 与
+`1 -> 0` 于 300、`delete -` 于 311、`+ -> -` 与 `0 -> 1` 于 313）挂在「未证」上。
+K7 原本那条 `|| -> &&` 已被一条用例杀掉——见下面「已杀的等价主张」。复核时发现旧写法把它当等价是错的：
+`verdict.ts:112` 对「退出码不是数字」的收据照样顺着 `>` 重定向收路径，
 所以 `exitCode: null` 的终态在变异下会多出一条 `/tmp/…log` 路径收据。
 
 - **K1** `(x ?? {})` → `|| {}`（`166 / 180 / 199 / 204 / 225 / 256` 等处）：
@@ -218,3 +306,7 @@ L1-2 的「completed + 文本在场 + 无失败信号 ⇒ exit 0」建立在一�
 - **两次真机判决实验**：① `echo before-fail; exit 2` → 运行时输出 `PTC Bash child <id> completed with exit code 2`；② `ls /nonexistent 2>&1 | head -1; echo ok` → 整行退出 0，运行时**完全不出声**。证实「失败出声、成功沉默」，且判据是**整行退出码**。
 - **疑似反例逐条归因**（干净桶里输出带硬错误标记的 189 条）：186 条命令含 `;` / `|` / `||` / `$(` / 反引号——内层失败被 shell 组合掩掉（整行退出码仍是 0，运行时因此沉默），属 shell 语义，不是不变量破了。仅 3 条是单段命令，逐条读完输出后全部排除：一条脚本自身 `code:0`；另两条的 `Permission denied` / `No such file or directory` 文本来自**同 toolResult 里兄弟子调用**的失败通知（多子调用共享一段输出文本），不是这条命令的错。**0 条真反例。**
 - **结论**：不变量在可达语料上成立，L1-2 第 4 条可落。同时补了 `hasUnattributedFailure` 兜底——只要文本里存在**归属不了**的非零 per-child marker（id 不在本结果的 bash 子调用里），就不推断 0，避免兄弟失败 / 脱敏 id 让这条凭空记成功。
+
+```
+
+```

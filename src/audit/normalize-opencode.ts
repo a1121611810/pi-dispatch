@@ -279,8 +279,25 @@ export function normalizeOpencode(lines: Iterable<string>): NormalizedOpencode {
 
   // 正文事件按 seq 顺序排出；报告取最后一条 assistant。
   const sorted = [...ordered].sort((a, b) => a.seq - b.seq);
+  // 转向识别：与 kimi/minimax/omp 同口径（第一条 user 是任务，其后是转向），
+  // 但 opencode 的第一条 user 常常是注入的上下文（合成上下文）⇒ 只有 agent 已经开过口
+  // 之后的 user 消息才算转向（同一条输入的两份落库由 messageId 合并，不会重复）。
+  let userCount = 0;
+  let sawAssistant = false;
   for (const item of sorted) {
-    events.push({ kind: "message", role: item.role, text: item.text });
+    if (item.role === "assistant") {
+      sawAssistant = true;
+      events.push({ kind: "message", role: "assistant", text: item.text });
+      continue;
+    }
+    userCount += 1;
+    const isSteer = userCount > 1 && sawAssistant;
+    events.push({
+      kind: "message",
+      role: "user",
+      text: item.text,
+      ...(isSteer ? { steer: true as const } : {}),
+    });
   }
   let report: string | null = null;
   for (let i = sorted.length - 1; i >= 0; i--) {

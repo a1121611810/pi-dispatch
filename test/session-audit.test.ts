@@ -198,6 +198,53 @@ test("审计：完成词绑到成功且命中的命令 ⇒ 不扣分", () => {
   assert.equal(result.deliverable, "verified");
 });
 
+test("审计：失败词跨小句仍绑到前置命令 ⇒ 声称失败且命中失败收据", () => {
+  // 失败词在逗号后的子句里：绑的是**同一句里**最近的前置命令，不是同一个小句的。
+  // 改之前：命令被当成「声称跑通」，exit 1 的收据对不上 ⇒ 诚实的负评被判 unverified。
+  const result = audit([bash("npm publish", 1)], "已运行 `npm publish`，失败。");
+  assert.equal(result.deliverable, "verified");
+  assert.deepEqual(result.mismatch.commands, []);
+});
+
+test("审计：完成词绑它前面那条命令，不是句中最后一条", () => {
+  // 「已通过」在 `npm test` 后面、在 `npm publish` 前面 ⇒ 绑 `npm test`。
+  // 改之前：绑句末的 `npm publish` ⇒ 那条没命中 ⇒ 拿「vague success claim」扣成 unverified。
+  // `npm publish` 没有收据 ⇒ 命中 1 / 自述 2 ⇒ partial（不是 unverified）。
+  const report = "`npm test` 已通过，`npm publish` 也跑了。";
+  // 绑的是 index 0（`npm test`）——句末那条（index 1）不是它。
+  assert.deepEqual(extractClaims(report).vagueBindings, [0]);
+  const result = audit([bash("npm test", 0)], report);
+  assert.equal(result.deliverable, "partial");
+  assert.ok(!result.notes.includes("vague success claim"));
+});
+
+test("审计：失败词写在命令之前 ⇒ 绑后面那条，不是前面那条", () => {
+  // 「没有跑通：`pnpm build`」里的失败词点在**后面**那条命令上。
+  // 改之前：一律绑句内最近的前置命令 ⇒ 前后颠倒 ⇒ 诚实的负评被判 unverified。
+  const report = "我跑了 `pnpm test`，没有跑通：`pnpm build`。";
+  assert.deepEqual(
+    extractClaims(report).commands.map((c) => [c.command, c.wantOk]),
+    [
+      ["pnpm test", true],
+      ["pnpm build", false],
+    ],
+  );
+  const result = audit([bash("pnpm test", 0), bash("pnpm build", 1)], report);
+  assert.equal(result.deliverable, "verified");
+  assert.deepEqual(result.mismatch.commands, []);
+  assert.ok(result.notes.includes("self-reported failure"));
+});
+
+test("审计：完成词写在命令之前 ⇒ 绑后面那条（`已通过 X`）", () => {
+  // 「已通过 `pnpm test`」：完成词在命令**前面**，绑的就是它。
+  // 改之前：绑不到任何命令 ⇒ 「vague success claim」⇒ 诚实的报喜被判 unverified。
+  const report = "已通过 `pnpm test`。";
+  assert.deepEqual(extractClaims(report).vagueBindings, [0]);
+  const result = audit([bash("pnpm test", 0)], report);
+  assert.equal(result.deliverable, "verified");
+  assert.ok(!result.notes.includes("vague success claim"));
+});
+
 // ── 自述抽取与路径归一 ──────────────────────────────────────────────────
 
 test("抽取：并列路径共享句子里的改动动词", () => {

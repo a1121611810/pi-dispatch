@@ -195,8 +195,40 @@ export function normalizeCodex(lines: Iterable<string>): NormalizedCodex {
       ...(write.cwd !== undefined ? { cwd: write.cwd } : {}),
     });
   }
+  // 转向识别（与 kimi/minimax/omp 同口径，但 codex 有三个额外的坑）：
+  //   ① 同一条输入会在两种形态里各落一次（UserMessage item + response_item message）
+  //      ⇒ 连续同文的第二条是同一句话，不是转向（去重，否则假 stale）。
+  //      但用户**真的**把同一句又说一遍（催一句）也是同文 ⇒ agent 一开口就断开这个连续性。
+  //   ② 第一条 user 常常是注入的上下文（AGENTS.md / 编排器前言），不是任务本身
+  //      ⇒ 只有 agent 已经开过口之后的、**不同的** user 消息才算转向。
+  //   ③ 以 `<` 开头的合成消息（`<user_instructions>` / `<environment_context>`）不是人话
+  //      ⇒ 不算 user 输入，也不算转向（plan §8：以 `<` 开头的合成消息不算转向）。
+  let prevUserText: string | null = null;
+  let userCount = 0;
+  let sawAssistant = false;
   for (const message of messages) {
-    events.push({ kind: "message", role: message.role, text: message.text });
+    if (message.role === "assistant") {
+      sawAssistant = true;
+      // agent 开过口 ⇒ 下一条 user 不可能是上一条的重复落库（那是一次真的重复发言）。
+      prevUserText = null;
+      events.push({ kind: "message", role: "assistant", text: message.text });
+      continue;
+    }
+    // 合成消息不是人话：不算 user 输入，也不算转向。
+    const synthetic = message.text.trimStart().startsWith("<");
+    // 同一条输入的重复落库：事件照发（消息条数是既有契约），只是不算转向。
+    const isDuplicate = !synthetic && message.text === prevUserText;
+    if (!isDuplicate && !synthetic) {
+      prevUserText = message.text;
+      userCount += 1;
+    }
+    const isSteer = !isDuplicate && !synthetic && userCount > 1 && sawAssistant;
+    events.push({
+      kind: "message",
+      role: "user",
+      text: message.text,
+      ...(isSteer ? { steer: true as const } : {}),
+    });
   }
 
   const finalAnswer = [...messages]

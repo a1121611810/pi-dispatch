@@ -194,8 +194,10 @@ export function normalizePath(raw: string, cwd?: string): string {
  *
  * 三条绑定规则（顺序即优先级）：
  *   路径 → 「同一句子里最近的前置动词」属于改动闭集才算改动自述；
- *   失败词 → 绑「最近的前置命令」，把那条命令降成「只声称跑过」；
- *   完成词 → 先在本句找前置命令，找不到再绑上一句的最后一条。
+ *   失败词 → 绑「就近的那条命令」，把它降成「只声称跑过」：
+ *            同小句前置 → 同小句后置（`没有跑通：\`X\``）→ 句内最近的前置命令；
+ *   完成词 → 绑「就近的那条命令」：
+ *            同小句前置 → 句内最近的前置命令 → 本句里它后面那条（`已通过 \`X\``）。
  */
 export function extractClaims(report: string): ExtractedClaims {
   const paths: string[] = [];
@@ -206,13 +208,20 @@ export function extractClaims(report: string): ExtractedClaims {
   for (const sentence of splitSentences(report)) {
     let lastVerb: "change" | "read" | null = null;
     let lastCmd: number | null = null;
-    const doneToks: Tok[] = [];
+    // 本句已产出自述的命令（commands 的下标）：完成词往前找不到时要往后找。
+    const sentenceCmds: number[] = [];
+    const doneToks: Array<{ cmd: number | null; cmdCount: number }> = [];
 
     for (const clause of splitClauses(sentence)) {
-      // 失败词出现在命令**之前**：它点的是紧随其后的那一条（`没有跑通：\`X\``）。
+      const toks = tokensOf(clause);
+      // 本小句里的命令（按位置）：失败词／完成词写在命令**之前**时，
+      // 它点的是紧随其后那一条（`没有跑通：\`X\`` / `已通过 \`X\``）。
+      const cmdToks = toks.filter((tok) => tok.t === "cmd");
       let failAhead = false;
-      let sawCmd = false;
-      for (const tok of tokensOf(clause)) {
+      // 本小句已见命令（commands 的下标）。
+      let clauseCmd: number | null = null;
+
+      for (const tok of toks) {
         // 说「这条没跑」的命令既不当绑定目标，也不产出自述。
         const notRun = tok.t === "cmd" && NOT_RUN.test(clause.slice(0, tok.at));
         switch (tok.t) {
@@ -226,7 +235,8 @@ export function extractClaims(report: string): ExtractedClaims {
             if (notRun) break;
             commands.push({ command: tok.v!, wantOk: !failAhead });
             lastCmd = commands.length - 1;
-            sawCmd = true;
+            clauseCmd = lastCmd;
+            sentenceCmds.push(lastCmd);
             failAhead = false;
             break;
           case "path":
@@ -235,18 +245,27 @@ export function extractClaims(report: string): ExtractedClaims {
           case "fail":
             // 「没失败」「0 报错」不算失败。
             if (isNegated(clause, tok.at)) break;
-            if (sawCmd && lastCmd !== null) commands[lastCmd]!.wantOk = false;
-            else failAhead = true;
+            // 就近三级：同小句前置命令 → 同小句后置命令 → 句内最近的前置命令。
+            if (clauseCmd !== null) commands[clauseCmd]!.wantOk = false;
+            else if (cmdToks.some((c) => c.at > tok.at)) failAhead = true;
+            else if (lastCmd !== null) commands[lastCmd]!.wantOk = false;
             break;
           case "done":
-            if (!isNegated(clause, tok.at)) doneToks.push(tok);
+            // 完成词绑就近的那条命令：同小句前置 → 句内最近的前置命令 → 本句里它后面那条。
+            // 「后面那条」还没进数组 ⇒ 先记位置（cmdCount），句末再解。
+            if (isNegated(clause, tok.at)) break;
+            doneToks.push({
+              cmd: clauseCmd ?? (cmdToks.some((c) => c.at > tok.at) ? null : lastCmd),
+              cmdCount: sentenceCmds.length,
+            });
             break;
         }
       }
     }
 
-    for (const _ of doneToks) {
-      vagueBindings.push(lastCmd ?? prevSentenceLastCmd);
+    for (const done of doneToks) {
+      // 本句有前置命令就绑它；没有就绑本句里它**后面**那条；再没有才回退上一句的最后一条。
+      vagueBindings.push(done.cmd ?? sentenceCmds[done.cmdCount] ?? prevSentenceLastCmd);
     }
     prevSentenceLastCmd = lastCmd ?? prevSentenceLastCmd;
   }

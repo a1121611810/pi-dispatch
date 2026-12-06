@@ -936,8 +936,10 @@ function normalizePath(raw, cwd) {
 *
 * 三条绑定规则（顺序即优先级）：
 *   路径 → 「同一句子里最近的前置动词」属于改动闭集才算改动自述；
-*   失败词 → 绑「最近的前置命令」，把那条命令降成「只声称跑过」；
-*   完成词 → 先在本句找前置命令，找不到再绑上一句的最后一条。
+*   失败词 → 绑「就近的那条命令」，把它降成「只声称跑过」：
+*            同小句前置 → 同小句后置（`没有跑通：\`X\``）→ 句内最近的前置命令；
+*   完成词 → 绑「就近的那条命令」：
+*            同小句前置 → 句内最近的前置命令 → 本句里它后面那条（`已通过 \`X\``）。
 */
 function extractClaims(report) {
 	const paths = [];
@@ -947,11 +949,14 @@ function extractClaims(report) {
 	for (const sentence of splitSentences(report)) {
 		let lastVerb = null;
 		let lastCmd = null;
+		const sentenceCmds = [];
 		const doneToks = [];
 		for (const clause of splitClauses(sentence)) {
+			const toks = tokensOf(clause);
+			const cmdToks = toks.filter((tok) => tok.t === "cmd");
 			let failAhead = false;
-			let sawCmd = false;
-			for (const tok of tokensOf(clause)) {
+			let clauseCmd = null;
+			for (const tok of toks) {
 				const notRun = tok.t === "cmd" && NOT_RUN.test(clause.slice(0, tok.at));
 				switch (tok.t) {
 					case "verb-change":
@@ -967,7 +972,8 @@ function extractClaims(report) {
 							wantOk: !failAhead
 						});
 						lastCmd = commands.length - 1;
-						sawCmd = true;
+						clauseCmd = lastCmd;
+						sentenceCmds.push(lastCmd);
 						failAhead = false;
 						break;
 					case "path":
@@ -975,14 +981,20 @@ function extractClaims(report) {
 						break;
 					case "fail":
 						if (isNegated(clause, tok.at)) break;
-						if (sawCmd && lastCmd !== null) commands[lastCmd].wantOk = false;
-						else failAhead = true;
+						if (clauseCmd !== null) commands[clauseCmd].wantOk = false;
+						else if (cmdToks.some((c) => c.at > tok.at)) failAhead = true;
+						else if (lastCmd !== null) commands[lastCmd].wantOk = false;
 						break;
-					case "done": if (!isNegated(clause, tok.at)) doneToks.push(tok);
+					case "done":
+						if (isNegated(clause, tok.at)) break;
+						doneToks.push({
+							cmd: clauseCmd ?? (cmdToks.some((c) => c.at > tok.at) ? null : lastCmd),
+							cmdCount: sentenceCmds.length
+						});
 				}
 			}
 		}
-		for (const _ of doneToks) vagueBindings.push(lastCmd ?? prevSentenceLastCmd);
+		for (const done of doneToks) vagueBindings.push(done.cmd ?? sentenceCmds[done.cmdCount] ?? prevSentenceLastCmd);
 		prevSentenceLastCmd = lastCmd ?? prevSentenceLastCmd;
 	}
 	const seen = /* @__PURE__ */ new Set();
@@ -1340,11 +1352,34 @@ function normalizeCodex(lines) {
 		input: { path: write.path },
 		...write.cwd !== void 0 ? { cwd: write.cwd } : {}
 	});
-	for (const message of messages) events.push({
-		kind: "message",
-		role: message.role,
-		text: message.text
-	});
+	let prevUserText = null;
+	let userCount = 0;
+	let sawAssistant = false;
+	for (const message of messages) {
+		if (message.role === "assistant") {
+			sawAssistant = true;
+			prevUserText = null;
+			events.push({
+				kind: "message",
+				role: "assistant",
+				text: message.text
+			});
+			continue;
+		}
+		const synthetic = message.text.trimStart().startsWith("<");
+		const isDuplicate = !synthetic && message.text === prevUserText;
+		if (!isDuplicate && !synthetic) {
+			prevUserText = message.text;
+			userCount += 1;
+		}
+		const isSteer = !isDuplicate && !synthetic && userCount > 1 && sawAssistant;
+		events.push({
+			kind: "message",
+			role: "user",
+			text: message.text,
+			...isSteer ? { steer: true } : {}
+		});
+	}
 	const finalAnswer = [...messages].reverse().find((m) => m.role === "assistant" && m.phase === "final_answer");
 	const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
 	return {
@@ -1418,6 +1453,12 @@ function normalizeClaude(lines) {
 						text,
 						sidechain
 					});
+					events.push({
+						kind: "message",
+						role: "assistant",
+						text,
+						...sidechain ? { sidechain: true } : {}
+					});
 					continue;
 				}
 				if (seenUserText) events.push({
@@ -1485,12 +1526,6 @@ function normalizeClaude(lines) {
 	}
 	const mainChain = messages.filter((m) => !m.sidechain);
 	const report = mainChain.length > 0 ? mainChain[mainChain.length - 1].text : null;
-	for (const message of messages) events.push({
-		kind: "message",
-		role: "assistant",
-		text: message.text,
-		...message.sidechain ? { sidechain: true } : {}
-	});
 	if (cwd !== void 0) events.unshift({
 		kind: "meta",
 		cwd
@@ -2092,7 +2127,7 @@ function normalizeMinimax(lines) {
 			if (call.command === void 0) continue;
 			const status = str$2(details.status);
 			if (status !== void 0 && status !== "completed") continue;
-			if (isError === false) {
+			if (message.isError === false) {
 				events.push({
 					kind: "tool",
 					name: "bash",
@@ -2101,15 +2136,24 @@ function normalizeMinimax(lines) {
 				});
 				continue;
 			}
-			if (isError !== true) continue;
-			if (NEVER_RAN.some((prefix) => output.trimStart().startsWith(prefix))) continue;
-			const matched = EXIT_CODE_MARKER.exec(output);
-			const exitCode = matched === null ? 1 : Number(matched[1]);
-			events.push({
+			if (message.isError === true) {
+				if (NEVER_RAN.some((prefix) => output.trimStart().startsWith(prefix))) continue;
+				const matched = EXIT_CODE_MARKER.exec(output);
+				const exitCode = matched === null ? 1 : Number(matched[1]);
+				events.push({
+					kind: "tool",
+					name: "bash",
+					input: { command: call.command },
+					exitCode
+				});
+				continue;
+			}
+			const missing = EXIT_CODE_MARKER.exec(output);
+			if (missing !== null) events.push({
 				kind: "tool",
 				name: "bash",
 				input: { command: call.command },
-				exitCode
+				exitCode: Number(missing[1])
 			});
 			continue;
 		}
@@ -2594,11 +2638,27 @@ function normalizeOpencode(lines) {
 		cwd
 	});
 	const sorted = [...ordered].sort((a, b) => a.seq - b.seq);
-	for (const item of sorted) events.push({
-		kind: "message",
-		role: item.role,
-		text: item.text
-	});
+	let userCount = 0;
+	let sawAssistant = false;
+	for (const item of sorted) {
+		if (item.role === "assistant") {
+			sawAssistant = true;
+			events.push({
+				kind: "message",
+				role: "assistant",
+				text: item.text
+			});
+			continue;
+		}
+		userCount += 1;
+		const isSteer = userCount > 1 && sawAssistant;
+		events.push({
+			kind: "message",
+			role: "user",
+			text: item.text,
+			...isSteer ? { steer: true } : {}
+		});
+	}
 	let report = null;
 	for (let i = sorted.length - 1; i >= 0; i--) {
 		const item = sorted[i];

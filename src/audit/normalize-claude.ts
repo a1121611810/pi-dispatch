@@ -96,6 +96,14 @@ export function normalizeClaude(lines: Iterable<string>): NormalizedClaude {
         if (text === undefined) continue;
         if (type === "assistant") {
           messages.push({ text, sidechain });
+          // 事件按流里的顺序进数组：转向（user）必须在报告（assistant）之后，
+          // 否则「报告早于转向」这条判定永远看不到转向。
+          events.push({
+            kind: "message",
+            role: "assistant",
+            text,
+            ...(sidechain ? { sidechain: true as const } : {}),
+          });
           continue;
         }
         // 第一条 user 文本是任务本身；其余是转向。工具结果不走这条路（见下）。
@@ -165,14 +173,6 @@ export function normalizeClaude(lines: Iterable<string>): NormalizedClaude {
 
   const mainChain = messages.filter((m) => !m.sidechain);
   const report = mainChain.length > 0 ? mainChain[mainChain.length - 1]!.text : null;
-  for (const message of messages) {
-    events.push({
-      kind: "message",
-      role: "assistant",
-      text: message.text,
-      ...(message.sidechain ? { sidechain: true as const } : {}),
-    });
-  }
   if (cwd !== undefined) events.unshift({ kind: "meta", cwd });
 
   return { events, report, malformed };

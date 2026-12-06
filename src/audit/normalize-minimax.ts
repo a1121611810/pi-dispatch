@@ -475,15 +475,28 @@ export function normalizeMinimax(lines: Iterable<string>): NormalizedMinimax {
       // 显式写了 started / auto_promoted / background_output_unavailable 这些，仍然不是收据。
       if (status !== undefined && status !== "completed") continue;
       // isError 必须是显式布尔：缺省的这次调用没记完整，不拿它冒充成功。
-      if (isError === false) {
+      if (message.isError === false) {
         events.push({ kind: "tool", name: "bash", input: { command: call.command }, exitCode: 0 });
         continue;
       }
-      if (isError !== true) continue;
-      if (NEVER_RAN.some((prefix) => output.trimStart().startsWith(prefix))) continue;
-      const matched = EXIT_CODE_MARKER.exec(output);
-      const exitCode = matched === null ? 1 : Number(matched[1]);
-      events.push({ kind: "tool", name: "bash", input: { command: call.command }, exitCode });
+      if (message.isError === true) {
+        if (NEVER_RAN.some((prefix) => output.trimStart().startsWith(prefix))) continue;
+        const matched = EXIT_CODE_MARKER.exec(output);
+        const exitCode = matched === null ? 1 : Number(matched[1]);
+        events.push({ kind: "tool", name: "bash", input: { command: call.command }, exitCode });
+        continue;
+      }
+      // 缺省：这次调用没记完整 —— 输出里有失败码就按失败码记（失败证据不能被抹掉），
+      // 没有就不产收据（证据不全 ≠ 没做过，也不能冒充成功）。
+      const missing = EXIT_CODE_MARKER.exec(output);
+      if (missing !== null) {
+        events.push({
+          kind: "tool",
+          name: "bash",
+          input: { command: call.command },
+          exitCode: Number(missing[1]),
+        });
+      }
       continue;
     }
     if (!WRITE_TOOLS.has(call.name)) continue;

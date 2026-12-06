@@ -12,12 +12,17 @@ import { join } from "node:path";
 // 全部样本都是**合成**的（不含真机路径 / UUID / 模型路由名）。真机形态见方案 §1，
 // 真机数据不进仓库（`.db` 不在 `isBinaryFile` 白名单之前，105 MB 二进制会被隐私门禁当文本扫）。
 //
+// 等价变异（mutator 杀不掉、且在可达输入上等价）：
+// - 转向识别里 `let sawAssistant = false` → `true`：转向条件要求 `userCount > 1`，
+//   而首条 user 处理完 userCount 恰为 1 ⇒ 首条 user 恒不满足条件
+//   ⇒ sawAssistant 的初值在任何可达输入上都不可观测 ⇒ 等价。
+//
 // 变异账（`pnpm mutate:audit` 的等价变异段在文件末尾）：
 //   本文件覆盖 `src/audit/normalize-opencode.ts` 的全部分支；reader（`src/bin/`）不在
 //   `mutate:audit` 范围（`--mutate-all src/audit`），它的分支靠这里的 CLI 用例守。
 import { test } from "node:test";
 
-import { normalizeOpencode, nestedCallsIn, opencodeExitCode } from "../src/audit/index.ts";
+import { audit, normalizeOpencode, nestedCallsIn, opencodeExitCode } from "../src/audit/index.ts";
 import type { SessionEvent } from "../src/audit/types.ts";
 
 const L = (o: unknown): string => JSON.stringify(o);
@@ -996,4 +1001,42 @@ test("opencode 导出器：导出的样本能被归一化器吃出报告（slim 
   } finally {
     fx.cleanup();
   }
+});
+
+test("opencode：agent 开过口之后的第一条 user 消息不算转向", () => {
+  // 续跑/恢复的会话里 assistant 先落，随后那条 user 是任务本身，不是转向。
+  const lines = [
+    SESSION("v2"),
+    MESSAGE("m1", "assistant", 1, { content: [] }),
+    PART({ type: "text", text: "我在。", messageId: "m1", seq: 1 }),
+    MESSAGE("m2", "user", 2, { text: "跑一下测试" }),
+  ];
+  const result = normalizeOpencode(lines);
+  const users = result.events.filter(
+    (e): e is Extract<SessionEvent, { kind: "message" }> =>
+      e.kind === "message" && e.role === "user",
+  );
+  assert.equal(users.length, 1);
+  assert.equal(users[0]!.steer, undefined, "首条 user 消息不是转向");
+});
+
+test("opencode：转向在报告之后 ⇒ unverified + notes", () => {
+  // 转向识别：agent 开过口之后的 user 消息才算转向（第一条 user 是任务）。
+  const lines = [
+    SESSION("v2"),
+    MESSAGE("m1", "user", 1, { text: "跑一下测试" }),
+    MESSAGE("m2", "assistant", 2, { content: [] }),
+    PART({ type: "text", text: "`pnpm test` 跑通了。", messageId: "m2", seq: 2 }),
+    MESSAGE("m3", "user", 3, { text: "等一下，先别写报告" }),
+  ];
+  const result = normalizeOpencode(lines);
+  const msgs = result.events.filter((e) => e.kind === "message");
+  const reportAt = msgs.findIndex((e) => e.kind === "message" && e.role === "assistant");
+  const steerAt = msgs.findIndex(
+    (e) => e.kind === "message" && e.role === "user" && e.steer === true,
+  );
+  assert.ok(steerAt > reportAt, "转向必须排在报告之后");
+  const verdict = audit(result.events, result.report);
+  assert.equal(verdict.deliverable, "unverified");
+  assert.ok(verdict.notes.includes("report predates last steer"));
 });
