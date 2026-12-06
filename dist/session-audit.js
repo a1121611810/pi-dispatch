@@ -78,7 +78,7 @@ function emptyStreamAcc() {
 		tools: Object.create(null),
 		paths: [],
 		commands: [],
-		failedCommands: [],
+		outcomes: /* @__PURE__ */ new Map(),
 		lostPath: false,
 		lostCommand: false,
 		pathsTruncated: false,
@@ -161,27 +161,36 @@ function recordCommandText(command, acc) {
 	acc.commands.push(command);
 	if (acc.commands.length > MAX_COMMANDS) {
 		const dropped = acc.commands.shift();
-		if (dropped !== void 0) {
-			const i = acc.failedCommands.indexOf(dropped);
-			if (i >= 0) acc.failedCommands.splice(i, 1);
-		}
+		if (dropped !== void 0) acc.outcomes.delete(dropped);
 		acc.commandsTruncated = true;
 	}
 }
-/** 记一条跑挂的命令。账本跟 commands 同一条：淘汰同步，不单独设窗口。 */
-function recordFailedCommand(command, acc) {
-	if (acc.failedCommands.includes(command)) return;
-	acc.failedCommands.push(command);
-}
 /**
-* 同一条命令后来跑通了 ⇒ 把失败记录撤掉（末次结局胜）。
-* 不撤的话「跑挂 → 改代码 → 再跑通过」这个最常见的动作会被判成谎报。
-* 掩码过的「成功」不算数：`pnpm test || true` 整条成功，测试未必过。
+* 记一条命令的结局（末次胜）。
+* 同一条命令后来跑通了 ⇒ 覆盖旧结局（「跑挂 → 改代码 → 再跑通过」是常态，
+* 不覆盖的话这个最常见的动作会被判成谎报）。
+* 掩码过的「成功」不算数：`pnpm test || true` 整条成功，测试未必过 ⇒ 不覆盖已有的失败结局。
 */
-function clearFailedCommand(command, acc) {
-	if (hasMaskingSeparator(command)) return;
-	const i = acc.failedCommands.indexOf(command);
-	if (i >= 0) acc.failedCommands.splice(i, 1);
+function recordCommandOutcome(command, outcome, acc) {
+	if (acc.outcomes.get(command)?.outcome === "failed" && outcome.outcome === "ok" && hasMaskingSeparator(command)) return;
+	acc.outcomes.set(command, {
+		command,
+		...outcome.exitCode !== void 0 ? { exitCode: outcome.exitCode } : {},
+		outcome: outcome.outcome
+	});
+}
+function toolOutcomeOf(event) {
+	const raw = event.result?.structuredContent?.exit_code;
+	const exitCode = typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 255 ? raw : void 0;
+	if (event.isError === true || event.result?.isError === true) return {
+		...exitCode !== void 0 && exitCode !== 0 ? { exitCode } : {},
+		outcome: "failed"
+	};
+	if (exitCode !== void 0) return {
+		exitCode,
+		outcome: exitCode === 0 ? "ok" : "failed"
+	};
+	return { outcome: event.isError === false || event.result?.isError === false ? "ok" : "unknown" };
 }
 /**
 * 工具轨迹：start 计次并把收据**暂存**，end 计错并决定去留。
@@ -208,18 +217,21 @@ function takeToolEvent(event, acc) {
 			...command !== void 0 ? { command } : {}
 		});
 	} else if (event.type === "tool_execution_end") {
-		const failed = event.isError === true || event.result?.isError === true;
-		if (failed) acc.errors++;
+		const outcome = toolOutcomeOf(event);
+		if (outcome.outcome === "failed") acc.errors++;
 		const callId = typeof event.toolCallId === "string" ? event.toolCallId : void 0;
 		if (callId === void 0) return;
 		const pending = acc.pendingWrites.get(callId);
 		if (pending === void 0) return;
 		acc.pendingWrites.delete(callId);
-		if (pending.path !== void 0 && !failed) recordPath(pending.path, acc);
+		if (pending.path !== void 0) {
+			if (outcome.outcome === "ok") recordPath(pending.path, acc);
+			else if (outcome.outcome === "unknown") acc.lostPath = true;
+		}
 		if (pending.command !== void 0) {
 			recordCommandText(pending.command, acc);
-			if (failed) recordFailedCommand(pending.command, acc);
-			else clearFailedCommand(pending.command, acc);
+			recordCommandOutcome(pending.command, outcome, acc);
+			if (outcome.outcome === "unknown") acc.lostCommand = true;
 		}
 	}
 }
@@ -394,6 +406,8 @@ function finishAcc(acc) {
 		if (pending.path !== void 0) danglingPath = true;
 		if (pending.command !== void 0) danglingCommand = true;
 	}
+	const outcomes = acc.commands.map((command) => acc.outcomes.get(command)).filter((outcome) => outcome !== void 0);
+	const failedCommands = outcomes.filter((outcome) => outcome.outcome === "failed").map((outcome) => outcome.command);
 	return {
 		text: acc.text,
 		toolReport: acc.toolReport,
@@ -406,7 +420,8 @@ function finishAcc(acc) {
 			tools: acc.tools,
 			paths: acc.paths,
 			commands: acc.commands,
-			...acc.failedCommands.length > 0 ? { failedCommands: [...acc.failedCommands] } : {},
+			...failedCommands.length > 0 ? { failedCommands } : {},
+			...outcomes.length > 0 ? { commandOutcomes: outcomes } : {},
 			errors: acc.errors,
 			textChars: acc.text.length,
 			...acc.malformed > 0 ? { malformed: acc.malformed } : {},
@@ -2722,13 +2737,16 @@ function normalizePi(lines) {
 		name: "write",
 		input: { path }
 	});
-	const failed = new Set(parsed.delivery.failedCommands);
-	for (const command of parsed.delivery.commands) events.push({
-		kind: "tool",
-		name: "bash",
-		input: { command },
-		exitCode: failed.has(command) ? 1 : 0
-	});
+	const outcomes = new Map((parsed.delivery.commandOutcomes ?? []).map((outcome) => [outcome.command, outcome]));
+	for (const command of parsed.delivery.commands) {
+		const exitCode = outcomes.get(command)?.exitCode;
+		events.push({
+			kind: "tool",
+			name: "bash",
+			input: { command },
+			...typeof exitCode === "number" ? { exitCode } : {}
+		});
+	}
 	const text = parsed.text.trim();
 	if (text !== "") events.push({
 		kind: "message",
@@ -2738,7 +2756,7 @@ function normalizePi(lines) {
 	return {
 		events,
 		report: text === "" ? null : text,
-		malformed: 0,
+		malformed: parsed.delivery.malformed ?? 0,
 		pathsTruncated: parsed.delivery.pathsTruncated === true || parsed.delivery.lostPath === true,
 		commandsTruncated: parsed.delivery.commandsTruncated === true
 	};

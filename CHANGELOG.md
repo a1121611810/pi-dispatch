@@ -4,6 +4,19 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.7.5] - 2026-12-06
+
+### Fixed
+
+- Commands run by a pi child now record their real exit code, and the receipt says whether the command passed, failed, or is simply unknown. An execution with no outcome signal no longer counts as a pass, so a claim of `exitCode: 0` is no longer satisfied by a command whose result is unknown.
+- Session audit of pi transcripts no longer invents an exit code. The real code is copied when there is one, and a command without a verifiable code stays "not checked" instead of being stamped `verified`.
+- Session audit of pi transcripts now reports unreadable lines (bad JSON), like the other transcript formats already did.
+- Archived output is truncated by bytes instead of characters, so a 16MB transcript of Chinese text can no longer pull out 48MB.
+- Archived output is now decompressed with a cap, so a small compressed file can no longer expand into hundreds of megabytes inside the parent process. An oversized archive comes back truncated with a marker instead of being reported as missing.
+- A command whose outcome cannot be determined is no longer reported as a lie: it counts as "cannot be checked", the same channel as a truncated receipt.
+- A tool call that reports an error but carries an exit code of 0 is now recorded as failed without that code, so the audit can no longer count a failed run as a pass.
+- Blackboard notes now label the author field as a self-reported source on the read side (`claimedAuthor`), so it is not mistaken for an identity.
+
 ## [0.7.4] - 2026-12-06
 
 ### Changed
