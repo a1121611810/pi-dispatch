@@ -21,7 +21,7 @@
   "ignorePatterns": ["dist/**"],
   "overrides": [
     {
-      "files": ["scripts/**", "src/bin/**"],
+      "files": ["scripts/**", "src/bin/**", "docs/plan/archive/**"],
       "rules": {
         "eslint/no-console": "off"
       }

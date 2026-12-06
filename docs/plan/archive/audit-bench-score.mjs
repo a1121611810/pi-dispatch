@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// 已归档（2026-12-06）：审计研究期脚本，无调用方、不在工具链里（package.json 无入口，
+// 仓里其它文件也搜不到它）。要重跑：手动跑法见下。
 import { execFileSync } from "node:child_process";
 // 把基准结果和「独立事实」对齐，算三条通道的准确率/耗时/token。
 //

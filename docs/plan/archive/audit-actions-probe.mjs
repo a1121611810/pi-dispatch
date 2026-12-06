@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// 已归档（2026-12-06）：审计研究期脚本，无调用方、不在工具链里（package.json 无入口，
+// 仓里其它文件也搜不到它）。要重跑：手动跑法见下。
 import { execFileSync } from "node:child_process";
 // 实验：让模型按「动作块」格式重写真实日志里的工具动作，测两件事——
 //   1) 格式遵从率（能不能稳定吐合法 JSON）
