@@ -184,12 +184,20 @@ const EXPECTED_SCENARIOS: string[] = [
 //      「通过」「跑通」进入完成词集合（原先只有「已通过/全部通过/测试通过/…」）；
 //      note 措辞从「vague success claim」改成三态各自的理由。
 // 与 HEAD 逐条比对（60 条语料 + 20 条语料 × 5 种收据状态 = 160 条）：
-//   25 条更准（unverified/unclaimed → partial/verified 且有据）、20 条同档但 note 措辞变了、
-//   114 条无变化、**没有一条从 verified 掉档**。
-//   唯一变严的一条是第 60 条「`pnpm lint`，通过，报错. 新增 `src/b.ts`.」：
-//   完成词「通过」与失败词「报错」绑到同一条命令 ⇒ 报告自相矛盾 ⇒ unverified
-//   （note「完成词与失败自述矛盾」）；旧判词是 partial，因为那时「通过」还不算完成词，
-//   矛盾没被认出来。
+//   25 条更准（unverified/unclaimed → partial/verified 且有据）、21 条同档但 note 措辞变了、
+//   114 条无变化、**没有一条从 verified 掉档，也没有一条变严**。
+//   第 60 条「`pnpm lint`，通过，报错. 新增 `src/b.ts`.」完成词「通过」与失败词「报错」
+//   绑到同一条命令 ⇒ 报告自相矛盾 ⇒ note「完成词与失败自述矛盾」，判词封顶 partial
+//   （旧判词也是 partial：那时「通过」还不算完成词，矛盾没被认出来）。
+// 指纹 2026-12-06 三态口径重生成（行为**故意**变了才重生成，理由见下）：
+//   #3 命令自述升三态（ok=声称跑通 / failed=声称跑挂 / ran=只声称跑过）：
+//      缺省是「只声称跑过」，完成词升成「声称跑通」，失败词降成「声称跑挂」；
+//      「通过」「跑通」进入完成词集合（原先只有「已通过/全部通过/测试通过/…」）；
+//      note 措辞从「vague success claim」改成三态各自的理由。
+//   #4 完成词与失败自述矛盾只记 note、判词封顶 partial（不降成 unverified，
+//      也不因为矛盾就盖章）：与 ok-missed 同一个口径。
+//   变的方向：更准（unverified → partial/verified 且有据）或 note 措辞变化；
+//      没有一条从 verified 掉下来，也没有一条变严。
 const EXPECTED = [
   "faf30a68",
   "c3a0b7e1",
@@ -250,7 +258,7 @@ const EXPECTED = [
   "559dadf3",
   "a59dc71d",
   "faf30a68",
-  "54be6ad",
+  "655e2883",
 ];
 
 test("行为指纹：60 条确定性语料逐条不漂移", () => {

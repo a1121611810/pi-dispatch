@@ -165,6 +165,9 @@ export interface VerdictFacts {
    * 完成词绑到了命令、但那条命令没兑现：
    * - `ok-missed`：绑到一条声称跑通的命令，它没命中（没有可核对的退出码）；
    * - `contradiction`：绑到一条声称跑挂的命令（完成词与失败自述打架）。
+   *
+   * 两种都只记 note：一条自述都没兑现才降到 unverified，别的兑现了 ⇒ partial；
+   * 矛盾还会把 verified 封顶成 partial（拿自相矛盾的报告当交付不算兑现）。
    */
   vagueBoundIssue?: "ok-missed" | "contradiction";
   /** 完成词绑不到任何命令 */
@@ -186,15 +189,16 @@ export function verdictOf(facts: VerdictFacts): Deliverable {
     return "unverified";
   }
   if (facts.vagueBoundIssue === "contradiction") {
-    // 完成词与失败自述绑在同一条命令上：拿矛盾当交付，永远不盖章。
+    // 完成词与失败自述绑在同一条命令上：记一句矛盾。矛盾本身不降档——
+    // 判词照旧按「兑现了几条自述」算（跟 ok-missed 一个口径）。
     facts.notes.push("完成词与失败自述矛盾");
-    return "unverified";
   }
   if (facts.vagueBoundIssue === "ok-missed") {
     facts.notes.push("声称跑通但没有可核对的退出码");
-    // 一条自述都没兑现 ⇒ unverified；别的自述兑现了 ⇒ partial（部分兑现）。
-    if (facts.hits === 0) return "unverified";
   }
+  // 完成词绑到了命令、但那条命令没兑现：一条自述都没兑现 ⇒ unverified；
+  // 别的自述兑现了 ⇒ partial（部分兑现）。
+  if (facts.vagueBoundIssue !== undefined && facts.hits === 0) return "unverified";
   if (facts.total === 0 && facts.vagueUnbound) {
     facts.notes.push("完成词没有落到具体命令上");
     return "unverified";
@@ -207,7 +211,11 @@ export function verdictOf(facts: VerdictFacts): Deliverable {
   if (facts.total > 0 && facts.hits === 0) return "unverified";
   if (facts.truncated && facts.hits < facts.total) return "unverified";
   if (facts.hits > 0 && facts.hits < facts.total) return "partial";
-  if (facts.hits === facts.total && facts.total > 0) return "verified";
+  if (facts.hits === facts.total && facts.total > 0) {
+    // 矛盾不许盖章：拿自相矛盾的报告当交付，比判 partial 更假绿。
+    if (facts.vagueBoundIssue === "contradiction") return "partial";
+    return "verified";
+  }
   return "unverified";
 }
 
@@ -277,7 +285,7 @@ export function audit(
   const hits = pathHits.length + commandHits.length;
 
   // 完成词只有在「绑到一条声称跑通且命中的命令」时才不扣分；
-  // 绑到「声称跑挂」的命令，是完成词与失败自述打架（永远不盖章）；
+  // 绑到「声称跑挂」的命令，是完成词与失败自述打架（记 note，不自己降档）；
   // 绑到「声称跑通」却没命中，是没有可核对的退出码（一条都没兑现 ⇒ unverified，
   // 别的自述兑现了 ⇒ partial）。
   let vagueBoundIssue: "ok-missed" | "contradiction" | undefined;

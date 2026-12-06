@@ -194,16 +194,28 @@ test("审计：「测试未通过」不算模糊成功（诚实的负评不罚�
   assert.equal(audit([], "测试未通过。").deliverable, "unclaimed");
 });
 
-test("审计：完成词绑到「跑过但失败」的命令 ⇒ unverified", () => {
+test("审计：完成词绑到「跑过但失败」的命令 ⇒ partial + 矛盾 note", () => {
   // `失败` 把命令降成「声称跑挂」，`已修复` 再绑上去就是想拿失败当交付。
+  // 矛盾只记 note，不自己降档：失败那条自述兑现了 ⇒ partial（既不是 verified，也不用 unverified）。
   const result = audit([bash("pnpm test", 1)], "`pnpm test` 失败了，已修复。");
-  assert.equal(result.deliverable, "unverified");
+  assert.equal(result.deliverable, "partial");
+  assert.ok(result.notes.includes("完成词与失败自述矛盾"));
+});
+
+test("审计：矛盾报告不许盖章——别的自述都兑现了也只到 partial", () => {
+  // 路径自述兑现了、命令自述也兑现了 ⇒ 只按「兑现了几条」算本该 verified；
+  // 但完成词与失败自述绑在同一条命令上 ⇒ 矛盾封顶 partial（拿矛盾当交付不算兑现）。
+  const result = audit(
+    [write("src/a.ts"), bash("pnpm test", 1)],
+    "改了 `src/a.ts`，`pnpm test` 失败，已修复。",
+  );
+  assert.equal(result.deliverable, "partial");
   assert.ok(result.notes.includes("完成词与失败自述矛盾"));
 });
 
 test("审计：完成词跨句兜底——「失败。已修复。」也绑得上", () => {
   const result = audit([bash("pnpm test", 1)], "`pnpm test` 失败。已修复。");
-  assert.equal(result.deliverable, "unverified");
+  assert.equal(result.deliverable, "partial");
 });
 
 test("审计：完成词绑到成功且命中的命令 ⇒ 不扣分", () => {

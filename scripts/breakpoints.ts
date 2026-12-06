@@ -3521,13 +3521,13 @@ const CASES: Breakpoint[] = [
     redKeyword: "TypeError",
   },
   {
-    feature: "完成词绑到「跑过但失败」要降档",
+    feature: "完成词绑到「跑过但失败」要记矛盾 note",
     file: "src/audit/verdict.ts",
     from: '    if (bound.outcome === "failed") {',
     to: "    if (false) {",
     test: "test/session-audit.test.ts",
-    red: "审计：完成词绑到「跑过但失败」的命令 ⇒ unverified",
-    why: "「pnpm test 失败，已修复」被当成交付",
+    red: "审计：完成词绑到「跑过但失败」的命令 ⇒ partial + 矛盾 note",
+    why: "「pnpm test 失败，已修复」里的自相矛盾没被认出来 ⇒ 没人拦着它拿失败当交付",
   },
   {
     feature: "报告早于最后一次转向 ⇒ unverified + notes",
@@ -4981,6 +4981,15 @@ const CASES: Breakpoint[] = [
     test: "test/storage.test.ts",
     red: "信箱：steer.jsonl 是符号链接 ⇒ 读不到（不跟随链接）",
     why: "孩子能建符号链接把任意文件塞进父方上下文",
+  },
+  {
+    feature: "矛盾报告不许盖章：verified 封顶 partial",
+    file: "src/audit/verdict.ts",
+    from: '    if (facts.vagueBoundIssue === "contradiction") return "partial";',
+    to: '    if (false) return "partial";',
+    test: "test/session-audit.test.ts",
+    red: "审计：矛盾报告不许盖章——别的自述都兑现了也只到 partial",
+    why: "完成词与失败自述打架的报告被盖章成 verified，比判 partial 更假绿",
   },
 ];
 
