@@ -14,13 +14,11 @@ import { observeCache } from "./cache-metrics.ts";
 import {
   assessmentVacuous,
   buildPiArgv,
-  createSteerEvidenceTracker,
   deliveryCoverage,
   deliveryUnverified,
-  createUsageTracker,
+  createStreamParser,
   verifyCoverage,
   effectiveModel,
-  parseChildStream,
   extractReportFromText,
   receiptGap,
   spawnChild,
@@ -1010,7 +1008,7 @@ export class TaskEngine {
       typeof input.timeoutMs === "number" && input.timeoutMs > 0 ? input.timeoutMs : undefined;
     const timer = timeoutMs
       ? setTimeout(() => {
-          void this.stop(taskId, `timeout after ${timeoutMs}ms`);
+          void this.stop(taskId, `timeout after ${timeoutMs}ms`).catch(() => {});
         }, timeoutMs)
       : undefined;
     timer?.unref();
@@ -1022,7 +1020,7 @@ export class TaskEngine {
       ? setInterval(
           () => {
             if (activity.isStalled(this.#now(), stallMs)) {
-              void this.stop(taskId, `stalled: no activity for ${stallMs}ms`);
+              void this.stop(taskId, `stalled: no activity for ${stallMs}ms`).catch(() => {});
             }
           },
           Math.min(STALL_CHECK_INTERVAL_MS, stallMs),
@@ -1032,21 +1030,20 @@ export class TaskEngine {
 
     let text = "";
     let outputTruncated = false;
-    const evidence = createSteerEvidenceTracker();
-    // 运行中用量通道：边喂 stdout 边累计（口径与退出时的 parseChildStream 完全一致）。
-    const usageTracker = createUsageTracker();
+    // 边喂 stdout 边解析：吃的是**完整流**，不受 16MB 尾巴截断影响。
+    // 退出后不必再拿截断尾巴重解析一次（那会把早先的用量/报告/收据丢掉）。
+    const parser = createStreamParser();
     let lastTurns = -1;
     child.onOutput((chunk) => {
       activity.push(chunk);
-      evidence.push(chunk);
-      usageTracker.push(chunk);
+      parser.push(chunk);
       text += chunk;
       if (text.length > STDOUT_KEEP_CHARS) {
         text = text.slice(-STDOUT_KEEP_CHARS); // 砍头留尾：报告/usage 在最末尾
         outputTruncated = true;
       }
       // 只在真的有新用量时判预算（同一个回合里的多个 chunk 不重复判）
-      const snap = usageTracker.snapshot();
+      const snap = parser.snapshot();
       if (snap.turns !== lastTurns) {
         lastTurns = snap.turns;
         void this.#checkBudget(taskId, input, snap.usage).catch(() => {});
@@ -1065,9 +1062,10 @@ export class TaskEngine {
     const budgetTimer = this.#budgetTimers.get(taskId);
     if (budgetTimer) clearTimeout(budgetTimer);
     this.#budgetTimers.delete(taskId);
-    // 冲刷末尾的半行，让运行中用量与退出后的记账同数
-    usageTracker.finish();
-    const finalUsage = usageTracker.snapshot().usage;
+    // 冲刷末尾的半行，让运行中用量与退出后的记账同数；
+    // 这一次拿到的是完整流的解析结果（报告/用量/收据都在里面）。
+    const parsed = parser.finish();
+    const finalUsage = parsed.observedUsageTotal;
     if (stallGuard) clearInterval(stallGuard);
     this.#steerClosed.add(taskId);
     this.#children.delete(taskId);
@@ -1075,7 +1073,6 @@ export class TaskEngine {
     await this.#steerTail;
 
     const outputPath = this.#storage ? this.#storage.persistOutput(taskId, text) : "";
-    const parsed = parseChildStream(text);
     const finalText = parsed.text || text;
     // 缓存复用观测：逐轮明细来自 parseChildStream（与记账同一口径），
     // 形状取 pi 实际给孩子声明的工具清单（观测，不是预测）+ 隔离档位 + 仓库根。
@@ -1084,11 +1081,12 @@ export class TaskEngine {
       isolated: input.isolation === "worktree",
       ...(this.#repoRoot ? { repoRoot: this.#repoRoot } : {}),
     });
-    const steerEvidence = evidence.finish();
+    // 转向证据：与收据同源（同一份解析结果），不再单独解一遍 stdout。
+    const steerEvidence = parsed.steerEvidence;
     // 预算回执的终值：已花的钱与 token 以观测为准（孩子自报的不算数）
     if (input.usageBudget) {
       const state = this.#budgetStates.get(taskId) ?? { hard: false };
-      await this.#attachBudget(taskId, input, finalUsage ?? parsed.observedUsageTotal, state);
+      await this.#attachBudget(taskId, input, finalUsage, state);
     }
 
     // 转向：运行中只记了 sent；退出时按真机事件证据补终态。
@@ -1254,7 +1252,9 @@ export class TaskEngine {
       return;
     }
     if (canceled.record.status !== "running") return;
-    await this.#registry.submit({ kind: "stop", id: taskId, reason });
+    // 第二次 stop（用户叫停与超时/停滞定时器撞车）会撞 stopping → stopping（非法转移）。
+    // 那时另一条路已经在发 SIGTERM ⇒ 这里的拒绝是良性的，吞掉，不许把宿主带崩。
+    await this.#registry.submit({ kind: "stop", id: taskId, reason }).catch(() => undefined);
     const child = this.#children.get(taskId);
     if (!child) return;
     child.kill("SIGTERM");
@@ -1402,7 +1402,9 @@ export class TaskEngine {
     }
     for (const [taskId, child] of this.#children) {
       if (this.#registry.get(taskId)?.status !== "running") continue;
-      await this.#registry.submit({ kind: "stop", id: taskId, reason: "session ended" });
+      await this.#registry
+        .submit({ kind: "stop", id: taskId, reason: "session ended" })
+        .catch(() => undefined);
       child.kill("SIGTERM");
     }
     // 收尾：给当前板补 closedAt（原子写）——不删任何笔记，证据留着

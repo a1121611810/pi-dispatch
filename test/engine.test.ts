@@ -416,6 +416,24 @@ test("引擎：退出码非 0 是「败了」", async () => {
   assert.equal(status, "failed");
 });
 
+test("引擎：stdout 超上限被砍头 ⇒ 早先的路径收据仍在（解析吃的是完整流）", async () => {
+  // 早先的 edit 收据 + 超过 16MB 上限的噪声 + 末尾正文。
+  // 父方只留 stdout 尾巴 ⇒ 拿尾巴重解析会丢掉早先的收据（老接线就是这个毛病）。
+  const noise = "x".repeat(17 * 1024 * 1024);
+  const stdout = [
+    '{"type":"tool_execution_start","toolCallId":"c1","toolName":"edit","args":{"path":"/a.ts"}}',
+    '{"type":"tool_execution_end","toolCallId":"c1","isError":false}',
+    noise,
+    '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"正文"}]}}',
+  ].join("\n");
+  const { registry, engine } = freshEngine({ spawn: fakeSpawn({ stdout }) });
+  const outcome = await engine.dispatch({ task: "干活" });
+  const taskId = (outcome as { taskId: string }).taskId;
+  await waitFor(registry, taskId);
+  const record = registry.get(taskId);
+  assert.deepEqual(record?.delivery?.paths, ["/a.ts"], "早先的路径收据不能因为尾巴截断而丢");
+});
+
 test("引擎：机器规格只在启动时读一次，之后判座位不重读", async () => {
   let specReads = 0;
   const { engine } = freshEngine({
@@ -506,6 +524,76 @@ test("引擎：排队中的可以抽掉", async () => {
   const status = await waitFor(registry, secondId);
   assert.equal(status, "canceled");
   void first;
+});
+
+test("引擎：用户 stop 与超时定时器同时发生 ⇒ 不抛、任务仍到终态", async () => {
+  // 两次 stop 并发：cancel-queued 都在 running 时读到快照 ⇒ 两条 stop 提交先后落，
+  // 第二条撞 stopping → stopping（非法转移）⇒ stop() reject ⇒ 定时器回调里的裸 void 会把宿主带崩。
+  const { registry, engine } = freshEngine({
+    spawn: fakeSpawn({ stdout: "x", exitCode: 0, delayMs: 2000 }),
+  });
+  const outcome = await engine.dispatch({ task: "干活" });
+  const taskId = (outcome as { taskId: string }).taskId;
+  await waitForStatus(registry, taskId, "running");
+  const first = engine.stop(taskId, "user stop");
+  const second = engine.stop(taskId, "timeout");
+  await assert.doesNotReject(first);
+  await assert.doesNotReject(second);
+  const status = await waitFor(registry, taskId);
+  assert.ok(status === "canceled" || status === "failed", `终态不该是 ${status}`);
+});
+
+test("引擎：shutdown 遇到 stop 提交失败的孩子 ⇒ 不中断，后续孩子仍被 SIGTERM", async () => {
+  const killed: number[] = [];
+  const spawned: number[] = [];
+  let nextPid = 9000;
+  const spawn = (): ChildHandle => {
+    const exitListeners: Array<(code: number, stderr: string) => void> = [];
+    let exited = false;
+    const pid = nextPid++;
+    spawned.push(pid);
+    return {
+      pid,
+      onOutput: () => {},
+      onExit: (cb) => {
+        exitListeners.push(cb);
+        if (exited) cb(143, "");
+      },
+      kill: () => {
+        killed.push(pid);
+        if (exited) return;
+        exited = true;
+        for (const cb of exitListeners) cb(143, "");
+      },
+    };
+  };
+  // 真 registry 外面套一层：a 的 stop 提交会失败（真实场景＝记录已被清掉）
+  const inner = new TaskRegistry();
+  let failId = "";
+  const registry = new Proxy(inner, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (prop === "submit") {
+        return (command: { kind: string; id: string }): Promise<unknown> =>
+          command.kind === "stop" && command.id === failId
+            ? Promise.reject(new Error("stop 提交失败"))
+            : (value as (c: unknown) => Promise<unknown>).call(target, command);
+      }
+      // 私有字段（#records）认的是 target，不是 proxy ⇒ 方法一律绑回 target
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as TaskRegistry;
+  const { engine } = freshEngine({ registry, spawn });
+  const a = await engine.dispatch({ task: "第一个" });
+  const b = await engine.dispatch({ task: "第二个" });
+  const aId = (a as { taskId: string }).taskId;
+  const bId = (b as { taskId: string }).taskId;
+  await waitForStatus(registry, aId, "running");
+  await waitForStatus(registry, bId, "running");
+  failId = aId;
+  // a 的 stop 提交失败不许把整批 shutdown 带崩 ⇒ 后面那个孩子仍要收到 SIGTERM。
+  await assert.doesNotReject(engine.shutdown());
+  assert.ok(killed.includes(spawned[1]!), "shutdown 仍要给在跑的那个孩子发 SIGTERM");
 });
 
 test("引擎：卡住——静默超过阈值收尸", async () => {

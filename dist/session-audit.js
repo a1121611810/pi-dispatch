@@ -361,38 +361,33 @@ function parseLine(line) {
 * 解析 pi --mode json 的事件流（JSONL，一行一个 JSON 对象）。
 * 单个畸形事件不许毒化整次解析——content 形状随 pi 版本变。
 */
-function parseChildStream(stdout) {
-	const acc = emptyStreamAcc();
-	for (const [index, line] of stdout.split("\n").entries()) {
-		const event = parseLine(line);
-		if (!event) {
-			if (line.trim() !== "") acc.malformed += 1;
-			continue;
-		}
-		const lineNo = index + 1;
-		if (event.type === "queue_update") {
-			takeSteerEvent(event, acc, lineNo);
-			continue;
-		}
-		if (event.type?.startsWith("tool_execution_")) {
-			takeToolEvent(event, acc);
-			continue;
-		}
-		if (event.type !== "message_end" || !event.message) continue;
-		if (event.message.role === "system") {
-			for (const name of declaredToolNames(event.message.sections)) if (!acc.declaredTools.includes(name)) acc.declaredTools.push(name);
-			continue;
-		}
-		if (event.message.role === "user") {
-			takeSteerEvent(event, acc, lineNo);
-			continue;
-		}
-		if (event.message.role === "assistant") {
-			takeAssistant(event.message, acc);
-			takeSteerEvent(event, acc, lineNo);
-		}
-		takeToolReport(event.message, acc, lineNo);
+/** 一个事件怎么进累积器：分支与顺序照旧，只是从循环里挪出来给增量解析器复用。 */
+function consumeEvent(event, acc, lineNo) {
+	if (event.type === "queue_update") {
+		takeSteerEvent(event, acc, lineNo);
+		return;
 	}
+	if (event.type?.startsWith("tool_execution_")) {
+		takeToolEvent(event, acc);
+		return;
+	}
+	if (event.type !== "message_end" || !event.message) return;
+	if (event.message.role === "system") {
+		for (const name of declaredToolNames(event.message.sections)) if (!acc.declaredTools.includes(name)) acc.declaredTools.push(name);
+		return;
+	}
+	if (event.message.role === "user") {
+		takeSteerEvent(event, acc, lineNo);
+		return;
+	}
+	if (event.message.role === "assistant") {
+		takeAssistant(event.message, acc);
+		takeSteerEvent(event, acc, lineNo);
+	}
+	takeToolReport(event.message, acc, lineNo);
+}
+/** 累积器 → 解析结果。 */
+function finishAcc(acc) {
 	let danglingPath = false;
 	let danglingCommand = false;
 	for (const pending of acc.pendingWrites.values()) {
@@ -421,6 +416,58 @@ function parseChildStream(stdout) {
 		declaredTools: acc.declaredTools,
 		steerEvidence: evidenceOf(acc)
 	};
+}
+function createStreamParser() {
+	const acc = emptyStreamAcc();
+	let buffer = "";
+	let lineNo = 0;
+	const consumeLine = (line) => {
+		lineNo += 1;
+		const event = parseLine(line);
+		if (!event) {
+			if (line.trim() !== "") acc.malformed += 1;
+			return;
+		}
+		consumeEvent(event, acc, lineNo);
+	};
+	const drain = (final) => {
+		let index = buffer.indexOf("\n");
+		while (index >= 0) {
+			consumeLine(buffer.slice(0, index));
+			buffer = buffer.slice(index + 1);
+			index = buffer.indexOf("\n");
+		}
+		if (final && buffer !== "") {
+			consumeLine(buffer);
+			buffer = "";
+		}
+	};
+	return {
+		push(chunk) {
+			buffer += chunk;
+			drain(false);
+		},
+		finish() {
+			drain(true);
+			return finishAcc(acc);
+		},
+		snapshot() {
+			return {
+				usage: acc.usageTotal,
+				turns: acc.turns.length
+			};
+		},
+		turns: acc.turns
+	};
+}
+/**
+* 解析 pi --mode json 的事件流（JSONL，一行一个 JSON 对象）。
+* 单个畸形事件不许毒化整次解析——content 形状随 pi 版本变。
+*/
+function parseChildStream(stdout) {
+	const parser = createStreamParser();
+	parser.push(stdout);
+	return parser.finish();
 }
 /** 报告散文段的上限：summary/why/assessment 各 2KB——report 本身是限字摘要，这是「有回执优先」档的前提。 */
 const REPORT_PROSE_MAX_CHARS = 2048;

@@ -38,6 +38,9 @@ import { dirname, join } from "node:path";
 //   有限数或 undefined，为 0 时 ?? 与 || 都给 0 ⇒ 等价。
 //   verifyCoverage 过滤器里的 `c.command.trim().length > 0` 0→1——只差「声称了 1 个字符的命令」，
 //   而 1 字符不是 shell 命令，可达输入上没有区别 ⇒ 等价（空串仍被两侧一起滤掉）。
+//   parseLine 的两处 `||`（`!parsed || typeof parsed !== "object" || Array.isArray(parsed)`）
+//   ——能走到这一行的输入必是「以 { 开头的合法 JSON」⇒ parsed 必是对象且非数组
+//   ⇒ `!parsed` 与 `typeof parsed !== "object"` 恒为 false ⇒ 两个分支恒不触发 ⇒ 等价。
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -46,9 +49,8 @@ import {
   assessmentVacuous,
   buildUserMessage,
   CONTRACT_BLOCK,
-  createUsageTracker,
+  createStreamParser,
   buildPiArgv,
-  createSteerEvidenceTracker,
   deliverableOf,
   deliveryCoverage,
   deliveryUnverified,
@@ -2430,9 +2432,9 @@ test("转向：增量证据追踪在 chunk 中间切断也不丢投递证据", (
       message: { role: "assistant", content: [{ type: "text", text: "好" }] },
     },
   ]);
-  const tracker = createSteerEvidenceTracker();
-  for (let i = 0; i < raw.length; i += 7) tracker.push(raw.slice(i, i + 7));
-  const evidence = tracker.finish();
+  const parser = createStreamParser();
+  for (let i = 0; i < raw.length; i += 7) parser.push(raw.slice(i, i + 7));
+  const evidence = parser.finish().steerEvidence;
   assert.deepEqual(
     evidence.queued.map((item) => item.seq),
     [1],
@@ -2716,17 +2718,20 @@ test("报告：自报用量里的 NaN / Infinity 一律丢掉", () => {
 // ── 运行中用量：增量口径与退出后的记账同数 ────────────────────────────────
 
 test("收件：增量用量累加 = 终局 parseChildStream 的口径（同一段流，两条路同数）", () => {
-  const tracker = createUsageTracker();
+  const tracker = createStreamParser();
   tracker.push(REAL_USAGE_STREAM);
   tracker.finish();
   const incremental = tracker.snapshot().usage;
   const final = parseChildStream(REAL_USAGE_STREAM).observedUsageTotal;
   assert.deepEqual(incremental, final, "运行中判预算与退出后记账必须同数");
-  assert.ok(incremental && incremental.input! > 0, "真机样本有非零用量");
+  // 绝对值：两边同源时对质是恒真的 ⇒ 写死真机样本的累计数，别拿同源的两条路互相证明。
+  assert.equal(incremental?.input, 4571, "真机样本 7 轮累计 input");
+  assert.equal(incremental?.output, 1367, "真机样本 7 轮累计 output");
+  assert.equal(incremental?.cacheRead, 19456, "真机样本 7 轮累计 cacheRead");
 });
 
 test("收件：增量用量跨 chunk 的半行不丢（usage 事件被切成两半也要算进去）", () => {
-  const tracker = createUsageTracker();
+  const tracker = createStreamParser();
   const mid = Math.floor(REAL_USAGE_STREAM.length / 2);
   tracker.push(REAL_USAGE_STREAM.slice(0, mid));
   tracker.push(REAL_USAGE_STREAM.slice(mid));
@@ -2735,6 +2740,8 @@ test("收件：增量用量跨 chunk 的半行不丢（usage 事件被切成两�
     tracker.snapshot().usage,
     parseChildStream(REAL_USAGE_STREAM).observedUsageTotal,
   );
+  // 绝对值：半行丢了就是单边掉数（同源对质看不出来）
+  assert.equal(tracker.snapshot().usage?.input, 4571, "半行不许丢用量");
 });
 
 test("收件：增量用量只认 assistant 的 message_end（user / system 的 usage 不计）", () => {
@@ -2743,7 +2750,7 @@ test("收件：增量用量只认 assistant 的 message_end（user / system 的 
     '{"type":"message_end","message":{"role":"system","content":[],"usage":{"input":8888,"output":8888}}}',
     '{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":3,"output":4,"cacheRead":5,"cacheWrite":6,"cost":0.5}}}',
   ].join("\n");
-  const tracker = createUsageTracker();
+  const tracker = createStreamParser();
   tracker.push(stream);
   tracker.finish();
   const snap = tracker.snapshot();
@@ -2756,9 +2763,46 @@ test("收件：增量用量只认 assistant 的 message_end（user / system 的 
   assert.deepEqual(snap.usage, parseChildStream(stream).observedUsageTotal);
 });
 
+test("收件：增量解析器喂完整流 = 一次性 parseChildStream（逐字段相等）", () => {
+  const parser = createStreamParser();
+  const mid = Math.floor(REAL_STREAM.length / 2);
+  parser.push(REAL_STREAM.slice(0, mid));
+  parser.push(REAL_STREAM.slice(mid));
+  const incremental = parser.finish();
+  assert.deepEqual(incremental, parseChildStream(REAL_STREAM), "增量与一次性必须同一口径");
+  assert.ok((incremental.delivery.commands?.length ?? 0) > 0, "真机样本有命令收据");
+});
+
+test("收件：末尾没有换行的半行照样解析（末尾空段不算畸形）", () => {
+  const line =
+    '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"正文"}]}}';
+  const parser = createStreamParser();
+  parser.push(line);
+  const parsed = parser.finish();
+  assert.equal(parsed.text, "正文", "末尾半行必须解析出来");
+  assert.equal(parsed.delivery.malformed, undefined, "半行不是畸形行");
+  const withNewline = createStreamParser();
+  withNewline.push(`${line}\n`);
+  const parsed2 = withNewline.finish();
+  assert.equal(parsed2.delivery.malformed, undefined, "末尾空段不算畸形");
+  assert.deepEqual(parsed2, parseChildStream(`${line}\n`));
+});
+
+test("收件：不是对象的合法 JSON 行算畸形（数组/数字/字符串都不许当事件）", () => {
+  const stream = [
+    "123",
+    '"hi"',
+    "[]",
+    '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"正文"}]}}',
+  ].join("\n");
+  const parsed = parseChildStream(stream);
+  assert.equal(parsed.delivery.malformed, 3, "三个不是对象的行都要记畸形");
+  assert.equal(parsed.text, "正文", "坏行不许毒化后面的好行");
+});
+
 test("收件：增量用量在没有用量事件时是 null（与终局口径一致）", () => {
   const stream = '{"type":"message_end","message":{"role":"assistant","content":[]}}';
-  const tracker = createUsageTracker();
+  const tracker = createStreamParser();
   tracker.push(stream);
   tracker.finish();
   assert.equal(tracker.snapshot().usage, null);
@@ -2766,7 +2810,7 @@ test("收件：增量用量在没有用量事件时是 null（与终局口径一
 });
 
 test("用量：tracker 留住逐轮明细", () => {
-  const tracker = createUsageTracker();
+  const tracker = createStreamParser();
   tracker.push(REAL_USAGE_STREAM.slice(0, REAL_USAGE_STREAM.indexOf("\n") + 1));
   tracker.push(REAL_USAGE_STREAM.slice(REAL_USAGE_STREAM.indexOf("\n") + 1));
   tracker.finish();
@@ -2778,7 +2822,7 @@ test("用量：tracker 留住逐轮明细", () => {
 });
 
 test("用量：逐轮明细的累计等于总额", () => {
-  const tracker = createUsageTracker();
+  const tracker = createStreamParser();
   tracker.push(REAL_USAGE_STREAM);
   tracker.finish();
   const snap = tracker.snapshot();

@@ -14,7 +14,7 @@ import {
   HEALTHY_REUSE,
   PARTIAL_REUSE,
 } from "../src/core/cache-metrics.ts";
-import { createUsageTracker, type TurnUsage } from "../src/core/child.ts";
+import { createStreamParser, type TurnUsage } from "../src/core/child.ts";
 
 /** 一轮用量：prompt 三件套给全，promptTokens 缺省按口径（input + cacheRead + cacheWrite）算。 */
 function turnOf(patch: Partial<TurnUsage> = {}): TurnUsage {
@@ -106,7 +106,7 @@ test("缓存：逐轮明细的累计等于总额（tracker 一致性）", () => 
     '{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":100,"output":10,"cacheRead":900,"cacheWrite":5}}}',
     '{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":50,"output":20}}}',
   ].join("\n");
-  const tracker = createUsageTracker();
+  const tracker = createStreamParser();
   tracker.push(`${stream}\n`);
   tracker.finish();
   const snap = tracker.snapshot();

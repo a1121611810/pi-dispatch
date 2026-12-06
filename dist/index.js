@@ -1120,79 +1120,6 @@ function takeSteerEvent(event, acc, line) {
 	}
 	return false;
 }
-function createSteerEvidenceTracker() {
-	const acc = emptyStreamAcc();
-	let buffer = "";
-	let lineNo = 0;
-	const consume = (line) => {
-		const event = parseLine(line);
-		if (!event) return;
-		takeSteerEvent(event, acc, lineNo);
-		if (event.type === "message_end" && event.message) takeToolReport(event.message, acc, lineNo);
-	};
-	return {
-		push(chunk) {
-			buffer += chunk;
-			let index = buffer.indexOf("\n");
-			while (index >= 0) {
-				lineNo += 1;
-				consume(buffer.slice(0, index));
-				buffer = buffer.slice(index + 1);
-				index = buffer.indexOf("\n");
-			}
-		},
-		finish() {
-			if (buffer) {
-				lineNo += 1;
-				consume(buffer);
-				buffer = "";
-			}
-			return evidenceOf(acc);
-		}
-	};
-}
-function createUsageTracker() {
-	let usage = null;
-	const turns = [];
-	let buffer = "";
-	const consume = (line) => {
-		const event = parseLine(line);
-		if (!event || event.type !== "message_end" || !event.message) return;
-		const message = event.message;
-		if (message.role !== "assistant") return;
-		if (!message.usage) return;
-		turns.push(turnUsageOf(takeUsage(message.usage)));
-		usage = addUsage(usage, takeUsage(message.usage));
-	};
-	const drain = (final) => {
-		let index = buffer.indexOf("\n");
-		while (index >= 0) {
-			consume(buffer.slice(0, index));
-			buffer = buffer.slice(index + 1);
-			index = buffer.indexOf("\n");
-		}
-		if (final && buffer) {
-			consume(buffer);
-			buffer = "";
-		}
-	};
-	return {
-		push(chunk) {
-			buffer += chunk;
-			drain(false);
-		},
-		finish() {
-			drain(true);
-		},
-		snapshot() {
-			return {
-				usage,
-				turns: turns.length
-			};
-		},
-		turns
-	};
-}
 /**
 * 一行 JSON 变成一个事件；畸形行返回 undefined（不许毒化整次解析）。
 * `type` 必须是字符串：`{"type":5}` 不是事件，是坏数据。
@@ -1214,38 +1141,33 @@ function parseLine(line) {
 * 解析 pi --mode json 的事件流（JSONL，一行一个 JSON 对象）。
 * 单个畸形事件不许毒化整次解析——content 形状随 pi 版本变。
 */
-function parseChildStream(stdout) {
-	const acc = emptyStreamAcc();
-	for (const [index, line] of stdout.split("\n").entries()) {
-		const event = parseLine(line);
-		if (!event) {
-			if (line.trim() !== "") acc.malformed += 1;
-			continue;
-		}
-		const lineNo = index + 1;
-		if (event.type === "queue_update") {
-			takeSteerEvent(event, acc, lineNo);
-			continue;
-		}
-		if (event.type?.startsWith("tool_execution_")) {
-			takeToolEvent(event, acc);
-			continue;
-		}
-		if (event.type !== "message_end" || !event.message) continue;
-		if (event.message.role === "system") {
-			for (const name of declaredToolNames(event.message.sections)) if (!acc.declaredTools.includes(name)) acc.declaredTools.push(name);
-			continue;
-		}
-		if (event.message.role === "user") {
-			takeSteerEvent(event, acc, lineNo);
-			continue;
-		}
-		if (event.message.role === "assistant") {
-			takeAssistant(event.message, acc);
-			takeSteerEvent(event, acc, lineNo);
-		}
-		takeToolReport(event.message, acc, lineNo);
+/** 一个事件怎么进累积器：分支与顺序照旧，只是从循环里挪出来给增量解析器复用。 */
+function consumeEvent(event, acc, lineNo) {
+	if (event.type === "queue_update") {
+		takeSteerEvent(event, acc, lineNo);
+		return;
 	}
+	if (event.type?.startsWith("tool_execution_")) {
+		takeToolEvent(event, acc);
+		return;
+	}
+	if (event.type !== "message_end" || !event.message) return;
+	if (event.message.role === "system") {
+		for (const name of declaredToolNames(event.message.sections)) if (!acc.declaredTools.includes(name)) acc.declaredTools.push(name);
+		return;
+	}
+	if (event.message.role === "user") {
+		takeSteerEvent(event, acc, lineNo);
+		return;
+	}
+	if (event.message.role === "assistant") {
+		takeAssistant(event.message, acc);
+		takeSteerEvent(event, acc, lineNo);
+	}
+	takeToolReport(event.message, acc, lineNo);
+}
+/** 累积器 → 解析结果。 */
+function finishAcc(acc) {
 	let danglingPath = false;
 	let danglingCommand = false;
 	for (const pending of acc.pendingWrites.values()) {
@@ -1274,6 +1196,58 @@ function parseChildStream(stdout) {
 		declaredTools: acc.declaredTools,
 		steerEvidence: evidenceOf(acc)
 	};
+}
+function createStreamParser() {
+	const acc = emptyStreamAcc();
+	let buffer = "";
+	let lineNo = 0;
+	const consumeLine = (line) => {
+		lineNo += 1;
+		const event = parseLine(line);
+		if (!event) {
+			if (line.trim() !== "") acc.malformed += 1;
+			return;
+		}
+		consumeEvent(event, acc, lineNo);
+	};
+	const drain = (final) => {
+		let index = buffer.indexOf("\n");
+		while (index >= 0) {
+			consumeLine(buffer.slice(0, index));
+			buffer = buffer.slice(index + 1);
+			index = buffer.indexOf("\n");
+		}
+		if (final && buffer !== "") {
+			consumeLine(buffer);
+			buffer = "";
+		}
+	};
+	return {
+		push(chunk) {
+			buffer += chunk;
+			drain(false);
+		},
+		finish() {
+			drain(true);
+			return finishAcc(acc);
+		},
+		snapshot() {
+			return {
+				usage: acc.usageTotal,
+				turns: acc.turns.length
+			};
+		},
+		turns: acc.turns
+	};
+}
+/**
+* 解析 pi --mode json 的事件流（JSONL，一行一个 JSON 对象）。
+* 单个畸形事件不许毒化整次解析——content 形状随 pi 版本变。
+*/
+function parseChildStream(stdout) {
+	const parser = createStreamParser();
+	parser.push(stdout);
+	return parser.finish();
 }
 /**
 * prompt 通道：从最终文本抠最后一个 fenced JSON 块；解析失败或没有 = none。
@@ -3695,30 +3669,28 @@ var TaskEngine = class {
 	async #pump(taskId, input, child) {
 		const timeoutMs = typeof input.timeoutMs === "number" && input.timeoutMs > 0 ? input.timeoutMs : void 0;
 		const timer = timeoutMs ? setTimeout(() => {
-			this.stop(taskId, `timeout after ${timeoutMs}ms`);
+			this.stop(taskId, `timeout after ${timeoutMs}ms`).catch(() => {});
 		}, timeoutMs) : void 0;
 		timer?.unref();
 		const activity = new ChildActivityTracker(this.#now);
 		const stallMs = this.#stallMs > 0 ? this.#stallMs : void 0;
 		const stallGuard = stallMs ? setInterval(() => {
-			if (activity.isStalled(this.#now(), stallMs)) this.stop(taskId, `stalled: no activity for ${stallMs}ms`);
+			if (activity.isStalled(this.#now(), stallMs)) this.stop(taskId, `stalled: no activity for ${stallMs}ms`).catch(() => {});
 		}, Math.min(STALL_CHECK_INTERVAL_MS, stallMs)) : void 0;
 		stallGuard?.unref();
 		let text = "";
 		let outputTruncated = false;
-		const evidence = createSteerEvidenceTracker();
-		const usageTracker = createUsageTracker();
+		const parser = createStreamParser();
 		let lastTurns = -1;
 		child.onOutput((chunk) => {
 			activity.push(chunk);
-			evidence.push(chunk);
-			usageTracker.push(chunk);
+			parser.push(chunk);
 			text += chunk;
 			if (text.length > 16777216) {
 				text = text.slice(-16777216);
 				outputTruncated = true;
 			}
-			const snap = usageTracker.snapshot();
+			const snap = parser.snapshot();
 			if (snap.turns !== lastTurns) {
 				lastTurns = snap.turns;
 				this.#checkBudget(taskId, input, snap.usage).catch(() => {});
@@ -3735,24 +3707,23 @@ var TaskEngine = class {
 		const budgetTimer = this.#budgetTimers.get(taskId);
 		if (budgetTimer) clearTimeout(budgetTimer);
 		this.#budgetTimers.delete(taskId);
-		usageTracker.finish();
-		const finalUsage = usageTracker.snapshot().usage;
+		const parsed = parser.finish();
+		const finalUsage = parsed.observedUsageTotal;
 		if (stallGuard) clearInterval(stallGuard);
 		this.#steerClosed.add(taskId);
 		this.#children.delete(taskId);
 		await this.#steerTail;
 		const outputPath = this.#storage ? this.#storage.persistOutput(taskId, text) : "";
-		const parsed = parseChildStream(text);
 		const finalText = parsed.text || text;
 		const cacheObservation = observeCache(parsed.observedTurns, {
 			tools: parsed.declaredTools,
 			isolated: input.isolation === "worktree",
 			...this.#repoRoot ? { repoRoot: this.#repoRoot } : {}
 		});
-		const steerEvidence = evidence.finish();
+		const steerEvidence = parsed.steerEvidence;
 		if (input.usageBudget) {
 			const state = this.#budgetStates.get(taskId) ?? { hard: false };
-			await this.#attachBudget(taskId, input, finalUsage ?? parsed.observedUsageTotal, state);
+			await this.#attachBudget(taskId, input, finalUsage, state);
 		}
 		const currentSteers = this.#registry.get(taskId)?.steers;
 		if (currentSteers && currentSteers.length > 0) {
@@ -3891,7 +3862,7 @@ var TaskEngine = class {
 			kind: "stop",
 			id: taskId,
 			reason
-		});
+		}).catch(() => void 0);
 		const child = this.#children.get(taskId);
 		if (!child) return;
 		child.kill("SIGTERM");
@@ -4016,7 +3987,7 @@ var TaskEngine = class {
 				kind: "stop",
 				id: taskId,
 				reason: "session ended"
-			});
+			}).catch(() => void 0);
 			child.kill("SIGTERM");
 		}
 		this.#closeBoard();

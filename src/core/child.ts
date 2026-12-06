@@ -783,101 +783,6 @@ function takeSteerEvent(event: StreamEvent, acc: StreamAcc, line: number): boole
   return false;
 }
 
-/** 增量证据追踪：长任务 stdout 会被 #pump 砍头，证据必须在流式阶段先留下。 */
-export interface SteerEvidenceTracker {
-  push(chunk: string): void;
-  finish(): SteerEvidence;
-}
-
-export function createSteerEvidenceTracker(): SteerEvidenceTracker {
-  const acc = emptyStreamAcc();
-  let buffer = "";
-  let lineNo = 0;
-  const consume = (line: string): void => {
-    const event = parseLine(line);
-    if (!event) return;
-    takeSteerEvent(event, acc, lineNo);
-    if (event.type === "message_end" && event.message) takeToolReport(event.message, acc, lineNo);
-  };
-  return {
-    push(chunk) {
-      buffer += chunk;
-      let index = buffer.indexOf("\n");
-      while (index >= 0) {
-        lineNo += 1;
-        consume(buffer.slice(0, index));
-        buffer = buffer.slice(index + 1);
-        index = buffer.indexOf("\n");
-      }
-    },
-    finish() {
-      if (buffer) {
-        lineNo += 1;
-        consume(buffer);
-        buffer = "";
-      }
-      return evidenceOf(acc);
-    },
-  };
-}
-
-/**
- * 运行中用量追踪：边喂 stdout 边累计用量。
- * 口径与 parseChildStream **完全一致**（复用 takeUsage / addUsage / parseLine）——
- * tracker.snapshot().usage 必须等于 parseChildStream(同一段流).observedUsageTotal。
- * 这是「运行中判预算」与「退出后记账」不打架的唯一保证。
- */
-export interface UsageTracker {
-  /** 喂一段 stdout；跨 chunk 的半行自己留着。 */
-  push(chunk: string): void;
-  /** 冲刷末尾的半行（流结束时调一次）。 */
-  finish(): void;
-  /** 累计用量 + assistant 回合数。 */
-  snapshot(): { usage: ChildUsage | null; turns: number };
-  /** 逐轮明细——缓存命中分析要它。turns.length 恒等于 snapshot().turns。 */
-  turns: TurnUsage[];
-}
-
-export function createUsageTracker(): UsageTracker {
-  let usage: ChildUsage | null = null;
-  const turns: TurnUsage[] = [];
-  let buffer = "";
-  const consume = (line: string): void => {
-    const event = parseLine(line);
-    if (!event || event.type !== "message_end" || !event.message) return;
-    const message = event.message;
-    if (message.role !== "assistant") return;
-    if (!message.usage) return;
-    turns.push(turnUsageOf(takeUsage(message.usage)));
-    usage = addUsage(usage, takeUsage(message.usage));
-  };
-  const drain = (final: boolean): void => {
-    let index = buffer.indexOf("\n");
-    while (index >= 0) {
-      consume(buffer.slice(0, index));
-      buffer = buffer.slice(index + 1);
-      index = buffer.indexOf("\n");
-    }
-    if (final && buffer) {
-      consume(buffer);
-      buffer = "";
-    }
-  };
-  return {
-    push(chunk) {
-      buffer += chunk;
-      drain(false);
-    },
-    finish() {
-      drain(true);
-    },
-    snapshot() {
-      return { usage, turns: turns.length };
-    },
-    turns,
-  };
-}
-
 /**
  * 一行 JSON 变成一个事件；畸形行返回 undefined（不许毒化整次解析）。
  * `type` 必须是字符串：`{"type":5}` 不是事件，是坏数据。
@@ -900,42 +805,37 @@ function parseLine(line: string): StreamEvent | undefined {
  * 解析 pi --mode json 的事件流（JSONL，一行一个 JSON 对象）。
  * 单个畸形事件不许毒化整次解析——content 形状随 pi 版本变。
  */
-export function parseChildStream(stdout: string): ParsedChildStream {
-  const acc = emptyStreamAcc();
-  for (const [index, line] of stdout.split("\n").entries()) {
-    const event = parseLine(line);
-    if (!event) {
-      // 坏行计数：不是坏 JSON（那是半行/噪声）也算——「这一行不是事件」就是畸形
-      if (line.trim() !== "") acc.malformed += 1;
-      continue;
-    }
-    const lineNo = index + 1;
-    if (event.type === "queue_update") {
-      takeSteerEvent(event, acc, lineNo);
-      continue;
-    }
-    if (event.type?.startsWith("tool_execution_")) {
-      takeToolEvent(event, acc);
-      continue;
-    }
-    if (event.type !== "message_end" || !event.message) continue;
-    // system 消息里的 sections.tools = pi 给孩子声明的工具清单（父方事实）
-    if (event.message.role === "system") {
-      for (const name of declaredToolNames(event.message.sections)) {
-        if (!acc.declaredTools.includes(name)) acc.declaredTools.push(name);
-      }
-      continue;
-    }
-    if (event.message.role === "user") {
-      takeSteerEvent(event, acc, lineNo);
-      continue;
-    }
-    if (event.message.role === "assistant") {
-      takeAssistant(event.message, acc);
-      takeSteerEvent(event, acc, lineNo);
-    }
-    takeToolReport(event.message, acc, lineNo);
+/** 一个事件怎么进累积器：分支与顺序照旧，只是从循环里挪出来给增量解析器复用。 */
+function consumeEvent(event: StreamEvent, acc: StreamAcc, lineNo: number): void {
+  if (event.type === "queue_update") {
+    takeSteerEvent(event, acc, lineNo);
+    return;
   }
+  if (event.type?.startsWith("tool_execution_")) {
+    takeToolEvent(event, acc);
+    return;
+  }
+  if (event.type !== "message_end" || !event.message) return;
+  // system 消息里的 sections.tools = pi 给孩子声明的工具清单（父方事实）
+  if (event.message.role === "system") {
+    for (const name of declaredToolNames(event.message.sections)) {
+      if (!acc.declaredTools.includes(name)) acc.declaredTools.push(name);
+    }
+    return;
+  }
+  if (event.message.role === "user") {
+    takeSteerEvent(event, acc, lineNo);
+    return;
+  }
+  if (event.message.role === "assistant") {
+    takeAssistant(event.message, acc);
+    takeSteerEvent(event, acc, lineNo);
+  }
+  takeToolReport(event.message, acc, lineNo);
+}
+
+/** 累积器 → 解析结果。 */
+function finishAcc(acc: StreamAcc): ParsedChildStream {
   // 收尾时有 start 没 end ⇒ 那次调用的结局不知道（子代理被杀、日志被切）。
   // 这是**证据丢了**，不是「没做过」：按维度置截断位，让判词按「没法对质」处理。
   // 只置真的悬着的那一维——一条悬空的 bash 不该把路径那一维也标成不可信。
@@ -971,6 +871,76 @@ export function parseChildStream(stdout: string): ParsedChildStream {
     declaredTools: acc.declaredTools,
     steerEvidence: evidenceOf(acc),
   };
+}
+
+/**
+ * 事件流的增量解析器：喂一截解析一截（半行自己留着），finish() 冲刷末尾的半行。
+ *
+ * 为什么要有它：父方只保留孩子 stdout 的尾巴（16MB 上限），退出后若拿这份尾巴重解析，
+ * 早先的用量、工具通道报告与路径收据全丢了 ⇒ 账上的花费偏小、明明交了报告却被判没交。
+ * 改成边喂边解析，解析吃的是**完整流**；喂完整流与一次性解析同一段流结果相等（由等价用例钉住）。
+ */
+export interface StreamParser {
+  /** 喂一段 stdout；跨 chunk 的半行自己留着。 */
+  push(chunk: string): void;
+  /** 冲刷末尾的半行并交出结果（流结束时调一次）。 */
+  finish(): ParsedChildStream;
+  /** 运行中快照：判预算要它。 */
+  snapshot(): { usage: ChildUsage | null; turns: number };
+  /** 逐轮明细——缓存命中分析要它。turns.length 恒等于 snapshot().turns。 */
+  turns: TurnUsage[];
+}
+
+export function createStreamParser(): StreamParser {
+  const acc = emptyStreamAcc();
+  let buffer = "";
+  let lineNo = 0;
+  const consumeLine = (line: string): void => {
+    lineNo += 1;
+    const event = parseLine(line);
+    if (!event) {
+      // 坏行计数：不是坏 JSON（那是半行/噪声）也算——「这一行不是事件」就是畸形
+      if (line.trim() !== "") acc.malformed += 1;
+      return;
+    }
+    consumeEvent(event, acc, lineNo);
+  };
+  const drain = (final: boolean): void => {
+    let index = buffer.indexOf("\n");
+    while (index >= 0) {
+      consumeLine(buffer.slice(0, index));
+      buffer = buffer.slice(index + 1);
+      index = buffer.indexOf("\n");
+    }
+    if (final && buffer !== "") {
+      consumeLine(buffer);
+      buffer = "";
+    }
+  };
+  return {
+    push(chunk: string): void {
+      buffer += chunk;
+      drain(false);
+    },
+    finish(): ParsedChildStream {
+      drain(true);
+      return finishAcc(acc);
+    },
+    snapshot(): { usage: ChildUsage | null; turns: number } {
+      return { usage: acc.usageTotal, turns: acc.turns.length };
+    },
+    turns: acc.turns,
+  };
+}
+
+/**
+ * 解析 pi --mode json 的事件流（JSONL，一行一个 JSON 对象）。
+ * 单个畸形事件不许毒化整次解析——content 形状随 pi 版本变。
+ */
+export function parseChildStream(stdout: string): ParsedChildStream {
+  const parser = createStreamParser();
+  parser.push(stdout);
+  return parser.finish();
 }
 
 /**

@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 //   而右值就是 0 ⇒ `0 || 0 === 0` ⇒ 可达输入上等价（同 child.ts 里 addUsage 的既有条目）。
 //   usdOf 的 `usage.cost ?? 0` → `||`：同上（`0 || 0 === 0`）。
 //   ⚠️ 但 `?? 0` → `?? 1` **不是**等价变异：ChildUsage 四个字段全可选，{} 是
-//   createUsageTracker 的初始形态（可达输入），兜底值写成 1 会让空 usage 凭空多出 4 个 token
+//   增量解析器的初始形态（可达输入），兜底值写成 1 会让空 usage 凭空多出 4 个 token
 //   / 1 美元。由「预算：空 usage 的 token 口径是 0」「预算：空 usage 的美元口径是 0」守。
 //   evaluateBudget 里 `budget.maxUsd !== undefined` / `input.softAt !== undefined` 的 `!==` → `!=`：
 //   maxUsd 与 softAt 都是 number | undefined，`null` 不在类型里且闸已拒 ⇒ 可达输入上等价。
@@ -259,7 +259,7 @@ test("成本：depth=2 的孩子也关掉 cache 预热", () => {
 });
 
 test("预算：空 usage 的 token 口径是 0，不是「每个字段各算 1」", () => {
-  // ChildUsage 的四个字段全可选，{} 是 createUsageTracker 的初始形态（可达输入）。
+  // ChildUsage 的四个字段全可选，{} 是增量解析器的初始形态（可达输入）。
   // 兜底值写错成 1 会让「还没花一分钱」的子代理凭空多出 4 个 token，预算提前到点。
   assert.equal(totalTokens({}), 0, "一个字段都没有 ⇒ 0，不是 4");
   assert.equal(totalTokens({ input: 5 }), 5, "只有 input ⇒ 就是 5，其余字段兜底必须补 0");
