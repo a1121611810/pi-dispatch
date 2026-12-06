@@ -12,6 +12,9 @@ import { readFileSync } from "node:fs";
 //   转向条件要求 `userCount > 1`，而首条 user 处理完 userCount 恰为 1
 //   （codex 的重复输入不计数）⇒ 首条 user 恒不满足条件 ⇒ sawAssistant 的初值
 //   在任何可达输入上都不可观测 ⇒ 等价。
+// - `src/audit/normalize-pi.ts` 的 `(parsed.delivery.malformed ?? 0)` → `(… || 0)`：
+//   malformed 只可能是 undefined 或 ≥0 的整数（core 只在 >0 时出这个键），
+//   两边在可达输入上同值 ⇒ 无任何测试能区分 ⇒ 等价变异（不是缺测试）。
 import { test } from "node:test";
 
 import {
@@ -1082,7 +1085,13 @@ test("形状：pi 一条会话归一化后逐字段相等", () => {
       toolCallId: "2",
       args: { command: "pnpm test" },
     }),
-    JSON.stringify({ type: "tool_execution_end", toolCallId: "2", isError: false }),
+    // 真机 pi 的 bash 恒带 structuredContent.exit_code（这次跑通了，码是 0）
+    JSON.stringify({
+      type: "tool_execution_end",
+      toolCallId: "2",
+      result: { structuredContent: { exit_code: 0 } },
+      isError: false,
+    }),
     JSON.stringify({
       type: "message_end",
       message: {
@@ -1104,7 +1113,7 @@ test("形状：pi 一条会话归一化后逐字段相等", () => {
   });
 });
 
-test("pi：跑挂的命令记 exitCode 1，判词跟着降", () => {
+test("pi：跑挂的命令记真实退出码 1，判词跟着降", () => {
   const lines = [
     JSON.stringify({
       type: "tool_execution_start",
@@ -1112,7 +1121,13 @@ test("pi：跑挂的命令记 exitCode 1，判词跟着降", () => {
       toolCallId: "2",
       args: { command: "pnpm test" },
     }),
-    JSON.stringify({ type: "tool_execution_end", toolCallId: "2", isError: true }),
+    // 真机 pi 的失败 bash：退出码 1 + isError
+    JSON.stringify({
+      type: "tool_execution_end",
+      toolCallId: "2",
+      result: { structuredContent: { exit_code: 1 } },
+      isError: true,
+    }),
     JSON.stringify({
       type: "message_end",
       message: { role: "assistant", content: [{ type: "text", text: "`pnpm test` 跑通了。" }] },
@@ -1121,6 +1136,58 @@ test("pi：跑挂的命令记 exitCode 1，判词跟着降", () => {
   const normalized = normalizePi(lines);
   assert.equal(bashOf(normalized.events)[0]!.exitCode, 1);
   assert.equal(audit(normalized.events, normalized.report).deliverable, "unverified");
+});
+
+test("pi：结局未知不给码（不编造退出码）", () => {
+  // 流里既没有 exit_code 也没有 isError ⇒ 结局未知 ⇒ 不给码。
+  // 给码 = 判词层认这条收据可信（trusted = 有数字码）⇒ 没码就不产写盘证据、
+  // 判词不顶格 verified——旧口径在这里编 0，把「没跑通」判成了「已核对」。
+  const lines = [
+    JSON.stringify({
+      type: "tool_execution_start",
+      toolName: "bash",
+      toolCallId: "3",
+      args: { command: "pnpm test" },
+    }),
+    JSON.stringify({ type: "tool_execution_end", toolCallId: "3" }),
+    JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", content: [{ type: "text", text: "`pnpm test` 跑通了。" }] },
+    }),
+  ];
+  const normalized = normalizePi(lines);
+  assert.equal(bashOf(normalized.events)[0]!.exitCode, undefined, "没码就不能编一个 0");
+  assert.notEqual(audit(normalized.events, normalized.report).deliverable, "verified");
+});
+
+test("pi：isError 但没有退出码 ⇒ 不给码（不编造 1）", () => {
+  // 真机 bash 超时/中止就是这种形状：知道挂了，但拿不到码。
+  const lines = [
+    JSON.stringify({
+      type: "tool_execution_start",
+      toolName: "bash",
+      toolCallId: "4",
+      args: { command: "pnpm test" },
+    }),
+    JSON.stringify({ type: "tool_execution_end", toolCallId: "4", isError: true }),
+  ];
+  const normalized = normalizePi(lines);
+  assert.equal(bashOf(normalized.events)[0]!.exitCode, undefined, "没码就不能编一个 1");
+});
+
+test("pi：坏行数透传（malformed 不再是 0）", () => {
+  // 解析器数了坏行，归一化器以前写死 0 ⇒ CLI 那条「N 行读不了」的 note 永不出现。
+  const lines = [
+    "{不是 JSON",
+    JSON.stringify({
+      type: "tool_execution_start",
+      toolName: "bash",
+      toolCallId: "5",
+      args: { command: "pnpm test" },
+    }),
+    JSON.stringify({ type: "tool_execution_end", toolCallId: "5", isError: false }),
+  ];
+  assert.equal(normalizePi(lines).malformed, 1, "坏行要看得见");
 });
 
 test("跨流（三家）：同一个任务三种形状判词相同", () => {
@@ -1161,7 +1228,14 @@ test("跨流（三家）：同一个任务三种形状判词相同", () => {
       toolCallId: "2",
       args: { command: "pnpm test" },
     }),
-    JSON.stringify({ type: "tool_execution_end", toolCallId: "2", isError: false }),
+    // 真机 pi 的 bash 恒带 structuredContent.exit_code：没码就不给码，
+    // 归一化层不许编一个 0（编了就把「没跑通」判成「已核对」）。
+    JSON.stringify({
+      type: "tool_execution_end",
+      toolCallId: "2",
+      result: { structuredContent: { exit_code: 0 } },
+      isError: false,
+    }),
     JSON.stringify({
       type: "message_end",
       message: { role: "assistant", content: [{ type: "text", text }] },

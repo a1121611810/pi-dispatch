@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { createGunzip, gunzipSync, gzipSync } from "node:zlib";
 
 import { hasC0, TASK_STATUSES, type TaskRecord } from "./types.ts";
 
@@ -141,6 +141,42 @@ function readRegularFile(path: string, maxBytes: number): Buffer | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * 解压并卡上限：最多交出 limit 字节，超出部分丢掉（truncated=true）。
+ *
+ * 为什么不用 gunzipSync：它只有「整份解出来」或「抛错」两种结局——
+ * 超限时整份丢掉，父方只拿到 undefined（会被报成「还没落盘」，其实文件在）；
+ * 几百 KB 的压缩炸弹还能直接撑爆父方内存。
+ * createGunzip 按块解、读到上限就收手：内存有界，前 limit 字节也保住。
+ */
+async function gunzipCapped(
+  raw: Buffer,
+  limit: number,
+): Promise<{ buf: Buffer; truncated: boolean }> {
+  const gunzip = createGunzip();
+  // 无人接的 'error' 是未捕获异常（崩宿主）。真正的错误由读取侧抛出，这里只是别让它变成进程级异常。
+  gunzip.on("error", () => {});
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let truncated = false;
+  gunzip.end(raw);
+  try {
+    for await (const chunk of gunzip) {
+      const buf = chunk as Buffer;
+      chunks.push(buf);
+      total += buf.length;
+      if (total > limit) {
+        truncated = true;
+        break;
+      }
+    }
+  } finally {
+    // 收手：不让它把剩下的炸弹继续解完（实测 3GB 炸弹只涨 17MB 内存）。
+    gunzip.destroy();
+  }
+  return { buf: Buffer.concat(chunks), truncated };
 }
 
 export class Storage {
@@ -360,26 +396,42 @@ export class Storage {
     const raw = readRegularFile(file, MAX_ARCHIVE_BYTES);
     if (raw === undefined) return undefined;
     try {
-      const parsed = JSON.parse(gunzipSync(raw).toString("utf8")) as TaskRecord;
+      // 解压也卡上限（与热记录同一把尺）：压缩炸弹不许在恢复时撑爆父方内存。
+      const parsed = JSON.parse(
+        gunzipSync(raw, { maxOutputLength: MAX_RECORD_BYTES }).toString("utf8"),
+      ) as TaskRecord;
       return { ...parsed, archived: true };
     } catch {
       return undefined;
     }
   }
 
-  readArchivedOutput(taskId: string): string | undefined {
+  /**
+   * 从压缩归档拉回产出正文（冷路径）；miss = undefined。
+   *
+   * 解压按块流式做并卡 16MB 上限：压缩炸弹（几百 KB 压出几百 MB）撑不爆父方内存。
+   * 超限只截断（前 16MB + 标记）；只有 gzip 坏了才 undefined——
+   * undefined 会被报成「还没落盘：任务未结束或编号不存在」，而文件其实在。
+   */
+  async readArchivedOutput(taskId: string): Promise<string | undefined> {
     if (!isSafeTaskId(taskId)) return undefined;
     const file = join(this.#paths.archiveDir, `${taskId}.output.gz`);
     const raw = readRegularFile(file, MAX_ARCHIVE_BYTES);
     if (raw === undefined) return undefined;
+    let decoded: { buf: Buffer; truncated: boolean };
     try {
-      const text = gunzipSync(raw).toString("utf8");
-      return text.length > MAX_OUTPUT_BYTES
-        ? `${text.slice(0, MAX_OUTPUT_BYTES)}\n${OUTPUT_TRUNCATED_MARK}`
-        : text;
+      decoded = await gunzipCapped(raw, MAX_OUTPUT_BYTES);
     } catch {
       return undefined;
     }
+    if (!decoded.truncated) return decoded.buf.toString("utf8");
+    // 上限是**字节**：按字符判（text.length 是 UTF-16 码元数）会以为没超，整份放出来。
+    // 切片按字节：切在多字节字符中间会切出半个字（U+FFFD），抹掉它再拼截断标记。
+    const cut = decoded.buf
+      .subarray(0, MAX_OUTPUT_BYTES)
+      .toString("utf8")
+      .replace(/\uFFFD$/, "");
+    return `${cut}\n${OUTPUT_TRUNCATED_MARK}`;
   }
 
   /** 归档里有这个编号吗（清扫时当「有账本」——归档也是账）。 */

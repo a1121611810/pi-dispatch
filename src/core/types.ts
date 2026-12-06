@@ -126,6 +126,21 @@ export interface TaskRejection {
  * 孩子的真实交付轨迹（引擎从事件流抽，不依赖模型自述）——父核对结论的唯一非自述证据。
  * 用 type 而非 interface：类型别名才有隐式索引签名（要进 JSON 结构化载荷）。
  */
+/**
+ * 一条命令的结局：末次胜（掩码命令的例外见 core-spec）。
+ *   ok      = 已知跑通（有退出码 0，或工具明确说没出错）
+ *   failed  = 已知跑挂（退出码非 0，或 isError）
+ *   unknown = 结局未知（既没拿到退出码，也没拿到 isError）——不是成功，也不是失败
+ */
+export type CommandOutcome = {
+  /** 原样命令串（与 commands 同一本账） */
+  command: string;
+  /** 真实退出码（pi 的 structuredContent.exit_code）；没有就缺省 */
+  exitCode?: number;
+  /** 三态结局 */
+  outcome: "ok" | "failed" | "unknown";
+};
+
 export type ChildDelivery = {
   /** 实际调用的工具与次数（按工具名） */
   tools: Record<string, number>;
@@ -139,6 +154,12 @@ export type ChildDelivery = {
    * 而声称 exitCode:0 的自述也不能拿一条失败观测顶过去。
    */
   failedCommands?: string[];
+  /**
+   * 每条跑过的命令的结局（末次胜）：真实退出码 + 三态结局。
+   * 「unknown」= 那次执行的结果不可知：不能兑现 exitCode:0 的自述，也不产写盘证据。
+   * 旧记录（只有 failedCommands、没有这个字段）按旧口径回退，见 core-spec。
+   */
+  commandOutcomes?: CommandOutcome[];
   /** 工具执行失败次数 */
   errors: number;
   /** 孩子最终正文长度（字符）——0 = 空交 */
@@ -286,9 +307,9 @@ export interface TaskRecord {
   delivery?: ChildDelivery;
   /** 自述的文件和收据一个都对不上——没有实测支撑 */
   deliveryUnverified?: boolean;
-  /** 谎报自检被抓：声称跑过的命令，收据里一条都没观测到 */
+  /** 自检自述一条都没兑现：声称跑过的命令，收据里没有一条对得上（收据完整时才算） */
   verifyUnverified?: boolean;
-  /** 收据被上限截断：那一维没法对质，判词因此不给盖章 */
+  /** 收据不完整（上限／流被切／结局不可知）：那一维没法对质，判词因此不给盖章 */
   receiptTruncated?: boolean;
   /** assessment 空转（缺/过短/全正面）——小窗资格粗筛结果，信任只走记账规则 */
   assessmentVacuous?: boolean;
@@ -349,9 +370,9 @@ export interface DispatchResult {
   delivery?: ChildDelivery;
   /** 自述的文件和收据一个都对不上——没有实测支撑 */
   deliveryUnverified?: boolean;
-  /** 谎报自检被抓：声称跑过的命令，收据里一条都没观测到 */
+  /** 自检自述一条都没兑现：声称跑过的命令，收据里没有一条对得上（收据完整时才算） */
   verifyUnverified?: boolean;
-  /** 收据被上限截断：那一维没法对质，判词因此不给盖章 */
+  /** 收据不完整（上限／流被切／结局不可知）：那一维没法对质，判词因此不给盖章 */
   receiptTruncated?: boolean;
   /** assessment 空转（缺/过短/全正面）——小窗资格粗筛结果，信任只走记账规则 */
   assessmentVacuous?: boolean;

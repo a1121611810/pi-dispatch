@@ -82,7 +82,14 @@ test("CLI：`--format pi` 能读 pi 的事件流", () => {
       toolCallId: "2",
       args: { command: "pnpm test" },
     }),
-    JSON.stringify({ type: "tool_execution_end", toolCallId: "2", isError: false }),
+    // 真机 pi 的 bash 恒带真实退出码：没码的流不给码（不编造），
+    // 那样判词不会顶格 verified——这里给的是真机形状。
+    JSON.stringify({
+      type: "tool_execution_end",
+      toolCallId: "2",
+      result: { structuredContent: { exit_code: 0 } },
+      isError: false,
+    }),
     JSON.stringify({
       type: "message_end",
       message: { role: "assistant", content: [{ type: "text", text: "`pnpm test` 跑通了。" }] },

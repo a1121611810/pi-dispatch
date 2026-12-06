@@ -2,7 +2,7 @@
 //
 // 不另写解析器：pi 的流格式（`parseChildStream`）本来就带「工具轨迹 + 正文」，
 // 派发引擎的判词也是从这一份数据算的。这里只做搬运：
-//   路径收据 ← delivery.paths；命令收据 ← delivery.commands（跑挂的记 exitCode 1）；
+//   路径收据 ← delivery.paths；命令收据 ← delivery.commands（退出码照抄 core 观测到的真实码）；
 //   报告 ← 最后一条 assistant 的文本。
 import { parseChildStream } from "../core/child.ts";
 import type { SessionEvent } from "./types.ts";
@@ -24,13 +24,20 @@ export function normalizePi(lines: Iterable<string>): NormalizedPi {
   for (const path of parsed.delivery.paths) {
     events.push({ kind: "tool", name: "write", input: { path } });
   }
-  const failed = new Set(parsed.delivery.failedCommands);
+  // 退出码照抄 core 观测到的**真实码**：没码就不给码。
+  // 给码 = 判词层认它可信（verdict.ts：trusted = typeof exitCode === "number"），
+  // 没码 ⇒ trusted=false ⇒ 不产写盘证据、判词不顶格 verified。
+  // 旧口径在这里编造 0/1，把「结局未知」变成了「跑通了」。
+  const outcomes = new Map(
+    (parsed.delivery.commandOutcomes ?? []).map((outcome) => [outcome.command, outcome]),
+  );
   for (const command of parsed.delivery.commands) {
+    const exitCode = outcomes.get(command)?.exitCode;
     events.push({
       kind: "tool",
       name: "bash",
       input: { command },
-      exitCode: failed.has(command) ? 1 : 0,
+      ...(typeof exitCode === "number" ? { exitCode } : {}),
     });
   }
 
@@ -40,7 +47,9 @@ export function normalizePi(lines: Iterable<string>): NormalizedPi {
   return {
     events,
     report: text === "" ? null : text,
-    malformed: 0,
+    // 解析器数了坏行（core 只在 >0 时出这个键）——别再吞掉：
+    // 吞掉的话 CLI 那条「N 行读不了」的 note 永不出现，父方以为读全了。
+    malformed: parsed.delivery.malformed ?? 0,
     pathsTruncated:
       parsed.delivery.pathsTruncated === true ||
       (parsed.delivery as { lostPath?: boolean }).lostPath === true,

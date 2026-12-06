@@ -105,9 +105,24 @@ test("黑板：写一条读回来（作者与正文都在）", () => {
     assert.equal(read.errors, 0);
     assert.equal(read.notes.length, 1);
     assert.equal(read.notes[0]!.text, "我先看了 A 文件");
-    assert.equal(read.notes[0]!.author, "child-a");
+    assert.equal(read.notes[0]!.claimedAuthor, "child-a", "读侧作者栏叫自称作者");
     assert.equal(read.notes[0]!.noteId, note.noteId);
     assert.equal(read.nextAfter, undefined, "没有更多就没有游标");
+  });
+});
+
+test("黑板：读侧作者标成自称（claimedAuthor），写侧照旧", () => {
+  withBoard((store) => {
+    store.ensureOwner({ pid: 1, startMs: 2 });
+    const note = store.append("child-a", "一句话");
+    assert.equal(note.author, "child-a", "写侧回执照旧：作者栏叫 author");
+    const read = store.read();
+    assert.equal(read.notes[0]!.claimedAuthor, "child-a", "读侧改名：自称作者");
+    assert.equal(
+      (read.notes[0] as { author?: unknown }).author,
+      undefined,
+      "读侧不许再出现 author（别让它被当成身份）",
+    );
   });
 });
 

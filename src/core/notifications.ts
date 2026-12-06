@@ -17,10 +17,10 @@ export interface TaskNotification {
   verifyPartial?: ClaimCoverage;
   /** 自述对不上收据（没有实测支撑） */
   deliveryUnverified?: boolean;
-  /** 谎报自检（声称的命令没观测到） */
+  /** 自检自述一条都没兑现（收据完整时，声称的命令没一条对得上） */
   verifyUnverified?: boolean;
   /**
-   * 收据被上限截断：那一维没法对质了，判词因此不给盖章。
+   * 收据不完整（上限／流被切／结局不可知）：那一维没法对质了，判词因此不给盖章。
    * 与硬旗分开报——硬旗说「没有实测支撑」，截断说「收据不够，没法核」，
    * 两回事，父方该做的复核动作也不同。
    */

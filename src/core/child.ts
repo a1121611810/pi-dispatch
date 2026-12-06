@@ -6,6 +6,7 @@ import { steerSeqFromText, textOfContent, type SteerEvidence } from "./steer.ts"
 import type {
   ChildDelivery,
   ChildReport,
+  CommandOutcome,
   ChildUsage,
   ClaimCoverage,
   Deliverable,
@@ -387,8 +388,8 @@ interface StreamAcc {
   tools: Record<string, number>;
   paths: string[];
   commands: string[];
-  /** 其中跑挂了的（与 commands 同受上限） */
-  failedCommands: string[];
+  /** 每条命令的结局（末次胜）：真实退出码 + 三态（与 commands 同受上限） */
+  outcomes: Map<string, CommandOutcome>;
   /** 有收据但配不上 toolCallId 的维度：结局未知，按「证据丢了」处理 */
   lostPath: boolean;
   lostCommand: boolean;
@@ -438,7 +439,8 @@ interface StreamEvent {
   toolName?: string;
   args?: { path?: unknown; command?: unknown };
   isError?: boolean;
-  result?: { isError?: boolean };
+  /** 工具结果：pi 的 bash 把真实退出码放在 result.structuredContent.exit_code */
+  result?: { isError?: boolean; structuredContent?: { exit_code?: unknown } };
   /** 工具调用 id：start 与 end 带同一个值，用来把「发起」和「成败」配成一对 */
   toolCallId?: string;
   steering?: unknown;
@@ -457,7 +459,7 @@ function emptyStreamAcc(): StreamAcc {
     tools: Object.create(null) as Record<string, number>,
     paths: [],
     commands: [],
-    failedCommands: [],
+    outcomes: new Map(),
     lostPath: false,
     lostCommand: false,
     pathsTruncated: false,
@@ -552,31 +554,64 @@ function recordCommandText(command: string, acc: StreamAcc): void {
   acc.commands.push(command);
   if (acc.commands.length > MAX_COMMANDS) {
     const dropped = acc.commands.shift();
-    // 淘汰必须同步：failed 只能是 commands 的子集，
-    // 否则两本账的窗口错位，会把「跑挂过、后来被挤出失败列表」的命令当成功。
-    if (dropped !== undefined) {
-      const i = acc.failedCommands.indexOf(dropped);
-      if (i >= 0) acc.failedCommands.splice(i, 1);
-    }
+    // 淘汰必须同步：结局账只能是 commands 的子集，
+    // 否则两本账的窗口错位，会把「跑挂过、后来被挤出结局列表」的命令当成功。
+    if (dropped !== undefined) acc.outcomes.delete(dropped);
     acc.commandsTruncated = true;
   }
 }
 
-/** 记一条跑挂的命令。账本跟 commands 同一条：淘汰同步，不单独设窗口。 */
-function recordFailedCommand(command: string, acc: StreamAcc): void {
-  if (acc.failedCommands.includes(command)) return;
-  acc.failedCommands.push(command);
+/**
+ * 记一条命令的结局（末次胜）。
+ * 同一条命令后来跑通了 ⇒ 覆盖旧结局（「跑挂 → 改代码 → 再跑通过」是常态，
+ * 不覆盖的话这个最常见的动作会被判成谎报）。
+ * 掩码过的「成功」不算数：`pnpm test || true` 整条成功，测试未必过 ⇒ 不覆盖已有的失败结局。
+ */
+function recordCommandOutcome(command: string, outcome: ToolOutcome, acc: StreamAcc): void {
+  const prev = acc.outcomes.get(command);
+  if (prev?.outcome === "failed" && outcome.outcome === "ok" && hasMaskingSeparator(command))
+    return;
+  acc.outcomes.set(command, {
+    command,
+    ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+    outcome: outcome.outcome,
+  });
 }
 
 /**
- * 同一条命令后来跑通了 ⇒ 把失败记录撤掉（末次结局胜）。
- * 不撤的话「跑挂 → 改代码 → 再跑通过」这个最常见的动作会被判成谎报。
- * 掩码过的「成功」不算数：`pnpm test || true` 整条成功，测试未必过。
+ * 一次工具执行到底成没成——**三态**，不是两态。
+ *
+ * 为什么不是两态：pi 的 bash 把真实退出码放在 result.structuredContent.exit_code，
+ * 而旧口径只看 isError——没有 isError 就当成功。于是「结局完全未知的一次执行」
+ * 在账上长得跟成功一模一样（命令进 commands、路径进 paths）。
+ *
+ * 判定顺序（保守优先）：isError=true ⇒ failed；否则退出码非 0 ⇒ failed；
+ * 退出码 0 ⇒ ok；否则 isError=false ⇒ ok（跑通但没码）；两个信号都没有 ⇒ unknown。
  */
-function clearFailedCommand(command: string, acc: StreamAcc): void {
-  if (hasMaskingSeparator(command)) return;
-  const i = acc.failedCommands.indexOf(command);
-  if (i >= 0) acc.failedCommands.splice(i, 1);
+export interface ToolOutcome {
+  /** 真实退出码（0..255 的整数才认）；没有就缺省 */
+  exitCode?: number;
+  /** 三态结局 */
+  outcome: "ok" | "failed" | "unknown";
+}
+
+export function toolOutcomeOf(event: {
+  isError?: boolean;
+  result?: { isError?: boolean; structuredContent?: { exit_code?: unknown } };
+}): ToolOutcome {
+  const raw = event.result?.structuredContent?.exit_code;
+  const exitCode =
+    typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 255 ? raw : undefined;
+  const isError = event.isError === true || event.result?.isError === true;
+  if (isError) {
+    // isError 与 exit_code=0 打架时取失败，但**不带 0 码**：
+    // 审计层只认退出码（exit 0 = 跑通，还产写盘证据），
+    // 一个报错的执行不能带着 0 码进账——否则它能兑现「声称跑通」的自述。
+    return { ...(exitCode !== undefined && exitCode !== 0 ? { exitCode } : {}), outcome: "failed" };
+  }
+  if (exitCode !== undefined) return { exitCode, outcome: exitCode === 0 ? "ok" : "failed" };
+  const ok = event.isError === false || event.result?.isError === false;
+  return { outcome: ok ? "ok" : "unknown" };
 }
 
 /**
@@ -608,22 +643,30 @@ function takeToolEvent(event: StreamEvent, acc: StreamAcc): void {
       });
     }
   } else if (event.type === "tool_execution_end") {
-    const failed = event.isError === true || event.result?.isError === true;
-    if (failed) acc.errors++;
+    const outcome = toolOutcomeOf(event);
+    if (outcome.outcome === "failed") acc.errors++;
     const callId = typeof event.toolCallId === "string" ? event.toolCallId : undefined;
     if (callId === undefined) return;
     const pending = acc.pendingWrites.get(callId);
     if (pending === undefined) return;
     acc.pendingWrites.delete(callId);
-    // 路径：失败的那次没改到东西，不记。
-    if (pending.path !== undefined && !failed) recordPath(pending.path, acc);
+    // 路径：只有**已知跑通**才算改到东西。
+    // 结局未知（既没退出码也没 isError）不是成功——但也不能当失败：那一维的证据是缺的，
+    // 记 lostPath ⇒ 判词按「没法对质」放行，而不是误判「对不上」冤枉诚实孩子。
+    if (pending.path !== undefined) {
+      if (outcome.outcome === "ok") recordPath(pending.path, acc);
+      else if (outcome.outcome === "unknown") acc.lostPath = true;
+    }
     // 命令：跑过就是跑过——失败也记账，但要带上结局。
     // 整条丢掉的话，诚实报告「我跑了 pnpm test，它 exit 1」的孩子会被判成谎报；
     // 而「声称 exitCode:0」的自述又要靠这个结局才能被拆穿。
     if (pending.command !== undefined) {
       recordCommandText(pending.command, acc);
-      if (failed) recordFailedCommand(pending.command, acc);
-      else clearFailedCommand(pending.command, acc);
+      recordCommandOutcome(pending.command, outcome, acc);
+      // 结局未知（既没退出码也没 isError）：命令确实观测到了，只是成败不可知。
+      // 这一维的收据**不可判定** ⇒ 记 lostCommand（与路径侧同构）⇒ 判词按「没法核对」
+      // 放行，而不是把它算成「谎报」——命令观测到了，只是没拿到结局。
+      if (outcome.outcome === "unknown") acc.lostCommand = true;
     }
   }
 }
@@ -845,6 +888,14 @@ function finishAcc(acc: StreamAcc): ParsedChildStream {
     if (pending.path !== undefined) danglingPath = true;
     if (pending.command !== undefined) danglingCommand = true;
   }
+  // 结局账：按 commands 的顺序取（两本账对齐）；失败的另投影成 failedCommands——
+  // 旧记录只有那个字段，保留它，历史判词与失败证据都不丢。
+  const outcomes = acc.commands
+    .map((command) => acc.outcomes.get(command))
+    .filter((outcome): outcome is CommandOutcome => outcome !== undefined);
+  const failedCommands = outcomes
+    .filter((outcome) => outcome.outcome === "failed")
+    .map((outcome) => outcome.command);
   return {
     text: acc.text,
     toolReport: acc.toolReport,
@@ -857,7 +908,8 @@ function finishAcc(acc: StreamAcc): ParsedChildStream {
       tools: acc.tools,
       paths: acc.paths,
       commands: acc.commands,
-      ...(acc.failedCommands.length > 0 ? { failedCommands: [...acc.failedCommands] } : {}),
+      ...(failedCommands.length > 0 ? { failedCommands } : {}),
+      ...(outcomes.length > 0 ? { commandOutcomes: outcomes } : {}),
       errors: acc.errors,
       textChars: acc.text.length,
       ...(acc.malformed > 0 ? { malformed: acc.malformed } : {}),
@@ -1121,22 +1173,24 @@ function pathClaims(report: ChildReport | undefined): string[] {
  */
 function claimSatisfied(
   claim: { command: string; exitCode?: number },
-  observed: string[],
-  failed: string[],
+  observations: CommandOutcome[],
 ): boolean {
-  // 明确声称「exitCode:0」= 声称跑通了：只认没跑挂、且成败没被掩码的观测。
+  // 明确声称「exitCode:0」= 声称跑通了：只认**已知跑通**的观测。
+  // 结局未知（既没退出码也没 isError）不是跑通——它只是"不知道"，
+  // 拿它顶账等于把「没证据」当「有证据」。
   // 没写 exitCode 的只声称「跑过」——诚实报告「跑了但挂了」不该被判成谎报。
   const wantOk = claim.exitCode === 0;
   const claimTruncated =
     claim.command.length >= VERIFIED_COMMAND_MAX_CHARS && claim.command.endsWith("…");
   const claimText = claim.command.replaceAll(/\s+/g, " ").trim();
-  const usable = (command: string): boolean => !wantOk || !failed.includes(command);
+  const usable = (observation: CommandOutcome): boolean => !wantOk || observation.outcome === "ok";
 
   // 照实抄整串（含多行）永远算兑现——「commands exactly as run」写的就该认，
   // 不该因为观测侧不按换行切而冤枉它。
   if (
-    observed.some(
-      (command) => usable(command) && command.replaceAll(/\s+/g, " ").trim() === claimText,
+    observations.some(
+      (observation) =>
+        usable(observation) && observation.command.replaceAll(/\s+/g, " ").trim() === claimText,
     )
   ) {
     return true;
@@ -1146,7 +1200,9 @@ function claimSatisfied(
   // 声称跑通时还要求那一段的成败没被掩码（scanCommand 的 known）。
   const claimSegs = scanCommand(claim.command, true);
   if (claimSegs.length === 0) return false;
-  const observedSegs = observed.filter(usable).map((command) => scanCommand(command, false));
+  const observedSegs = observations
+    .filter(usable)
+    .map((observation) => scanCommand(observation.command, false));
   return claimSegs.every((seg) =>
     observedSegs.some((segs) =>
       segs.some(
@@ -1157,8 +1213,35 @@ function claimSatisfied(
 }
 
 /**
- * 自检对质：报告声称跑过的命令，收据里一条都没观测到 ⇒ 声称没有实测支撑。
+ * 收据里的命令观测（带三态结局）。
+ *
+ * 旧记录（只有 failedCommands、没有 commandOutcomes）按**旧口径回退**：
+ * 不在失败名单里的视作 ok——历史判词不变，失败证据也不丢。
+ * 新记录里 commandOutcomes 缺哪条命令，那条就是结局未知。
+ */
+function observationsOf(delivery: ChildDelivery | undefined): CommandOutcome[] {
+  if (!delivery) return [];
+  const commands = delivery.commands ?? [];
+  const outcomes = delivery.commandOutcomes;
+  if (outcomes === undefined) {
+    const failed = new Set(delivery.failedCommands ?? []);
+    return commands.map((command) => ({
+      command,
+      outcome: failed.has(command) ? ("failed" as const) : ("ok" as const),
+    }));
+  }
+  const byCommand = new Map(outcomes.map((outcome) => [outcome.command, outcome]));
+  return commands.map(
+    (command) => byCommand.get(command) ?? { command, outcome: "unknown" as const },
+  );
+}
+
+/**
+ * 自检对质：报告声称的自检一条都没兑现 ⇒ 声称没有实测支撑。
  * 没声称就不判（只读档孩子没有 bash，契约允许 omit 此字段）。
+ *
+ * 只在命令收据**那一维完整**时才判：收据被截断（上限／流被切／结局不明）时，
+ * 那一维本来就对不了质——那是「没法核对」，不是指控（见 receiptGap）。
  * 段级 × token 级：命令必须「是」观测里跑过的一条命令，不能只是别人嘴里的词
  * （echo/grep 正文里的同名字符串不算跑过）。参数交错与环境变量前缀容忍；
  * 方向仍是宁漏勿冤：标了由父方复核，和 deliveryUnverified 一个哲学。
@@ -1176,9 +1259,8 @@ export function verifyUnverified(
   const claims = commandClaims(report);
   // 截断过就不判：观测只留最近 N 条，旧命令被挤掉不是「没跑过」
   if (claims.length === 0 || !delivery || delivery.commandsTruncated) return false;
-  const commands = delivery.commands ?? [];
-  const failed = delivery.failedCommands ?? [];
-  return !claims.some((claim) => claimSatisfied(claim, commands, failed));
+  const observations = observationsOf(delivery);
+  return !claims.some((claim) => claimSatisfied(claim, observations));
 }
 
 /**
@@ -1206,9 +1288,8 @@ export function verifyCoverage(
 ): ClaimCoverage | undefined {
   const claims = commandClaims(report);
   if (!delivery || delivery.commandsTruncated) return undefined;
-  const failed = delivery.failedCommands ?? [];
-  const commands = delivery.commands ?? [];
-  const seen = claims.filter((claim) => claimSatisfied(claim, commands, failed));
+  const observations = observationsOf(delivery);
+  const seen = claims.filter((claim) => claimSatisfied(claim, observations));
   return seen.length > 0 && seen.length < claims.length
     ? { claimed: claims.length, matched: seen.length }
     : undefined;
@@ -1242,14 +1323,13 @@ export function receiptGap(
   // 只按「有自述 + 截断过」算的话，21 条命令之后声称最后一条（它就留在收据里、
   // 也确实对得上）也会被判「没法核对」——那是冤枉，不是保守。
   const paths = delivery.paths ?? [];
-  const commands = delivery.commands ?? [];
-  const failed = delivery.failedCommands ?? [];
   const pathGap =
     delivery.pathsTruncated === true &&
     pathClaims(report).some((claim) => !paths.some((path) => pathMatches(claim, path)));
+  const observations = observationsOf(delivery);
   const commandGap =
     delivery.commandsTruncated === true &&
-    commandClaims(report).some((claim) => !claimSatisfied(claim, commands, failed));
+    commandClaims(report).some((claim) => !claimSatisfied(claim, observations));
   return pathGap || commandGap;
 }
 

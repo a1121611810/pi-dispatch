@@ -1277,10 +1277,11 @@ export class TaskEngine {
     return this.#ending;
   }
 
-  readOutput(taskId: string): Promise<string | undefined> {
-    return Promise.resolve(
-      this.#storage?.readOutput(taskId) ?? this.#storage?.readArchivedOutput(taskId),
-    );
+  async readOutput(taskId: string): Promise<string | undefined> {
+    const hot = this.#storage?.readOutput(taskId);
+    // 空串是有效产出（不是「没产出」）——所以只能拿 undefined 判，不能用 ||。
+    if (hot !== undefined) return hot;
+    return await this.#storage?.readArchivedOutput(taskId);
   }
 
   readArchivedRecord(taskId: string) {

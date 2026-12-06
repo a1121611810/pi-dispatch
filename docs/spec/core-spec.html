@@ -2365,21 +2365,35 @@
             读过不等于改过，否则把声称改过的文件读一遍就能对上；
           </li>
           <li>
-            <b>路径：成功才算碰过。</b>在 <code>tool_execution_start</code> 暂存，等
-            <code>tool_execution_end</code> 且 <code>isError !== true</code> 才落账—— 5 次全失败的
-            <code>edit</code> 不能拿来换「已核对」。 只有 <code>start</code> 没有
-            <code>end</code>（子代理被杀、日志被切）＝ 不知道成没成，
+            <b>路径：只有「已知跑通」才算碰过。</b>在 <code>tool_execution_start</code> 暂存，等
+            <code>tool_execution_end</code> 判出<b>结局三态</b>：<code>ok</code>（跑通）才落账—— 5
+            次全失败的 <code>edit</code> 不能拿来换「已核对」；<code>failed</code> 不落账；
+            <code>unknown</code>（既没退出码也没 <code>isError</code>）<b>也不是成功</b>：
+            不落账，并置那一维的截断位（证据缺失 ≠ 谎报，判词按「没法对质」放行，不冤枉诚实孩子）。
+            只有 <code>start</code> 没有 <code>end</code>（子代理被杀、日志被切）＝ 不知道成没成，
             同样不落账，并置那一维的截断位；缺 <code>toolCallId</code> 时同样处理（不静默丢）。
             收据只认写类工具的<b>白名单</b>（<code>edit</code> / <code>write</code>）——
             黑名单会让任何带 <code>path</code> 参数的调用都算「改过文件」，连
             <code>child_report</code> 多传一个 <code>path</code> 都能伪造收据；
           </li>
           <li>
-            <b>命令：跑过就记账，结局跟着记。</b>失败也进 <code>commands</code>（另记
-            <code>failedCommands</code>），因为「跑了但没通过」是出勤不是撒谎——孩子如实写
-            <code>exitCode:1</code> 不该被判成谎报。声称 <code>exitCode:0</code> 要达到「跑通」，
-            观测必须是没跑挂、且成败没被掩码的那一段；没写 <code>exitCode</code> 只声称「跑过」，
-            失败观测也算数。同一串重跑<b>末次结局为准</b>（成功撤掉失败记录）， 两条账窗口同步淘汰；
+            <b>命令：跑过就记账，结局跟着记。</b>失败也进
+            <code>commands</code>，因为「跑了但没通过」
+            是出勤不是撒谎——孩子如实写 <code>exitCode:1</code> 不该被判成谎报。
+            <b>结局记三态 + 真实退出码</b>：<code>commandOutcomes</code> 逐条记
+            <code>{command, exitCode?, outcome}</code>，<code>outcome</code> 是 <code>ok</code> /
+            <code>failed</code> / <code>unknown</code>；退出码取自
+            <code>result.structuredContent.exit_code</code>（0..255 的整数才认）。
+            <code>failedCommands</code> 是它的<b>派生投影</b>（保留给旧记录与旧读者）。
+            声称 <code>exitCode:0</code> 要达到「跑通」，观测必须是
+            <b><code>outcome === "ok"</code></b> 且成败没被掩码的那一段——
+            <b>结局未知顶不了这个账</b>（没证据 ≠ 有证据），同时置命令那一维的截断位——
+            那一维没法对质 ⇒ 判词按「没法核对」放行，不当成谎报；没写
+            <code>exitCode</code> 只声称「跑过」，
+            失败观测也算数。同一串重跑<b>末次结局为准</b>（成功撤掉失败记录；掩码过的「成功」不算数），
+            两条账窗口同步淘汰； <b>旧记录回退</b>：只有 <code>failedCommands</code>、没有
+            <code>commandOutcomes</code> 的
+            历史/归档记录按旧口径判（不在失败名单里 = 跑通）——历史判词不变，失败证据也不丢；
           </li>
           <li>
             <b>空白自述不算自述。</b><code>files_touched: [" "]</code> 和
@@ -2530,6 +2544,8 @@
           读之前先当它是坏文件：<code>lstat</code> 必须是普通文件（<code>FIFO</code> / 设备 /
           软链一律跳过，否则一次读就永久挂死启动），单文件有上限（记录 1 MiB、归档 产出 16 MiB + 64
           KiB），见 <code>storage.ts</code> 的 <code>readRegularFile</code>。
+          <b>解压也有上限</b>：归档产出按块流式解，卡 16 MiB——几百 KB 的压缩炸弹撑不爆父方；
+          超限按「前 16 MiB + 截断标记」返回（不是「没有产出」），只有 gzip 坏了才算没有。
           <code>readOnly: strict</code> <b>不是沙箱</b>，<code>isolation</code>
           只隔离工作目录——两者都不改 文件系统权限。
         </p>
@@ -2735,7 +2751,11 @@
           </tr>
           <tr>
             <td><b>作者戳</b></td>
-            <td>写工具的参数里<b>没有作者字段</b>；作者取自孩子环境里的任务编号。</td>
+            <td>
+              写工具的参数里<b>没有作者字段</b>；作者取自孩子环境里的任务编号。
+              <b>读侧的字段名是 <code>claimedAuthor</code></b
+              >（自称作者）——写侧照旧落 <code>author</code>，只有读的时候改名。
+            </td>
             <td>
               <b>这是工具契约，不是安全边界</b>——它让兄弟之间分得清谁说的，挡不住有心的孩子伪造。
             </td>

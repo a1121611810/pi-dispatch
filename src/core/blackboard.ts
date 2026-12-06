@@ -49,7 +49,7 @@ export function isSafeBoardId(boardId: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(boardId);
 }
 
-/** 板上的一条留言。 */
+/** 板上的一条留言（写侧：落盘的形状与写侧回执都是它）。 */
 export interface BlackboardNote {
   noteId: string;
   /** 自称来源（兄弟可起进程伪造 ⇒ 不可信，只当线索） */
@@ -58,11 +58,24 @@ export interface BlackboardNote {
   text: string;
 }
 
+/**
+ * 读侧给模型看的留言：作者字段改名为 claimedAuthor。
+ * 写侧照旧（落盘仍是 author），**只有读的时候改名**——
+ * 读的人看到的是「自称」，不是「身份」：板上的作者栏本来就不能当凭证用。
+ */
+export interface BlackboardNoteRead {
+  noteId: string;
+  /** 自称来源（读侧一律改名，别当身份凭证） */
+  claimedAuthor: string;
+  createdAt: number;
+  text: string;
+}
+
 /** 读回的信封：trust 恒为常量——板上的话一律未核实。 */
 export interface BlackboardRead {
   boardId: string;
   trust: typeof TRUST;
-  notes: BlackboardNote[];
+  notes: BlackboardNoteRead[];
   /** 坏文件与 .tmp 的个数（读到了但跳过，不毒化整次读） */
   errors: number;
   /** 还有更多时的游标：拿它接着读 */
@@ -94,7 +107,7 @@ function writeJsonAtomic(final: string, value: unknown): void {
  * 大小只挡「装不进任何一次读」的；单条上限按解析出的正文再判。
  * lstat + 只认普通文件：兄弟能建符号链接把任意文件读进父方上下文（链接本身不是普通文件）。
  */
-function readNoteFile(path: string): BlackboardNote | undefined {
+function readNoteFile(path: string): BlackboardNoteRead | undefined {
   try {
     const info = lstatSync(path);
     if (!info.isFile()) return undefined;
@@ -104,10 +117,11 @@ function readNoteFile(path: string): BlackboardNote | undefined {
     if (typeof parsed.createdAt !== "number" || typeof parsed.text !== "string") return undefined;
     // 写侧拒超 8KiB；读侧也拒——手写/旁路写进来的巨型 note 不进父方上下文
     if (Buffer.byteLength(parsed.text, "utf8") > NOTE_MAX_BYTES) return undefined;
-    // 多余的键（自报的 trust 之类）一律不认——只取这四个字段
+    // 多余的键（自报的 trust 之类）一律不认——只取这四个字段。
+    // 作者字段改名 claimedAuthor：它是自称来源，不是身份凭证。
     return {
       noteId: parsed.noteId,
-      author: parsed.author,
+      claimedAuthor: parsed.author,
       createdAt: parsed.createdAt,
       text: parsed.text,
     };
@@ -150,7 +164,7 @@ function normalizeLimit(limit: number | undefined): number {
 }
 
 /** 游标之后的第一条（严格之后）。游标不在了（被清掉）⇒ 从头给。 */
-function indexAfter(notes: BlackboardNote[], after: string): number {
+function indexAfter(notes: BlackboardNoteRead[], after: string): number {
   const at = notes.findIndex((note) => note.noteId === after);
   if (at < 0) return 0;
   return at + 1;
@@ -259,7 +273,7 @@ export class BlackboardStore {
     if (!existsSync(notesDir))
       return { boardId: this.#boardId, trust: TRUST, notes: [], errors: 0 };
     const files = readdirSync(notesDir).sort();
-    const notes: BlackboardNote[] = [];
+    const notes: BlackboardNoteRead[] = [];
     let errors = 0;
     for (const file of files) {
       // 只认 .json：.tmp（写一半的）与别的都不算笔记，但记一笔错
@@ -272,7 +286,7 @@ export class BlackboardStore {
     }
     const start = o.after === undefined ? 0 : indexAfter(notes, o.after);
     // 条数上限与字节预算两道闸：先到哪道就在哪道截断，nextAfter 续读
-    const window: BlackboardNote[] = [];
+    const window: BlackboardNoteRead[] = [];
     let bytes = 0;
     for (let i = start; i < notes.length && window.length < limit; i++) {
       const note = notes[i]!;

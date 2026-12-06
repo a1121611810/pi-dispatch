@@ -246,7 +246,7 @@ test("记录：恢复时 FIFO / 超大文件 / 文件名与 id 对不上的都�
   assert.deepEqual(JSON.parse(run.stdout), { ids: ["good"], skipped: 3 });
 });
 
-test("归档：产出超过 16MB 不进归档（记录照常归档）", () => {
+test("归档：产出超过 16MB 不进归档（记录照常归档）", async () => {
   const { storage } = freshStorage();
   storage.persistRecord(record("a"));
   const path = storage.persistOutput("a", "");
@@ -257,7 +257,79 @@ test("归档：产出超过 16MB 不进归档（记录照常归档）", () => {
   closeSync(fd);
   storage.archiveOne(record("a"));
   assert.ok(storage.readArchivedRecord("a"), "记录照常归档");
-  assert.equal(storage.readArchivedOutput("a"), undefined, "超上限的产出不进归档");
+  assert.equal(await storage.readArchivedOutput("a"), undefined, "超上限的产出不进归档");
+});
+
+test("归档：产出按字节截断（CJK 的 3 倍体积）", async () => {
+  const { root, storage } = freshStorage();
+  // 直接放一份归档产出：600 万个汉字 = 1800 万字节，但只有 600 万字符。
+  // 按字符判（text.length > 16MB）会以为没超，整份放出来 ⇒ 实际带出 3 倍体积。
+  const archiveDir = join(root, "dispatch", storage.bucket, "archive");
+  mkdirSync(archiveDir, { recursive: true });
+  writeFileSync(
+    join(archiveDir, "cjk.output.gz"),
+    gzipSync(Buffer.from("中".repeat(6_000_000), "utf8")),
+  );
+  const read = await storage.readArchivedOutput("cjk");
+  assert.ok(read !== undefined, "归档产出要读得到");
+  assert.ok(read.endsWith(OUTPUT_TRUNCATED_MARK), "超字节上限要标截断");
+  assert.ok(
+    Buffer.byteLength(read, "utf8") <=
+      MAX_OUTPUT_BYTES + Buffer.byteLength(OUTPUT_TRUNCATED_MARK, "utf8") + 8,
+    "返回的字节数不许超上限",
+  );
+  assert.ok(read.length < 6_000_000, "按字符判会整份放出来（600 万字符 < 1600 万）");
+  assert.ok(read.startsWith("中"), "截断要保住开头（丢第一个字节就是丢正文）");
+});
+
+test("归档：产出正好等于字节上限 ⇒ 不截断", async () => {
+  const { root, storage } = freshStorage();
+  // 正好 MAX_OUTPUT_BYTES 字节（ASCII + 一个汉字凑满三字节）：不该被截断。
+  const text = "a".repeat(MAX_OUTPUT_BYTES - 3) + "中";
+  assert.equal(Buffer.byteLength(text, "utf8"), MAX_OUTPUT_BYTES, "夹具要正好等于上限");
+  const archiveDir = join(root, "dispatch", storage.bucket, "archive");
+  mkdirSync(archiveDir, { recursive: true });
+  writeFileSync(join(archiveDir, "exact.output.gz"), gzipSync(Buffer.from(text, "utf8")));
+  const read = await storage.readArchivedOutput("exact");
+  assert.ok(read !== undefined, "归档产出要读得到");
+  assert.ok(!read.endsWith(OUTPUT_TRUNCATED_MARK), "正好等于上限不截断");
+  assert.equal(Buffer.byteLength(read, "utf8"), MAX_OUTPUT_BYTES, "整份读回");
+});
+
+test("归档：压缩炸弹只解出前 16MB（截断 + 标记，不是 undefined）", async () => {
+  const { root, storage } = freshStorage();
+  // 24MB 零字节：压缩后只有几十 KB——解压不卡上限就能撑爆父方内存。
+  const archiveDir = join(root, "dispatch", storage.bucket, "archive");
+  mkdirSync(archiveDir, { recursive: true });
+  writeFileSync(join(archiveDir, "bomb.output.gz"), gzipSync(Buffer.alloc(24 * 1024 * 1024)));
+  const read = await storage.readArchivedOutput("bomb");
+  assert.ok(read !== undefined, "文件在就不许报成「还没落盘」");
+  assert.ok(read.endsWith(OUTPUT_TRUNCATED_MARK), "超上限要标截断");
+  assert.ok(
+    Buffer.byteLength(read, "utf8") <=
+      MAX_OUTPUT_BYTES + Buffer.byteLength(OUTPUT_TRUNCATED_MARK, "utf8") + 8,
+    "返回的字节数不许超上限",
+  );
+});
+
+test("归档：坏 gzip 的产出与记录都读回 undefined（不拖垮整批）", async () => {
+  const { root, storage } = freshStorage();
+  const archiveDir = join(root, "dispatch", storage.bucket, "archive");
+  mkdirSync(archiveDir, { recursive: true });
+  writeFileSync(join(archiveDir, "bad.output.gz"), Buffer.from("这不是 gzip"));
+  writeFileSync(join(archiveDir, "bad.json.gz"), Buffer.from("这不是 gzip"));
+  assert.equal(await storage.readArchivedOutput("bad"), undefined, "坏档读不出产出");
+  assert.equal(storage.readArchivedRecord("bad"), undefined, "坏档读不出记录");
+});
+
+test("归档：记录的解压也有上限（2MB 的 JSON 不许读进来）", () => {
+  const { root, storage } = freshStorage();
+  // 合法 JSON，但解压后 2MB：超出记录上限（1MB）⇒ 不许当成一条记录读进来。
+  const archiveDir = join(root, "dispatch", storage.bucket, "archive");
+  mkdirSync(archiveDir, { recursive: true });
+  const payload = JSON.stringify({ id: "big", pad: "x".repeat(2 * 1024 * 1024) });
+  writeFileSync(join(archiveDir, "big.json.gz"), gzipSync(Buffer.from(payload, "utf8")));
+  assert.equal(storage.readArchivedRecord("big"), undefined, "超上限的记录不许进账");
 });
 
 test("产出：不是普通文件（FIFO）时读回 undefined，不阻塞", () => {
@@ -269,12 +341,12 @@ test("产出：不是普通文件（FIFO）时读回 undefined，不阻塞", () 
   assert.equal(storage.readOutput("fifo"), undefined, "FIFO 不许被读成产出");
 });
 
-test("归档：编号不安全时读归档返回 undefined（不拼错路径）", () => {
+test("归档：编号不安全时读归档返回 undefined（不拼错路径）", async () => {
   const { storage } = freshStorage();
   assert.equal(storage.readArchivedRecord("../evil"), undefined);
-  assert.equal(storage.readArchivedOutput("../evil"), undefined);
+  assert.equal(await storage.readArchivedOutput("../evil"), undefined);
 });
-test("归档：编号不安全时读归档不碰桶外文件（埋了真文件也读不到）", () => {
+test("归档：编号不安全时读归档不碰桶外文件（埋了真文件也读不到）", async () => {
   const { root, storage } = freshStorage();
   // 桶外埋一份真归档：守卫被删时 "../evil" 会拼到 <桶>/../evil.json.gz
   const sibling = join(root, "dispatch", storage.bucket);
@@ -282,7 +354,7 @@ test("归档：编号不安全时读归档不碰桶外文件（埋了真文件�
   writeFileSync(join(sibling, "evil.json.gz"), gzipSync(Buffer.from('{"id":"evil"}')));
   writeFileSync(join(sibling, "evil.output.gz"), gzipSync(Buffer.from("桶外正文")));
   assert.equal(storage.readArchivedRecord("../evil"), undefined, "不许读到桶外的归档");
-  assert.equal(storage.readArchivedOutput("../evil"), undefined, "不许读到桶外的产出");
+  assert.equal(await storage.readArchivedOutput("../evil"), undefined, "不许读到桶外的产出");
 });
 
 test("留痕：removeTrace 空编号不动 tasks 根（删光所有产出）", () => {
@@ -330,7 +402,7 @@ test("产出：不存在的任务读回 undefined", () => {
 
 // ── 归档 ────────────────────────────────────────────────────────────────
 
-test("归档：挤掉后能从压缩档读回记录与产出", () => {
+test("归档：挤掉后能从压缩档读回记录与产出", async () => {
   const { storage } = freshStorage();
   storage.persistRecord(record("a"));
   storage.persistOutput("a", "产出正文");
@@ -341,7 +413,7 @@ test("归档：挤掉后能从压缩档读回记录与产出", () => {
   const archived = storage.readArchivedRecord("a");
   assert.equal(archived?.id, "a");
   assert.equal(archived?.archived, true);
-  assert.equal(storage.readArchivedOutput("a"), "产出正文");
+  assert.equal(await storage.readArchivedOutput("a"), "产出正文");
 });
 
 test("归档：坏档不拖垮整批", () => {

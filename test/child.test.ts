@@ -434,6 +434,194 @@ test("收件：成功的命令照记（失败才不算，别把好的一起砍�
   assert.deepEqual(parseChildStream(stream).delivery.commands, ["pnpm test"]);
 });
 
+test("收件：pi 的真实退出码进命令收据（exit_code:1 不算跑通）", () => {
+  // pi 的 bash 把真实退出码放在 result.structuredContent.exit_code——旧口径压根没读它，
+  // 于是「有码却没 isError」的失败在账上长得跟成功一模一样。
+  const stream = [
+    '{"type":"tool_execution_start","toolCallId":"e1","toolName":"bash","args":{"command":"pnpm test"}}',
+    '{"type":"tool_execution_end","toolCallId":"e1","toolName":"bash","result":{"structuredContent":{"exit_code":1}},"isError":false}',
+  ].join("\n");
+  const parsed = parseChildStream(stream);
+  assert.deepEqual(
+    parsed.delivery.commandOutcomes,
+    [{ command: "pnpm test", exitCode: 1, outcome: "failed" }],
+    "真实退出码要进收据",
+  );
+  assert.deepEqual(parsed.delivery.failedCommands, ["pnpm test"], "退出码非 0 = 跑挂");
+  assert.equal(
+    verifyUnverified(
+      { summary: "s", why: "", assessment: "", verified: [{ command: "pnpm test", exitCode: 0 }] },
+      parsed.delivery,
+    ),
+    true,
+    "退出码 1 顶不了「跑通了」的自述",
+  );
+});
+
+test("收件：退出码只认 0..255 的整数（越界、字符串、小数都不算码）", () => {
+  const outcomeOf = (end: Record<string, unknown>) =>
+    parseChildStream(
+      [
+        '{"type":"tool_execution_start","toolCallId":"x1","toolName":"bash","args":{"command":"pnpm test"}}',
+        JSON.stringify({ type: "tool_execution_end", toolCallId: "x1", ...end }),
+      ].join("\n"),
+    ).delivery.commandOutcomes?.[0];
+  // 255 是合法上限：认它（非 0 ⇒ 跑挂）
+  assert.deepEqual(
+    outcomeOf({ result: { structuredContent: { exit_code: 255 } }, isError: false }),
+    {
+      command: "pnpm test",
+      exitCode: 255,
+      outcome: "failed",
+    },
+  );
+  // 越界（256 / -1）、字符串、小数都不是码 ⇒ 没有码就看 isError
+  for (const bad of [256, -1, "1", 1.5]) {
+    assert.deepEqual(
+      outcomeOf({ result: { structuredContent: { exit_code: bad } }, isError: false }),
+      { command: "pnpm test", outcome: "ok" },
+      `exit_code=${String(bad)} 不算码`,
+    );
+  }
+  // isError 优先于退出码：信号打架时取失败，且**不带 0 码**
+  // （审计层只认退出码：exit 0 = 跑通，还产写盘证据）
+  assert.deepEqual(outcomeOf({ result: { structuredContent: { exit_code: 0 } }, isError: true }), {
+    command: "pnpm test",
+    outcome: "failed",
+  });
+  // 明确说「没出错」但没给码：已知跑通（只是没有码）
+  assert.deepEqual(outcomeOf({ isError: false }), { command: "pnpm test", outcome: "ok" });
+  // 「没出错」也可能只写在 result 里（顶层没有 isError）
+  assert.deepEqual(outcomeOf({ result: { isError: false } }), {
+    command: "pnpm test",
+    outcome: "ok",
+  });
+  // 两个信号都没有：结局未知
+  assert.deepEqual(outcomeOf({}), { command: "pnpm test", outcome: "unknown" });
+});
+
+test("收件：结局未知（没有 isError 也没有退出码）不产路径收据", () => {
+  // 结局完全未知的一次执行，在旧口径下跟成功长得一样（路径照发）。
+  // 现在：不是成功 ⇒ 不记路径；也不是失败 ⇒ 那一维标成「没法对质」，不冤枉孩子。
+  const stream = [
+    '{"type":"tool_execution_start","toolCallId":"u1","toolName":"write","args":{"path":"/repo/a.ts"}}',
+    '{"type":"tool_execution_end","toolCallId":"u1","toolName":"write"}',
+  ].join("\n");
+  const parsed = parseChildStream(stream);
+  assert.deepEqual(parsed.delivery.paths, [], "结局未知不是成功，不发路径收据");
+  assert.equal(parsed.delivery.pathsTruncated, true, "那一维证据缺失 ⇒ 没法对质");
+  assert.equal(
+    deliveryUnverified(
+      { summary: "s", why: "", assessment: "", files_touched: ["/repo/a.ts"] },
+      parsed.delivery,
+    ),
+    false,
+    "证据缺失 ≠ 谎报",
+  );
+});
+
+test("收件：结局未知的命令那一维不可判定（不判谎报，按「没法核对」放行）", () => {
+  const stream = [
+    '{"type":"tool_execution_start","toolCallId":"u2","toolName":"bash","args":{"command":"pnpm test"}}',
+    '{"type":"tool_execution_end","toolCallId":"u2","toolName":"bash"}',
+  ].join("\n");
+  const parsed = parseChildStream(stream);
+  assert.deepEqual(
+    parsed.delivery.commandOutcomes,
+    [{ command: "pnpm test", outcome: "unknown" }],
+    "结局未知要如实记",
+  );
+  assert.equal(parsed.delivery.commandsTruncated, true, "结局不可判定 ⇒ 那一维没法对质");
+  assert.equal(
+    verifyUnverified(
+      { summary: "s", why: "", assessment: "", verified: [{ command: "pnpm test", exitCode: 0 }] },
+      parsed.delivery,
+    ),
+    false,
+    "收据不完整时不判谎报（没法核对 ≠ 撒谎）",
+  );
+});
+
+test("自检对质：「没观测到」与「观测到但结局未知」是两回事", () => {
+  // 前者是指控（收据里没有这条命令），后者是证据缺失（跑过但没拿到结局）。
+  // 混成同一类 ⇒ 结局拿不到的孩子被冤枉成撒谎。
+  const unknownOnly = {
+    tools: {},
+    paths: [],
+    commands: ["pnpm test"],
+    errors: 0,
+    textChars: 10,
+    commandOutcomes: [{ command: "pnpm test", outcome: "unknown" as const }],
+  };
+  assert.equal(
+    verifyUnverified(
+      { summary: "s", why: "", assessment: "", verified: [{ command: "pnpm test", exitCode: 0 }] },
+      unknownOnly,
+    ),
+    true,
+    "结局未知不能兑现 exitCode:0（没证据 ≠ 有证据）",
+  );
+  assert.equal(
+    verifyUnverified(
+      { summary: "s", why: "", assessment: "", verified: [{ command: "pnpm test" }] },
+      unknownOnly,
+    ),
+    false,
+    "只说跑过：未知也算跑过",
+  );
+});
+
+test("收件：isError=true 但没有退出码（真机超时可达）⇒ 已知失败，账上没码", () => {
+  const stream = [
+    '{"type":"tool_execution_start","toolCallId":"t1","toolName":"bash","args":{"command":"pnpm test"}}',
+    '{"type":"tool_execution_end","toolCallId":"t1","toolName":"bash","isError":true}',
+  ].join("\n");
+  const parsed = parseChildStream(stream);
+  assert.deepEqual(
+    parsed.delivery.commandOutcomes,
+    [{ command: "pnpm test", outcome: "failed" }],
+    "已知失败，但没码",
+  );
+  assert.deepEqual(parsed.delivery.failedCommands, ["pnpm test"]);
+  assert.equal(
+    verifyUnverified(
+      { summary: "s", why: "", assessment: "", verified: [{ command: "pnpm test" }] },
+      parsed.delivery,
+    ),
+    false,
+    "跑挂也算跑过（诚实报告失败不是撒谎）",
+  );
+});
+
+test("收件：旧记录（只有 failedCommands）按旧口径判，失败证据不丢", () => {
+  // 历史/归档记录里没有 commandOutcomes：按旧口径回退（不在失败名单里 = 跑通），
+  // 历史判词不变，失败证据也不丢。
+  const old = {
+    tools: {},
+    paths: [],
+    commands: ["pnpm test"],
+    failedCommands: ["pnpm test"],
+    errors: 1,
+    textChars: 10,
+  };
+  assert.equal(
+    verifyUnverified(
+      { summary: "s", why: "", assessment: "", verified: [{ command: "pnpm test", exitCode: 0 }] },
+      old,
+    ),
+    true,
+    "旧记录里的失败照旧算失败",
+  );
+  assert.equal(
+    verifyUnverified(
+      { summary: "s", why: "", assessment: "", verified: [{ command: "pnpm test", exitCode: 1 }] },
+      old,
+    ),
+    false,
+    "旧记录里如实报告失败不是撒谎",
+  );
+});
+
 test("收件：没有 end 的调用不算碰过（流被截断，不知道成没成）", () => {
   // pi 每次 tool_execution_start 都有配对的 end（成功或失败都发）；
   // 只有流被截断（子代理被杀、输出文件被切）才会缺 end。
@@ -1721,6 +1909,20 @@ test("自检对质：掩码过的「成功」不清失败记录", () => {
   ].join("\n");
   const parsed = parseChildStream(stream);
   assert.deepEqual(parsed.delivery.failedCommands, ["pnpm test"], "掩码的成功不算数");
+});
+
+test("自检对质：同一条掩码命令跑挂了，掩码过的「成功」洗不掉它", () => {
+  // 同一条命令串：掩码命令先挂后「成功」，失败记录不许被洗掉。
+  // （旁边那条用例的两条命令串不同——「pnpm test」与「pnpm test || true」——
+  //  打不到这个守卫：失败记在另一个串上，掩码守卫根本没机会生效。）
+  const stream = [
+    '{"type":"tool_execution_start","toolCallId":"mm1","toolName":"bash","args":{"command":"pnpm test || true"}}',
+    '{"type":"tool_execution_end","toolCallId":"mm1","toolName":"bash","isError":true}',
+    '{"type":"tool_execution_start","toolCallId":"mm2","toolName":"bash","args":{"command":"pnpm test || true"}}',
+    '{"type":"tool_execution_end","toolCallId":"mm2","toolName":"bash","isError":false}',
+  ].join("\n");
+  const parsed = parseChildStream(stream);
+  assert.deepEqual(parsed.delivery.failedCommands, ["pnpm test || true"], "掩码的成功不算数");
 });
 
 test("自检对质：自述侧的 … 只在真被截断时才是通配", () => {

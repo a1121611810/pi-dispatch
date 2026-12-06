@@ -498,6 +498,49 @@ test("deliver：截断型 unverified 与硬旗型说的是两回事", async () =
   assert.match(sent[0]!, /没法核对/);
 });
 
+test("deliver：结局不可知也是「没法核对」，不是「撒谎」", async () => {
+  // 命令跑过但拿不到结局（既没退出码也没 isError）：那一维没法对质，
+  // 但命令确实观测到了——不能说成「孩子在撒谎」。
+  const registry = new TaskRegistry();
+  const notifications = new NotificationCenter();
+  notifications.attach(registry as never);
+  await registry.submit({
+    kind: "spawn",
+    record: { id: "abcdef1234", status: "queued", task: "t" },
+  });
+  await registry.submit({ kind: "transition", id: "abcdef1234", to: "running" });
+  await registry.submit({
+    kind: "attach-report",
+    id: "abcdef1234",
+    report: {
+      summary: "s",
+      why: "w",
+      assessment: "a",
+      verified: [{ command: "pnpm test", exitCode: 0 }],
+    },
+    channel: "prompt-json",
+    delivery: {
+      tools: { bash: 1 },
+      paths: [],
+      commands: ["pnpm test"],
+      commandOutcomes: [{ command: "pnpm test", outcome: "unknown" }],
+      errors: 0,
+      textChars: 10,
+      commandsTruncated: true,
+    },
+    receiptTruncated: true,
+  });
+  await registry.submit({ kind: "resolve-exit", id: "abcdef1234", exitCode: 0 });
+  const sent: string[] = [];
+  deliver(
+    { sendMessage: (m: { content?: string }) => sent.push(m.content ?? "") } as never,
+    notifications,
+  );
+  assert.match(sent[0]!, /没法核对/, "结局不可知要说「没法核对」");
+  assert.match(sent[0]!, /结局不可知/, "文案要写明这一种成因");
+  assert.ok(!sent[0]!.includes("没有实测支撑"), "证据缺失 ≠ 孩子在撒谎");
+});
+
 test("deliver：谎报自检在通知里写出警告", async () => {
   const registry = new TaskRegistry();
   const notifications = new NotificationCenter();
@@ -1013,11 +1056,11 @@ test("黑板：作者取自 env，参数伪造不了", async () => {
       const readOut = await read.execute("call_2", {});
       const readPayload = JSON.parse(readOut.content[0]!.text) as {
         trust: string;
-        notes: Array<{ text: string; author: string }>;
+        notes: Array<{ text: string; claimedAuthor: string }>;
       };
       assert.equal(readPayload.trust, "unverified", "板上的话一律未核实");
       assert.equal(readPayload.notes[0]?.text, "我看到 X 了");
-      assert.equal(readPayload.notes[0]?.author, "task-123");
+      assert.equal(readPayload.notes[0]?.claimedAuthor, "task-123", "读侧作者栏叫自称作者");
     },
   );
 });
