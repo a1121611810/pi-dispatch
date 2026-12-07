@@ -1,6 +1,6 @@
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
@@ -2754,26 +2754,114 @@ const GIT_TIMEOUT_MS = 3e4;
 const OBSERVE_TIMEOUT_MS = 5e3;
 /** git 输出的上限（字节）：worktree list 之类的输出很小，但保险。 */
 const GIT_MAX_BUFFER = 8388608;
+/** 输出撞上限时的话：这次调用算失败，不返回「成功但被截断」。 */
+const OVER_LIMIT = "git 输出超过 8388608 字节上限";
+/** 超时的退出码：跟 timeout(1) 一个口径——「被杀掉」不是「git 退出 1」。 */
+const GIT_TIMEOUT_EXIT_CODE = 124;
 /** 受管分支的前缀（refs 形式，与 git worktree list --porcelain 的输出一致）。 */
 const MANAGED_BRANCH_PREFIX = "refs/heads/pi-dispatch/";
 /** 受管分支的短名前缀。 */
 const MANAGED_BRANCH_NAME = "pi-dispatch/";
+/** 杀整组：detached 的子进程自成进程组，负 pid 杀的是组（git 拉起的 hook 一起走）。 */
+function killGroup(child) {
+	if (child.pid === void 0) return;
+	try {
+		process.kill(-child.pid, "SIGKILL");
+	} catch {
+		child.kill("SIGKILL");
+	}
+}
 /**
-* 真跑 git：execFile 参数数组（不经 shell ⇒ 路径里的空格、引号不作妖）。
+* 真跑 git：spawn 参数数组（不经 shell ⇒ 路径里的空格、引号不作妖）。
 * 失败也返回结果（不抛）——调用方按 code 自己判。
+* detached ⇒ 子进程自成进程组；超时时整组杀，不给 git 拉起的 hook 留残余进程。
 */
-const execFileGit = (args, cwd, timeoutMs = GIT_TIMEOUT_MS) => new Promise((resolve) => {
-	execFile("git", args, {
+const execFileGit = (args, cwd, timeoutMs = GIT_TIMEOUT_MS, env) => new Promise((resolveResult) => {
+	const child = spawn("git", args, {
 		cwd,
-		timeout: timeoutMs,
-		encoding: "utf8",
-		maxBuffer: GIT_MAX_BUFFER,
+		env: env ?? process.env,
+		detached: true,
+		stdio: [
+			"ignore",
+			"pipe",
+			"pipe"
+		],
 		windowsHide: true
-	}, (error, stdout, stderr) => {
-		resolve({
-			code: error ? typeof error.code === "number" ? error.code : 1 : 0,
-			stdout: stdout ?? "",
-			stderr: stderr ?? ""
+	});
+	let stdout = "";
+	let stderr = "";
+	let outBytes = 0;
+	let errBytes = 0;
+	let overflow = false;
+	const take = (chunk, current, bytes) => {
+		const size = Buffer.byteLength(chunk, "utf8");
+		if (bytes + size > GIT_MAX_BUFFER) {
+			overflow = true;
+			return {
+				text: "",
+				bytes: 8388609
+			};
+		}
+		return {
+			text: current + chunk,
+			bytes: bytes + size
+		};
+	};
+	child.stdout?.setEncoding("utf8");
+	child.stderr?.setEncoding("utf8");
+	child.stdout?.on("data", (chunk) => {
+		const next = take(chunk, stdout, outBytes);
+		stdout = next.text;
+		outBytes = next.bytes;
+	});
+	child.stderr?.on("data", (chunk) => {
+		const next = take(chunk, stderr, errBytes);
+		stderr = next.text;
+		errBytes = next.bytes;
+	});
+	let settled = false;
+	const settle = (result) => {
+		if (settled) return;
+		settled = true;
+		clearTimeout(timer);
+		resolveResult(result);
+	};
+	const timer = setTimeout(() => {
+		killGroup(child);
+		child.stdout?.destroy();
+		child.stderr?.destroy();
+		child.unref();
+		settle({
+			code: GIT_TIMEOUT_EXIT_CODE,
+			stdout,
+			stderr,
+			timedOut: true,
+			errorCode: "ETIMEDOUT"
+		});
+	}, timeoutMs);
+	child.on("error", (error) => {
+		const code = error.code;
+		settle({
+			code: 1,
+			stdout,
+			stderr: stderr || String(error),
+			...code === void 0 ? {} : { errorCode: code }
+		});
+	});
+	child.on("close", (code, signal) => {
+		if (overflow) {
+			settle({
+				code: 1,
+				stdout: "",
+				stderr: OVER_LIMIT
+			});
+			return;
+		}
+		settle({
+			code: code ?? 1,
+			stdout,
+			stderr,
+			...signal === null ? {} : { errorCode: signal }
 		});
 	});
 });
@@ -2799,9 +2887,14 @@ async function resolveHead(git, repoRoot) {
 /**
 * 建一个 worktree：git worktree add -b <branch> <path> <baseCommit>。
 * base 是受理时钉死的那个提交——排队期间父仓 HEAD 前进也不漂移。
+* 只建受管分支（pi-dispatch/ 前缀）：别的分支不是我们管的，出了事也没法回收。
 */
 async function createWorktree(git, o) {
 	const { repoRoot, path, branch, baseCommit } = o;
+	if (!branch.startsWith(MANAGED_BRANCH_NAME)) return {
+		ok: false,
+		error: "分支 " + branch + " 不是受管分支（须以 pi-dispatch/ 开头）"
+	};
 	const args = [
 		"worktree",
 		"add",
@@ -2810,7 +2903,7 @@ async function createWorktree(git, o) {
 		path
 	];
 	args.push(baseCommit);
-	const result = await git(args, repoRoot);
+	const result = await git(args, repoRoot, GIT_TIMEOUT_MS, fsmonitorOffEnv());
 	if (result.code === 0) return { ok: true };
 	return {
 		ok: false,
@@ -2831,11 +2924,91 @@ function parseCount(out) {
 	const value = Number(out.trim());
 	return Number.isInteger(value) && value >= 0 ? value : void 0;
 }
+/** path 在 root 底下吗（归一后比前缀；同前缀的兄弟目录不算）。 */
+function isUnder(root, path) {
+	if (root === "") return false;
+	return realish(path).startsWith(realish(root) + sep);
+}
+/** 目录里除 .git 外没有别的文件吗（建了一半的空盘）。 */
+function isEmptyWorktree(path) {
+	try {
+		return readdirSync(path).every((name) => name === ".git");
+	} catch {
+		return false;
+	}
+}
+/**
+* 观测的环境：钉死受管的 gitdir 与工作区，并显式关掉 fsmonitor 钩子。
+* core.fsmonitor 用**空值**关（写成 /dev/null 会报 cannot exec）。
+* 父仓 config 里要是被孩子写了 fsmonitor，钉死 gitdir 也照样会执行它。
+*/
+function fsmonitorOffEnv() {
+	const base = Number(process.env.GIT_CONFIG_COUNT ?? "0");
+	const count = Number.isInteger(base) && base >= 0 ? base : 0;
+	return {
+		...process.env,
+		GIT_CONFIG_COUNT: String(count + 1),
+		["GIT_CONFIG_KEY_" + count]: "core.fsmonitor",
+		["GIT_CONFIG_VALUE_" + count]: ""
+	};
+}
+function pinnedEnv(adminDir, workTree) {
+	return {
+		...fsmonitorOffEnv(),
+		GIT_DIR: adminDir,
+		GIT_WORK_TREE: workTree
+	};
+}
+/**
+* 定位受管 worktree 的 admin 目录（<common>/worktrees/<name>）。
+* 全程在**可信的 repoRoot** 里解析：公共目录用 git 问，孩子目录只被读文件、不被执行 git。
+* 找法是 admin 目录里的 gitdir 反向指针（指向 <worktree>/.git）——
+* 名字会撞（git 用 wt/wt1 递增），不能靠目录名猜。
+*/
+async function resolveAdminDir(git, repoRoot, worktreePath) {
+	const common = await git(["rev-parse", "--git-common-dir"], repoRoot, OBSERVE_TIMEOUT_MS);
+	if (common.code !== 0) return { error: "解析 git 公共目录失败：" + (common.stderr.trim() || "code " + common.code) };
+	const raw = common.stdout.trim();
+	if (raw === "") return { error: "git 公共目录为空" };
+	const commonDir = resolve(repoRoot, raw);
+	const worktreesRoot = join(commonDir, "worktrees");
+	let names;
+	try {
+		names = readdirSync(worktreesRoot);
+	} catch {
+		return { error: "找不到受管 worktree 的 admin 目录" };
+	}
+	const wanted = realish(join(worktreePath, ".git"));
+	for (const name of names) {
+		const adminDir = join(worktreesRoot, name);
+		let pointer;
+		try {
+			pointer = readFileSync(join(adminDir, "gitdir"), "utf8").trim();
+		} catch {
+			continue;
+		}
+		if (pointer === "" || realish(pointer) !== wanted) continue;
+		let commondir;
+		try {
+			commondir = readFileSync(join(adminDir, "commondir"), "utf8").trim();
+		} catch {
+			return { error: "受管 admin 目录没有 commondir" };
+		}
+		if (realish(resolve(adminDir, commondir)) !== realish(commonDir)) return { error: "受管 admin 目录的 commondir 与公共目录对不上" };
+		return { adminDir };
+	}
+	return { error: "找不到受管 worktree 的 admin 目录" };
+}
 /**
 * 观测一个 worktree：孩子跑完后留下了什么。
 * 永不抛——观测失败只记 captureError（终态是既成事实，不能被观测改掉）。
 * 观测不到的字段留 undefined：不填 0、不填 false（填了就成了「干净」的谎报）。
 * `--untracked-files=all`：未跟踪目录按文件逐个报，不然 3 个文件折叠成 1 行 = 谎报 1。
+*
+* **不在孩子目录里跑 git**：命令一律带受管 admin 目录（GIT_DIR）与受管工作区
+* （GIT_WORK_TREE）跑，cwd 是可信的 repoRoot。孩子的自建仓库因此不可见，
+* 但孩子工作区里的真实改动照旧看得见（父方不会误判「什么都没交」）。
+* 没有 repoRoot ⇒ 观测不了（captureError），**不退回在孩子目录裸跑**。
 */
 async function observeWorktree(git, o) {
 	const fallback = {
@@ -2848,26 +3021,36 @@ async function observeWorktree(git, o) {
 			...fallback,
 			missing: true
 		};
+		if (o.repoRoot === void 0 || o.repoRoot === "") return {
+			...fallback,
+			captureError: "缺少仓库根，无法安全观测（不在孩子目录裸跑 git）"
+		};
+		const located = await resolveAdminDir(git, o.repoRoot, o.path);
+		if ("error" in located) return {
+			...fallback,
+			captureError: located.error
+		};
+		const env = pinnedEnv(located.adminDir, o.path);
 		const head = await git([
 			"rev-parse",
 			"--verify",
 			"HEAD"
-		], o.path, OBSERVE_TIMEOUT_MS);
+		], o.repoRoot, OBSERVE_TIMEOUT_MS, env);
 		const branchName = await git([
 			"rev-parse",
 			"--abbrev-ref",
 			"HEAD"
-		], o.path, OBSERVE_TIMEOUT_MS);
+		], o.repoRoot, OBSERVE_TIMEOUT_MS, env);
 		const status = await git([
 			"status",
 			"--porcelain",
 			"--untracked-files=all"
-		], o.path, OBSERVE_TIMEOUT_MS);
+		], o.repoRoot, OBSERVE_TIMEOUT_MS, env);
 		const ahead = await git([
 			"rev-list",
 			"--count",
 			`${o.baseCommit}..HEAD`
-		], o.path, OBSERVE_TIMEOUT_MS);
+		], o.repoRoot, OBSERVE_TIMEOUT_MS, env);
 		return {
 			...fallback,
 			headCommit: head.code === 0 ? head.stdout.trim() : void 0,
@@ -2930,18 +3113,43 @@ function mtimeOf(path) {
 		return;
 	}
 }
+/** 受管分支最后一次提交的时间（毫秒）；分支不存在 ⇒ undefined。 */
+async function branchLastCommitMs(git, repoRoot, ref) {
+	if (ref === void 0) return void 0;
+	const result = await git([
+		"log",
+		"-1",
+		"--format=%ct",
+		ref
+	], repoRoot);
+	if (result.code !== 0) return void 0;
+	const seconds = Number(result.stdout.trim());
+	return Number.isFinite(seconds) ? seconds * 1e3 : void 0;
+}
 /**
 * 清一个工作区：非强制 remove → 非强制删分支。
 * branch 未知（孩子换过分支 / detached）⇒ 目录照样回收，只跳过删分支。
 * 也供引擎回收「建好但没来得及 spawn」的盘用——非强制，脏了就留给清扫。
+* managedRoot 给了就只清它底下的（受管根之外的目录不碰）。
 */
-async function removeWorktree(git, repoRoot, path, branch) {
+async function removeWorktree(git, repoRoot, path, branch, managedRoot) {
 	const existed = existsSync(path);
-	if ((await git([
+	if (managedRoot !== void 0 && !isUnder(managedRoot, path)) return {
+		removed: 0,
+		pruned: 0
+	};
+	let result = await git([
 		"worktree",
 		"remove",
 		path
-	], repoRoot)).code !== 0) return {
+	], repoRoot, GIT_TIMEOUT_MS, fsmonitorOffEnv());
+	if (result.code !== 0 && isEmptyWorktree(path)) result = await git([
+		"worktree",
+		"remove",
+		"--force",
+		path
+	], repoRoot, GIT_TIMEOUT_MS, fsmonitorOffEnv());
+	if (result.code !== 0) return {
 		removed: 0,
 		pruned: 0
 	};
@@ -2961,14 +3169,20 @@ async function removeWorktree(git, repoRoot, path, branch) {
 }
 /**
 * 清扫受管工作区：
-*   有账本（热记录或归档）⇒ 保护，不看 mtime；
-*   无账本且 mtime 过了 TTL ⇒ 非强制地清（worktree remove → branch -d）；
+*   有账本（热记录或归档）⇒ 保护，不看时间；
+*   无账本且过期 ⇒ 非强制地清（worktree remove → branch -d）；
 *   分支认不出（孩子换过分支 / detached）⇒ 目录照样回收，只跳过删分支；
 *   单条失败跳过，下轮再收；只碰受管根下的，用户自己的 worktree 不动。
 * 严禁 git worktree prune（全局清理）——那会动到用户自己的 worktree。
+*
+* 过期判据 = 受管分支最后一次提交时间 + 目录 mtime，取大者（目录在的时候）。
+* 只看目录 mtime 会误删：mtime 只在根目录自身增删条目时更新，
+* 孩子往子目录写文件、提交都不刷新它。
+* 目录已经不在了 ⇒ 当过期：没有工作数据会丢，只剩元数据要清（分支再新也不保它）。
 */
 async function sweepWorktrees(options) {
 	const { git, repoRoot, worktreesDir, ttlMs, hasLedger } = options;
+	const now = (options.now ?? Date.now)();
 	const maxPerBatch = options.maxPerBatch ?? 500;
 	let removed = 0;
 	let pruned = 0;
@@ -2987,16 +3201,16 @@ async function sweepWorktrees(options) {
 		pruned
 	};
 	const root = realish(worktreesDir);
-	const now = Date.now();
 	for (const entry of parseWorktreeList(listed.stdout)) {
 		if (!realish(entry.path).startsWith(root + sep)) continue;
 		if (hasLedger(basename(entry.path))) continue;
 		const branch = managedBranch(entry.branch);
 		const mtime = mtimeOf(entry.path);
-		if (mtime !== void 0 && now - mtime <= ttlMs) continue;
+		const lastCommitMs = await branchLastCommitMs(git, repoRoot, entry.branch);
+		if (mtime !== void 0 && now - Math.max(mtime ?? 0, lastCommitMs ?? 0) <= ttlMs) continue;
 		if (handled >= maxPerBatch) break;
 		handled++;
-		const outcome = await removeWorktree(git, repoRoot, entry.path, branch);
+		const outcome = await removeWorktree(git, repoRoot, entry.path, branch, worktreesDir);
 		removed += outcome.removed;
 		pruned += outcome.pruned;
 	}
@@ -3130,9 +3344,16 @@ function childEnvFor(baseEnv, taskId, blackboard, steerFile) {
 	if (steerFile) env.PI_DISPATCH_STEER_FILE = steerFile;
 	return env;
 }
-/** 观测 worktree：只取磁盘事实；观测不到 ≠ 干净（dirty 不兜 0）。 */
-async function captureWorktreeFor(git, worktree) {
-	const probe = await observeWorktree(git, worktree);
+/**
+* 观测 worktree：只取磁盘事实；观测不到 ≠ 干净（dirty 不兜 0）。
+* repoRoot 串进来是为了让观测钉在受管 admin 目录上（不在孩子目录裸跑 git）；
+* 没有它就观测不了（captureError），不退回裸跑。
+*/
+async function captureWorktreeFor(git, worktree, repoRoot) {
+	const probe = await observeWorktree(git, {
+		...worktree,
+		repoRoot
+	});
 	return {
 		path: probe.path,
 		branch: probe.branch,
@@ -3556,7 +3777,7 @@ var TaskEngine = class {
 			const prepared = await this.#prepareWorktree(taskId);
 			if (!prepared.ok) {
 				const attempted = this.#registry.get(taskId)?.worktree;
-				if (attempted) await removeWorktree(this.#git, this.#repoRoot ?? "", attempted.path, attempted.branch).catch(() => void 0);
+				if (attempted) await removeWorktree(this.#git, this.#repoRoot ?? "", attempted.path, attempted.branch, this.#storage?.worktreesDir).catch(() => void 0);
 				const r = await this.#registry.submit({
 					kind: "resolve-exit",
 					id: taskId,
@@ -3569,7 +3790,7 @@ var TaskEngine = class {
 			}
 			const afterPrepare = this.#registry.get(taskId);
 			if (this.#teardown || afterPrepare?.status !== "running") {
-				if (prepared.worktree) await removeWorktree(this.#git, this.#repoRoot ?? "", prepared.worktree.path, prepared.worktree.branch).catch(() => void 0);
+				if (prepared.worktree) await removeWorktree(this.#git, this.#repoRoot ?? "", prepared.worktree.path, prepared.worktree.branch, this.#storage?.worktreesDir).catch(() => void 0);
 				const r = await this.#registry.submit({
 					kind: "resolve-exit",
 					id: taskId,
@@ -3850,7 +4071,7 @@ var TaskEngine = class {
 		const verifyPartial = verifyCoverage(report, parsed.delivery);
 		const base = this.#registry.get(taskId)?.worktree;
 		if (base) {
-			const receipt = await captureWorktreeFor(this.#git, base);
+			const receipt = await captureWorktreeFor(this.#git, base, this.#repoRoot);
 			await this.#registry.submit({
 				kind: "attach-worktree",
 				id: taskId,
@@ -4132,6 +4353,8 @@ function exitDetail(exitCode, stderrTail) {
 }
 // src/core/notifications.ts
 const NOTIFICATION_BATCH_MAX_BYTES = 102400;
+/** 待投递队列的上限：超了丢最旧的（丢的条数随下一批带出去）。 */
+const NOTIFICATION_PENDING_MAX = 1e3;
 /**
 * 按 JSON 字节数分批：一批的总字节不超过 maxBytes，单条超限也自成一批（不丢）。
 * 抽成纯函数是因为边界（正好等于上限、bytes 初值）只能用手工构造的条目测准。
@@ -4156,6 +4379,8 @@ function batchBySize(items, maxBytes) {
 /** 待投递队列。drain 取走即清。 */
 var NotificationCenter = class {
 	#pending = [];
+	/** 被上限挤掉的条数：随下一批带出去（父方得知道有终态没收到）。 */
+	#dropped = 0;
 	/** 挂到 registry：终态变迁进待投递队列。 */
 	attach(registry) {
 		registry.subscribe((next, prev) => {
@@ -4176,6 +4401,10 @@ var NotificationCenter = class {
 				...next.budgetExhausted ? { budgetExhausted: true } : {},
 				...next.thinking ? { thinking: next.thinking } : {}
 			});
+			while (this.#pending.length > NOTIFICATION_PENDING_MAX) {
+				this.#pending.shift();
+				this.#dropped += 1;
+			}
 		});
 	}
 	pendingCount() {
@@ -4183,7 +4412,13 @@ var NotificationCenter = class {
 	}
 	/** 取走全部待投递，按 100 KB 分批。空 = 无事发生。 */
 	drain() {
-		return batchBySize(this.#pending.splice(0), NOTIFICATION_BATCH_MAX_BYTES);
+		const batches = batchBySize(this.#pending.splice(0), NOTIFICATION_BATCH_MAX_BYTES);
+		const first = batches[0]?.[0];
+		if (first !== void 0 && this.#dropped > 0) {
+			first.droppedNotifications = this.#dropped;
+			this.#dropped = 0;
+		}
+		return batches;
 	}
 };
 function isTerminalStatus(status) {
@@ -5004,7 +5239,8 @@ function deliver(pi, notifications) {
 				n.reportStale ? "｜工具报告早于最后一次转向（以最终正文为准）" : "",
 				n.steers ? steerHint(n.steers) : "",
 				n.budgetExhausted ? "｜预算到点（降级交付）" : "",
-				n.thinking?.adjusted && n.thinking.requested && n.thinking.effective ? `｜思考档位 ${n.thinking.requested}→${n.thinking.effective}` : ""
+				n.thinking?.adjusted && n.thinking.requested && n.thinking.effective ? `｜思考档位 ${n.thinking.requested}→${n.thinking.effective}` : "",
+				n.droppedNotifications ? `｜队列上限挤掉了 ${n.droppedNotifications} 条更早的终态通知（那些任务没收到通知，查 dispatch_list 复核）` : ""
 			].join("");
 			return `· 任务 ${n.taskId.slice(0, 8)}… ${n.status}（${new Date(n.at).toLocaleTimeString()}）${hint}`;
 		}).join("\n");

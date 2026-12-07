@@ -1311,6 +1311,10 @@ function normalizeCodex(lines) {
 			malformed++;
 			continue;
 		}
+		if (record === null || typeof record !== "object" || Array.isArray(record)) {
+			malformed++;
+			continue;
+		}
 		const payload = record.payload ?? {};
 		const payloadType = str$5(payload.type);
 		const topType = str$5(record.type);
@@ -1474,6 +1478,10 @@ function normalizeClaude(lines) {
 		try {
 			record = JSON.parse(line);
 		} catch {
+			malformed++;
+			continue;
+		}
+		if (record === null || typeof record !== "object" || Array.isArray(record)) {
 			malformed++;
 			continue;
 		}
@@ -1698,6 +1706,10 @@ function normalizeKimi(lines) {
 		try {
 			record = JSON.parse(line);
 		} catch {
+			malformed++;
+			continue;
+		}
+		if (record === null || typeof record !== "object" || Array.isArray(record)) {
 			malformed++;
 			continue;
 		}
@@ -2024,6 +2036,10 @@ function normalizeMinimax(lines) {
 			malformed++;
 			continue;
 		}
+		if (record === null || typeof record !== "object" || Array.isArray(record)) {
+			malformed++;
+			continue;
+		}
 		const message = record.message;
 		if (typeof record.message_id !== "string" || typeof record.turn_id !== "string") continue;
 		if (message === void 0 || message === null || typeof message !== "object") continue;
@@ -2283,7 +2299,11 @@ function bashExitCode(details, isError, pruned) {
 	const trace = details.trace;
 	const hasTrace = trace !== null && typeof trace === "object";
 	const tracedStatus = trace?.status;
-	if (typeof tracedStatus === "number" && Number.isFinite(tracedStatus)) return tracedStatus;
+	if (typeof tracedStatus === "number" && Number.isFinite(tracedStatus)) {
+		if (details.exitCode !== void 0) return void 0;
+		if (tracedStatus === 0 && isError === true) return void 0;
+		return tracedStatus;
+	}
 	if (!hasTrace && isError === false && details.exitCode === void 0) return 0;
 }
 /**
@@ -2564,6 +2584,8 @@ function nestedCallsIn(code) {
 function normalizeOpencode(lines) {
 	const events = [];
 	const textsByMessage = /* @__PURE__ */ new Map();
+	/** messageId → role：v1 的 part 行不带 role，靠 message 行给的这条查表。 */
+	const rolesByMessage = /* @__PURE__ */ new Map();
 	/** 每条 message 的正文按加入顺序收集；报告取 seq 最大的 assistant。 */
 	const ordered = [];
 	let malformed = 0;
@@ -2645,6 +2667,10 @@ function normalizeOpencode(lines) {
 			malformed++;
 			continue;
 		}
+		if (record === null || typeof record !== "object" || Array.isArray(record)) {
+			malformed++;
+			continue;
+		}
 		const table = str(record.table);
 		const data = obj(record.data);
 		if (table === "session") {
@@ -2659,6 +2685,7 @@ function normalizeOpencode(lines) {
 			const seq = typeof data.seq === "number" && Number.isFinite(data.seq) ? data.seq : 0;
 			if (type !== void 0 && TEXT_ROLES.has(type)) {
 				const role = type;
+				rolesByMessage.set(id, role);
 				const inner = obj(data.data);
 				const text = str(inner.text) ?? str(data.text);
 				if (text !== void 0) pushText(id, role, text, seq);
@@ -2670,7 +2697,8 @@ function normalizeOpencode(lines) {
 			if (type === "text") {
 				const messageId = str(data.messageId) ?? str(data.message_id);
 				if (messageId === void 0) continue;
-				const role = str(data.role) === "user" ? "user" : "assistant";
+				const inline = str(data.role);
+				const role = inline === "user" || inline === "assistant" ? inline : rolesByMessage.get(messageId) ?? "assistant";
 				const text = str(data.text);
 				if (text !== void 0) pushText(messageId, role, text, typeof data.seq === "number" ? data.seq : 0);
 				continue;

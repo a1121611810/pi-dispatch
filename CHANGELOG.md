@@ -4,6 +4,27 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.7.6] - 2026-12-07
+
+### Changed
+
+- The parent's observation of a child's worktree now runs git against the managed admin directory of the parent's repository instead of running it inside the child's directory. A child that builds its own repository can no longer pull the observation chain off course: the parent still sees the real differences in the child's working tree.
+- Without a trusted repository root the observation is not attempted at all (it is recorded as `captureError`), instead of falling back to running git inside the child's directory.
+- Observation and cleanup now switch off `core.fsmonitor` for that git call, so a hook that a child wrote in the parent's repository is no longer executed by the parent.
+- A worktree is now considered expired when either its directory is old or its managed branch has had no new commit. Looking at the directory alone used to sweep away a worktree the child had just committed in.
+- A worktree whose directory is already gone is now cleaned up (its metadata only). It used to stay in the list forever when the managed branch had been committed recently.
+- Cleanup only touches directories under the managed root, and a half-built worktree (nothing in it but `.git`) may be removed forcibly so that cleanup converges.
+- The pending notification queue is now capped at 1000 entries. When older entries are dropped, the number of dropped terminal notifications is reported with the next batch, so the parent is not left believing that those tasks reported back.
+
+### Fixed
+
+- A git call that is killed by a signal is now reported as a failure instead of exit code 0, so a failed observation is no longer read as a clean one.
+- The output of a git call that exceeds the 8MB cap is now reported as a failure instead of a truncated success.
+- A git call that hangs is now killed together with the processes it started, so no leftover process keeps the host from exiting.
+- Six transcript normalizers now count a line whose top level is `null`, an array or a scalar as malformed, instead of letting that one line break the whole session.
+- Opencode transcripts now resolve the role of a part from the message it belongs to, so a user's turn is no longer counted as the assistant's.
+- The OMP transcript reader no longer turns an exit code of the wrong shape into the success code of the trace, and no longer reports a receipt for a failure flag paired with a success code.
+
 ## [0.7.5] - 2026-12-06
 
 ### Fixed
