@@ -3389,6 +3389,15 @@ function ownerIsActive(owner, probes = DEFAULT_OWNER_PROBES) {
 	if (start === void 0) return true;
 	return start === owner.startMs;
 }
+/** 记录的 owner 戳（只有 pid + 启动时刻）判活：复用 ownerIsActive 的 fail-safe 口径。 */
+function recordOwnerActive(pid, startMs, probes = DEFAULT_OWNER_PROBES) {
+	return ownerIsActive({
+		boardId: "",
+		pid,
+		startMs,
+		createdAt: 0
+	}, probes);
+}
 /** owner 被证死了吗？板已关，或 pid 已死，或启动时刻读得到且对不上。读不到启动时刻 ⇒ 证不死。 */
 function ownerProvenDead(owner, probes = DEFAULT_OWNER_PROBES) {
 	if (owner.closedAt !== void 0) return true;
@@ -3461,6 +3470,8 @@ var TaskEngine = class {
 	#steerTail = Promise.resolve();
 	/** 已经进入退出对账的任务：不再受理新的转向（spawn 前仍可受理）。 */
 	#steerClosed = /* @__PURE__ */ new Set();
+	/** 判活探测：与黑板判活同一路口径（读不到启动时刻 ⇒ 按活）。 */
+	#ownerProbes;
 	constructor(deps) {
 		this.#registry = deps.registry;
 		const cfg = {
@@ -3469,6 +3480,7 @@ var TaskEngine = class {
 		};
 		this.#spawn = cfg.spawnChild;
 		this.#machine = cfg.machineReader;
+		this.#ownerProbes = deps.ownerProbes ?? DEFAULT_OWNER_PROBES;
 		this.#storage = deps.storage;
 		this.#terminalKeep = cfg.terminalKeep;
 		this.#archiveTtlDays = cfg.archiveTtlDays;
@@ -3529,7 +3541,7 @@ var TaskEngine = class {
 	*/
 	#startQueued() {
 		while (this.#canStart()) {
-			const next = this.#registry.list().find((r) => r.status === "queued" && !this.#claimed.has(r.id));
+			const next = this.#registry.list().find((r) => r.status === "queued" && !this.#claimed.has(r.id) && this.#inputs.has(r.id));
 			if (!next) return;
 			const input = this.#inputs.get(next.id);
 			if (!input) return;
@@ -4205,20 +4217,21 @@ var TaskEngine = class {
 	}
 	async #restore() {
 		const storage = this.#storage;
-		for (const record of storage.restoreRecords()) await this.#registry.submit({
-			kind: "spawn",
-			record
-		}).catch(() => void 0);
+		const isForeign = (record) => record.ownerPid !== void 0 && record.ownerStartMs !== void 0 && recordOwnerActive(record.ownerPid, record.ownerStartMs, this.#ownerProbes);
+		for (const record of storage.restoreRecords()) {
+			if (isForeign(record)) continue;
+			await this.#registry.submit({
+				kind: "spawn",
+				record
+			}).catch(() => void 0);
+		}
 		this.#registry.subscribe((record, prev) => {
 			storage.persistRecord(record);
 			if (prev?.status !== record.status && isTerminal(record.status)) this.#notifyTerminal(record);
 		});
 		for (const record of this.#registry.list()) {
 			if (isTerminal(record.status)) continue;
-			if (record.ownerPid !== void 0 && isPidAlive(record.ownerPid)) {
-				const ownerStart = processStartMs(record.ownerPid);
-				if (ownerStart !== void 0 && ownerStart === record.ownerStartMs) continue;
-			}
+			if (isForeign(record)) continue;
 			await this.#registry.submit({
 				kind: "reconcile-lost",
 				id: record.id,

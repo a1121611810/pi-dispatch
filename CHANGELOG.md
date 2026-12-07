@@ -4,6 +4,14 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.7.7] - 2026-12-07
+
+### Fixed
+
+- A queued task left by another live pi session no longer stops this session's own queue from starting. The queue only picks up tasks this session actually accepted.
+- On session restart, a record whose owner is still alive is no longer loaded into this session. It can no longer show up in the task list, be canceled by dispatch_stop, or leave a fake stopping state on a task another session still owns.
+- Owner liveness now uses one rule in both places: when the process start time cannot be read, the owner is treated as alive. A record with no owner stamp is treated as ownerless and recovered as lost.
+
 ## [0.7.6] - 2026-12-07
 
 ### Changed
