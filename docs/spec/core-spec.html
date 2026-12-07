@@ -1626,10 +1626,23 @@
           <div class="node end">
             <span class="t">完了</span>
             <span class="d"
-              >父方立刻拿到编号，跑完了<b>进通知队列</b>（按 100 KB 一批切开，别刷屏）。</span
+              >父方立刻拿到编号，跑完了<b>进通知队列</b>（按 100 KB 一批切开，别刷屏；队列上限 1000
+              条，满了丢最旧的，丢的条数随下一批带出去）。</span
             >
           </div>
         </div>
+      </div>
+
+      <div class="card">
+        <h3>通知队列有上限，丢的要说出来</h3>
+        <ul style="margin-bottom: 0">
+          <li><b>待投递队列上限 1000 条</b>：满了丢<b>最旧的</b>——无限长会把父方的上下文撑爆。</li>
+          <li>
+            <b>丢的条数随下一批带出去</b>，终态通知里写一句「队列上限挤掉了 N 条更早的终态
+            通知（那些任务没收到通知，查 dispatch_list 复核）」——<b>不能静默丢</b>：父方不知道
+            就会以为那些任务都收到了通知。
+          </li>
+        </ul>
       </div>
 
       <div class="card red">
@@ -2612,7 +2625,7 @@
         </ul>
       </div>
 
-      <h2><span class="n">14</span>隔离：独立工作区</h2>
+      <h2><span class="n">14</span>隔离：独立工作区 <span class="pill chg">这次同步</span></h2>
 
       <p>
         开了隔离，孩子不在父方的目录里干活：每人一个独立 git
@@ -2653,6 +2666,9 @@
           <tr>
             <td><b>收</b></td>
             <td>
+              先在<b>可信的仓库根</b>里定位受管 admin 目录（读 admin 目录里的
+              <code>gitdir</code> 反向指针，再校验 <code>commondir</code> 指回同一个公共目录），
+              再带着 <code>GIT_DIR</code>=受管 admin 目录、<code>GIT_WORK_TREE</code>=孩子工作区
               观测 HEAD / 分支 /
               <code>status --porcelain --untracked-files=all</code>
               的非空行数（数<b>文件</b>，未跟踪目录不折叠成一行）/ 相对 base 的提交数，写进
@@ -2661,8 +2677,12 @@
             <td>
               <b>观测永不抛</b>：失败只记 <code>captureError</code>，不回改终态。<b
                 >观测不到 ≠ 干净</b
-              >——看不到就留空，不填 0。四次观测发生在终态写入前（座位还没归还），各用独立的 5
-              秒上限（建盘仍 30 秒）：观测只是收据，挂死的 git 不许扣住座位。
+              >——看不到就留空，不填 0。<b>不在孩子目录里跑 git</b>：命令一律钉在受管 admin
+              目录上，cwd 是可信的仓库根——孩子的工作区它说了算，在那里跑 git，观测链就被孩子的
+              配置带偏了。<b>没有仓库根就观测不了</b>（记
+              <code>captureError</code>），<b>不退回在孩子目录裸跑</b>。定位 admin 目录本身也算一次
+              git 调用，所以不止四次；每次调用各用独立的 5 秒上限
+              （建盘仍 30 秒）：观测只是收据，挂死的 git 不许扣住座位。
             </td>
           </tr>
           <tr>
@@ -2673,18 +2693,49 @@
           <tr>
             <td><b>扫</b></td>
             <td>
-              有账本（热记录或归档）⇒ 保护，不看 mtime；无账本且过了 TTL ⇒ 非强制
+              有账本（热记录或归档）⇒ 保护，不看时间；无账本且过了 TTL ⇒ 非强制
               <code>worktree remove</code> → 非强制 <code>branch -d</code>。
               分支认不出（孩子换过分支 / detached）⇒ <b>目录照样回收</b>，只跳过删分支。
+              过期判据 = <b>目录已不在 ⇒ 直接算过期</b>；目录还在 ⇒ 用受管分支最后一次提交时间与目录
+              mtime 的<b>较大者</b>比 TTL。
+              阈值跟归档 TTL 同值（默认 30 天），启动时扫一轮。
             </td>
             <td>
               <b>宁可留垃圾，不可删证据</b>：脏的、未合并的 git 自己会拒 ⇒ 留下。严禁全局
               <code>worktree prune</code>；只碰受管根下的目录，用户自己的 worktree
-              不动。手工删掉的目录只清元数据， <b>不重建</b>。
+              不动。手工删掉的目录只清元数据， <b>不重建</b>。<b>只看 mtime 会误删</b>：mtime
+              只在根目录自身增删条目时更新，孩子往子目录写文件、提交都不刷新它。<b
+                >目录已经不在 ⇒ 当过期</b
+              >：没有工作数据会丢，只剩元数据要清（分支再新也不保它）。
             </td>
           </tr>
         </tbody>
       </table>
+
+      <div class="card">
+        <h3>跑 git 的口径</h3>
+        <ul style="margin-bottom: 0">
+          <li>
+            <b>建盘、回收、观测三条都显式关掉 <code>core.fsmonitor</code></b
+            >（用<b>空值</b>关，
+            写成 <code>/dev/null</code> 会报 cannot exec）：父仓 config 里被孩子写了 fsmonitor 时，
+            钉死 gitdir 也照样会执行它。用户已有的 <code>GIT_CONFIG_*</code> 条目只追加不覆盖。
+          </li>
+          <li>
+            <b>子进程自成进程组，超时整组杀</b>：git 拉起的 hook 一起走，不留残余进程。
+            <b>超时记退出码 124</b>（跟 <code>timeout(1)</code> 一个口径）——「被杀掉」不是
+            「git 退出 1」。
+          </li>
+          <li>
+            <b>输出上限 8 MB</b>：撞上限算<b>失败</b>，不返回「成功但被截断」——半截输出会被
+            当成真事实读。
+          </li>
+          <li>
+            <b>回收只清受管根下</b>，且<b>空盘（除 <code>.git</code> 外没有文件）允许强制清理</b>：
+            没有证据可丢，让清扫能收敛。
+          </li>
+        </ul>
+      </div>
 
       <div class="card warn">
         <h3>三条边界，说清楚</h3>
