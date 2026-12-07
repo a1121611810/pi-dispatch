@@ -52,6 +52,7 @@ import { BUDGET_STEER_TEXT } from "../src/core/budget.ts";
 import type { ChildHandle } from "../src/core/child.ts";
 import {
   TaskEngine,
+  type OwnerProbes,
   boardIsActive,
   childEnvFor,
   openBoardState,
@@ -59,6 +60,7 @@ import {
   prepareIsolationFor,
   ownerProvenDead,
   pinBaseCommit,
+  recordOwnerActive,
 } from "../src/core/engine.ts";
 import type { Gate } from "../src/core/gates.ts";
 import {
@@ -149,6 +151,7 @@ function freshEngine(
     sessionModel?: () => string | undefined;
     thinkingCatalog?: () => readonly ThinkingModelInfo[];
     now?: () => number;
+    ownerProbes?: OwnerProbes;
   } = {},
 ) {
   const registry = opts.registry ?? new TaskRegistry();
@@ -169,6 +172,7 @@ function freshEngine(
     sessionModel: opts.sessionModel,
     thinkingCatalog: opts.thinkingCatalog,
     now: opts.now,
+    ownerProbes: opts.ownerProbes,
   });
   return { registry, engine };
 }
@@ -1484,7 +1488,7 @@ test("引擎：重启恢复——owner 已死的在飞任务标 lost", async () 
   assert.equal(registry.get("orphan")?.status, "lost", "owner 已死 ⇒ 标 lost");
 });
 
-test("引擎：重启恢复——owner 活着（自己）的在飞任务不标 lost", async () => {
+test("引擎：重启恢复——owner 活着（自己）的在飞任务不装进来", async () => {
   const root = mkdtempSync(join(tmpdir(), "dispatch-restore2-"));
   const project = join(root, "proj");
   mkdirSync(join(project, ".git"), { recursive: true });
@@ -1508,7 +1512,105 @@ test("引擎：重启恢复——owner 活着（自己）的在飞任务不标 l
     hostMode: "one-shot",
   });
   await new Promise((r) => setTimeout(r, 50));
-  assert.equal(registry.get("alive")?.status, "running", "owner 活着 ⇒ 不动");
+  assert.equal(registry.get("alive"), undefined, "owner 活着 ⇒ 别家的，根本不装进来");
+  const onDisk = JSON.parse(readFileSync(storage.recordPath("alive"), "utf8"));
+  assert.equal(onDisk.status, "running", "别家在飞的任务没被标 lost（盘上也原样）");
+});
+
+test("引擎：别家会话的排队任务不卡住本会话的队列", async () => {
+  const root = mkdtempSync(join(tmpdir(), "dispatch-foreign-"));
+  const project = join(root, "proj");
+  mkdirSync(join(project, ".git"), { recursive: true });
+  const storage = new Storage(join(root, "dispatch"), project);
+  const registry = new TaskRegistry();
+  // 别家会话还活着的排队任务：owner 活着 ⇒ restore 不标 lost ⇒ 留在账上
+  await registry.submit({
+    kind: "spawn",
+    record: {
+      id: "foreign-queued",
+      status: "queued",
+      task: "别家的活",
+      ownerPid: process.pid,
+      ownerStartMs: processStartMs(process.pid),
+    },
+  });
+  const capture = captureSpawn({ stdout: "done" });
+  const engine = new TaskEngine({
+    registry,
+    machineReader: machineReader(),
+    spawnChild: capture.spawn,
+    storage,
+    hostMode: "long-lived",
+    ownerProbes: { alive: () => true, startMs: () => processStartMs(process.pid) },
+  });
+  await engine.ready;
+  const outcome = await engine.dispatch({ task: "本会话的活" });
+  assert.equal((outcome as { status: string }).status, "queued");
+  await new Promise((r) => setTimeout(r, 100));
+  // 断言必须落在「真的起来了」上：spawn 被调用，且跑的是本会话的任务
+  assert.equal(capture.argvs.length, 1, "本会话的任务应该真的被起起来");
+  assert.equal(
+    registry.get("foreign-queued")?.status,
+    "queued",
+    "别家的排队记录原样留着（不标 lost、不被起）",
+  );
+  assert.notEqual(registry.get((outcome as { taskId: string }).taskId)?.status, "queued");
+  await engine.shutdown();
+});
+
+test("引擎：recordOwnerActive——pid 活的 fail-safe 三态（读不到按活、对不上按死、pid 死按死）", () => {
+  assert.equal(recordOwnerActive(424242, 7, { alive: () => true, startMs: () => undefined }), true);
+  assert.equal(recordOwnerActive(424242, 7, { alive: () => true, startMs: () => 8 }), false);
+  assert.equal(recordOwnerActive(424242, 7, { alive: () => false, startMs: () => 7 }), false);
+});
+
+test("引擎：重启恢复——pid 活但启动时刻读不到 ⇒ 不装进来也不标 lost", async () => {
+  const root = mkdtempSync(join(tmpdir(), "dispatch-restore-unknown-"));
+  const project = join(root, "proj");
+  mkdirSync(join(project, ".git"), { recursive: true });
+  const storage = new Storage(join(root, "dispatch"), project);
+  storage.persistRecord({
+    id: "unknown-start",
+    status: "queued",
+    task: "别家的排队活",
+    ownerPid: 424242,
+    ownerStartMs: 123456,
+  });
+  const registry = new TaskRegistry();
+  const engine = new TaskEngine({
+    registry,
+    machineReader: machineReader(),
+    spawnChild: fakeSpawn({}),
+    storage,
+    hostMode: "one-shot",
+    // 读不到启动时刻 ⇒ 证不死 ⇒ 按活：别家的任务不碰
+    ownerProbes: { alive: () => true, startMs: () => undefined },
+  });
+  await engine.ready;
+  assert.equal(registry.get("unknown-start"), undefined, "读不到启动时刻 ⇒ 不装进来");
+  const onDisk = JSON.parse(readFileSync(storage.recordPath("unknown-start"), "utf8"));
+  assert.equal(onDisk.status, "queued", "不标 lost（宁留垃圾，不删证据）");
+  await engine.shutdown();
+});
+
+test("引擎：重启恢复——无主的排队记录判 lost", async () => {
+  const root = mkdtempSync(join(tmpdir(), "dispatch-restore-ownerless-"));
+  const project = join(root, "proj");
+  mkdirSync(join(project, ".git"), { recursive: true });
+  const storage = new Storage(join(root, "dispatch"), project);
+  // 缺身份戳的老记录 ⇒ 按无主回收（queued → lost）
+  storage.persistRecord({ id: "old", status: "queued", task: "t" });
+  const registry = new TaskRegistry();
+  const engine = new TaskEngine({
+    registry,
+    machineReader: machineReader(),
+    spawnChild: fakeSpawn({}),
+    storage,
+    hostMode: "one-shot",
+  });
+  await engine.ready;
+  assert.equal(registry.get("old")?.status, "lost", "无主 queued ⇒ 标 lost");
+  await engine.shutdown();
 });
 
 test("引擎：terminalKeep=0 是合法值（一条终态都不留）", async () => {
@@ -2822,9 +2924,10 @@ test("引擎：boot 清扫黑板——活板一条不动，死板的过期笔记
   // ② 死板：owner 启动时刻对不上（光看进程号会认错人）⇒ 判死
   const deadId = "88888888-2222-4333-8444-555555555555";
   const deadDir = boardOf(deadId, liveStart + 1);
-  // ③ 有人在用的板：一条非终态记录还引用它 ⇒ 整板跳过
+  // ③ 别的会话还活着的板：owner 双条件对得上 ⇒ 整板跳过
   const busyId = "99999999-2222-4333-8444-555555555555";
-  const busyDir = boardOf(busyId, liveStart + 1);
+  const busyDir = boardOf(busyId, liveStart);
+  // 别家活着的 running 记录：owner 对得上，restore 不装进来——但板自身 owner 活着 ⇒ 仍不清
   storage.persistRecord({
     id: "busy-task",
     status: "running",

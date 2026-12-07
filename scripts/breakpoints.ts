@@ -386,6 +386,25 @@ const CASES: Breakpoint[] = [
 
   // ── 座位 ────────────────────────────────────────────────────────────────
   {
+    feature: "队列只起本会话有入参的任务（别家的排队任务不卡住本会话）",
+    file: "src/core/engine.ts",
+    from: '        .find((r) => r.status === "queued" && !this.#claimed.has(r.id) && this.#inputs.has(r.id));',
+    to: '        .find((r) => r.status === "queued" && !this.#claimed.has(r.id));',
+    test: "test/engine.test.ts",
+    red: "引擎：别家会话的排队任务不卡住本会话的队列",
+    redKeyword: "capture.argvs.length === 1",
+    why: "别家的 queued 记录没有入参 ⇒ 候选筛选选中它 ⇒ 循环退出 ⇒ 本会话一个任务都起不来",
+  },
+  {
+    feature: "别的会话活着的任务不装进来（看不见也停不了）",
+    file: "src/core/engine.ts",
+    from: "      recordOwnerActive(record.ownerPid, record.ownerStartMs, this.#ownerProbes);",
+    to: "      false;",
+    test: "test/engine.test.ts",
+    red: "引擎：重启恢复——owner 活着（自己）的在飞任务不装进来",
+    why: "装载闸失效 ⇒ 别家的任务装进来 ⇒ dispatch_list 混入、dispatch_stop 取消别家的排队任务（写坏别人的账本）",
+  },
+  {
     feature: "错峰：一个结束后，排队的立刻起",
     file: "src/core/engine.ts",
     from: "    if (this.#claimed.size >= this.#seatCap) return false;",
@@ -618,15 +637,6 @@ const CASES: Breakpoint[] = [
     test: "test/storage.test.ts",
     red: "locale：ps 子进程的环境锁 LC_ALL=C（任何平台都钉得住）",
     why: "中文环境下启动时刻解析失败，活着的会话被标失联",
-  },
-  {
-    feature: "主方活着就不装（避免假停）",
-    file: "src/core/engine.ts",
-    from: "        if (ownerStart !== undefined && ownerStart === record.ownerStartMs) continue;",
-    to: "        if (false) continue;",
-    test: "test/engine.test.ts",
-    red: "引擎：重启恢复——owner 活着（自己）的在飞任务不标 lost",
-    why: "别的会话在飞的任务被标失联",
   },
   {
     feature: "不存在的 pid 判死",
@@ -1950,6 +1960,15 @@ const CASES: Breakpoint[] = [
     test: "test/blackboard.test.ts",
     red: "黑板：stat 失败的笔记算未清 ⇒ 目录保留",
     why: "stat 全失败时 left 归零 ⇒ 板目录（连 owner.json）被删，笔记数据丢失",
+  },
+  {
+    feature: "记录 owner 判活复用 fail-safe（读不到启动时刻按活）",
+    file: "src/core/engine.ts",
+    from: '  return ownerIsActive({ boardId: "", pid, startMs, createdAt: 0 }, probes);',
+    to: '  if (probes.startMs(pid) === undefined) return false;\n  return ownerIsActive({ boardId: "", pid, startMs, createdAt: 0 }, probes);',
+    test: "test/engine.test.ts",
+    red: "引擎：recordOwnerActive——pid 活的 fail-safe 三态（读不到按活、对不上按死、pid 死按死）",
+    why: "记录判活读不到启动时刻就按死 ⇒ 别家活着的排队/在飞任务被清成失联",
   },
   {
     feature: "判活 fail-safe（启动时刻读不到按活）",
