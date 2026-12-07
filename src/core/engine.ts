@@ -85,6 +85,8 @@ export interface EngineDeps {
   spawnChild?: SpawnChild;
   /** 读机器（测试注入假读数） */
   machineReader?: MachineReader;
+  /** 判活探测（测试注入假实现；生产缺省 ps / kill） */
+  ownerProbes?: OwnerProbes;
   /** 留痕。给了才有重启恢复。 */
   storage?: Storage;
   /** 终态热存上限（条）。默认 500。 */
@@ -301,6 +303,15 @@ export function ownerIsActive(
   return start === owner.startMs;
 }
 
+/** 记录的 owner 戳（只有 pid + 启动时刻）判活：复用 ownerIsActive 的 fail-safe 口径。 */
+export function recordOwnerActive(
+  pid: number,
+  startMs: number,
+  probes: OwnerProbes = DEFAULT_OWNER_PROBES,
+): boolean {
+  return ownerIsActive({ boardId: "", pid, startMs, createdAt: 0 }, probes);
+}
+
 /** owner 被证死了吗？板已关，或 pid 已死，或启动时刻读得到且对不上。读不到启动时刻 ⇒ 证不死。 */
 export function ownerProvenDead(
   owner: BlackboardOwner,
@@ -383,12 +394,15 @@ export class TaskEngine {
   #steerTail: Promise<unknown> = Promise.resolve();
   /** 已经进入退出对账的任务：不再受理新的转向（spawn 前仍可受理）。 */
   readonly #steerClosed = new Set<string>();
+  /** 判活探测：与黑板判活同一路口径（读不到启动时刻 ⇒ 按活）。 */
+  readonly #ownerProbes: OwnerProbes;
 
   constructor(deps: EngineDeps) {
     this.#registry = deps.registry;
     const cfg = { ...DEFAULT_ENGINE, ...definedOnly(deps) };
     this.#spawn = cfg.spawnChild;
     this.#machine = cfg.machineReader;
+    this.#ownerProbes = deps.ownerProbes ?? DEFAULT_OWNER_PROBES;
     this.#storage = deps.storage;
     this.#terminalKeep = cfg.terminalKeep;
     this.#archiveTtlDays = cfg.archiveTtlDays;
@@ -465,7 +479,7 @@ export class TaskEngine {
       // 跳过已交出去、还没转成 running 的——否则会反复看到同一条
       const next = this.#registry
         .list()
-        .find((r) => r.status === "queued" && !this.#claimed.has(r.id));
+        .find((r) => r.status === "queued" && !this.#claimed.has(r.id) && this.#inputs.has(r.id));
       if (!next) return;
       const input = this.#inputs.get(next.id);
       if (!input) return;
@@ -1298,7 +1312,15 @@ export class TaskEngine {
   // 落盘（写穿）+ 重启恢复（装载 → owner 已死者标 lost）
   async #restore(): Promise<void> {
     const storage = this.#storage!;
+    // 记录的 owner 活着 ⇒ 别家的：不装、不标 lost。两处口径必须一致，故只写一次。
+    const isForeign = (record: TaskRecord): boolean =>
+      record.ownerPid !== undefined &&
+      record.ownerStartMs !== undefined &&
+      recordOwnerActive(record.ownerPid, record.ownerStartMs, this.#ownerProbes);
     for (const record of storage.restoreRecords()) {
+      // 别的会话还活着 ⇒ 不装进来（看不见也停不了，装进来会假停）。
+      // 缺身份戳的老记录当无主回收：不能用 ?? 0 喂 ownerIsActive（那是「认错人」不是「无主」）。
+      if (isForeign(record)) continue;
       await this.#registry.submit({ kind: "spawn", record }).catch(() => undefined);
     }
     this.#registry.subscribe((record, prev) => {
@@ -1310,12 +1332,8 @@ export class TaskEngine {
     });
     for (const record of this.#registry.list()) {
       if (isTerminal(record.status)) continue;
-      // owner 还活着且启动时刻对得上 → 是别的会话的在飞任务，不装载（避免「假停」）
-      if (record.ownerPid !== undefined && isPidAlive(record.ownerPid)) {
-        const ownerStart = processStartMs(record.ownerPid);
-        if (ownerStart !== undefined && ownerStart === record.ownerStartMs) continue;
-      }
-      // owner 已死（或无主）：上次会话没来得及收，标 lost
+      if (isForeign(record)) continue;
+      // owner 已死、无主或缺身份戳：上次会话没来得及收，标 lost
       await this.#registry
         .submit({ kind: "reconcile-lost", id: record.id, reason: "lost_on_session_restart" })
         .catch(() => undefined);
