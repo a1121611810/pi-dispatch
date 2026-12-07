@@ -309,6 +309,11 @@ export function normalizeMinimax(lines: Iterable<string>): NormalizedMinimax {
       malformed++;
       continue;
     }
+    if (record === null || typeof record !== "object" || Array.isArray(record)) {
+      // 顶层不是对象（null / 数组 / 标量）⇒ 这行坏掉，算 malformed，不让它毁掉整份会话。
+      malformed++;
+      continue;
+    }
     const message = record.message;
     // 信封闸：minimax 的每一行都带 message_id + turn_id（实测 43449 行零缺失）。
     // 别家日志（claude 的 {type,message} 最像）没有这两个键——不挡的话它会伪装成

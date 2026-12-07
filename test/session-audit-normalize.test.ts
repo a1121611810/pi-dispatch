@@ -26,6 +26,7 @@ import {
   normalizeKimi,
   normalizeMinimax,
   normalizeOmp,
+  normalizeOpencode,
   normalizePi,
   unwrapShell,
   writePathOf,
@@ -3929,4 +3930,62 @@ test("omp 真夹具（inject）：两条 Orca 注入被滤掉，判 unclaimed �
   const audited = audit(result.events, result.report);
   assert.equal(audited.deliverable, "unclaimed");
   assert.ok(!audited.notes.includes("report predates last steer"), "注入不该伪造出转向");
+});
+
+// ── 顶层 null：一行坏数据不该毁掉整份会话 ─────────────────────────────────
+
+/**
+ * 顶层是 null 的一行：崩了也得算**断言**失败。
+ * 破坏点跑器认的是断言红（ERR_ASSERTION）——直接 TypeError 崩掉会被判「红错地方」。
+ */
+function nullLine(run: () => { malformed: number; events: readonly unknown[] }): {
+  malformed: number;
+  events: number;
+} {
+  let out = { malformed: -1, events: -1 };
+  assert.doesNotThrow(() => {
+    const r = run();
+    out = { malformed: r.malformed, events: r.events.length };
+  });
+  return out;
+}
+
+test("codex：顶层是 null ⇒ 算 malformed（一行 null 不毁掉整份会话）", () => {
+  // 三种顶层坏数据都试：null / 数组 / 标量——守卫的三个子句各有一个撑着，
+  // 少一个就会有子句被变异器改掉而没人发现。
+  const r = nullLine(() => normalizeCodex(["null", "[]", "42"]));
+  assert.equal(r.malformed, 3, "null、数组、标量都算 malformed");
+  assert.equal(r.events, 0);
+});
+
+test("claude：顶层是 null ⇒ 算 malformed（一行 null 不毁掉整份会话）", () => {
+  // 三种顶层坏数据都试：null / 数组 / 标量——守卫的三个子句各有一个撑着，
+  // 少一个就会有子句被变异器改掉而没人发现。
+  const r = nullLine(() => normalizeClaude(["null", "[]", "42"]));
+  assert.equal(r.malformed, 3, "null、数组、标量都算 malformed");
+  assert.equal(r.events, 0);
+});
+
+test("kimi：顶层是 null ⇒ 算 malformed（一行 null 不毁掉整份会话）", () => {
+  // 三种顶层坏数据都试：null / 数组 / 标量——守卫的三个子句各有一个撑着，
+  // 少一个就会有子句被变异器改掉而没人发现。
+  const r = nullLine(() => normalizeKimi(["null", "[]", "42"]));
+  assert.equal(r.malformed, 3, "null、数组、标量都算 malformed");
+  assert.equal(r.events, 0);
+});
+
+test("minimax：顶层是 null ⇒ 算 malformed（一行 null 不毁掉整份会话）", () => {
+  // 三种顶层坏数据都试：null / 数组 / 标量——守卫的三个子句各有一个撑着，
+  // 少一个就会有子句被变异器改掉而没人发现。
+  const r = nullLine(() => normalizeMinimax(["null", "[]", "42"]));
+  assert.equal(r.malformed, 3, "null、数组、标量都算 malformed");
+  assert.equal(r.events, 0);
+});
+
+test("opencode：顶层是 null ⇒ 算 malformed（一行 null 不毁掉整份会话）", () => {
+  // 三种顶层坏数据都试：null / 数组 / 标量——守卫的三个子句各有一个撑着，
+  // 少一个就会有子句被变异器改掉而没人发现。
+  const r = nullLine(() => normalizeOpencode(["null", "[]", "42"]));
+  assert.equal(r.malformed, 3, "null、数组、标量都算 malformed");
+  assert.equal(r.events, 0);
 });

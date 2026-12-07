@@ -145,6 +145,8 @@ interface PendingMessage {
 export function normalizeOpencode(lines: Iterable<string>): NormalizedOpencode {
   const events: SessionEvent[] = [];
   const textsByMessage = new Map<string, PendingMessage>();
+  /** messageId → role：v1 的 part 行不带 role，靠 message 行给的这条查表。 */
+  const rolesByMessage = new Map<string, "assistant" | "user">();
   /** 每条 message 的正文按加入顺序收集；报告取 seq 最大的 assistant。 */
   const ordered: Array<{
     seq: number;
@@ -229,6 +231,11 @@ export function normalizeOpencode(lines: Iterable<string>): NormalizedOpencode {
       malformed++;
       continue;
     }
+    if (record === null || typeof record !== "object" || Array.isArray(record)) {
+      // 顶层不是对象（null / 数组 / 标量）⇒ 这行坏掉，算 malformed，不让它毁掉整份会话。
+      malformed++;
+      continue;
+    }
     const table = str(record.table);
     const data = obj(record.data);
 
@@ -245,6 +252,8 @@ export function normalizeOpencode(lines: Iterable<string>): NormalizedOpencode {
       const seq = typeof data.seq === "number" && Number.isFinite(data.seq) ? data.seq : 0;
       if (type !== undefined && TEXT_ROLES.has(type)) {
         const role = type as "assistant" | "user";
+        // 记表：后面的 part 行靠它认 role（v1 的 part 行没有 role 字段）。
+        rolesByMessage.set(id, role);
         const inner = obj(data.data);
         const text = str(inner.text) ?? str(data.text);
         if (text !== undefined) pushText(id, role, text, seq);
@@ -257,7 +266,12 @@ export function normalizeOpencode(lines: Iterable<string>): NormalizedOpencode {
       if (type === "text") {
         const messageId = str(data.messageId) ?? str(data.message_id);
         if (messageId === undefined) continue;
-        const role = str(data.role) === "user" ? "user" : "assistant";
+        // 行内自带 role 就用它（v2）；没有就查 message 行记的表（v1）；再没有才默认 assistant。
+        const inline = str(data.role);
+        const role =
+          inline === "user" || inline === "assistant"
+            ? inline
+            : (rolesByMessage.get(messageId) ?? "assistant");
         const text = str(data.text);
         if (text !== undefined)
           pushText(messageId, role, text, typeof data.seq === "number" ? data.seq : 0);

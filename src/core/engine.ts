@@ -247,12 +247,17 @@ export function childEnvFor(
   return env;
 }
 
-/** 观测 worktree：只取磁盘事实；观测不到 ≠ 干净（dirty 不兜 0）。 */
+/**
+ * 观测 worktree：只取磁盘事实；观测不到 ≠ 干净（dirty 不兜 0）。
+ * repoRoot 串进来是为了让观测钉在受管 admin 目录上（不在孩子目录裸跑 git）；
+ * 没有它就观测不了（captureError），不退回裸跑。
+ */
 export async function captureWorktreeFor(
   git: GitRunner,
   worktree: { path: string; branch: string; baseCommit: string },
+  repoRoot?: string,
 ): Promise<WorktreeInfo> {
-  const probe = await observeWorktree(git, worktree);
+  const probe = await observeWorktree(git, { ...worktree, repoRoot });
   return {
     path: probe.path,
     branch: probe.branch,
@@ -738,6 +743,7 @@ export class TaskEngine {
             this.#repoRoot ?? "",
             attempted.path,
             attempted.branch,
+            this.#storage?.worktreesDir,
           ).catch(() => undefined);
         }
         const r = await this.#registry
@@ -763,6 +769,7 @@ export class TaskEngine {
             this.#repoRoot ?? "",
             prepared.worktree.path,
             prepared.worktree.branch,
+            this.#storage?.worktreesDir,
           ).catch(() => undefined);
         }
         const r = await this.#registry
@@ -1128,7 +1135,7 @@ export class TaskEngine {
     // 观测失败只记 captureError，不回改终态（终态是既成事实）。
     const base = this.#registry.get(taskId)?.worktree;
     if (base) {
-      const receipt = await captureWorktreeFor(this.#git, base);
+      const receipt = await captureWorktreeFor(this.#git, base, this.#repoRoot);
       await this.#registry.submit({ kind: "attach-worktree", id: taskId, worktree: receipt });
     }
     await this.#registry.submit({

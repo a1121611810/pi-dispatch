@@ -178,7 +178,14 @@ export function bashExitCode(
   // 是**行为差异**（该产的不产 / 不该产的产），而不是 TypeError 崩掉——
   // 崩掉会让破坏点跑器记 wrong-red（红在无关异常上），钉不住真正的语义。
   const tracedStatus = (trace as { status?: unknown } | null | undefined)?.status;
-  if (typeof tracedStatus === "number" && Number.isFinite(tracedStatus)) return tracedStatus;
+  if (typeof tracedStatus === "number" && Number.isFinite(tracedStatus)) {
+    // ⑤ 的两条守卫，与 ④ 同一口径：
+    // ① 给了码但形态不对（exitCode:"1" / null）⇒ 不兜底成 trace 的码（那是把失败洗成成功）。
+    if (details.exitCode !== undefined) return undefined;
+    // ② 失败标记配成功码（isError:true 配 status 0）⇒ 自相矛盾 ⇒ 不产。
+    if (tracedStatus === 0 && isError === true) return undefined;
+    return tracedStatus;
+  }
 
   // ⑥ 无 trace 的瞬时命令（find / wc / grep / ls，共 10 条）：只有 isError 显式 false 才算跑通。
   //    **`details.exitCode` 必须缺席**（不只是「不是数字」）：`exitCode: "1"`（字符串）、

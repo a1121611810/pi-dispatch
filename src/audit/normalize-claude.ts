@@ -69,6 +69,11 @@ export function normalizeClaude(lines: Iterable<string>): NormalizedClaude {
       malformed++;
       continue;
     }
+    if (record === null || typeof record !== "object" || Array.isArray(record)) {
+      // 顶层不是对象（null / 数组 / 标量）⇒ 这行坏掉，算 malformed，不让它毁掉整份会话。
+      malformed++;
+      continue;
+    }
     if (cwd === undefined) cwd = str(record.cwd);
     const type = str(record.type);
     if (type !== "assistant" && type !== "user") continue;

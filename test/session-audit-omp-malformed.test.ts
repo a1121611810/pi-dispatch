@@ -332,3 +332,23 @@ test("omp 畸形：十万条 toolCall 无结果 ⇒ 不崩，pending 有界", ()
   const r = normalizeOmp(lines);
   assert.equal(r.events.filter((e) => e.kind === "tool").length, 0);
 });
+
+// ── ⑤ 的两条守卫（与 ④ 同一口径） ───────────────────────────────────────
+
+test("omp 畸形：exitCode 是字符串 + trace.status 0 ⇒ 不产收据（不兜底成成功）", () => {
+  const r = normalizeOmp([
+    sess,
+    bashCall("t1", "pnpm test"),
+    bashRes("t1", { exitCode: "1", trace: { status: 0 } }),
+  ]);
+  assert.equal(bashOf(r.events).length, 0, 'exitCode:"1" 是失败证据，不能被 trace 的 0 洗成成功');
+});
+
+test("omp 畸形：trace.status 0 配 isError:true ⇒ 不产收据（失败标记配成功码）", () => {
+  const r = normalizeOmp([
+    sess,
+    bashCall("t1", "pnpm test"),
+    bashRes("t1", { trace: { status: 0 } }, { isError: true }),
+  ]);
+  assert.equal(bashOf(r.events).length, 0);
+});

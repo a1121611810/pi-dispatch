@@ -16,6 +16,8 @@ import { join } from "node:path";
 // - 转向识别里 `let sawAssistant = false` → `true`：转向条件要求 `userCount > 1`，
 //   而首条 user 处理完 userCount 恰为 1 ⇒ 首条 user 恒不满足条件
 //   ⇒ sawAssistant 的初值在任何可达输入上都不可观测 ⇒ 等价。
+// - role 查表的 `rolesByMessage.get(messageId) ?? "assistant"` → `||`：表里只存
+//   "user"/"assistant"，永远不是空串 ⇒ 两向同值 ⇒ 等价。
 //
 // 变异账（`pnpm mutate:audit` 的等价变异段在文件末尾）：
 //   本文件覆盖 `src/audit/normalize-opencode.ts` 的全部分支；reader（`src/bin/`）不在
@@ -1039,4 +1041,53 @@ test("opencode：转向在报告之后 ⇒ unverified + notes", () => {
   const verdict = audit(result.events, result.report);
   assert.equal(verdict.deliverable, "unverified");
   assert.ok(verdict.notes.includes("report predates last steer"));
+});
+
+// ── 归一化：role 查表（v1 的 part 行不带 role） ───────────────────────────
+
+test("opencode：v1 的 part 行没有 role ⇒ 查 message 行记的表（用户那条是 user）", () => {
+  const lines = [
+    SESSION("v1"),
+    MESSAGE("m1", "user", 1, {}),
+    MESSAGE("m2", "assistant", 2, {}),
+    PART({ type: "text", text: "改一下 http 请求", messageId: "m1", seq: 1 }),
+    PART({ type: "text", text: "已修复。", messageId: "m2", seq: 2 }),
+  ];
+  const result = normalizeOpencode(lines);
+  const msgs = result.events.filter(
+    (e): e is Extract<SessionEvent, { kind: "message" }> => e.kind === "message",
+  );
+  assert.equal(msgs.length, 2);
+  assert.equal(msgs[0]?.role, "user", "用户那条是 user（不是默认的 assistant）");
+  assert.equal(msgs[1]?.role, "assistant");
+  assert.equal(result.report, "已修复。", "报告取 assistant 那句");
+});
+
+test("opencode：part 行的 messageId 查不到 ⇒ 默认 assistant（不当成用户的话）", () => {
+  const lines = [
+    SESSION("v1"),
+    MESSAGE("m1", "user", 1, {}),
+    PART({ type: "text", text: "用户的话", messageId: "m1", seq: 1 }),
+    PART({ type: "text", text: "查不到来源的话", messageId: "m-unknown", seq: 2 }),
+  ];
+  const result = normalizeOpencode(lines);
+  const msgs = result.events.filter(
+    (e): e is Extract<SessionEvent, { kind: "message" }> => e.kind === "message",
+  );
+  const unknown = msgs.find((m) => m.text === "查不到来源的话");
+  assert.equal(unknown?.role, "assistant", "查不到来源 ⇒ 默认 assistant（报告不取用户的话）");
+});
+
+test("opencode：用户最后发言不改变报告（报告只取 assistant 那句）", () => {
+  const lines = [
+    SESSION("v1"),
+    MESSAGE("m1", "user", 1, {}),
+    MESSAGE("m2", "assistant", 2, {}),
+    MESSAGE("m3", "user", 3, {}),
+    PART({ type: "text", text: "干活", messageId: "m1", seq: 1 }),
+    PART({ type: "text", text: "干完了", messageId: "m2", seq: 2 }),
+    PART({ type: "text", text: "继续", messageId: "m3", seq: 3 }),
+  ];
+  const result = normalizeOpencode(lines);
+  assert.equal(result.report, "干完了", "报告是最后一条 assistant，不是用户那句");
 });

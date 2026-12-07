@@ -21,7 +21,7 @@ import { join } from "node:path";
 //   （undefined，两向都给 "unknown"）要么是非空串（恒真，两向同值）⇒ 等价。
 import { test } from "node:test";
 
-import { NotificationCenter } from "../src/core/notifications.ts";
+import { NOTIFICATION_PENDING_MAX, NotificationCenter } from "../src/core/notifications.ts";
 import { TaskRegistry } from "../src/core/registry.ts";
 import { encodeBucket, findProjectRoot, Storage } from "../src/core/storage.ts";
 import type { TaskRecord } from "../src/core/types.ts";
@@ -1733,4 +1733,22 @@ test("适配层：恰好注册 1 个 changelog transformer，非 changelog 面�
     markdown.split("\n"),
   );
   assert.deepEqual(transformers[0]!.fn(markdown, undefined).split("\n"), markdown.split("\n"));
+});
+
+test("deliver：被队列上限挤掉的终态通知要说出来（不能静默丢）", async () => {
+  const registry = new TaskRegistry();
+  const notifications = new NotificationCenter();
+  notifications.attach(registry as never);
+  for (let i = 0; i < NOTIFICATION_PENDING_MAX + 3; i++) {
+    await registry.submit({ kind: "spawn", record: { id: "t" + i, status: "queued", task: "t" } });
+    await registry.submit({ kind: "transition", id: "t" + i, to: "running" });
+    await registry.submit({ kind: "resolve-exit", id: "t" + i, exitCode: 0 });
+  }
+  const sent: string[] = [];
+  deliver(
+    { sendMessage: (m: { content?: string }) => sent.push(m.content ?? "") } as never,
+    notifications,
+  );
+  assert.match(sent[0]!, /挤掉/, "丢掉的条数要出现在通知里（父方得知道有终态没送到）");
+  assert.match(sent[0]!, /3 条/, "丢了几条要说几");
 });

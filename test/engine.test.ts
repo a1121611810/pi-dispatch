@@ -28,6 +28,8 @@ import { dirname, join } from "node:path";
 //   由「引擎：没 storage 时 skippedRecords 是 0（不崩、不编数）」钉住。
 //   shutdown 里 `this.#teardown = true` → false——派发在闸口就被 sessionEndingGate
 //   （读 #ending）拒掉，#teardown 是第二道防线；默认闸口下不可达 ⇒ 等价。
+//   通知队列的 `this.#dropped > 0` → `>=`——丢数为 0 时两边渲染出来都是空的
+//   （挂上 0 也渲染不出字）⇒ 两向同值 ⇒ 等价。
 //   exitDetail 的 `stderrTail.trim().split("\n").pop() ?? ""` → `||`——split 恒返回
 //   至少一个元素，pop() 恒是 string；空串时右值也是 "" ⇒ 两向同值。
 //   prepareIsolationFor 的 `created.error ?? "worktree 创建失败"` → `||`——createWorktree
@@ -59,7 +61,11 @@ import {
   pinBaseCommit,
 } from "../src/core/engine.ts";
 import type { Gate } from "../src/core/gates.ts";
-import { batchBySize, NotificationCenter } from "../src/core/notifications.ts";
+import {
+  batchBySize,
+  NOTIFICATION_PENDING_MAX,
+  NotificationCenter,
+} from "../src/core/notifications.ts";
 import type { MachineReader, MachineSpec } from "../src/core/pool.ts";
 import { TaskRegistry } from "../src/core/registry.ts";
 import { Storage, processStartMs } from "../src/core/storage.ts";
@@ -335,6 +341,22 @@ test("通知：drain 按 100 KB 分批", async () => {
   const batches = nc.drain();
   assert.equal(batches.length, 1);
   assert.equal(batches[0]!.length, 10);
+});
+
+test("通知：队列超上限 ⇒ 丢最旧的，丢数随下一批带出（不能静默丢）", async () => {
+  const registry = new TaskRegistry();
+  const nc = new NotificationCenter();
+  nc.attach(registry as never);
+  for (let i = 0; i < NOTIFICATION_PENDING_MAX + 5; i++) {
+    await registry.submit({ kind: "spawn", record: { id: "t" + i, status: "queued", task: "t" } });
+    await registry.submit({ kind: "transition", id: "t" + i, to: "running" });
+    await registry.submit({ kind: "resolve-exit", id: "t" + i, exitCode: 0 });
+  }
+  assert.equal(nc.pendingCount(), NOTIFICATION_PENDING_MAX, "队列不超上限");
+  const batches = nc.drain();
+  const first = batches[0]![0]!;
+  assert.equal(first.taskId, "t5", "丢的是最旧的 5 条");
+  assert.equal(first.droppedNotifications, 5, "丢的条数带出来了（父方据此知道有终态没收到）");
 });
 
 test("通知：非终态不进队列（queued/running/stopping 都不进）", async () => {
@@ -2000,6 +2022,17 @@ function isolationStorage(): { root: string; project: string; storage: Storage }
   return { root, project, storage: new Storage(join(root, "dispatch"), project) };
 }
 
+/**
+ * 假 git 建盘时把受管 admin 目录造出来：观测要靠它钉住 gitdir
+ * （真实 git 的 <common>/worktrees/<name>/ 里就有 gitdir + commondir 两个指针）。
+ */
+function fakeAdminDir(project: string, worktreePath: string, name = "wt"): void {
+  const admin = join(project, ".git", "worktrees", name);
+  mkdirSync(admin, { recursive: true });
+  writeFileSync(join(admin, "gitdir"), join(worktreePath, ".git") + "\n");
+  writeFileSync(join(admin, "commondir"), "../..\n");
+}
+
 test("golden：默认关——spawn 无第三参", async () => {
   const seen: unknown[][] = [];
   const { engine } = freshEngine({
@@ -2315,7 +2348,13 @@ test("引擎：叫停等名额的任务只归还一次名额（之后启动仍�
 test("引擎：孩子 close 后观测 worktree 并入记录", async () => {
   const { project, storage } = isolationStorage();
   const runner: GitRunner = (args) => {
-    if (args[0] === "worktree" && args[1] === "add") mkdirSync(args[4]!, { recursive: true });
+    if (args[0] === "worktree" && args[1] === "add") {
+      mkdirSync(args[4]!, { recursive: true });
+      fakeAdminDir(project, args[4]!);
+    }
+    if (args[0] === "rev-parse" && args[1] === "--git-common-dir") {
+      return Promise.resolve({ code: 0, stdout: join(project, ".git"), stderr: "" });
+    }
     if (args[0] === "rev-parse" && args[1] === "--verify") {
       return Promise.resolve({ code: 0, stdout: "base123\n", stderr: "" });
     }
@@ -2346,8 +2385,13 @@ test("引擎：观测失败时 dirty 留空（不填 0）", async () => {
   const runner: GitRunner = (args, cwd) => {
     if (args[0] === "worktree" && args[1] === "add") {
       mkdirSync(args[4]!, { recursive: true });
+      fakeAdminDir(project, args[4]!);
       return Promise.resolve({ code: 0, stdout: "", stderr: "" });
     }
+    if (args[0] === "rev-parse" && args[1] === "--git-common-dir") {
+      return Promise.resolve({ code: 0, stdout: join(project, ".git"), stderr: "" });
+    }
+    if (args[0] === "status") throw new Error("git 炸了");
     if (cwd === project) return Promise.resolve({ code: 0, stdout: "base123\n", stderr: "" });
     throw new Error("git 炸了");
   };

@@ -33,9 +33,16 @@ export interface TaskNotification {
   budgetExhausted?: true;
   /** 思考档位回执（只在解析过档位时出现） */
   thinking?: ThinkingReceipt;
+  /**
+   * 被队列上限挤掉的更早通知条数（丢通知 = 父方永远不知道某个任务终态，不能静默丢）。
+   */
+  droppedNotifications?: number;
 }
 
 export const NOTIFICATION_BATCH_MAX_BYTES = 100 * 1024;
+
+/** 待投递队列的上限：超了丢最旧的（丢的条数随下一批带出去）。 */
+export const NOTIFICATION_PENDING_MAX = 1000;
 
 /**
  * 按 JSON 字节数分批：一批的总字节不超过 maxBytes，单条超限也自成一批（不丢）。
@@ -62,6 +69,8 @@ export function batchBySize<T>(items: readonly T[], maxBytes: number): T[][] {
 /** 待投递队列。drain 取走即清。 */
 export class NotificationCenter {
   readonly #pending: TaskNotification[] = [];
+  /** 被上限挤掉的条数：随下一批带出去（父方得知道有终态没收到）。 */
+  #dropped = 0;
 
   /** 挂到 registry：终态变迁进待投递队列。 */
   attach(registry: TaskRegistry): void {
@@ -83,6 +92,11 @@ export class NotificationCenter {
         ...(next.budgetExhausted ? { budgetExhausted: true as const } : {}),
         ...(next.thinking ? { thinking: next.thinking } : {}),
       });
+      // 队列满了就丢最旧的：无限长会把父方的上下文撑爆。
+      while (this.#pending.length > NOTIFICATION_PENDING_MAX) {
+        this.#pending.shift();
+        this.#dropped += 1;
+      }
     });
   }
 
@@ -92,7 +106,14 @@ export class NotificationCenter {
 
   /** 取走全部待投递，按 100 KB 分批。空 = 无事发生。 */
   drain(): TaskNotification[][] {
-    return batchBySize(this.#pending.splice(0), NOTIFICATION_BATCH_MAX_BYTES);
+    const batches = batchBySize(this.#pending.splice(0), NOTIFICATION_BATCH_MAX_BYTES);
+    // 丢过的条数随这一批带出去：父方据此知道「有终态没收到」。
+    const first = batches[0]?.[0];
+    if (first !== undefined && this.#dropped > 0) {
+      first.droppedNotifications = this.#dropped;
+      this.#dropped = 0;
+    }
+    return batches;
   }
 }
 

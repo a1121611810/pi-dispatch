@@ -444,6 +444,10 @@ export function deliver(pi: ExtensionAPI, notifications: NotificationCenter): vo
           n.thinking?.adjusted && n.thinking.requested && n.thinking.effective
             ? `｜思考档位 ${n.thinking.requested}→${n.thinking.effective}`
             : "",
+          // 被队列上限挤掉的终态通知要说出来：不说 ⇒ 父方以为那些任务都收到了通知。
+          n.droppedNotifications
+            ? `｜队列上限挤掉了 ${n.droppedNotifications} 条更早的终态通知（那些任务没收到通知，查 dispatch_list 复核）`
+            : "",
         ].join("");
         return `· 任务 ${n.taskId.slice(0, 8)}… ${n.status}（${new Date(n.at).toLocaleTimeString()}）${hint}`;
       })
