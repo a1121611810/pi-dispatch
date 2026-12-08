@@ -83,6 +83,21 @@ pi 更新面板里的版本说明按终端语言显示。启动 pi 前设 `PI_DI
 **留痕。** 每次被接受的派发在 `~/.pi/dispatch/<项目桶>/` 落一条记录，原子写、压缩归档、重启
 恢复。被闸挡下、或被一次性宿主容量检查退回的派发，在拿到编号之前就返回了，不留记录。
 
+## 学
+
+派发是一个三动词的循环：**派**活、**查**记录、**学**经验。学这一步把历史派发记录蒸成项目级
+经验手册（playbook），手册领头进下一个孩子的 user message。
+
+`playbook refresh`（或 `dispatch_playbook` 工具传 `action: "refresh"`）读这个项目的派发记录，
+按 模型 × 类别 × 判词 聚合，重写 `~/.pi/dispatch/<项目桶>/playbook.md` 里的统计条目。
+`## manual` 节里手写的条目在重刷后原样保留。文件是严格 markdown：每条目必须挂 taskId 依据，
+`playbook check` 把格式错误报出行号；`playbook prune` 不重新统计，只把改过的文件按上限重裁。
+
+`playbook.md` 存在且非空时，它的文本包在 `<pi-dispatch-playbook>` 块里领头孩子的 user
+message——是带判词依据的线索，不是命令。文件不变，块逐字节不变，孩子的前缀缓存接得上。注入
+有条数与字符上限（整条截断不腰斩，手动条目优先）。`dispatch_task` 传 `playbook: false` 可以
+按单关闭；传 `category`（比如「重构」）给这一单标注类别，统计按它分桶——引擎不做启发式归类。
+
 ## 查
 
 子代理最后写的报告是一种自述，收据是 pi 实际观测到它做的事。一次派发结束时有两个分开算的值：
@@ -179,12 +194,14 @@ _包描述是 2026-11-26 对着上游文档核的。上游动得快，用之前�
 | --------------------- | ------------------------------------------------ |
 | `dispatch_task`       | 派一个子代理。`taskDescription` 必填，其余可选。 |
 | `dispatch_list`       | 查记录：状态、时长、用量、报告、收据。           |
+| `dispatch_playbook`   | 重刷、查看、重裁项目经验手册。                   |
 | `dispatch_blackboard` | 读本会话的共享黑板。只读。                       |
 | `dispatch_steer`      | 改在跑孩子的方向。只受理 running。               |
 | `dispatch_stop`       | 停任务：排队中的抽掉，在跑的给信号。             |
 
 `dispatch_task` 的可选参数有 `readOnly`（`strict` 或 `lenient`）、`model`、`thinkingLevel`、
-`timeoutMs`、`projectContext`、`allowScripts`、`isolation`、`blackboard`、`usageBudget`。
+`timeoutMs`、`projectContext`、`allowScripts`、`isolation`、`blackboard`、`category`、
+`playbook`、`usageBudget`。
 
 ## 隔离与黑板
 

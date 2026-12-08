@@ -118,6 +118,7 @@ test("适配层：session_start 触发两次后，turn_end 只剩 1 个 handler"
     assert.deepEqual([...tools.keys()].sort(), [
       "dispatch_blackboard",
       "dispatch_list",
+      "dispatch_playbook",
       "dispatch_read",
       "dispatch_steer",
       "dispatch_stop",
@@ -1274,6 +1275,121 @@ test("适配层：dispatch_list 只回转向收据字段，缺正文、不 stale
     const fresh = records.find((r) => r.id === "steer-fresh-01")!;
     assert.deepEqual(fresh.steers, [{ seq: 1, at: 30, state: "queued", queuedAt: 31 }]);
     assert.ok(!("reportStale" in fresh), "报告不早于转向时不留键（不写 false）");
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});
+
+test("适配层：dispatch_task 的 schema 有 category 与 playbook", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-pb-schema-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const { pi, handlers, tools } = fakePi();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    entry(pi as any);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(home));
+    const def = tools.get("dispatch_task") as {
+      parameters: { properties: Record<string, { type: string; description: string }> };
+    };
+    const category = def.parameters.properties.category!;
+    assert.equal(category.type, "string");
+    assert.match(category.description, /类别/, "类别标签写清楚");
+    assert.match(category.description, /不做启发式归类/, "引擎不替调用方归类");
+    const playbook = def.parameters.properties.playbook!;
+    assert.equal(playbook.type, "boolean");
+    assert.match(playbook.description, /false/, "按单关闭写清楚");
+    assert.match(playbook.description, /缺省注入/, "默认开写清楚");
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});
+
+test("适配层：dispatch_playbook 的 refresh / read / prune 走通（同一个桶）", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-pb-tool-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const { pi, handlers, tools } = fakePi();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    entry(pi as any);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(home));
+    const def = tools.get("dispatch_playbook") as {
+      execute: (
+        id: string,
+        args: unknown,
+      ) => Promise<{ content: Array<{ type: string; text: string }> }>;
+    };
+    const payloadOf = async (args: unknown): Promise<Record<string, unknown>> =>
+      JSON.parse((await def.execute("call", args)).content[0]!.text) as Record<string, unknown>;
+    const before = await payloadOf({ action: "read" });
+    assert.equal(before.exists, false, "还没有手册");
+    const refreshed = await payloadOf({ action: "refresh" });
+    assert.equal(refreshed.totalRecords, 0, "空桶蒸出零条");
+    assert.ok(String(refreshed.path).endsWith("playbook.md"), "落点在桶根");
+    const read = await payloadOf({ action: "read" });
+    assert.equal(read.exists, true);
+    assert.ok(String(read.markdown).includes("# pi-dispatch playbook"));
+    const pruned = await payloadOf({ action: "prune" });
+    assert.equal(pruned.kept, 0);
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});
+
+test("适配层：dispatch_task 的 category 错值被闸拒（不 coerce）", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-pb-gate-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const { pi, handlers, tools } = fakePi();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    entry(pi as any);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(home));
+    const def = tools.get("dispatch_task") as {
+      execute: (
+        id: string,
+        args: unknown,
+      ) => Promise<{ content: Array<{ type: string; text: string }> }>;
+    };
+    // 同时给一个必拒的 usageBudget：category 闸排在预算闸前——
+    // 透传在 ⇒ 拒因是 category；透传被吞 ⇒ 拒因变成 usageBudget。两种结局都不起子代理。
+    const badCategory = JSON.parse(
+      (await def.execute("call_1", { taskDescription: "干活", category: 42, usageBudget: {} }))
+        .content[0]!.text,
+    ) as { status?: string; errorMessage?: string };
+    assert.equal(badCategory.status, "rejected", "非字符串类别要拒");
+    assert.match(badCategory.errorMessage ?? "", /category/, "拒因是 category（透传没吞）");
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});
+
+test("适配层：dispatch_task 的 playbook 错值被闸拒（不 coerce）", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-pb-gate2-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const { pi, handlers, tools } = fakePi();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    entry(pi as any);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(home));
+    const def = tools.get("dispatch_task") as {
+      execute: (
+        id: string,
+        args: unknown,
+      ) => Promise<{ content: Array<{ type: string; text: string }> }>;
+    };
+    const badPlaybook = JSON.parse(
+      (await def.execute("call_1", { taskDescription: "干活", playbook: "false" })).content[0]!
+        .text,
+    ) as { status?: string; errorMessage?: string };
+    assert.equal(badPlaybook.status, "rejected", '"false" 字符串不许当 false 用');
+    assert.match(badPlaybook.errorMessage ?? "", /playbook/);
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;

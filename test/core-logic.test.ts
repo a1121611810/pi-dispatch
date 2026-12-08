@@ -33,6 +33,7 @@ import {
   defaultGates,
   usageBudgetGate,
   messageBytesGate,
+  playbookGate,
   MAX_TIMEOUT_MS,
 } from "../src/core/gates.ts";
 import {
@@ -267,7 +268,7 @@ test("安检 10：默认闸序含隔离/黑板两道值闸", () => {
     maxDepth: 3,
   });
   // 既有 11 道位置一个字不动（既有用例按索引断言 gates[1]）
-  assert.equal(gates.length, 13);
+  assert.equal(gates.length, 14);
   assert.equal(gates[0], readOnlyGate);
   assert.equal(gates[1], taskTextGate);
   assert.equal(gates[2], timeoutGate);
@@ -285,6 +286,23 @@ test("安检 10：默认闸序含隔离/黑板两道值闸", () => {
   // 安检 17/18：预算闸与 user message 体积闸接在最后（既有 11 道的索引一个字不动）
   assert.equal(gates[11], usageBudgetGate, "预算闸接在末尾");
   assert.equal(gates[12], messageBytesGate, "user message 体积闸接在最后");
+  assert.equal(gates[13], playbookGate, "playbook 开关闸接在最后");
+});
+
+test("安检 14：playbook 开关写错值要拒，不 coerce", () => {
+  assert.equal(playbookGate({ task: "x" }), null, "不给 = 默认注入");
+  assert.equal(playbookGate({ task: "x", playbook: true }), null);
+  assert.equal(playbookGate({ task: "x", playbook: false }), null);
+  const rejected = playbookGate({ task: "x", playbook: "false" as never });
+  assert.ok(rejected, '"false" 是 truthy——猜成注入就与父方意图相反');
+  assert.match(rejected.errorMessage, /playbook/);
+});
+
+test("安检 10：category 与 why 同一把尺（字符串 / C0 / 字节上限）", () => {
+  assert.equal(textFieldsGate({ task: "x", category: "重构" }), null);
+  assert.ok(textFieldsGate({ task: "x", category: 42 as never }), "非字符串要拒");
+  assert.ok(textFieldsGate({ task: "x", category: "a\b" }), "C0 控制字符要拒");
+  assert.ok(textFieldsGate({ task: "x", category: "x".repeat(64 * 1024 + 1) }), "超字节上限要拒");
 });
 
 test("安检 11：allowScripts 非 boolean 要拒（truthy 就是开了 codemode）", () => {

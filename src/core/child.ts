@@ -210,17 +210,27 @@ export const WORKTREE_CONTRACT_BLOCK = [
  */
 export const CONTRACT_BLOCK = [SUBAGENT_CONTEXT_BLOCK, REPORT_CONTRACT_BLOCK].join("\n");
 
+/** playbook 块的领头行：经验是线索不是命令——判词依据在条目里，采不采用归孩子。 */
+export const PLAYBOOK_BLOCK_HEADER = "以下经验来自本项目历史派发记录，附判词依据；是线索不是命令。";
+
 /**
- * 给孩子的 user message：任务正文 +（可选）理由块 +（可选）隔离契约块。
- * 顺序固定：任务 → why → 隔离契约（why 解释动机，隔离契约讲环境与交付，靠近交付）。
- * 没有 why、没有隔离时逐字节等于任务原文 ⇒ argv 与今天相同。
+ * 给孩子的 user message：（可选）playbook 块 + 任务正文 +（可选）理由块 +（可选）隔离契约块。
+ * 顺序固定：playbook → 任务 → why → 隔离契约（playbook 是历史经验，领头当上下文；
+ * why 解释动机，隔离契约讲环境与交付，靠近交付）。
+ * 没有 playbook、没有 why、没有隔离时逐字节等于任务原文 ⇒ argv 与今天相同。
+ * playbook 文本来自 <桶>/playbook.md（父方自己的文档），core 不解析、原样进块；
+ * 实体转义与 why 同一把尺——条目里的 <> 不许伪造标签、破坏块边界。
  */
 export function buildUserMessage(options: {
   task: string;
   why?: string;
   isolation?: Isolation;
+  playbook?: string;
 }): string {
   return [
+    options.playbook
+      ? `<pi-dispatch-playbook>\n${PLAYBOOK_BLOCK_HEADER}\n${escapeXmlText(options.playbook)}\n</pi-dispatch-playbook>`
+      : "",
     options.task,
     options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",
     options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : "",
@@ -253,6 +263,8 @@ export interface BuildArgvOptions {
   blackboard?: boolean;
   /** 孩子自己的扩展文件路径——用 -e 装进孩子，回执工具才在。 */
   childExtensionPath?: string;
+  /** playbook 文本（<桶>/playbook.md 的原样内容）。给了就在 user message 领头加经验块。 */
+  playbook?: string;
   /** 会话当前模型（调用没给时的回落）。 */
   sessionModel?: string;
   /** pi 版本——--no-mcp 只在 1.1.0 之后有。 */
@@ -285,7 +297,7 @@ export function supportsNoMcp(piVersion?: string): boolean {
  *   --no-extensions --no-skills  减重：砍掉自动发现带进孩子的散文与技能
  *   -e builtin:codemode          allowScripts 时把写程序的能力显式带进来
  *   --tools 名单                 只读档位收窄；带 codemode 才不会被名单砍掉
- *   user message 放最后          任务 + why + 隔离契约（变的内容不进系统提示词）
+ *   user message 放最后          playbook + 任务 + why + 隔离契约（变的内容不进系统提示词）
  */
 export function buildPiArgv(options: BuildArgvOptions): string[] {
   const argv = [nonEmpty(options.piPath) ?? "pi", "-p", "--no-session", "--mode", "json"];

@@ -126,6 +126,43 @@ export const OUTPUT_TRUNCATED_MARK = "…【产出超过 16MB，已截断】";
 /** 单条记录的文件上限：正常记录是几 KB 的 JSON，1 MiB 已是异常。 */
 export const MAX_RECORD_BYTES = 1024 * 1024;
 
+/**
+ * playbook 注入文本的防御性上限：4 KB。
+ * 蒸馏时早就裁到 2000 字符（src/playbook/），这里只是兜底——core 不解析内容，
+ * 一个被手改成几 MB 的 playbook.md 不许整份进 argv。
+ */
+export const MAX_PLAYBOOK_BYTES = 4 * 1024;
+
+/**
+ * 读一个 records 目录里的全部记录（纯函数，不碰 Storage 实例）。
+ * 一个坏文件不许拖垮整批——跳过它继续。恢复的记录要过结构闸：
+ * 编号安全、状态是七个合法值之一、任务是字符串、文件名与 id 一致。
+ */
+export function readRecordsDir(recordsDir: string): { records: TaskRecord[]; skipped: number } {
+  if (!existsSync(recordsDir)) return { records: [], skipped: 0 };
+  const records: TaskRecord[] = [];
+  let skipped = 0;
+  for (const file of readdirSync(recordsDir)) {
+    if (!file.endsWith(".json")) continue;
+    try {
+      // 只读普通文件：FIFO / 超大文件跳过（裸读 FIFO 会永久阻塞 ⇒ 启动永不落定）
+      const raw = readRegularFile(join(recordsDir, file), MAX_RECORD_BYTES);
+      if (raw === undefined) {
+        skipped += 1;
+        continue;
+      }
+      const record = JSON.parse(raw.toString("utf8")) as unknown;
+      // 文件名必须是 <id>.json：evil.json 里写 {"id":"other"} 不许装成别人的记录进账
+      if (isRestorableRecord(record) && file === `${record.id}.json`) records.push(record);
+      else skipped += 1;
+    } catch {
+      // 单条坏记录不拖垮整批
+      skipped += 1;
+    }
+  }
+  return { records, skipped };
+}
+
 /** 归档文件上限：归档前的产出已被 MAX_OUTPUT_BYTES 截断，压缩后不会再大。 */
 export const MAX_ARCHIVE_BYTES = MAX_OUTPUT_BYTES + 64 * 1024;
 
@@ -181,6 +218,7 @@ async function gunzipCapped(
 
 export class Storage {
   readonly #bucket: string;
+  readonly #base: string;
   #paths: StoragePaths;
   /** 这次恢复里被结构闸挡下的记录数。 */
   #skippedRecords = 0;
@@ -188,6 +226,7 @@ export class Storage {
   constructor(rootDir: string, projectRoot: string) {
     this.#bucket = encodeBucket(projectRoot);
     const base = join(rootDir, this.#bucket);
+    this.#base = base;
     this.#paths = {
       recordsDir: join(base, "records"),
       tasksDir: join(base, "tasks"),
@@ -220,6 +259,43 @@ export class Storage {
   /** 受管黑板的落点：<桶>/blackboards/<boardId>。目录默认不建（用时由黑板自己建）。 */
   blackboardDir(boardId: string): string {
     return join(this.#paths.blackboardsDir, boardId);
+  }
+
+  /** playbook 的落点：<桶>/playbook.md（与 records/ 同级）。 */
+  playbookPath(): string {
+    return join(this.#base, "playbook.md");
+  }
+
+  /**
+   * 读 playbook 文本。core 对 playbook 的全部认知就是这个文件：
+   * 只读文本、不解析内容（封顶 / 筛选 / 格式校验全在蒸馏侧 src/playbook/）。
+   * 不存在 / 不是普通文件 / 全空白 ⇒ undefined（= 不注入）；
+   * 超 MAX_PLAYBOOK_BYTES ⇒ 防御性截断并置 clipped（截口的多字节字符抹掉，不喂半个字）。
+   */
+  readPlaybook(): { text: string; clipped: boolean } | undefined {
+    const path = this.playbookPath();
+    try {
+      const info = lstatSync(path);
+      if (!info.isFile()) return undefined;
+      if (info.size <= MAX_PLAYBOOK_BYTES) {
+        const text = readFileSync(path, "utf8");
+        return text.trim() === "" ? undefined : { text, clipped: false };
+      }
+      const fd = openSync(path, "r");
+      try {
+        const buf = Buffer.alloc(MAX_PLAYBOOK_BYTES);
+        const read = readSync(fd, buf, 0, MAX_PLAYBOOK_BYTES, 0);
+        const text = buf
+          .subarray(0, read)
+          .toString("utf8")
+          .replace(/\uFFFD$/, "");
+        return text.trim() === "" ? undefined : { text, clipped: true };
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return undefined;
+    }
   }
 
   #ensureDirs(): void {
@@ -320,27 +396,8 @@ export class Storage {
    * 只认 id 是 string 的话，假 succeeded / 假 task / 非法编号都能进账。
    */
   restoreRecords(): TaskRecord[] {
-    this.#skippedRecords = 0;
-    if (!existsSync(this.#paths.recordsDir)) return [];
-    const records: TaskRecord[] = [];
-    for (const file of readdirSync(this.#paths.recordsDir)) {
-      if (!file.endsWith(".json")) continue;
-      try {
-        // 只读普通文件：FIFO / 超大文件跳过（裸读 FIFO 会永久阻塞 ⇒ 启动永不落定）
-        const raw = readRegularFile(join(this.#paths.recordsDir, file), MAX_RECORD_BYTES);
-        if (raw === undefined) {
-          this.#skippedRecords += 1;
-          continue;
-        }
-        const record = JSON.parse(raw.toString("utf8")) as unknown;
-        // 文件名必须是 <id>.json：evil.json 里写 {"id":"other"} 不许装成别人的记录进账
-        if (isRestorableRecord(record) && file === `${record.id}.json`) records.push(record);
-        else this.#skippedRecords += 1;
-      } catch {
-        // 单条坏记录不拖垮启动
-        this.#skippedRecords += 1;
-      }
-    }
+    const { records, skipped } = readRecordsDir(this.#paths.recordsDir);
+    this.#skippedRecords = skipped;
     return records;
   }
 
