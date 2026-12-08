@@ -1,6 +1,6 @@
 {
   "name": "@goodali/pi-dispatch",
-  "version": "0.7.7",
+  "version": "0.7.8",
   "description": "Programmable subagent dispatch for pi: queue, spawn, watch, stop, and account for child agents",
   "keywords": [
     "agent",
@@ -28,6 +28,7 @@
     "url": "git+https://github.com/a1121611810/pi-dispatch.git"
   },
   "bin": {
+    "playbook": "./dist/playbook.js",
     "session-audit": "./dist/session-audit.js"
   },
   "files": [

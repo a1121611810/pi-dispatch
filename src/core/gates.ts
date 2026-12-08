@@ -61,12 +61,13 @@ export const allowScriptsGate: Gate = (input) =>
     : null;
 
 /**
- * 10 · 会进 argv / 附加块的文本字段（model / thinkingLevel / why）。
+ * 10 · 会进 argv / 附加块 / 记录的文本字段（model / thinkingLevel / why / category）。
  * 必须是字符串：非字符串会在铸编号之后 .trim/.replace 抛错 ⇒ 记成 failed 而不是 rejected，
  * 留下一条没用的记录。带 C0 控制字符的也不许进命令行。
+ * category 不进 argv，但它会进 playbook 统计与条目——口径与 why 同一把尺。
  */
 export const textFieldsGate: Gate = (input) => {
-  for (const field of ["model", "thinkingLevel", "why"] as const) {
+  for (const field of ["model", "thinkingLevel", "why", "category"] as const) {
     const value = input[field];
     if (value === undefined) continue;
     if (typeof value !== "string")
@@ -77,6 +78,15 @@ export const textFieldsGate: Gate = (input) => {
   }
   return null;
 };
+
+/**
+ * 14 · playbook 开关是布尔吗。
+ * 写成 "false" 不猜：truthy 的 "false" 会被当成「注入」，与父方意图相反——拒掉。
+ */
+export const playbookGate: Gate = (input) =>
+  input.playbook !== undefined && typeof input.playbook !== "boolean"
+    ? rejection(`invalid playbook value: ${String(input.playbook)}（必须是 boolean，不 coerce）`)
+    : null;
 
 /**
  * 11 · 项目上下文档位的值合法吗。
@@ -192,6 +202,7 @@ export function defaultGates(deps: {
     projectContextGate,
     usageBudgetGate,
     messageBytesGate,
+    playbookGate,
   ];
 }
 

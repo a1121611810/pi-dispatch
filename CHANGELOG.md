@@ -4,6 +4,13 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.7.8] - 2026-12-08
+
+### Added
+
+- Playbook: past dispatch records are distilled into a per-project playbook that leads the next child's user message. `dispatch_task` accepts `category` (a caller label the stats bucket by) and `playbook: false` (opts a single dispatch out); records now carry the effective `model`, the `category`, and a `playbook` receipt (hash, bytes, clipped) when an injection happened.
+- A `dispatch_playbook` tool and a `playbook` CLI (`refresh` / `read` / `prune` / `check`) distill, inspect, and re-cap the playbook. The file is strict markdown: every entry carries evidence task ids, format errors are reported with line numbers, and hand-written entries survive a refresh.
+
 ## [0.7.7] - 2026-12-07
 
 ### Fixed

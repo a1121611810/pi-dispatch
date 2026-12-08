@@ -5,6 +5,13 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.7.8] - 2026-12-08
+
+### 新增
+
+- 经验手册（playbook）：历史派发记录蒸成项目级手册，领头注入下一个孩子的 user message。`dispatch_task` 新增 `category`（调用方标注，统计按它分桶）与 `playbook: false`（按单关闭）；注入发生时，记录带生效 `model`、`category` 与 `playbook` 回执（hash、字节数、是否截断）。
+- 新增 `dispatch_playbook` 工具与 `playbook` CLI（`refresh` / `read` / `prune` / `check`）：蒸馏、查看、重裁手册。文件是严格 markdown：每条目挂 taskId 依据，格式错误报行号，手写的条目在重刷后保留。
+
 ## [0.7.7] - 2026-12-07
 
 ### 修复

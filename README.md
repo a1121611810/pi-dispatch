@@ -88,6 +88,27 @@ tool calls are not interrupted. Up to 4096 characters per message, 16 messages p
 with atomic writes, compressed archives, and restore on restart. A dispatch rejected before it is
 assigned an id — by a gate, or by the one-shot capacity check — leaves no record.
 
+## Learn
+
+Dispatch is a loop with three verbs: **dispatch** work, **inspect** the records, **learn** from
+them. The learn step distills past dispatch records into a per-project playbook, and the playbook
+leads the next child's user message.
+
+`playbook refresh` (or the `dispatch_playbook` tool with `action: "refresh"`) reads the project's
+dispatch records, aggregates them by model × category × deliverable, and rewrites the stats
+entries of `~/.pi/dispatch/<project bucket>/playbook.md`. Entries written by hand in the
+`## manual` section survive a refresh. The file is strict markdown: every entry carries its
+evidence task ids, and `playbook check` reports format errors with line numbers. `playbook prune`
+re-caps a hand-edited file without re-distilling.
+
+When `playbook.md` exists and is not empty, its text leads the child's user message inside a
+`<pi-dispatch-playbook>` block — clues with evidence, not commands. The block is byte-identical
+across dispatches until the file changes, so the child's prompt prefix stays cacheable. The
+injected selection is capped (20 entries / 2000 characters, whole entries, manual entries first).
+Pass `playbook: false` to `dispatch_task` to opt a single dispatch out. Tag a dispatch with
+`category` (for example `refactor`) and the stats bucket by it; the engine does no heuristic
+classification.
+
 ## Audit
 
 The final report a child writes is a claim. The receipts are what pi observed it do. A dispatch
@@ -205,13 +226,14 @@ quickly; verify before relying on any claim here._
 | --------------------- | ----------------------------------------------------------------------------- |
 | `dispatch_task`       | Dispatch a child. `taskDescription` is required; everything else is optional. |
 | `dispatch_list`       | Read records: status, duration, usage, report, receipts.                      |
+| `dispatch_playbook`   | Refresh, read, or prune the project playbook.                                 |
 | `dispatch_blackboard` | Read this session's shared blackboard. Read-only.                             |
 | `dispatch_steer`      | Change a running child's direction. Running tasks only.                       |
 | `dispatch_stop`       | Stop a task: remove it from the queue, or signal it.                          |
 
 Optional `dispatch_task` parameters include `readOnly` (`strict` or `lenient`), `model`,
-`thinkingLevel`, `timeoutMs`, `projectContext`, `allowScripts`, `isolation`, `blackboard`, and
-`usageBudget`.
+`thinkingLevel`, `timeoutMs`, `projectContext`, `allowScripts`, `isolation`, `blackboard`,
+`category`, `playbook`, and `usageBudget`.
 
 ## Isolation and blackboard
 

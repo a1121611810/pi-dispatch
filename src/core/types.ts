@@ -62,6 +62,19 @@ export type ProjectContext = "auto" | "none";
 export type Isolation = "worktree";
 
 /**
+ * playbook 注入回执。只在实际注入了 playbook 时出现——
+ * 没注入（文件不在 / 空调用方关了）记录里就没有这个键。
+ */
+export interface PlaybookReceipt {
+  /** 注入内容的稳定 hash（sha256 十六进制）——两次派发内容相同则 hash 相同。 */
+  hash: string;
+  /** 注入内容的字节数（UTF-8）。 */
+  bytes: number;
+  /** 注入文本撞上防御性上限被截断过（蒸馏时早裁好了，这是兜底）。 */
+  clipped?: true;
+}
+
+/**
  * worktree 的观测回执。
  * 字段观测不到就留 undefined——**观测不到 ≠ 干净**（没测到脏，不能报 0）。
  */
@@ -114,6 +127,10 @@ export interface DispatchInput {
   blackboard?: boolean;
   /** 用量预算。不给 = 不设限（受理时钉死，排队期间改不动）。 */
   usageBudget?: UsageBudget;
+  /** 调用方标注的类别标签：进记录，playbook 统计按它分桶。引擎不做启发式归类。 */
+  category?: string;
+  /** 给 false = 这一单不注入 playbook。不给 = 默认注入（文件存在且非空时）。 */
+  playbook?: boolean;
 }
 
 /** 安检不过时的理由。 */
@@ -339,6 +356,12 @@ export interface TaskRecord {
   budgetExhausted?: true;
   /** 思考档位回执（只在解析过档位时出现） */
   thinking?: ThinkingReceipt;
+  /** 生效模型：受理时钉死（含回落到会话模型后的值）。只在解析得出模型时出现。 */
+  model?: string;
+  /** 调用方标注的类别标签（只在给了时出现） */
+  category?: string;
+  /** playbook 注入回执（只在实际注入了 playbook 时出现） */
+  playbook?: PlaybookReceipt;
 }
 
 /** 派发的结果。长驻模式返回 handle，一次性模式返回完整结果。 */

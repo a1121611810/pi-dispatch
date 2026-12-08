@@ -39,11 +39,13 @@ import {
   findProjectRoot,
   isPidAlive,
   isSafeTaskId,
+  MAX_PLAYBOOK_BYTES,
   MAX_OUTPUT_BYTES,
   OUTPUT_TRUNCATED_MARK,
   parseProcStatStarttime,
   processStartMs,
   psLstartEnv,
+  readRecordsDir,
   Storage,
 } from "../src/core/storage.ts";
 import type { TaskRecord } from "../src/core/types.ts";
@@ -707,4 +709,76 @@ test("归档：hasArchivedRecord 看的是压缩档在不在", () => {
   assert.equal(storage.hasArchivedRecord("a"), true, "归档了");
   assert.equal(storage.hasArchivedRecord("b"), false);
   assert.equal(storage.hasArchivedRecord("../evil"), false, "编号不安全时不碰盘");
+});
+
+// ── playbook：core 的唯一认知 = 一个可选文本文件 ─────────────────────────
+
+test("playbook：playbookPath 在桶根（与 records/ 同级）", () => {
+  const { storage } = freshStorage();
+  assert.equal(
+    storage.playbookPath(),
+    join(storage.recordPath("x").replace(/records.*$/, ""), "playbook.md"),
+  );
+});
+
+test("playbook：文件不在 / 全空白 ⇒ undefined（不注入）", () => {
+  const { storage } = freshStorage();
+  assert.equal(storage.readPlaybook(), undefined, "文件不在");
+  mkdirSync(dirname(storage.playbookPath()), { recursive: true });
+  writeFileSync(storage.playbookPath(), "  \n\n  ", "utf8");
+  assert.equal(storage.readPlaybook(), undefined, "全空白等于没有");
+});
+
+test("playbook：正常文件原样读回，不解析内容", () => {
+  const { storage } = freshStorage();
+  const text = "# 手册\n\n- [manual] 经验〔依据: t-1〕\n";
+  mkdirSync(dirname(storage.playbookPath()), { recursive: true });
+  writeFileSync(storage.playbookPath(), text, "utf8");
+  assert.deepEqual(storage.readPlaybook(), { text, clipped: false });
+});
+
+test("playbook：超 4KB 防御性截断并置 clipped（不整份进 argv）", () => {
+  const { storage } = freshStorage();
+  const text = `头${"长".repeat(MAX_PLAYBOOK_BYTES)}尾`;
+  mkdirSync(dirname(storage.playbookPath()), { recursive: true });
+  writeFileSync(storage.playbookPath(), text, "utf8");
+  const read = storage.readPlaybook();
+  assert.ok(read, "读得到");
+  assert.equal(read.clipped, true, "截断要置 clipped");
+  assert.ok(Buffer.byteLength(read.text, "utf8") <= MAX_PLAYBOOK_BYTES, "字节数卡在上限内");
+  assert.ok(!read.text.includes("尾"), "截掉的尾不在");
+  assert.ok(!read.text.endsWith("\uFFFD"), "截口不喂半个字");
+});
+
+test("playbook：路径上是目录 / 符号链接 ⇒ undefined（不跟随、不阻塞）", () => {
+  const { root, storage } = freshStorage();
+  mkdirSync(storage.playbookPath(), { recursive: true });
+  assert.equal(storage.readPlaybook(), undefined, "目录当没有");
+  rmSync(storage.playbookPath(), { recursive: true });
+  const secret = join(root, "secret.md");
+  writeFileSync(secret, "机密", "utf8");
+  symlinkSync(secret, storage.playbookPath());
+  assert.equal(storage.readPlaybook(), undefined, "符号链接不跟随");
+});
+
+// ── readRecordsDir：restoreRecords 的纯函数面（蒸馏侧共用） ──────────────
+
+test("readRecordsDir：好记录收、坏记录跳，条数记账", () => {
+  const { storage } = freshStorage();
+  storage.persistRecord(record("a"));
+  storage.persistRecord(record("b", "failed"));
+  const dir = join(storage.recordPath("a"), "..");
+  writeFileSync(join(dir, "bad.json"), "{ 不是 json", "utf8");
+  writeFileSync(
+    join(dir, "c.json"),
+    JSON.stringify({ id: "other", status: "succeeded", task: "t" }),
+  );
+  const { records, skipped } = readRecordsDir(dir);
+  assert.deepEqual(records.map((r) => r.id).sort(), ["a", "b"], "文件名与 id 对不上的不许进账");
+  assert.equal(skipped, 2, "坏 JSON + 文件名/id 不符各跳一条");
+});
+
+test("readRecordsDir：目录不在 ⇒ 空账（不是错）", () => {
+  const { root } = freshStorage();
+  assert.deepEqual(readRecordsDir(join(root, " nowhere ")), { records: [], skipped: 0 });
 });

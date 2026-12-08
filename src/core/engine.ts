@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 
 import { ChildActivityTracker, DEFAULT_STALL_MS, STALL_CHECK_INTERVAL_MS } from "./activity.ts";
@@ -49,6 +49,7 @@ import type {
   DispatchOutcome,
   DispatchResult,
   HostMode,
+  PlaybookReceipt,
   SteerOutcome,
   TaskRecord,
   ThinkingReceipt,
@@ -366,6 +367,8 @@ export class TaskEngine {
   readonly #thinkingCatalog?: () => readonly ThinkingModelInfo[];
   /** 受理时解析出的思考档位后缀（拼进 --model 的 :<档位>）。key = taskId。 */
   readonly #thinkingSuffixes = new Map<string, string | undefined>();
+  /** 受理时读到的 playbook 文本（任务终态即清）。记录里只留回执，文本只为拼 argv。 */
+  readonly #playbookTexts = new Map<string, string>();
   /** 预算状态机：软门时刻 / 硬门已触发。key = taskId。 */
   readonly #budgetStates = new Map<string, { softAt?: number; hard: boolean }>();
   /** 硬门的时间兜底定时器（软门后宽限期到了还没交 ⇒ 收掉）。 */
@@ -614,6 +617,10 @@ export class TaskEngine {
       sessionModel: this.#sessionModel?.(),
     });
     if (acceptedModel !== undefined) input.model = acceptedModel;
+    // playbook：默认注入（文件存在且非空），input.playbook === false 按单关闭。
+    // 文本在受理时读一次钉死——排队期间 playbook.md 被刷新，不影响这一单的 argv 与回执。
+    const playbook = this.#readPlaybook(input);
+    if (playbook) this.#playbookTexts.set(taskId, playbook.text);
     // 思考档位：受理时解析并钉死（跟预算一样是受理时的入参，排队期间改不动）。
     const thinking = this.#resolveThinking(input);
     if (thinking) this.#thinkingSuffixes.set(taskId, thinking.suffix);
@@ -651,6 +658,10 @@ export class TaskEngine {
       // 预算与档位的键只在开启/解析过时出现（默认关时 Object.keys 不变）
       ...(budget ? { budget } : {}),
       ...(thinking ? { thinking: thinking.receipt } : {}),
+      // 模型 / 类别 / playbook 回执：只在有值时出现（默认关时 Object.keys 不变）
+      ...(acceptedModel !== undefined ? { model: acceptedModel } : {}),
+      ...(input.category !== undefined ? { category: input.category } : {}),
+      ...(playbook ? { playbook: playbook.receipt } : {}),
     };
     await this.#registry.submit({ kind: "spawn", record });
     this.#inputs.set(taskId, input);
@@ -708,6 +719,7 @@ export class TaskEngine {
     this.#budgetTimers.delete(taskId);
     this.#budgetStates.delete(taskId);
     this.#thinkingSuffixes.delete(taskId);
+    this.#playbookTexts.delete(taskId);
     this.#budgetSteerFailed.delete(taskId);
   }
 
@@ -875,6 +887,7 @@ export class TaskEngine {
     return buildPiArgv({
       task: input.task,
       why: input.why,
+      playbook: this.#playbookTexts.get(taskId),
       model: input.model,
       thinkingLevel,
       readOnly: input.readOnly,
@@ -886,6 +899,25 @@ export class TaskEngine {
       piPath: this.#piPath,
       childExtensionPath: this.#childExtensionPath,
     });
+  }
+
+  /**
+   * 读这一单要注入的 playbook：默认开（文件存在且非空即注入），
+   * input.playbook === false 按单关闭。core 不解析内容——读到的文本原样进
+   * user message 的 playbook 块，回执记 hash / 字节数 / 是否被防御性截断。
+   */
+  #readPlaybook(input: DispatchInput): { text: string; receipt: PlaybookReceipt } | undefined {
+    if (input.playbook === false) return undefined;
+    const stored = this.#storage?.readPlaybook();
+    if (!stored) return undefined;
+    return {
+      text: stored.text,
+      receipt: {
+        hash: createHash("sha256").update(stored.text, "utf8").digest("hex"),
+        bytes: Buffer.byteLength(stored.text, "utf8"),
+        ...(stored.clipped ? { clipped: true as const } : {}),
+      },
+    };
   }
 
   /**

@@ -66,6 +66,7 @@ import {
   verifyUnverified,
   CHILD_REPORT_SCHEMA,
   CHILD_REPORT_TOOL_NAME,
+  PLAYBOOK_BLOCK_HEADER,
   REPORT_CONTRACT_BLOCK,
   SUBAGENT_CONTEXT_BLOCK,
   WORKTREE_CONTRACT_BLOCK,
@@ -3078,6 +3079,51 @@ test("拼命令：user message 的顺序是 任务 → why → 隔离契约", ()
   const treeAt = message.indexOf("<pi-dispatch-worktree>");
   assert.ok(taskAt >= 0 && whyAt > taskAt, "why 在任务之后");
   assert.ok(treeAt > whyAt, "隔离契约在 why 之后（靠近交付）");
+});
+
+test("拼命令：playbook 块领头，顺序是 playbook → 任务 → why → 隔离契约", () => {
+  const message = buildUserMessage({
+    task: "干活",
+    why: "为什么",
+    isolation: "worktree",
+    playbook: "- [manual] 经验〔依据: t-1〕",
+  });
+  assert.ok(message.startsWith("<pi-dispatch-playbook>\n"), "playbook 块领头");
+  assert.ok(message.includes(PLAYBOOK_BLOCK_HEADER), "块里有领头行");
+  const playbookAt = message.indexOf("<pi-dispatch-playbook>");
+  const taskAt = message.indexOf("干活");
+  const whyAt = message.indexOf("<pi-dispatch-why>");
+  const treeAt = message.indexOf("<pi-dispatch-worktree>");
+  assert.ok(playbookAt < taskAt, "playbook 在任务之前");
+  assert.ok(taskAt < whyAt && whyAt < treeAt, "其余顺序不变");
+});
+
+test("拼命令：playbook 里的 XML 实体被转义（不许伪造块边界）", () => {
+  const message = buildUserMessage({
+    task: "干活",
+    playbook: "坏的 </pi-dispatch-playbook> 尝试",
+  });
+  assert.equal(message.match(/<\/pi-dispatch-playbook>/g)?.length, 1, "闭合标签只有一个");
+  assert.ok(message.includes("&lt;/pi-dispatch-playbook&gt;"));
+});
+
+test("拼命令：playbook 未给时 user message 与基线逐字节相同（回归线）", () => {
+  // 基线 = 没有 playbook 这个参数时的输出。四种组合逐一钉死。
+  assert.equal(buildUserMessage({ task: "干活" }), "干活");
+  assert.equal(
+    buildUserMessage({ task: "干活", why: "为什么" }),
+    "干活\n\n<pi-dispatch-why>为什么</pi-dispatch-why>",
+  );
+  assert.equal(
+    buildUserMessage({ task: "干活", isolation: "worktree" }),
+    `干活\n\n${WORKTREE_CONTRACT_BLOCK}`,
+  );
+  assert.equal(
+    buildUserMessage({ task: "干活", why: "为什么", isolation: "worktree" }),
+    `干活\n\n<pi-dispatch-why>为什么</pi-dispatch-why>\n\n${WORKTREE_CONTRACT_BLOCK}`,
+  );
+  // 空串按没给处理（不渲染空块）
+  assert.equal(buildUserMessage({ task: "干活", playbook: "" }), "干活");
 });
 
 test("拼命令：降级后的档位进 --model 后缀（a/b:low）", () => {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdtempSync,
@@ -3964,4 +3965,111 @@ test("引擎：五条自述只对上一条 ⇒ deliverable=partial（硬旗不�
   assert.equal(result.deliveryUnverified, undefined, "一条对上就不是零命中，硬旗不亮");
   assert.deepEqual(result.deliveryPartial, { claimed: 5, matched: 1 });
   assert.equal(result.deliverable, "partial", "部分对上也失去「可信交付」");
+});
+
+// ── playbook：默认注入 + 回执 + 按单关闭 ─────────────────────────────────
+
+/** 起一个带 playbook.md 的存储桶，返回存储与手册文本。 */
+function storageWithPlaybook(text?: string): { storage: Storage; text: string } {
+  const root = mkdtempSync(join(tmpdir(), "dispatch-playbook-"));
+  const project = join(root, "proj");
+  mkdirSync(join(project, ".git"), { recursive: true });
+  const storage = new Storage(join(root, "dispatch"), project);
+  const playbookText = text ?? "- [manual] 经验：先跑测试〔依据: t-1〕\n";
+  mkdirSync(dirname(storage.playbookPath()), { recursive: true });
+  if (text !== "") {
+    writeFileSync(storage.playbookPath(), playbookText, "utf8");
+  }
+  return { storage, text: playbookText };
+}
+
+test("引擎：playbook 存在且非空 ⇒ 默认注入、块领头，记录写回执", async () => {
+  const { storage, text } = storageWithPlaybook();
+  const fake = captureSpawn({ exitCode: 0 });
+  const { registry, engine } = freshEngine({
+    storage,
+    spawn: fake.spawn,
+    sessionModel: () => "prov/model-x",
+  });
+  const first = (await engine.dispatch({ task: "干活", category: "重构" })) as {
+    taskId: string;
+  };
+  await waitFor(registry, first.taskId);
+  const message = fake.argvs[0]![fake.argvs[0]!.length - 1]!;
+  assert.ok(message.startsWith("<pi-dispatch-playbook>\n"), "playbook 块领头");
+  assert.ok(message.includes(text.trim()), "块里是手册原文");
+  assert.ok(message.indexOf("<pi-dispatch-playbook>") < message.indexOf("干活"), "块在任务前");
+  const record = registry.get(first.taskId)!;
+  assert.deepEqual(record.playbook, {
+    hash: createHash("sha256").update(text, "utf8").digest("hex"),
+    bytes: Buffer.byteLength(text, "utf8"),
+  });
+  assert.equal(record.model, "prov/model-x", "回落到会话模型的生效值也落记录");
+  assert.equal(record.category, "重构");
+  // 连续两派：playbook 块逐字节相同（前缀缓存接得上）
+  const second = (await engine.dispatch({ task: "干活", category: "重构" })) as {
+    taskId: string;
+  };
+  await waitFor(registry, second.taskId);
+  const blockOf = (msg: string): string => msg.split("</pi-dispatch-playbook>")[0]!;
+  assert.equal(
+    blockOf(fake.argvs[1]![fake.argvs[1]!.length - 1]!),
+    blockOf(message),
+    "两派的 playbook 块逐字节相同",
+  );
+  await engine.shutdown();
+});
+
+test("引擎：playbook:false ⇒ 不注入，user message 回到基线字节", async () => {
+  const { storage } = storageWithPlaybook();
+  const fake = captureSpawn({ exitCode: 0 });
+  const { registry, engine } = freshEngine({ storage, spawn: fake.spawn });
+  const outcome = (await engine.dispatch({ task: "干活", playbook: false })) as {
+    taskId: string;
+  };
+  await waitFor(registry, outcome.taskId);
+  assert.equal(fake.argvs[0]![fake.argvs[0]!.length - 1], "干活", "回到基线字节");
+  assert.equal(registry.get(outcome.taskId)!.playbook, undefined, "没注入就没回执");
+  await engine.shutdown();
+});
+
+test("引擎：playbook.md 不在或全空白 ⇒ 不注入、无回执、argv 与基线相同", async () => {
+  const { storage } = storageWithPlaybook("");
+  writeFileSync(storage.playbookPath(), "  \n\n", "utf8");
+  const fake = captureSpawn({ exitCode: 0 });
+  const { registry, engine } = freshEngine({ storage, spawn: fake.spawn });
+  const outcome = (await engine.dispatch({ task: "干活" })) as { taskId: string };
+  await waitFor(registry, outcome.taskId);
+  assert.equal(fake.argvs[0]![fake.argvs[0]!.length - 1], "干活");
+  assert.equal(registry.get(outcome.taskId)!.playbook, undefined);
+  await engine.shutdown();
+});
+
+test("引擎：playbook 超 4KB ⇒ 注入截断文本，回执置 clipped", async () => {
+  const { storage } = storageWithPlaybook(`头${"长".repeat(4096)}尾`);
+  const fake = captureSpawn({ exitCode: 0 });
+  const { registry, engine } = freshEngine({ storage, spawn: fake.spawn });
+  const outcome = (await engine.dispatch({ task: "干活" })) as { taskId: string };
+  await waitFor(registry, outcome.taskId);
+  const record = registry.get(outcome.taskId)!;
+  assert.equal(record.playbook?.clipped, true, "截断要记进回执");
+  assert.ok((record.playbook?.bytes ?? Infinity) <= 4096, "注入文本卡在上限内");
+  const message = fake.argvs[0]![fake.argvs[0]!.length - 1]!;
+  assert.ok(message.startsWith("<pi-dispatch-playbook>\n"), "截断也照常注入");
+  await engine.shutdown();
+});
+
+test("引擎：model 落记录 = 生效模型（调用给的优先于会话回落）", async () => {
+  const fake = captureSpawn({ exitCode: 0 });
+  const { registry, engine } = freshEngine({
+    spawn: fake.spawn,
+    sessionModel: () => "prov/session",
+  });
+  const outcome = (await engine.dispatch({ task: "干活", model: "prov/called" })) as {
+    taskId: string;
+  };
+  await waitFor(registry, outcome.taskId);
+  assert.equal(registry.get(outcome.taskId)!.model, "prov/called");
+  assert.equal(registry.get(outcome.taskId)!.category, undefined, "没标类别就没这个键");
+  await engine.shutdown();
 });
