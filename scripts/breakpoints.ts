@@ -1523,10 +1523,10 @@ const CASES: Breakpoint[] = [
     why: "在测试进程里起门禁，一条用例不跑但退出 0——门禁全假绿",
   },
   {
-    feature: "测试门禁：擦掉派发子代理的深度",
+    feature: "测试门禁：擦掉派发注入的全套变量",
     file: "scripts/test-env.ts",
-    from: "  delete env[INHERITED_DISPATCH_DEPTH];",
-    to: "  void env[INHERITED_DISPATCH_DEPTH];",
+    from: "  for (const key of INHERITED_DISPATCH_VARS) delete env[key];",
+    to: "  for (const key of INHERITED_DISPATCH_VARS) void key;",
     test: "test/test-runner.test.ts",
     red: "测试门禁：在派发子代理里也擦掉深度（否则适配层按子代理装配）",
     why: "子代理里跑门禁，适配层只装 child_report ⇒ 宿主侧用例全红",
@@ -2141,7 +2141,7 @@ const CASES: Breakpoint[] = [
     from: '  env.LC_ALL = "C.UTF-8";',
     to: "  void 0;",
     test: "test/test-runner.test.ts",
-    red: "测试环境：继承来的三个变量擦掉、locale 固定，其余原样",
+    red: "测试环境：继承来的测试上下文与派发注入全套擦掉、locale 固定，其余原样",
     why: "locale 随跑测试的人走——同一破坏点换台机器就假绿/红错地方",
   },
   // ── 真机判据 ────────────────────────────────────────────────────────────
@@ -5460,7 +5460,7 @@ function countOf(haystack: string, needle: string): number {
 }
 
 /** TAP 里是否有一条以该标题通过的用例（必须锚行首，"not ok" 里也含 "ok 1 -"）。 */
-function isGreen(tap: string, title: string): boolean {
+export function isGreen(tap: string, title: string): boolean {
   return new RegExp(`^ok \\d+ - ${escapeRe(title)}$`, "m").test(tap);
 }
 

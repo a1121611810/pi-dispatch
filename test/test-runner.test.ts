@@ -56,15 +56,14 @@ test("门禁清扫：只删上一轮遗留的临时桶，本轮的不动（mutat
 
   rmSync(root, { recursive: true, force: true });
 });
-import { check, runOne } from "../scripts/breakpoints.ts";
+import { check, isGreen, runOne } from "../scripts/breakpoints.ts";
 import {
-  INHERITED_DISPATCH_DEPTH,
+  INHERITED_DISPATCH_VARS,
   INHERITED_TEST_CONTEXT,
   scrubbedEnv,
 } from "../scripts/test-env.ts";
 
 const RUNNER = fileURLToPath(new URL("../scripts/test.ts", import.meta.url));
-const BREAKPOINTS = fileURLToPath(new URL("../scripts/breakpoints.ts", import.meta.url));
 
 /** 临时夹具：一条用例，跑过就写标记（有标记 = 真跑了，不是零命中）。 */
 function probeFile(body: string[]): { file: string; marker: string } {
@@ -122,13 +121,17 @@ test("测试门禁：旗标透传，缺文件时默认整棵 test/", () => {
   ]);
 });
 
-test("测试环境：继承来的三个变量擦掉、locale 固定，其余原样", () => {
+test("测试环境：继承来的测试上下文与派发注入全套擦掉、locale 固定，其余原样", () => {
   const env = scrubbedEnv({
     PATH: "/usr/bin",
     PI_MODEL: "m",
     NODE_TEST_CONTEXT: "child-v8",
     NODE_TEST_WORKER_ID: "7",
     PI_DISPATCH_DEPTH: "1",
+    PI_DISPATCH_TASK_ID: "t-1",
+    PI_DISPATCH_BLACKBOARD_DIR: "/tmp/b",
+    PI_DISPATCH_BLACKBOARD_ID: "b-1",
+    PI_DISPATCH_STEER_FILE: "/tmp/steer.jsonl",
   });
   assert.deepEqual(env, {
     PATH: "/usr/bin",
@@ -136,19 +139,32 @@ test("测试环境：继承来的三个变量擦掉、locale 固定，其余原�
     LC_ALL: "C.UTF-8",
     LANG: "C.UTF-8",
   });
+  // 名单与 childEnvFor 注给孩子的全套对齐：少擦一个，子代理里跑门禁就假红
+  assert.deepEqual([...INHERITED_DISPATCH_VARS].sort(), [
+    "PI_DISPATCH_BLACKBOARD_DIR",
+    "PI_DISPATCH_BLACKBOARD_ID",
+    "PI_DISPATCH_DEPTH",
+    "PI_DISPATCH_STEER_FILE",
+    "PI_DISPATCH_TASK_ID",
+  ]);
 
   // 不传 base 时读进程环境：擦口只有一个，不留旁路
-  const oldDepth = process.env[INHERITED_DISPATCH_DEPTH];
-  process.env[INHERITED_DISPATCH_DEPTH] = "3";
+  const saved = INHERITED_DISPATCH_VARS.map((key) => [key, process.env[key]] as const);
+  for (const key of INHERITED_DISPATCH_VARS) process.env[key] = "leak";
   try {
-    assert.equal(INHERITED_DISPATCH_DEPTH in scrubbedEnv(), false);
+    assert.equal(
+      INHERITED_DISPATCH_VARS.every((key) => key in scrubbedEnv()),
+      false,
+    );
     assert.equal(
       INHERITED_TEST_CONTEXT.every((key) => key in scrubbedEnv()),
       false,
     );
   } finally {
-    if (oldDepth === undefined) delete process.env[INHERITED_DISPATCH_DEPTH];
-    else process.env[INHERITED_DISPATCH_DEPTH] = oldDepth;
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 
@@ -214,15 +230,25 @@ test("测试门禁：经软链调用也真跑（overlay 把 scripts/ 做成软�
 });
 
 test("破坏点跑器：子代理环境里也真判红（擦掉继承来的测试上下文）", () => {
-  const result = spawnSync(process.execPath, [BREAKPOINTS, "旗标透传"], {
-    encoding: "utf8",
-    timeout: 120_000,
-    // 故意带上测试进程的上下文：跑器自己必须擦，不能指望调用方擦
-    env: { ...process.env, NODE_TEST_CONTEXT: "child-v8", NODE_TEST_WORKER_ID: "4" },
-  });
-  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
-  assert.match(output, /✅ killed/, `跑器必须真判红，实际输出：\n${output}`);
-  assert.equal(result.status, 0, output);
+  // 直接对 runOne 下套——它就是跑器 spawn node --test 的那只手：
+  // 带上继承来的测试上下文跑一条绿用例，擦掉了就仍绿；没擦掉，node --test
+  // 把自己当测试子进程，一条不跑却退出 0（假绿），这条断言就红。
+  // 不 spawn 整个 breakpoints.ts：主流程持有并发锁，锁内再进 main() 必被锁拒
+  // （实测坏题「原本不是绿的」），嵌套入口本身也不是这里的考点。
+  const red = "测试门禁：旗标透传，缺文件时默认整棵 test/";
+  const savedContext = process.env.NODE_TEST_CONTEXT;
+  const savedWorker = process.env.NODE_TEST_WORKER_ID;
+  process.env.NODE_TEST_CONTEXT = "child-v8";
+  process.env.NODE_TEST_WORKER_ID = "4";
+  try {
+    const tap = runOne("test/test-runner.test.ts", red);
+    assert.ok(isGreen(tap, red), `继承的测试上下文必须被擦掉，否则 0 用例假绿，实际输出：\n${tap}`);
+  } finally {
+    if (savedContext === undefined) delete process.env.NODE_TEST_CONTEXT;
+    else process.env.NODE_TEST_CONTEXT = savedContext;
+    if (savedWorker === undefined) delete process.env.NODE_TEST_WORKER_ID;
+    else process.env.NODE_TEST_WORKER_ID = savedWorker;
+  }
 });
 
 test("破坏点：red 标题写错必须判 bad-title，不能当 killed", () => {
