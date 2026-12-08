@@ -8,7 +8,7 @@
 // 同一约束该沉到代码与检查里，而不是靠文档兜底。
 
 // 「行为变更」按 oxfmt 规范化后判：规范化后相同就是纯格式化（折行、import 排序），
-// 不算新行为——这条是本仓 487 条破坏点锚点不被格式化打断的前提。
+// 不算新行为——这条是本仓破坏点锚点不被格式化打断的前提。
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";

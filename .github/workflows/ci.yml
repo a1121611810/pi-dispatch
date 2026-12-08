@@ -37,9 +37,11 @@ jobs:
       - run: pnpm build:check
       # 一条命令跑完静态检查 + 单测 + 隐私门禁（与本地同一个入口）
       - run: pnpm exec vp run gate
-      # 497 条破坏点逐个改源码再复原：必须单 job 串行，不能和别的变异测试并行
+      # 文档事实检查：文档里的路径/命令/符号/计数与真源对不上就红
+      - run: pnpm check:docs-facts
+      # 破坏点逐个改源码再复原：必须单 job 串行，不能和别的变异测试并行
       - run: pnpm exec vp run gate:breakpoints
-      # 纪律检查：src 改了必须有测试与破坏点，规范不许只写成段落。
+      # 纪律检查：src 改了必须有测试与破坏点。
       # base 交给脚本算，脚本自己读 GITHUB_EVENT_PATH（runner 上的事件载荷）：
       #   PR           ⇒ pull_request.base.sha
       #   push 到分支  ⇒ before（push 前的那个 tip）

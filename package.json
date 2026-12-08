@@ -62,6 +62,7 @@
     "test:mode": "node scripts/verify-modes.ts",
     "check:breakpoints": "node scripts/breakpoints.ts",
     "check:discipline": "node scripts/discipline-gate.ts",
+    "check:docs-facts": "node scripts/docs-facts.ts",
     "audit:probe": "node scripts/audit-ptc-exit-probe.mjs",
     "test:audit-cross": "node scripts/verify-audit-cross.ts",
     "mutate:audit": "mutator --no-coverage --mutate-all src/audit --test-command \"node scripts/test.ts test/session-audit.test.ts test/session-audit-normalize.test.ts test/session-audit-fuzz.test.ts test/session-audit-normalize-fuzz.test.ts test/session-audit-omp-malformed.test.ts test/session-audit-opencode.test.ts\""

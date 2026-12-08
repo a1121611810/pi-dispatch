@@ -4852,6 +4852,34 @@ const CASES: Breakpoint[] = [
     red: "探针：按形态分桶，且跳过 .history-mutation 副本",
     why: "文本被换掉时失败信号可能一起没了，误记成 clean 会高估「能产收据」",
   },
+  // ── 文档事实检查 ───────────────────────────────────────────────────────
+  {
+    feature: "文档事实：文档点名的路径不在仓库里 ⇒ 判红",
+    file: "scripts/docs-facts.ts",
+    from: "    if (existing.has(candidate)) continue;",
+    to: "    if (false && existing.has(candidate)) continue;",
+    test: "test/docs-facts.test.ts",
+    red: "文档事实：路径存在性——文档点名的路径存在时零问题",
+    why: "路径改名/删掉不被发现 ⇒ 文档里的指针烂掉，下一个智能体照着它找不到东西",
+  },
+  {
+    feature: "文档事实：术语表点名的符号在代码里消失 ⇒ 判红",
+    file: "scripts/docs-facts.ts",
+    from: "      if (occursInCode(identifier, corpus)) continue;",
+    to: "      if (false && occursInCode(identifier, corpus)) continue;",
+    test: "test/docs-facts.test.ts",
+    red: "文档事实：标识符存活——代码里有的符号零问题",
+    why: "机制删了而词条还在不被发现 ⇒ 术语表变成空壳，指向不存在的机制",
+  },
+  {
+    feature: "文档事实：机制词条的名字不在它声明的实现里 ⇒ 判红",
+    file: "scripts/docs-facts.ts",
+    from: "    if (alive) continue;",
+    to: "    if (false && alive) continue;",
+    test: "test/docs-facts.test.ts",
+    red: "文档事实：术语——机制词条的名字还在实现文件里时零问题",
+    why: "D2 那种「规则删了词条还在」不被发现 ⇒ 机制没了，文档还当它在",
+  },
   // ── 纪律检查 ────────────────────────────────────────────────────────────
   {
     feature: "纪律检查：src 行为变了却没补破坏点 ⇒ 判红",
