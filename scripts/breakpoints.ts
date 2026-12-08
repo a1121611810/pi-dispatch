@@ -10,8 +10,10 @@
 // 用法：pnpm check:breakpoints [功能点片段…]
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
+import { acquire, LockBusyError } from "./check-lock.ts";
 import type { Uncovered } from "./discipline.ts";
 import { scrubbedEnv } from "./test-env.ts";
 import { isDirectInvocation } from "./test.ts";
@@ -1594,6 +1596,24 @@ const CASES: Breakpoint[] = [
     test: "test/test-runner.test.ts",
     red: "破坏点跑器：子进程超时要放弃（挂死也不拖死门禁）",
     why: "变异触发 FIFO / 死循环时验红器永久挂住：单实例门禁一挂，整条交付线停摆",
+  },
+  {
+    feature: "并发锁：活锁不许当陈旧锁接管",
+    file: "scripts/check-lock.ts",
+    from: '  if (info === null || !isAlive(info.pid)) return { kind: "stale", info, text };',
+    to: '  if (true) return { kind: "stale", info, text };',
+    test: "test/check-lock.test.ts",
+    red: "并发锁：第二个进程被拒绝，不等待、不抢锁",
+    why: "活锁被当成陈旧锁接管 ⇒ 两个破坏点跑器同时改源码，锚点互相踩坏",
+  },
+  {
+    feature: "并发锁：退出信号也释放锁",
+    file: "scripts/check-lock.ts",
+    from: '  process.on("SIGTERM", sigterm);',
+    to: "  void sigterm;",
+    test: "test/check-lock.test.ts",
+    red: "并发锁：正常结束后锁消失；SIGTERM 也释放",
+    why: "被 SIGTERM 带走时不释放 ⇒ 下一次运行误判有活锁，或接管时机错乱",
   },
   // ── 隔离与黑板地基 ──────────────────────────────────────────────────────
   {
@@ -5545,11 +5565,22 @@ export function check(bp: Breakpoint): { outcome: Outcome; note: string } {
 }
 
 function main(): void {
+  let lock: ReturnType<typeof acquire>;
+  try {
+    lock = acquire(tmpdir());
+  } catch (error) {
+    if (error instanceof LockBusyError) {
+      console.error(error.message);
+      process.exit(2);
+    }
+    throw error;
+  }
   const filter = process.argv.slice(2);
   const cases = filter.length
     ? CASES.filter((c) => filter.some((f) => c.feature.includes(f)))
     : CASES;
   if (cases.length === 0) {
+    lock.release();
     console.error("没有匹配的功能点");
     process.exit(2);
   }
@@ -5563,6 +5594,7 @@ function main(): void {
   }
 
   console.log(`\n${cases.length - bad.length}/${cases.length} 红在该红的测试用例上`);
+  lock.release();
   if (bad.length > 0) {
     console.log("不通过：");
     for (const { bp, outcome, note } of bad) {
