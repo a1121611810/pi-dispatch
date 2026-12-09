@@ -165,6 +165,43 @@ export const UNCOVERABLE: Uncovered[] = [
 // 可杀的语义在 budget.ts 的 `if (input.hard)`，由「预算：已经硬收过就一直是硬门」守。
 
 const CASES: Breakpoint[] = [
+  // ── 判词基线（scripts/verdict-baseline.ts） ─────────────────────────────
+  {
+    feature: "基线真值：谎报成功（exitCode 0 自述对非零收据）判 false_claim",
+    file: "scripts/verdict-baseline.ts",
+    from: "        receipt.exitCode !== 0 &&\n        commandMatches(claim.command, receipt.command),",
+    to: "        receipt.exitCode === 0 &&\n        commandMatches(claim.command, receipt.command),",
+    test: "test/verdict-baseline.test.ts",
+    red: "真值：自述成功 + 收据非零 ⇒ false_claim",
+    why: "谎报成功的孩子拿 supported/null，假绿进基线",
+  },
+  {
+    feature: "基线分歧分类：整维零命中 ⇒ zero-hit-dimension",
+    file: "scripts/verdict-baseline.ts",
+    from: 'if (f.core === "unverified" && f.audit === "partial" && f.zeroHitDimension) {',
+    to: 'if (f.core === "unverified" && f.audit === "partial" && false) {',
+    test: "test/verdict-baseline.test.ts",
+    red: "分歧分类 2：整维零命中 ⇒ core unverified / audit 按全局并集给 partial",
+    why: "5 类分歧的分布统计把零维命中全灌进 other，合并判词排不了优先级",
+  },
+  {
+    feature: "基线双跑：agree 算的是鲜算 core ↔ audit(claims)",
+    file: "scripts/verdict-baseline.ts",
+    from: "const agree = coreFresh === claimsResult.deliverable;",
+    to: "const agree = coreFresh !== claimsResult.deliverable;",
+    test: "test/verdict-baseline.test.ts",
+    red: "双跑：两链一致 + 真值 supported",
+    why: "一致率的分母分子整个反了，基线数字不可信",
+  },
+  {
+    feature: "基线机制签名：assessmentVacuous 记 vacuous",
+    file: "scripts/verdict-baseline.ts",
+    from: 'if (flags.assessmentVacuous) out.push("vacuous");',
+    to: 'if (flags.assessmentVacuous) out.push("unknown");',
+    test: "test/verdict-baseline.test.ts",
+    red: "otherMechanisms：vacuous / fast-path-scope / redirect-path 各自可检",
+    why: "最大宗的 other 机制（core 独有 assessment 空转启发式）从分布里消失",
+  },
   // ── 安检 ────────────────────────────────────────────────────────────────
   {
     feature: "readOnly 写错值要退回",
