@@ -56,6 +56,13 @@ export interface AuditResult {
   mismatch: ClaimSet;
   truncated: boolean;
   notes: string[];
+  /**
+   * 自述来源（规则 1：收据优先）：structured = 调用方喂的结构化自述；
+   * prose = 散文抽取兜底。
+   */
+  claimsSource: "structured" | "prose";
+  /** prose 自述的抽取有盲区 ⇒ 判词标低置信；structured 恒 high。 */
+  confidence: "high" | "low";
 }
 
 /**

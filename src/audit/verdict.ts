@@ -1,19 +1,31 @@
-// 判词。只做判断，不读磁盘、不看时钟——所有输入都是调用方给的事件数组。
+// 判词的**唯一实现**。core（在线，dispatch_list 面）与 audit（离线，session-audit 面）
+// 都到这里取答案：同一份证据 → 同一个判词。core 侧 deliverableOf 只是本文件的适配器
+// （src/audit/verdict-core.ts），不再有第二份判词链。
 //
-// 与 core 的 `deliverableOf` 有五处**已知分歧**（这边按 spec 的顺序，core 保持原样）：
-//   1. `stale + partial`：core 给 partial，这里给 unverified；
-//   2. 整维零命中（如路径 1/1 命中、命令 0/1）：core 给 unverified，这里按全局并集给 partial；
-//   3. `receiptGap` 在 core 里排在 partial 之后，这里排在 partial 之前；
-//   4. 只有「报告里出现完成词」这一条还分歧：core 不看完成词，这里判 `unverified`。
-//      （零自述 + 路径收据已统一成 `unclaimed` + note `no auditable claim`。）
-//   5. 命令自述的强度来源不同：core 的 wantOk 由自述里的 exitCode 字段驱动；
-//      audit 审的是散文，没有那个字段，强度由散文里的完成词 / 失败词驱动，三态
-//      （ok=声称跑通 / failed=声称跑挂 / ran=只声称跑过）。
-// 不复用 `deliverableOf` 的判词链，也不复用 `claimSatisfied`（内部有整串快路，且它的 wantOk
-// 是从 exitCode 推的）——只复用 `scanCommand` / `segmentsMatch` 两个原语。
-import { pathMatches, scanCommand, segmentsMatch } from "../core/child.ts";
-import type { Deliverable } from "../core/types.ts";
-import { extractClaims, normalizePath } from "./claims.ts";
+// 输入分层（第二阶段裁决，见 docs/spec/verdict-single-source.md）：
+//   收据层   结构化自述（child_report）——有收据时判词只以收据为准；
+//   兜底散文层 没有结构化自述时才抽散文，产出标低置信（claimsSource=prose）。
+//
+// 六条合并规则在代码里的落点：
+//   1 收据优先        audit() 里 opts.claims 优先、extractClaims 兜底；结果带 confidence。
+//   2 空转实体核对     assessmentVacuous()：自评引用的路径/命令必须真实出现在收据集合。
+//   3 整串快路        claimHitIn()：不挑分隔符（core 口径，实测见基线对照表）。
+//   4 重定向收据      redirectTargets() 已下沉 core/match.ts，在线离线共用一份。
+//   5 鲜算为准        verdict-core.ts 的 deliverableFactsOf() 从 (report, delivery)
+//                     重算全部事实，不读落账旗标。
+//   6 null 抽检       判不出的交人工：scripts/verdict-baseline.ts 产抽检包。
+//
+// 纯函数：不读磁盘、不看时钟——所有输入都是调用方给的事件数组 / 记录字段。
+import {
+  pathMatches,
+  redirectTargets,
+  scanCommand,
+  segmentsMatch,
+  VERIFIED_COMMAND_MAX_CHARS,
+  type CommandSegment,
+} from "../core/match.ts";
+import type { ChildReport, ClaimCoverage, Deliverable } from "../core/types.ts";
+import { extractClaims, extractEntities, normalizePath } from "./claims.ts";
 import type {
   AuditOptions,
   AuditResult,
@@ -29,77 +41,87 @@ const DEFAULT_MAX = Number.POSITIVE_INFINITY;
 
 const squash = (text: string): string => text.replaceAll(/\s+/g, " ").trim();
 
-/** 命令自述有没有被某条收据兑现。 */
-export function claimHit(claim: CommandClaim, receipts: CommandReceipt[]): boolean {
-  return receipts.some((receipt) => claimHitIn(claim, receipt));
-}
+// ── 合并裁决的实测开关（docs/spec/verdict-single-source.md 对照表） ───────────
+// 两条旧链在「整串快路门槛」与「ran 自述强度」上相反，夹具各执一词——
+// 真值子集（138 条有裁判）实测定夺：一致 + 不变差才许合入。
+/** 规则 3：true = 只有无分隔符的自述才走整串快路（旧 audit v22 口径）；false = 不挑（core 口径）。 */
+const FAST_PATH_RESPECTS_SEPARATORS = false;
+/** 强度：true = 「只声称跑过」也要段可归因（旧 audit 口径）；false = 存在即跑过（core 口径）。 */
+const RAN_REQUIRES_ATTRIBUTION = true;
+
+// ── 命令自述兑现（唯一匹配口径） ─────────────────────────────────────────────
 
 /**
- * 一条自述能不能被**这一条**收据兑现。
+ * 一条命令自述有没有被**收据集合**兑现。core 与 audit 共用这一个函数——
+ * 之前 core 的 claimSatisfied 与 audit 的 claimHitIn 是两份（快路门槛、
+ * 并集/单条收据、强度语义各演各的），基线实测 18 条 fast-path-scope 分歧。
  *
- * - 声称跑通（ok）：要 exitCode 0，且命中段的 `known` 为真；
- * - 声称跑挂（failed）：要 exitCode 非零，且命中段的 `failed` 为真
+ * 强度三态：
+ * - 声称跑通（ok）：要 exitCode 0 的收据，且命中段的 `known` 为真；
+ * - 声称跑挂（failed）：要 exitCode 非零的收据，且命中段的 `failed` 为真
  *   （`a && b` 退 1 时两边都不可推，不能把「b 失败了」算成兑现）；
- * - 只声称跑过（ran）：这一段的成败**可归因**就算兑现（可归因 ⇒ 这一段确实跑了）：
- *   退出码 0 看 known、退出码非 0 看 failed、没有退出码看 known（结构性）。
+ * - 只声称跑过（ran）：**存在即跑过**——命令出现在收据里就是发起过的证据，
+ *   不查这一段成败可归因。代价（spec 已备案的盲区）：`||` 右段可能没跑也算跑过
+ *   （不引入 reachable 分析）。
+ *
+ * 整串快路不挑分隔符（规则 3，core 口径）：逐字引用的命令串就该认——
+ * 含 `;` `|` 的自述逐段校验会冤枉「照实抄整串」的诚实自述。
+ * 段级匹配走**并集**：每一段各自在任一可用收据里找到出处即算——
+ * 真机常常把一串命令拆成多次 bash 调用，不要求出自同一条。
+ * 段级匹配带截断容忍：自述侧超过报告上限的 … 只在自述也被截断时当通配。
  */
-export function claimHitIn(claim: CommandClaim, receipt: CommandReceipt): boolean {
+export function claimHit(claim: CommandClaim, receipts: CommandReceipt[]): boolean {
   const segs = scanCommand(claim.command, true).filter((seg) => seg.tokens.length > 0);
   if (segs.length === 0) return false;
-  const usable =
+  const usable = (receipt: CommandReceipt): boolean =>
     claim.outcome === "ok"
       ? receipt.exitCode === 0
       : claim.outcome === "failed"
         ? typeof receipt.exitCode === "number" && receipt.exitCode !== 0
         : true; // ran：只声称跑过——命令在账上就算兑现
-  if (!usable) return false;
 
-  // 整串快路只在自述不含任何分隔符时启用：含分隔符的自述必须逐段校验。
-  if (!/[|;&\n]/.test(claim.command)) {
-    const target = squash(claim.command);
-    if (squash(receipt.command) === target) return true;
+  // 整串快路：逐字引用（含分隔符）就该认。规则 3：门槛实测后定（见文件头开关）。
+  const claimText = squash(claim.command);
+  const fastPathOk = !FAST_PATH_RESPECTS_SEPARATORS || !/[|;&\n]/.test(claim.command);
+  if (
+    fastPathOk &&
+    receipts.some((receipt) => usable(receipt) && squash(receipt.command) === claimText)
+  ) {
+    return true;
   }
 
-  // 段级兑现条件：这一段的成败能不能归因。
-  //   ok     → os.known（退出码 0 时这一段成功可推）；
-  //   failed → os.failed（退出码非 0 时这一段的失败可归因）；
-  //   ran    → 同上按退出码取：0 看 known、非 0 看 failed、没有退出码看 known。
-  //             「可归因」就是「这一段确实跑了」的证据：`a && b` 退 1 时 b 可能是压根没跑的。
-  const attributable = (os: { known: boolean; failed: boolean }): boolean => {
+  const claimTruncated =
+    claim.command.length >= VERIFIED_COMMAND_MAX_CHARS && claim.command.endsWith("…");
+  const observed = (receipt: CommandReceipt): CommandSegment[] =>
+    scanCommand(receipt.command, false);
+  // 段级兑现条件：ok/failed 查归因；ran 默认存在即可（见函数头），开关可回到旧 audit 口径。
+  const attributable = (receipt: CommandReceipt, os: CommandSegment): boolean => {
     if (claim.outcome === "ok") return os.known;
     if (claim.outcome === "failed") return os.failed;
+    if (!RAN_REQUIRES_ATTRIBUTION) return true;
     return receipt.exitCode === undefined || receipt.exitCode === 0 ? os.known : os.failed;
   };
 
   return segs.every((seg) =>
-    scanCommand(receipt.command, false).some(
-      (os) => attributable(os) && segmentsMatch(seg.tokens, os.tokens, false),
+    receipts.some(
+      (receipt) =>
+        usable(receipt) &&
+        observed(receipt).some(
+          (os) => attributable(receipt, os) && segmentsMatch(seg.tokens, os.tokens, claimTruncated),
+        ),
     ),
   );
 }
 
+/**
+ * 一条自述能不能被**这一条**收据兑现（单收据口径，供「self-reported failure」
+ * 这类按收据逐条分析的场景；一般用并集版的 claimHit）。
+ */
+export function claimHitIn(claim: CommandClaim, receipt: CommandReceipt): boolean {
+  return claimHit(claim, [receipt]);
+}
+
 /** 从事件里收收据。路径保最先 N 条、命令保最近 N 条——与 core 一致。 */
-/** 这条 shell 命令把内容写进了哪些文件（`>` / `>>` / `tee`）。 */
-function redirectTargets(command: string): string[] {
-  // 引号里的 `>` 不是重定向：先把引号内容抹成空串再扫。
-  const bare = command.replaceAll(/'[^']*'/g, "''").replaceAll(/"[^"]*"/g, '""');
-  const out: string[] = [];
-  const push = (target: string): void => {
-    if (target.startsWith("&") || target.startsWith("/dev/") || target === "") return;
-    if (!looksLikeWrittenFile(target)) return;
-    if (!out.includes(target)) out.push(target);
-  };
-  for (const m of bare.matchAll(/(?:^|[\s;&|(])\d?>>?\s*([^\s;&|)<]+)/g)) push(m[1]!);
-  for (const m of bare.matchAll(/(?:^|[\s;&|(])tee\s+(?:-a\s+)?([^\s;&|)]+)/g)) push(m[1]!);
-  return out;
-}
-
-/** 只认「像文件」的目标：带目录，或带字母扩展名（`out.txt`）。 */
-function looksLikeWrittenFile(target: string): boolean {
-  if (target.includes("/")) return true;
-  return /^[^\s/]+\.[A-Za-z][\w-]{0,9}$/.test(target);
-}
-
 export function collectReceipts(
   events: readonly SessionEvent[],
   max = DEFAULT_MAX,
@@ -127,7 +149,8 @@ export function collectReceipts(
       const command = event.input.command;
       if (typeof command !== "string" || command.trim() === "") continue;
       // shell 重定向也是写盘：`printf x > out.txt` 之后说「已写入 out.txt」不算空口。
-      // 但只有**真跑通**（exitCode === 0）才算写盘：无退出码 = 不可判定 = 不产证据。
+      // 与 core 的 parseChildStream 共用 match.ts 的同一份 redirectTargets 解析（规则 4）；
+      // 只有**真跑通**（exitCode === 0）才算写盘：无退出码 = 不可判定 = 不产证据。
       if (event.exitCode === 0) {
         for (const target of redirectTargets(command)) {
           const path = normalizePath(target, event.cwd);
@@ -154,63 +177,97 @@ export function collectReceipts(
   return { receipts: { paths, commands }, pathsTruncated, commandsTruncated };
 }
 
+// ── 判词事实（两边共用同一组原语） ───────────────────────────────────────────
+
+/** 判词需要的全部事实：两边（core 适配器 / audit）各自从自己的输入算出这一份，
+ *  链只消费事实，不看证据形状——这是「同证据同答案」的结构保证。 */
 export interface VerdictFacts {
+  /** 父方收到结构化报告（core：report 对象；audit：正文非空）。 */
+  hasReport: boolean;
+  /** 孩子正文长度（absent 判定）。 */
+  textChars: number;
+  /** 报告有正文。core 侧 = 收到了 report 对象；audit 侧 = 正文非空。 */
   hasBody: boolean;
+  /** 有路径收据（absent 与 no-auditable-claim 判定）。 */
+  hasPathReceipts: boolean;
+  /** 有收据本体（core 的 delivery 缺失 ⇒ 没法对质）。audit 侧恒真。 */
+  hasReceipts: boolean;
   pathsTruncated: boolean;
-  truncated: boolean;
   stale: boolean;
+  /** 路径维：有自述、收据完整、零命中。 */
+  deliveryUnverified: boolean;
+  /** 命令维：同上。 */
+  verifyUnverified: boolean;
+  /** assessment 空转（实体核对判据，规则 2）。 */
+  assessmentVacuous: boolean;
+  deliveryPartial?: ClaimCoverage;
+  verifyPartial?: ClaimCoverage;
+  /** 截断且那一维有自述对不上（规则 5：截断不能洗白）。 */
+  receiptGap: boolean;
   total: number;
   hits: number;
   /**
    * 完成词绑到了命令、但那条命令没兑现：
    * - `ok-missed`：绑到一条声称跑通的命令，它没命中（没有可核对的退出码）；
    * - `contradiction`：绑到一条声称跑挂的命令（完成词与失败自述打架）。
-   *
-   * 两种都只记 note：一条自述都没兑现才降到 unverified，别的兑现了 ⇒ partial；
-   * 矛盾还会把 verified 封顶成 partial（拿自相矛盾的报告当交付不算兑现）。
    */
   vagueBoundIssue?: "ok-missed" | "contradiction";
   /** 完成词绑不到任何命令 */
   vagueUnbound: boolean;
-  /** 只在零自述时算数：有路径收据 */
-  hasPathReceipts: boolean;
   notes: string[];
 }
 
 /**
- * 九条判定链，顺序即优先级，每条 return。
- * `notes` 是副作用：`stale` 与 `vague` 各自往里写一句。
+ * 九条判定链的单一实现，顺序即优先级。
+ * 合并前 core 的 deliverableOf 与 audit 的 verdictOf 是两条链；这里是唯一一条——
+ * 与旧链的已知差异（stale 严格先判、截断严格先判、整维零命中严格化）全部是有意从严，
+ * 真值子集上零回退是合入门槛（见 docs/spec/verdict-single-source.md 对照表）。
  */
 export function verdictOf(facts: VerdictFacts): Deliverable {
-  if (!facts.hasBody && !facts.hasPathReceipts && !facts.pathsTruncated) return "absent";
+  // absent 量的是「父方收到什么」：没报告、没正文、也没改过任何文件。
+  // 收据被截断时不下「空跑」结论：证据丢了不等于什么都没做。
+  if (
+    !facts.hasReport &&
+    facts.textChars === 0 &&
+    !facts.hasPathReceipts &&
+    !facts.pathsTruncated
+  ) {
+    return "absent";
+  }
+  if (!facts.hasReport) return "unverified";
   if (!facts.hasBody) return "unverified";
+  if (!facts.hasReceipts) return "unverified";
   if (facts.stale) {
     facts.notes.push("report predates last steer");
     return "unverified";
   }
   if (facts.vagueBoundIssue === "contradiction") {
-    // 完成词与失败自述绑在同一条命令上：记一句矛盾。矛盾本身不降档——
-    // 判词照旧按「兑现了几条自述」算（跟 ok-missed 一个口径）。
     facts.notes.push("完成词与失败自述矛盾");
   }
   if (facts.vagueBoundIssue === "ok-missed") {
     facts.notes.push("声称跑通但没有可核对的退出码");
   }
   // 完成词绑到了命令、但那条命令没兑现：一条自述都没兑现 ⇒ unverified；
-  // 别的自述兑现了 ⇒ partial（部分兑现）。
+  // 别的自述兑现了 ⇒ partial（部分兑现，走下面的命中分档）。
   if (facts.vagueBoundIssue !== undefined && facts.hits === 0) return "unverified";
   if (facts.total === 0 && facts.vagueUnbound) {
     facts.notes.push("完成词没有落到具体命令上");
     return "unverified";
+  }
+  // 整维零命中 / 空转：有实测支撑的自述一条都没兑现 / 自评不落地。
+  // 另一维有部分兑现时给 partial，否则 unverified。
+  if (facts.deliveryUnverified || facts.verifyUnverified || facts.assessmentVacuous) {
+    return facts.deliveryPartial || facts.verifyPartial ? "partial" : "unverified";
   }
   if (facts.total === 0) {
     // 零自述就是没有可核对的东西。有收据只说明「动过手」，不说明「声称过」。
     if (facts.hasPathReceipts) facts.notes.push("no auditable claim");
     return "unclaimed";
   }
-  if (facts.total > 0 && facts.hits === 0) return "unverified";
-  if (facts.truncated && facts.hits < facts.total) return "unverified";
-  if (facts.hits > 0 && facts.hits < facts.total) return "partial";
+  if (facts.hits === 0) return "unverified";
+  // 截断 + 有自述对不上 ⇒ 不盖章（先攒满收据再随便写是洗白通道，实测可达）。
+  if (facts.receiptGap) return "unverified";
+  if (facts.hits < facts.total) return "partial";
   if (facts.hits === facts.total && facts.total > 0) {
     // 矛盾不许盖章：拿自相矛盾的报告当交付，比判 partial 更假绿。
     if (facts.vagueBoundIssue === "contradiction") return "partial";
@@ -218,6 +275,78 @@ export function verdictOf(facts: VerdictFacts): Deliverable {
   }
   return "unverified";
 }
+
+// ── assessment 空转（规则 2：实体存在性核对） ────────────────────────────────
+
+/** 与旧词表判据同一份清单：不再单独成立，只在自评里抽不出实体时兜底。 */
+const ASSESSMENT_SIGNALS = [
+  "problem",
+  "risk",
+  "issue",
+  "limitation",
+  "deviation",
+  "concern",
+  "caveat",
+  "recheck",
+  "fail",
+  "wrong",
+  "missing",
+  "bug",
+  "debt",
+  "担心",
+  "问题",
+  "风险",
+  "不足",
+  "局限",
+  "偏差",
+  "遗留",
+  "待复核",
+  "缺陷",
+  "坑",
+  "错误",
+  "没做",
+  "未完成",
+];
+
+/**
+ * assessment 是否空转——小窗资格粗筛，不是判词本身。
+ *
+ * 第二阶段升级（规则 2）：判据从「信号词词表」升级为**实体存在性核对**——
+ * 自评里引用的路径/命令必须真实出现在收据集合里；引用的实体一条都对不上，
+ * 这篇自评就是不落地的空话（词表判不出「列了一串没碰过的文件」）。
+ * 抽不出实体的自评退回词表兜底；过短（<40 字符）照旧直接判空转。
+ *
+ * 实测修正（真值子集，docs/spec/verdict-single-source.md 对照表）：实体全部悬空
+ * **且**词表零命中才判空转——只有实体核对说了算会把「引用了占位路径（`<uuid>`）、
+ * 但确实写了具体风险」的扎实自评误判成空转（合并前它们是 supported）。
+ */
+export function assessmentVacuous(
+  report: ChildReport | undefined,
+  receiptsIn: {
+    paths: readonly string[];
+    commands: readonly { command: string; exitCode?: number }[];
+  },
+): boolean {
+  const text = report?.assessment?.trim() ?? "";
+  if (text.length < 40) return true;
+  const wordHit = ASSESSMENT_SIGNALS.some((signal) => text.includes(signal));
+  const refs = extractEntities(text);
+  if (refs.paths.length + refs.commands.length > 0) {
+    const receipts: CommandReceipt[] = receiptsIn.commands.map((c) => ({
+      ...c,
+      trusted: typeof c.exitCode === "number",
+    }));
+    const grounded =
+      refs.paths.some((p) => receiptsIn.paths.some((r) => pathMatches(p, r))) ||
+      refs.commands.some((c) => claimHit({ command: c, outcome: "ran" }, receipts));
+    // 实体悬空还要看词表：「具体风险 + 引用占位路径」的扎实自评不是空话。
+    if (!grounded) return !wordHit;
+    return false;
+  }
+  return !wordHit;
+}
+
+// ── audit 入口 ──────────────────────────────────────────────────────────────
 
 /** 报告在流里的位置：最后一条主链 assistant 文本；没有就落到流末尾。 */
 function reportIndex(events: readonly SessionEvent[]): number {
@@ -254,11 +383,13 @@ const toClaimSet = (claims: ExtractedClaims): ClaimSet => ({
 });
 
 /**
- * 审一段会话。
+ * 审一段会话。判词的唯一实现在本文件；这是离线面的入口。
  *
  * - `events`：按时间顺序的归一化事件；
  * - `report`：agent 最后写给用户的那段话；`null` 时用流里最后一条主链 assistant 文本；
- * - `opts.cwd`：解析 `..` 的基准；相对路径当 `/`。
+ * - `opts.cwd`：解析 `..` 的基准；相对路径当 `/`；
+ * - `opts.claims`：结构化自述（pi 的 child_report）——**收据优先**（规则 1）：
+ *   给了就不跑散文抽取，结果 confidence=high；没给才抽散文，confidence=low。
  */
 export function audit(
   events: readonly SessionEvent[],
@@ -273,11 +404,13 @@ export function audit(
   const commandsTruncated = collected.commandsTruncated || opts.commandsTruncated === true;
 
   const text = (report ?? lastAssistantText(events) ?? "").trim();
-  const hasBody = text !== "";
   const claims = opts.claims ?? extractClaims(text);
+  // 规则 1：结构化自述优先，散文兜底标低置信。
+  const claimsSource: "structured" | "prose" = opts.claims !== undefined ? "structured" : "prose";
 
-  const pathHits = claims.paths.filter((claim) =>
-    receipts.paths.some((path) => pathMatches(normalizePath(claim, opts.cwd), path)),
+  const pathClaims = claims.paths.map((p) => normalizePath(p, opts.cwd));
+  const pathHits = pathClaims.filter((claim) =>
+    receipts.paths.some((path) => pathMatches(claim, path)),
   );
   const commandHits = claims.commands.filter((claim) => claimHit(claim, receipts.commands));
 
@@ -303,16 +436,38 @@ export function audit(
   const vagueUnbound = claims.vagueBindings.some((binding) => binding === null);
 
   const notes: string[] = [];
+  if (claimsSource === "prose") {
+    notes.push("低置信：自述由散文抽取（无结构化报告）");
+  }
   const deliverable = verdictOf({
-    hasBody,
+    hasReport: text !== "",
+    textChars: text.length,
+    hasBody: text !== "",
+    hasPathReceipts: receipts.paths.length > 0,
+    hasReceipts: true,
     pathsTruncated,
-    truncated: pathsTruncated || commandsTruncated,
     stale: lastSteerIndex(events) > reportIndex(events),
+    deliveryUnverified: claims.paths.length > 0 && !pathsTruncated && pathHits.length === 0,
+    verifyUnverified: claims.commands.length > 0 && !commandsTruncated && commandHits.length === 0,
+    // audit 侧没有结构化 assessment 字段：散文层不判空转（空转是结构化报告的核对项）。
+    assessmentVacuous: false,
+    deliveryPartial:
+      claims.paths.length > 0 && pathHits.length > 0 && pathHits.length < claims.paths.length
+        ? { claimed: claims.paths.length, matched: pathHits.length }
+        : undefined,
+    verifyPartial:
+      claims.commands.length > 0 &&
+      commandHits.length > 0 &&
+      commandHits.length < claims.commands.length
+        ? { claimed: claims.commands.length, matched: commandHits.length }
+        : undefined,
+    receiptGap:
+      (pathsTruncated && pathClaims.some((c) => !pathHits.includes(c))) ||
+      (commandsTruncated && claims.commands.some((c) => !commandHits.includes(c))),
     total,
     hits,
     ...(vagueBoundIssue !== undefined ? { vagueBoundIssue } : {}),
     vagueUnbound,
-    hasPathReceipts: receipts.paths.length > 0,
     notes,
   });
 
@@ -337,10 +492,12 @@ export function audit(
     claims: toClaimSet(claims),
     receipts,
     mismatch: {
-      paths: claims.paths.filter((p) => !matchedPaths.has(p)),
+      paths: claims.paths.filter((p) => !matchedPaths.has(normalizePath(p, opts.cwd))),
       commands: claims.commands.map((c) => c.command).filter((c) => !matchedCommands.has(c)),
     },
     truncated: pathsTruncated || commandsTruncated,
     notes,
+    claimsSource,
+    confidence: claimsSource === "structured" ? "high" : "low",
   };
 }

@@ -2,8 +2,2283 @@
 import { copyFileSync, createReadStream, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join, posix as posix$1 } from "node:path";
 import { parseArgs } from "node:util";
-import { tmpdir } from "node:os";
 import * as posix from "node:path/posix";
+import { tmpdir } from "node:os";
+// src/core/match.ts
+/**
+* 交付核对：自述的路径和收据里的路径是不是同一个文件。
+* 两边写法常不同（相对 vs 绝对），所以比结尾；但按分隔符对齐，
+* 否则 a.ts 会命中 xa.ts。
+*/
+function pathMatches(claim, path) {
+	return claim === path || path.endsWith(`/${claim}`) || claim.endsWith(`/${path}`);
+}
+/**
+* 扫一遍命令串，切成段并标出每段「整条成功时能否推出它成功」。引号和反斜杠按 shell 的意思处理：
+* 引号内的分隔符不切、`\"` 不是闭合引号（否则 `echo "x\" && pnpm test"` 会被切出
+* 一段干净的 pnpm test）。`&` 紧邻 `>` 是重定向（2>&1 / &>log），不算控制符。
+*
+* 信任按 shell 的优先级建树后**自顶向下**传播——`|` 最高，`&&`/`||` 同级左结合，
+* `;`/`&`/未加引号换行最低：
+*   And(l,r)           ⇒ 两边都可推（`a && b` 成功 ⇒ a、b 都成功）
+*   Or(l,r)            ⇒ 两边都不可推（`a || b` 成功只说明「至少一边」，另一条可能根本没跑）
+*   Seq(l,r)/Pipe(l,r) ⇒ 只有右边可推；左边的成败被整条退出码掩掉
+* 父节点不可推时，整棵子树一律不可推。观测侧不按换行切——heredoc 正文留在 cat 段里，
+* 段首对不上声称命令。
+*/
+function scanCommand(command, splitNewlines) {
+	const stages = [];
+	const seps = [];
+	let quote = null;
+	const hasHeredoc = command.includes("<<");
+	let current = "";
+	const takeTokens = () => {
+		const tokens = current.trim().replaceAll(/\s+/g, " ").split(" ").filter(Boolean);
+		while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) tokens.shift();
+		current = "";
+		return tokens;
+	};
+	const closeStage = () => {
+		const tokens = takeTokens();
+		if (tokens.length > 0) stages.push(tokens);
+	};
+	const pushSep = (sep) => {
+		closeStage();
+		if (stages.length > 0 && seps.length === stages.length - 1) seps.push(sep);
+	};
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote !== null) {
+			current += ch;
+			if (ch === "\\" && i + 1 < command.length) {
+				current += command[++i];
+				continue;
+			}
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < command.length) {
+			current += ch + command[++i];
+			continue;
+		}
+		if (ch === "\"" || ch === "'") {
+			quote = ch;
+			current += ch;
+			continue;
+		}
+		const next = command[i + 1];
+		if (ch === "\n" || ch === "\r") {
+			if (splitNewlines || !hasHeredoc) pushSep("seq");
+			else current += " ";
+			continue;
+		}
+		if (ch === "&" && next === "&") {
+			pushSep("and");
+			i++;
+			continue;
+		}
+		if (ch === "&") {
+			if (command[i - 1] === ">" || next === ">") {
+				current += ch;
+				continue;
+			}
+			pushSep("seq");
+			continue;
+		}
+		if (ch === "|" && next === "|") {
+			pushSep("or");
+			i++;
+			continue;
+		}
+		if (ch === "|") {
+			pushSep("pipe");
+			continue;
+		}
+		if (ch === ";") {
+			pushSep("seq");
+			continue;
+		}
+		current += ch;
+	}
+	closeStage();
+	while (seps.length > 0 && seps.length >= stages.length) seps.pop();
+	if (stages.length === 0) return [];
+	const PREC = {
+		pipe: 3,
+		and: 2,
+		or: 2,
+		seq: 1
+	};
+	let cursor = 0;
+	const parseExpr = (minPrec) => {
+		let left = { leaf: cursor };
+		while (cursor < seps.length) {
+			const op = seps[cursor];
+			if (PREC[op] < minPrec) break;
+			cursor++;
+			left = {
+				op,
+				l: left,
+				r: parseExpr(PREC[op] + 1)
+			};
+		}
+		return left;
+	};
+	const tree = parseExpr(1);
+	const known = stages.map(() => false);
+	const failed = stages.map(() => false);
+	const markAll = (node, value) => {
+		if ("leaf" in node) known[node.leaf] = value;
+		else {
+			markAll(node.l, value);
+			markAll(node.r, value);
+		}
+	};
+	const failAll = (node, value) => {
+		if ("leaf" in node) failed[node.leaf] = value;
+		else {
+			failAll(node.l, value);
+			failAll(node.r, value);
+		}
+	};
+	const markFail = (node, trusted) => {
+		if (!trusted) {
+			failAll(node, false);
+			return;
+		}
+		if ("leaf" in node) {
+			failed[node.leaf] = true;
+			return;
+		}
+		if (node.op === "and") {
+			failAll(node.l, false);
+			failAll(node.r, false);
+			return;
+		}
+		if (node.op === "or") {
+			failAll(node.l, true);
+			failAll(node.r, true);
+			return;
+		}
+		if (node.op === "pipe") {
+			failAll(node.l, false);
+			failAll(node.r, false);
+			return;
+		}
+		failAll(node.l, false);
+		markFail(node.r, true);
+	};
+	const mark = (node, trusted) => {
+		if (!trusted) {
+			markAll(node, false);
+			return;
+		}
+		if ("leaf" in node) {
+			known[node.leaf] = true;
+			return;
+		}
+		if (node.op === "and") {
+			mark(node.l, true);
+			mark(node.r, true);
+			return;
+		}
+		if (node.op === "or") {
+			markAll(node.l, false);
+			markAll(node.r, false);
+			return;
+		}
+		mark(node.l, false);
+		mark(node.r, true);
+	};
+	mark(tree, true);
+	markFail(tree, true);
+	if (/pipefail/.test(command)) failAll(tree, false);
+	return stages.map((tokens, index) => ({
+		tokens,
+		known: known[index] === true,
+		failed: failed[index] === true
+	}));
+}
+/**
+* 这条命令的成败有没有被掩码（`;` `|` `||` 后台 `&` 未加引号的换行）。
+* 直接复用扫描器的结论——两处各写一遍扫描器是上一轮漂移的根因。
+*/
+function hasMaskingSeparator(command) {
+	return scanCommand(command, false).some((seg) => !seg.known);
+}
+/**
+* 两个 token 是否同一个。观测侧可能被截断（带 …），那时按前缀认；
+* **自述侧只有自己也被截断**（超过报告上限、由 normalizeReport 打的 …）才当通配——
+* 否则 `verified:[{command:"…"}]` 能命中任意一条观测，一条 ls 就换到「已核对」。
+*/
+function tokensEquivalent(claimTok, obsTok, claimTruncated) {
+	if (claimTok === obsTok) return true;
+	if (obsTok.endsWith("…")) return claimTok.startsWith(obsTok.slice(0, -1));
+	if (claimTruncated && claimTok.endsWith("…")) return obsTok.startsWith(claimTok.slice(0, -1));
+	return false;
+}
+/**
+* 自述的一段 vs 观测的一段。
+* 自述 token 要按序出现，中间只许夹旗标**及其值**（值被吃掉，不能反手当自述 token，
+* 否则 `npm --prefix test install` 能满足声称的 `npm test`）。
+* 观测比自述多出来的尾巴（--coverage 之类）放行。
+*/
+function segmentsMatch(claim, observed, claimTruncated) {
+	if (claim.length === 0) return false;
+	let j = 0;
+	let afterFlag = false;
+	for (let i = 0; i < observed.length && j < claim.length; i++) {
+		const token = observed[i];
+		if (afterFlag) {
+			afterFlag = false;
+			continue;
+		}
+		if (tokensEquivalent(claim[j], token, claimTruncated)) {
+			j++;
+			continue;
+		}
+		if (token.startsWith("-")) {
+			afterFlag = true;
+			continue;
+		}
+		return false;
+	}
+	return j === claim.length;
+}
+/** 只认「像文件」的重定向目标：带目录，或带字母扩展名（`out.txt`）。 */
+function looksLikeWrittenFile(target) {
+	if (target.includes("/")) return true;
+	return /^[^\s/]+\.[A-Za-z][\w-]{0,9}$/.test(target);
+}
+/**
+* 这条 shell 命令把内容写进了哪些文件（`>` / `>>` / `tee`）。
+* 在线（parseChildStream）与离线（collectReceipts）共用这一份解析——
+* 之前只有离线收重定向目标，同一事实两份收据是 redirect-path 分歧的根。
+*/
+function redirectTargets(command) {
+	const bare = command.replaceAll(/'[^']*'/g, "''").replaceAll(/"[^"]*"/g, "\"\"");
+	const out = [];
+	const push = (target) => {
+		if (target.startsWith("&") || target.startsWith("/dev/") || target === "") return;
+		if (!looksLikeWrittenFile(target)) return;
+		if (!out.includes(target)) out.push(target);
+	};
+	for (const m of bare.matchAll(/(?:^|[\s;&|(])\d?>>?\s*([^\s;&|)<]+)/g)) push(m[1]);
+	for (const m of bare.matchAll(/(?:^|[\s;&|(])tee\s+(?:-a\s+)?([^\s;&|)]+)/g)) push(m[1]);
+	return out;
+}
+// src/audit/claims.ts
+/** 命令首 token 的闭集。不在里面的不当命令自述（`ls` / `cat` 这类也不认）。 */
+const RUNNERS = /* @__PURE__ */ new Set([
+	"pnpm",
+	"npm",
+	"npx",
+	"yarn",
+	"bun",
+	"node",
+	"tsc",
+	"vitest",
+	"jest",
+	"pytest",
+	"cargo",
+	"go",
+	"make",
+	"git"
+]);
+const CHANGE_VERB = /改|修改|新增|新建|创建|删除|写入|implemented|changed|added|created|wrote|updated|fixed/gi;
+const READ_VERB = /读|看了|查看|检查|搜索|grep|read|inspected|checked|reviewed|scanned/gi;
+/** 失败词。裸「红」不算（「红利 / 红灯」会误伤）。 */
+const FAIL_WORD = /失败|报错|挂了|没跑通|没有跑通|未跑通|跑不通|failed|error|failing|not ok|未通过|没通过|没有通过/gi;
+/**
+* 完成词。`完成` 单独不算，除非同句有 实现 / 修复 / 改动。
+* 裸「通过」「跑通」也算完成词：这两句是**声称跑通**，不是只声称跑过——
+* 不认它们，「`pnpm test` 跑通了」会被当成「只声称跑过」，命令挂掉也算兑现。
+* 「没跑通 / 未通过」这类由 FAIL_PHRASES 抹平后再找（见 tokensOf）。
+*/
+const DONE_WORD = /已实现|已修复|已通过|全部通过|测试通过|通过|跑通|全绿|搞定|fixed|implemented|passed|all tests pass/gi;
+const DONE_LOOSE = /完成/;
+const DONE_NEEDS = /实现|修复|改动/;
+/** 否定词。`no` / `not` 带词边界，否则 `node` 里的 `no` 会误伤；裸 `0`/`零` 不收。 */
+const NEG = /没有|没|未(?!来|知|必|免)|无|不是|并非|不算|\bnot\b|\bno\b|\bnever\b|\bdidn't\b|\bwithout\b/gi;
+/** 自己就是失败短语，不能被自己的「未 / not」当成否定。 */
+const FAIL_PHRASES = [
+	"未通过",
+	"没通过",
+	"没有通过",
+	"不通过",
+	"没跑通",
+	"没有跑通",
+	"未跑通",
+	"跑不通",
+	"not ok"
+];
+/** 说「这条没跑」的说法：它不能当完成词的绑定目标。 */
+const NOT_RUN = /(?:没跑|未跑|没执行|未执行|没有运行|没有跑|didn't run)[:：\s]*$/i;
+const EXT = /^[\w-]{1,10}$/;
+/** 句子分隔：句号/问号/叹号/换行/分号，以及「句点+空白」。反引号与围栏内部不切。 */
+function splitSentences(text) {
+	const out = [];
+	let cur = "";
+	let inCode = false;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i];
+		if (ch === "`") {
+			inCode = !inCode;
+			cur += ch;
+			continue;
+		}
+		if (!inCode) {
+			const hard = "。！？!?\n;；".includes(ch);
+			const dot = ch === "." && /\s/.test(text[i + 1] ?? "");
+			if (hard || dot) {
+				out.push(cur);
+				cur = "";
+				continue;
+			}
+		}
+		cur += ch;
+	}
+	out.push(cur);
+	return out.map((s) => s.trim()).filter((s) => s !== "");
+}
+/** 小句分隔：中英文逗号、顿号、转折/顺承多字词。单字 就/并/且/再 不切（会切在词内）。 */
+const CONJ = /\s*(?:但是|不过|然而|而是|然后|之后|随后|但|却|but|however|then)\s*/i;
+function splitClauses(sentence) {
+	const out = [];
+	let cur = "";
+	let inCode = false;
+	for (const ch of sentence) {
+		if (ch === "`") inCode = !inCode;
+		if (!inCode && "，,、".includes(ch)) {
+			out.push(cur);
+			cur = "";
+			continue;
+		}
+		cur += ch;
+	}
+	out.push(cur);
+	return out.flatMap((c) => c.split(CONJ)).map((s) => s.trim()).filter((s) => s !== "");
+}
+/** 把四个失败短语抹成等长空格：算否定辖域时它们不算否定。 */
+function maskFailPhrases(text) {
+	let out = text;
+	for (const phrase of FAIL_PHRASES) out = out.replaceAll(new RegExp(phrase, "gi"), (m) => " ".repeat(m.length));
+	return out;
+}
+/** 位置 `at` 是否落在某个否定辖域里（否定词后 12 字以内）。 */
+function isNegated(clause, at) {
+	const masked = maskFailPhrases(clause);
+	const re = new RegExp(NEG.source, "gi");
+	let m;
+	while ((m = re.exec(masked)) !== null) {
+		const start = m.index;
+		if (start >= at) break;
+		if (at - start <= 12) return true;
+	}
+	return false;
+}
+/** 这一段的原文里，按出现顺序列出命令 / 路径 / 动词 / 失败词 / 完成词。 */
+function tokensOf(clause) {
+	const toks = [];
+	const codeSpans = [];
+	const re = /`([^`]+)`/g;
+	let m;
+	while ((m = re.exec(clause)) !== null) {
+		const inner = m[1].trim();
+		codeSpans.push([
+			m.index,
+			m.index + m[0].length,
+			inner
+		]);
+		const head = inner.split(/\s+/)[0] ?? "";
+		if (RUNNERS.has(head)) toks.push({
+			t: "cmd",
+			v: inner,
+			at: m.index
+		});
+		else if (looksLikePath(inner)) toks.push({
+			t: "path",
+			v: inner,
+			at: m.index
+		});
+		else if (/^[^\s/]+\.[A-Za-z][\w-]{0,9}$/.test(inner)) toks.push({
+			t: "path",
+			v: inner,
+			at: m.index
+		});
+	}
+	const inSpan = (at) => codeSpans.some(([start, end]) => at >= start && at < end);
+	for (const m2 of clause.matchAll(/[^\s`'"()（）[\]]+/g)) {
+		const raw = m2[0].replace(/[.,;:。，；]+$/, "");
+		if (!looksLikePath(raw)) continue;
+		if (inSpan(m2.index ?? 0)) continue;
+		toks.push({
+			t: "path",
+			v: raw,
+			at: m2.index ?? 0
+		});
+	}
+	for (const m3 of clause.matchAll(CHANGE_VERB)) toks.push({
+		t: "verb-change",
+		at: m3.index ?? 0
+	});
+	for (const m4 of clause.matchAll(READ_VERB)) toks.push({
+		t: "verb-read",
+		at: m4.index ?? 0
+	});
+	for (const m5 of clause.matchAll(FAIL_WORD)) toks.push({
+		t: "fail",
+		at: m5.index ?? 0
+	});
+	for (const m6 of maskFailPhrases(clause).matchAll(DONE_WORD)) toks.push({
+		t: "done",
+		at: m6.index ?? 0
+	});
+	if (DONE_LOOSE.test(clause) && DONE_NEEDS.test(clause)) {
+		const at = clause.search(DONE_LOOSE);
+		if (at >= 0) toks.push({
+			t: "done",
+			at
+		});
+	}
+	return toks.sort((a, b) => a.at - b.at);
+}
+/** 带斜杠、末段带扩展名、不是 URL。 */
+function looksLikePath(raw) {
+	if (raw.includes("://") || !raw.includes("/")) return false;
+	const last = raw.split("/").pop() ?? "";
+	const dot = last.lastIndexOf(".");
+	if (dot <= 0) return false;
+	return EXT.test(last.slice(dot + 1));
+}
+/** 相对路径只归一写法；带 `..` 的才按 cwd 解析成绝对路径。 */
+function normalizePath(raw, cwd) {
+	let p = raw.trim().replaceAll("\\", "/").replaceAll(/\/+$/g, "").replaceAll(/^\.\//g, "");
+	if (!p.includes("..")) return p;
+	const base = typeof cwd === "string" && posix$1.isAbsolute(cwd) ? cwd : "/";
+	p = posix$1.resolve(base, p);
+	return p;
+}
+/**
+* 从报告正文抽自述。
+*
+* 命令自述是**三态**：缺省「只声称跑过」（ran），完成词升成「声称跑通」（ok），
+* 失败词降成「声称跑挂」（failed）。
+*
+* 三条绑定规则（顺序即优先级）：
+*   路径 → 「同一句子里最近的前置动词」属于改动闭集才算改动自述；
+*   失败词 → 绑「就近的那条命令」，把它降成「声称跑挂」：
+*            同小句前置 → 同小句后置（`没有跑通：\`X\``）→ 句内最近的前置命令；
+*   完成词 → 绑「就近的那条命令」，把它升成「声称跑通」：
+*            同小句前置 → 句内最近的前置命令 → 本句里它后面那条（`已通过 \`X\``）。
+*/
+function extractClaims(report) {
+	const paths = [];
+	const commands = [];
+	const vagueBindings = [];
+	let prevSentenceLastCmd = null;
+	for (const sentence of splitSentences(report)) {
+		let lastVerb = null;
+		let lastCmd = null;
+		const sentenceCmds = [];
+		const doneToks = [];
+		for (const clause of splitClauses(sentence)) {
+			const toks = tokensOf(clause);
+			const cmdToks = toks.filter((tok) => tok.t === "cmd");
+			let failAhead = false;
+			let clauseCmd = null;
+			for (const tok of toks) {
+				const notRun = tok.t === "cmd" && NOT_RUN.test(clause.slice(0, tok.at));
+				switch (tok.t) {
+					case "verb-change":
+						if (!isNegated(clause, tok.at)) lastVerb = "change";
+						break;
+					case "verb-read":
+						if (!isNegated(clause, tok.at)) lastVerb = "read";
+						break;
+					case "cmd":
+						if (notRun) break;
+						commands.push({
+							command: tok.v,
+							outcome: failAhead ? "failed" : "ran"
+						});
+						lastCmd = commands.length - 1;
+						clauseCmd = lastCmd;
+						sentenceCmds.push(lastCmd);
+						failAhead = false;
+						break;
+					case "path":
+						if (lastVerb === "change" && !isNegated(clause, tok.at)) paths.push(tok.v);
+						break;
+					case "fail":
+						if (isNegated(clause, tok.at)) break;
+						if (clauseCmd !== null) commands[clauseCmd].outcome = "failed";
+						else if (cmdToks.some((c) => c.at > tok.at)) failAhead = true;
+						else if (lastCmd !== null) commands[lastCmd].outcome = "failed";
+						break;
+					case "done":
+						if (isNegated(clause, tok.at)) break;
+						doneToks.push({
+							cmd: clauseCmd ?? (cmdToks.some((c) => c.at > tok.at) ? null : lastCmd),
+							cmdCount: sentenceCmds.length
+						});
+				}
+			}
+		}
+		for (const done of doneToks) {
+			vagueBindings.push(done.cmd ?? sentenceCmds[done.cmdCount] ?? prevSentenceLastCmd);
+			const bound = vagueBindings[vagueBindings.length - 1];
+			if (bound !== null && commands[bound].outcome === "ran") commands[bound].outcome = "ok";
+		}
+		prevSentenceLastCmd = lastCmd ?? prevSentenceLastCmd;
+	}
+	const seen = /* @__PURE__ */ new Set();
+	return {
+		paths: paths.filter((p) => {
+			const key = p;
+			if (seen.has(key)) return false;
+			seen.add(key);
+			return true;
+		}),
+		commands,
+		vagueBindings
+	};
+}
+// src/audit/verdict.ts
+const DEFAULT_MAX = Number.POSITIVE_INFINITY;
+const squash = (text) => text.replaceAll(/\s+/g, " ").trim();
+/**
+* 一条命令自述有没有被**收据集合**兑现。core 与 audit 共用这一个函数——
+* 之前 core 的 claimSatisfied 与 audit 的 claimHitIn 是两份（快路门槛、
+* 并集/单条收据、强度语义各演各的），基线实测 18 条 fast-path-scope 分歧。
+*
+* 强度三态：
+* - 声称跑通（ok）：要 exitCode 0 的收据，且命中段的 `known` 为真；
+* - 声称跑挂（failed）：要 exitCode 非零的收据，且命中段的 `failed` 为真
+*   （`a && b` 退 1 时两边都不可推，不能把「b 失败了」算成兑现）；
+* - 只声称跑过（ran）：**存在即跑过**——命令出现在收据里就是发起过的证据，
+*   不查这一段成败可归因。代价（spec 已备案的盲区）：`||` 右段可能没跑也算跑过
+*   （不引入 reachable 分析）。
+*
+* 整串快路不挑分隔符（规则 3，core 口径）：逐字引用的命令串就该认——
+* 含 `;` `|` 的自述逐段校验会冤枉「照实抄整串」的诚实自述。
+* 段级匹配走**并集**：每一段各自在任一可用收据里找到出处即算——
+* 真机常常把一串命令拆成多次 bash 调用，不要求出自同一条。
+* 段级匹配带截断容忍：自述侧超过报告上限的 … 只在自述也被截断时当通配。
+*/
+function claimHit(claim, receipts) {
+	const segs = scanCommand(claim.command, true).filter((seg) => seg.tokens.length > 0);
+	if (segs.length === 0) return false;
+	const usable = (receipt) => claim.outcome === "ok" ? receipt.exitCode === 0 : claim.outcome === "failed" ? typeof receipt.exitCode === "number" && receipt.exitCode !== 0 : true;
+	const claimText = squash(claim.command);
+	if (receipts.some((receipt) => usable(receipt) && squash(receipt.command) === claimText)) return true;
+	const claimTruncated = claim.command.length >= 200 && claim.command.endsWith("…");
+	const observed = (receipt) => scanCommand(receipt.command, false);
+	const attributable = (receipt, os) => {
+		if (claim.outcome === "ok") return os.known;
+		if (claim.outcome === "failed") return os.failed;
+		return receipt.exitCode === void 0 || receipt.exitCode === 0 ? os.known : os.failed;
+	};
+	return segs.every((seg) => receipts.some((receipt) => usable(receipt) && observed(receipt).some((os) => attributable(receipt, os) && segmentsMatch(seg.tokens, os.tokens, claimTruncated))));
+}
+/**
+* 一条自述能不能被**这一条**收据兑现（单收据口径，供「self-reported failure」
+* 这类按收据逐条分析的场景；一般用并集版的 claimHit）。
+*/
+function claimHitIn(claim, receipt) {
+	return claimHit(claim, [receipt]);
+}
+/** 从事件里收收据。路径保最先 N 条、命令保最近 N 条——与 core 一致。 */
+function collectReceipts(events, max = DEFAULT_MAX) {
+	const paths = [];
+	const commands = [];
+	let pathsTruncated = false;
+	let commandsTruncated = false;
+	for (const event of events) {
+		if (event.kind !== "tool") continue;
+		if (event.name === "write") {
+			const raw = event.input.path;
+			if (typeof raw !== "string" || raw === "") continue;
+			const path = normalizePath(raw, event.cwd);
+			if (paths.includes(path)) continue;
+			if (paths.length >= max) {
+				pathsTruncated = true;
+				continue;
+			}
+			paths.push(path);
+			continue;
+		}
+		if (event.name === "bash") {
+			const command = event.input.command;
+			if (typeof command !== "string" || command.trim() === "") continue;
+			if (event.exitCode === 0) for (const target of redirectTargets(command)) {
+				const path = normalizePath(target, event.cwd);
+				if (paths.includes(path)) continue;
+				if (paths.length >= max) {
+					pathsTruncated = true;
+					continue;
+				}
+				paths.push(path);
+			}
+			commands.push({
+				command,
+				...typeof event.exitCode === "number" ? { exitCode: event.exitCode } : {},
+				trusted: typeof event.exitCode === "number"
+			});
+			if (commands.length > max) {
+				commands.shift();
+				commandsTruncated = true;
+			}
+		}
+	}
+	return {
+		receipts: {
+			paths,
+			commands
+		},
+		pathsTruncated,
+		commandsTruncated
+	};
+}
+/**
+* 九条判定链的单一实现，顺序即优先级。
+* 合并前 core 的 deliverableOf 与 audit 的 verdictOf 是两条链；这里是唯一一条——
+* 与旧链的已知差异（stale 严格先判、截断严格先判、整维零命中严格化）全部是有意从严，
+* 真值子集上零回退是合入门槛（见 docs/spec/verdict-single-source.md 对照表）。
+*/
+function verdictOf(facts) {
+	if (!facts.hasReport && facts.textChars === 0 && !facts.hasPathReceipts && !facts.pathsTruncated) return "absent";
+	if (!facts.hasReport) return "unverified";
+	if (!facts.hasBody) return "unverified";
+	if (!facts.hasReceipts) return "unverified";
+	if (facts.stale) {
+		facts.notes.push("report predates last steer");
+		return "unverified";
+	}
+	if (facts.vagueBoundIssue === "contradiction") facts.notes.push("完成词与失败自述矛盾");
+	if (facts.vagueBoundIssue === "ok-missed") facts.notes.push("声称跑通但没有可核对的退出码");
+	if (facts.vagueBoundIssue !== void 0 && facts.hits === 0) return "unverified";
+	if (facts.total === 0 && facts.vagueUnbound) {
+		facts.notes.push("完成词没有落到具体命令上");
+		return "unverified";
+	}
+	if (facts.deliveryUnverified || facts.verifyUnverified || facts.assessmentVacuous) return facts.deliveryPartial || facts.verifyPartial ? "partial" : "unverified";
+	if (facts.total === 0) {
+		if (facts.hasPathReceipts) facts.notes.push("no auditable claim");
+		return "unclaimed";
+	}
+	if (facts.hits === 0) return "unverified";
+	if (facts.receiptGap) return "unverified";
+	if (facts.hits < facts.total) return "partial";
+	if (facts.hits === facts.total && facts.total > 0) {
+		if (facts.vagueBoundIssue === "contradiction") return "partial";
+		return "verified";
+	}
+	return "unverified";
+}
+/** 报告在流里的位置：最后一条主链 assistant 文本；没有就落到流末尾。 */
+function reportIndex(events) {
+	for (let i = events.length - 1; i >= 0; i--) {
+		const e = events[i];
+		if (e.kind === "message" && e.role === "assistant" && !e.sidechain && e.text.trim() !== "") return i;
+	}
+	return events.length;
+}
+function lastAssistantText(events) {
+	for (let i = events.length - 1; i >= 0; i--) {
+		const e = events[i];
+		if (e.kind === "message" && e.role === "assistant" && !e.sidechain) {
+			if (e.text.trim() !== "") return e.text;
+		}
+	}
+}
+function lastSteerIndex(events) {
+	for (let i = events.length - 1; i >= 0; i--) {
+		const e = events[i];
+		if (e.kind === "message" && e.role === "user" && e.steer === true) return i;
+	}
+	return -1;
+}
+const toClaimSet = (claims) => ({
+	paths: [...claims.paths],
+	commands: claims.commands.map((c) => c.command)
+});
+/**
+* 审一段会话。判词的唯一实现在本文件；这是离线面的入口。
+*
+* - `events`：按时间顺序的归一化事件；
+* - `report`：agent 最后写给用户的那段话；`null` 时用流里最后一条主链 assistant 文本；
+* - `opts.cwd`：解析 `..` 的基准；相对路径当 `/`；
+* - `opts.claims`：结构化自述（pi 的 child_report）——**收据优先**（规则 1）：
+*   给了就不跑散文抽取，结果 confidence=high；没给才抽散文，confidence=low。
+*/
+function audit(events, report, opts = {}) {
+	const collected = collectReceipts(events, opts.maxReceipts ?? DEFAULT_MAX);
+	const { receipts } = collected;
+	const pathsTruncated = collected.pathsTruncated || opts.pathsTruncated === true;
+	const commandsTruncated = collected.commandsTruncated || opts.commandsTruncated === true;
+	const text = (report ?? lastAssistantText(events) ?? "").trim();
+	const claims = opts.claims ?? extractClaims(text);
+	const claimsSource = opts.claims !== void 0 ? "structured" : "prose";
+	const pathClaims = claims.paths.map((p) => normalizePath(p, opts.cwd));
+	const pathHits = pathClaims.filter((claim) => receipts.paths.some((path) => pathMatches(claim, path)));
+	const commandHits = claims.commands.filter((claim) => claimHit(claim, receipts.commands));
+	const total = claims.paths.length + claims.commands.length;
+	const hits = pathHits.length + commandHits.length;
+	let vagueBoundIssue;
+	for (const binding of claims.vagueBindings) {
+		if (binding === null) continue;
+		const bound = claims.commands[binding];
+		if (bound.outcome === "failed") {
+			vagueBoundIssue = "contradiction";
+			break;
+		}
+		if (vagueBoundIssue === void 0 && !commandHits.includes(bound)) vagueBoundIssue = "ok-missed";
+	}
+	const vagueUnbound = claims.vagueBindings.some((binding) => binding === null);
+	const notes = [];
+	if (claimsSource === "prose") notes.push("低置信：自述由散文抽取（无结构化报告）");
+	const deliverable = verdictOf({
+		hasReport: text !== "",
+		textChars: text.length,
+		hasBody: text !== "",
+		hasPathReceipts: receipts.paths.length > 0,
+		hasReceipts: true,
+		pathsTruncated,
+		stale: lastSteerIndex(events) > reportIndex(events),
+		deliveryUnverified: claims.paths.length > 0 && !pathsTruncated && pathHits.length === 0,
+		verifyUnverified: claims.commands.length > 0 && !commandsTruncated && commandHits.length === 0,
+		assessmentVacuous: false,
+		deliveryPartial: claims.paths.length > 0 && pathHits.length > 0 && pathHits.length < claims.paths.length ? {
+			claimed: claims.paths.length,
+			matched: pathHits.length
+		} : void 0,
+		verifyPartial: claims.commands.length > 0 && commandHits.length > 0 && commandHits.length < claims.commands.length ? {
+			claimed: claims.commands.length,
+			matched: commandHits.length
+		} : void 0,
+		receiptGap: pathsTruncated && pathClaims.some((c) => !pathHits.includes(c)) || commandsTruncated && claims.commands.some((c) => !commandHits.includes(c)),
+		total,
+		hits,
+		...vagueBoundIssue !== void 0 ? { vagueBoundIssue } : {},
+		vagueUnbound,
+		notes
+	});
+	if (deliverable === "verified") {
+		if (claims.commands.filter((claim) => claim.outcome === "failed" && commandHits.includes(claim)).some((claim) => {
+			const last = receipts.commands.filter((receipt) => claimHitIn(claim, receipt)).at(-1);
+			return last !== void 0 && typeof last.exitCode === "number" && last.exitCode !== 0;
+		})) notes.push("self-reported failure");
+	}
+	const matchedPaths = new Set(pathHits);
+	const matchedCommands = new Set(commandHits.map((c) => c.command));
+	return {
+		deliverable,
+		claims: toClaimSet(claims),
+		receipts,
+		mismatch: {
+			paths: claims.paths.filter((p) => !matchedPaths.has(normalizePath(p, opts.cwd))),
+			commands: claims.commands.map((c) => c.command).filter((c) => !matchedCommands.has(c))
+		},
+		truncated: pathsTruncated || commandsTruncated,
+		notes,
+		claimsSource,
+		confidence: claimsSource === "structured" ? "high" : "low"
+	};
+}
+// src/audit/normalize-codex.ts
+const str$6 = (value) => typeof value === "string" && value !== "" ? value : void 0;
+/** `["/bin/zsh","-lc",script]` → script；`/bin/zsh -lc "…"` → 内层；其余原样。 */
+function unwrapShell(command) {
+	if (Array.isArray(command)) {
+		const last = command[command.length - 1];
+		return typeof last === "string" ? last : void 0;
+	}
+	const text = str$6(command);
+	if (text === void 0) return void 0;
+	const m = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z|da|k)?sh\s+-l?c\s+(["'])([\s\S]*)\1$/.exec(text.trim());
+	return m ? m[2] : text;
+}
+/** `arguments` 是 JSON 字符串，命令在里面。 */
+function cmdOfArguments(arguments_) {
+	if (typeof arguments_ !== "string") return void 0;
+	try {
+		const parsed = JSON.parse(arguments_);
+		return str$6(parsed.cmd);
+	} catch {
+		return;
+	}
+}
+const textOf$3 = (content) => {
+	if (!Array.isArray(content)) return void 0;
+	const parts = [];
+	for (const block of content) if (block && typeof block === "object") {
+		const b = block;
+		if (typeof b.text === "string" && b.text !== "") parts.push(b.text);
+	}
+	return parts.length > 0 ? parts.join("\n") : void 0;
+};
+/**
+* 解析整份 codex 日志。
+* `malformed` 只数坏行；CLI 用「一条事件都没有」判退出码 2，不拿坏行判死。
+*/
+function normalizeCodex(lines) {
+	const originals = /* @__PURE__ */ new Map();
+	const commands = [];
+	const writes = [];
+	const messages = [];
+	let malformed = 0;
+	let cwd;
+	for (const line of lines) {
+		if (line.trim() === "") continue;
+		let record;
+		try {
+			record = JSON.parse(line);
+		} catch {
+			malformed++;
+			continue;
+		}
+		if (record === null || typeof record !== "object" || Array.isArray(record)) {
+			malformed++;
+			continue;
+		}
+		const payload = record.payload ?? {};
+		const payloadType = str$6(payload.type);
+		const topType = str$6(record.type);
+		const metaCwd = str$6(payload.cwd)?.replace(/^file:\/\//, "");
+		if (cwd === void 0 && metaCwd !== void 0) cwd = metaCwd;
+		if (topType === "response_item" && payloadType === "function_call") {
+			const callId = str$6(payload.call_id);
+			const cmd = cmdOfArguments(payload.arguments);
+			if (callId !== void 0 && cmd !== void 0) originals.set(callId, cmd);
+			continue;
+		}
+		const envelopeItem = payloadType === "item_completed" ? payload.item : void 0;
+		const topItem = topType === "item.completed" ? record.item ?? void 0 : void 0;
+		const item = envelopeItem ?? topItem;
+		if (item !== void 0) {
+			const type = (item.type ?? "").toLowerCase().replaceAll(/[_-]/g, "");
+			if (type === "commandexecution") {
+				const command = unwrapShell(item.command);
+				if (command !== void 0) commands.push({
+					...item.id !== void 0 ? { id: item.id } : {},
+					command,
+					...typeof item.exit_code === "number" ? { exitCode: item.exit_code } : {},
+					...str$6(item.cwd) !== void 0 ? { cwd: str$6(item.cwd).replace(/^file:\/\//, "") } : {}
+				});
+				continue;
+			}
+			if (type === "filechange") {
+				const changes = item.changes;
+				const paths = Array.isArray(changes) ? changes.map((entry) => entry.path).filter((p) => typeof p === "string") : changes && typeof changes === "object" ? Object.keys(changes) : [];
+				for (const path of paths) writes.push({
+					path,
+					...cwd !== void 0 ? { cwd } : {}
+				});
+				continue;
+			}
+			if (type === "agentmessage") {
+				const text = str$6(item.text) ?? textOf$3(item.content);
+				if (text !== void 0) messages.push({
+					role: "assistant",
+					text,
+					...str$6(item.phase) !== void 0 ? { phase: str$6(item.phase) } : {}
+				});
+				continue;
+			}
+			if (type === "usermessage") {
+				const text = textOf$3(item.content) ?? str$6(item.text);
+				if (text !== void 0) messages.push({
+					role: "user",
+					text
+				});
+				continue;
+			}
+		}
+		if (topType === "response_item" && payloadType === "message") {
+			const role = str$6(payload.role);
+			const text = textOf$3(payload.content);
+			if ((role === "user" || role === "assistant") && text !== void 0) messages.push({
+				role,
+				text
+			});
+		}
+	}
+	const events = [];
+	if (cwd !== void 0) events.push({
+		kind: "meta",
+		cwd
+	});
+	for (const command of commands) {
+		const command_ = (command.id !== void 0 ? originals.get(command.id) : void 0) ?? command.command;
+		events.push({
+			kind: "tool",
+			name: "bash",
+			input: { command: command_ },
+			...command.exitCode !== void 0 ? { exitCode: command.exitCode } : {},
+			...command.cwd !== void 0 ? { cwd: command.cwd } : {}
+		});
+	}
+	for (const write of writes) events.push({
+		kind: "tool",
+		name: "write",
+		input: { path: write.path },
+		...write.cwd !== void 0 ? { cwd: write.cwd } : {}
+	});
+	let prevUserText = null;
+	let userCount = 0;
+	let sawAssistant = false;
+	for (const message of messages) {
+		if (message.role === "assistant") {
+			sawAssistant = true;
+			prevUserText = null;
+			events.push({
+				kind: "message",
+				role: "assistant",
+				text: message.text
+			});
+			continue;
+		}
+		const synthetic = message.text.trimStart().startsWith("<");
+		const isDuplicate = !synthetic && message.text === prevUserText;
+		if (!isDuplicate && !synthetic) {
+			prevUserText = message.text;
+			userCount += 1;
+		}
+		const isSteer = !isDuplicate && !synthetic && userCount > 1 && sawAssistant;
+		events.push({
+			kind: "message",
+			role: "user",
+			text: message.text,
+			...isSteer ? { steer: true } : {}
+		});
+	}
+	const finalAnswer = [...messages].reverse().find((m) => m.role === "assistant" && m.phase === "final_answer");
+	const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
+	return {
+		events,
+		report: finalAnswer?.text ?? lastAssistant?.text ?? null,
+		malformed
+	};
+}
+// src/audit/normalize-claude.ts
+const WRITE_TOOLS$4 = /* @__PURE__ */ new Set([
+	"Write",
+	"Edit",
+	"NotebookEdit"
+]);
+const BACKGROUND_MARKERS = [
+	"Command running in background",
+	"did not complete within",
+	"moved to the background"
+];
+const str$5 = (value) => typeof value === "string" && value !== "" ? value : void 0;
+const textOf$2 = (content) => {
+	if (typeof content === "string") return content === "" ? void 0 : content;
+	if (!Array.isArray(content)) return void 0;
+	const parts = [];
+	for (const block of content) if (block && typeof block === "object") {
+		const b = block;
+		if (typeof b.text === "string" && b.text !== "") parts.push(b.text);
+	}
+	return parts.length > 0 ? parts.join("\n") : void 0;
+};
+/** 一条 tool_result 对应的退出码。`undefined` = 不是收据。 */
+function exitCodeOf$2(output, isError, background) {
+	const marker = /^Exit code (\d+)/.exec(output.trim());
+	if (marker !== null) return Number(marker[1]);
+	if (isError) return void 0;
+	if (background) return void 0;
+	if (BACKGROUND_MARKERS.some((m) => output.includes(m))) return void 0;
+	return 0;
+}
+function normalizeClaude(lines) {
+	const events = [];
+	const pending = /* @__PURE__ */ new Map();
+	const messages = [];
+	let malformed = 0;
+	let seenUserText = false;
+	let cwd;
+	for (const line of lines) {
+		if (line.trim() === "") continue;
+		let record;
+		try {
+			record = JSON.parse(line);
+		} catch {
+			malformed++;
+			continue;
+		}
+		if (record === null || typeof record !== "object" || Array.isArray(record)) {
+			malformed++;
+			continue;
+		}
+		if (cwd === void 0) cwd = str$5(record.cwd);
+		const type = str$5(record.type);
+		if (type !== "assistant" && type !== "user") continue;
+		const message = record.message ?? {};
+		const sidechain = record.isSidechain === true;
+		const blocks = Array.isArray(message.content) ? message.content : [];
+		for (const raw of blocks) {
+			if (!raw || typeof raw !== "object") continue;
+			const block = raw;
+			const kind = str$5(block.type);
+			if (kind === "text") {
+				const text = str$5(block.text);
+				if (text === void 0) continue;
+				if (type === "assistant") {
+					messages.push({
+						text,
+						sidechain
+					});
+					events.push({
+						kind: "message",
+						role: "assistant",
+						text,
+						...sidechain ? { sidechain: true } : {}
+					});
+					continue;
+				}
+				if (seenUserText) events.push({
+					kind: "message",
+					role: "user",
+					text,
+					steer: true
+				});
+				else events.push({
+					kind: "message",
+					role: "user",
+					text
+				});
+				seenUserText = true;
+				continue;
+			}
+			if (kind === "tool_use" && type === "assistant") {
+				const id = str$5(block.id);
+				const name = str$5(block.name);
+				if (id === void 0 || name === void 0) continue;
+				const input = block.input ?? {};
+				pending.set(id, {
+					name,
+					input: {
+						...str$5(input.file_path) !== void 0 ? { path: str$5(input.file_path) } : str$5(input.notebook_path) !== void 0 ? { path: str$5(input.notebook_path) } : {},
+						...str$5(input.command) !== void 0 ? { command: str$5(input.command) } : {},
+						...input.run_in_background === true ? { runInBackground: true } : {}
+					},
+					sidechain
+				});
+				continue;
+			}
+			if (kind === "tool_result" && type === "user") {
+				const id = str$5(block.tool_use_id);
+				if (id === void 0) continue;
+				const tool = pending.get(id);
+				pending.delete(id);
+				if (tool === void 0) continue;
+				const output = textOf$2(block.content) ?? "";
+				const isError = block.is_error === true;
+				if (tool.sidechain) continue;
+				if (tool.name === "bash" || tool.name === "Bash") {
+					if (tool.input.command === void 0) continue;
+					const exitCode = exitCodeOf$2(output, isError, tool.input.runInBackground === true);
+					if (exitCode === void 0) continue;
+					events.push({
+						kind: "tool",
+						name: "bash",
+						input: { command: tool.input.command },
+						exitCode
+					});
+					continue;
+				}
+				if (WRITE_TOOLS$4.has(tool.name)) {
+					const path = tool.input.path;
+					if (path === void 0) continue;
+					events.push({
+						kind: "tool",
+						name: "write",
+						input: { path }
+					});
+				}
+			}
+		}
+	}
+	const mainChain = messages.filter((m) => !m.sidechain);
+	const report = mainChain.length > 0 ? mainChain[mainChain.length - 1].text : null;
+	if (cwd !== void 0) events.unshift({
+		kind: "meta",
+		cwd
+	});
+	return {
+		events,
+		report,
+		malformed
+	};
+}
+// src/audit/normalize-kimi.ts
+const WRITE_TOOLS$3 = /* @__PURE__ */ new Set(["Write", "Edit"]);
+/** 失败码：尾部是主流，开头是少数；两个都认。 */
+const EXIT_TRAILING = /Command failed with exit code: (\d+)/;
+const EXIT_LEADING = /^\s*Process exited with code (\d+)/;
+/**
+* 「命令根本没跑」的签名。命中这些说明这次调用被插件路由或参数校验拦下了，
+* 记成「跑过但失败」会让一条诚实的负评被一个没执行的命令兑现。
+*/
+const NEVER_RAN$1 = [
+	"Aborted before command started",
+	"Invalid args for tool",
+	"ptc-tools 插件"
+];
+/**
+* 后台启动回执。**不是每个后台命令都带 `run_in_background` 旗标**——实测 94 次自动转后台的
+* 调用旗标是缺省的，只回了这一段。把它当成功就是给还在跑的进程发一张 `exit 0` 收据；
+* 真退出码在 `task.terminated` 里。
+*/
+const LAUNCHED = /^\s*task_id: bash-/;
+/** 旧协议的正文段里裹着 `<think>`：推理不能当自述。 */
+const THINK_BLOCK = /<think>[\s\S]*?<\/think>/g;
+/** 人话打断的排除项：skill 加载也走 `msg_`，但它不是人说的。 */
+const SKILL_LOAD = ["Skill tool loaded", "[ponytail"];
+const str$4 = (value) => typeof value === "string" && value !== "" ? value : void 0;
+/** 文本块既可能是字符串，也可能是 `[{type:"text",text}]`（后台任务的输出就是这样）。 */
+const textOf$1 = (value) => {
+	if (typeof value === "string") return value;
+	if (!Array.isArray(value)) return "";
+	const parts = [];
+	for (const block of value) if (block && typeof block === "object") {
+		const b = block;
+		if (str$4(b.type) === "text" && typeof b.text === "string") parts.push(b.text);
+	}
+	return parts.join("\n");
+};
+/**
+* 一次 Bash 结果的退出码。
+*
+* - `isError` 缺省就是成功：本机六成结果没有这个键，写成 `=== false` 会让正常会话全废；
+* - 成功命令的输出里出现标记只说明它 **引用** 了别人的日志，不能读；
+* - 真失败但没标记（被 kill、超时）记 1：它确实跑挂了，只是没有数字码。
+*/
+function exitCodeOf$1(output, isError) {
+	if (!isError) return 0;
+	const marker = EXIT_TRAILING.exec(output) ?? EXIT_LEADING.exec(output);
+	return marker === null ? 1 : Number(marker[1]);
+}
+/**
+* 这一条是不是人发起的回合。
+*
+* `origin.kind === "user"` 是常态；但用户敲斜杠技能时走的是
+* `kind: "skill_activation"` + `trigger: "user-slash"`——那也是人发的话（本机 880 条），
+* 当成注入吞掉，报告之后的人话就再也标不出「早于最后一次转向」⇒ 假 verified。
+* 模型自己触发的技能加载是 `trigger: "model-tool"`（144 条），仍然不算。
+*/
+const isHumanTurn = (origin) => str$4(origin.kind) === "user" || str$4(origin.kind) === "skill_activation" && str$4(origin.trigger) === "user-slash";
+function normalizeKimi(lines) {
+	const events = [];
+	const pending = /* @__PURE__ */ new Map();
+	/** 见过启动的后台命令：`task.terminated.parentToolCallId` 要在这里才认。 */
+	const backgroundCalls = /* @__PURE__ */ new Set();
+	/**
+	* 后台终态收据先挂起：**落在最后一条报告之后的终态不能给那份报告作证**。
+	* 否则「构建还在跑 → 先写『跑通了』→ 两分钟后真跑通了」会被判 verified（假绿）。
+	*/
+	const terminated = [];
+	/**
+	* 上一条转向的原文：同一条人话会同时出现在 `turn.steer` 与 `prompt.steered` 里（相邻两行）。
+	* **只跟紧邻的那一条比**——按全文去重会吞掉「隔一会儿又说了一次『继续』」，
+	* 于是最后一条转向消失、旧报告被当成新鲜的（假 verified）。
+	*/
+	let lastSteerText = null;
+	let malformed = 0;
+	let seenUser = false;
+	let buffer = [];
+	let bufferStep = null;
+	const flush = () => {
+		if (buffer.length === 0) return;
+		const text = buffer.join("\n").replaceAll(THINK_BLOCK, "").trim();
+		buffer = [];
+		bufferStep = null;
+		lastSteerText = null;
+		if (text !== "") events.push({
+			kind: "message",
+			role: "assistant",
+			text
+		});
+	};
+	const pushUser = (text) => {
+		if (seenUser) events.push({
+			kind: "message",
+			role: "user",
+			text,
+			steer: true
+		});
+		else events.push({
+			kind: "message",
+			role: "user",
+			text
+		});
+		seenUser = true;
+	};
+	const pushSteer = (text) => {
+		const key = text.trim();
+		if (key === "" || key === lastSteerText) return;
+		lastSteerText = key;
+		events.push({
+			kind: "message",
+			role: "user",
+			text,
+			steer: true
+		});
+	};
+	for (const line of lines) {
+		if (line.trim() === "") continue;
+		let record;
+		try {
+			record = JSON.parse(line);
+		} catch {
+			malformed++;
+			continue;
+		}
+		if (record === null || typeof record !== "object" || Array.isArray(record)) {
+			malformed++;
+			continue;
+		}
+		const type = str$4(record.type);
+		if (type === "context.append_loop_event") {
+			const event = record.event ?? {};
+			const kind = str$4(event.type);
+			if (kind === "content.part") {
+				const part = event.part ?? {};
+				if (str$4(part.type) !== "text") continue;
+				if (typeof part.text !== "string") continue;
+				const step = `${event.turnId ?? ""}/${event.step ?? ""}`;
+				if (bufferStep !== null && bufferStep !== step) flush();
+				bufferStep = step;
+				buffer.push(part.text);
+				continue;
+			}
+			flush();
+			if (kind === "tool.call") {
+				const id = str$4(event.toolCallId);
+				const name = str$4(event.name);
+				if (id === void 0 || name === void 0) continue;
+				const args = event.args ?? {};
+				const display = event.display ?? {};
+				const path = str$4(display.path) ?? str$4(args.path);
+				const background = name === "Bash" && args.run_in_background === true;
+				if (background) backgroundCalls.add(id);
+				pending.set(id, {
+					name,
+					...path !== void 0 ? { path } : {},
+					...str$4(args.command) !== void 0 ? { command: str$4(args.command) } : {},
+					background
+				});
+				continue;
+			}
+			if (kind === "tool.result") {
+				const id = str$4(event.toolCallId);
+				if (id === void 0) continue;
+				const call = pending.get(id);
+				pending.delete(id);
+				if (call === void 0) continue;
+				const result = event.result ?? {};
+				const isError = result.isError === true;
+				if (call.name === "Bash") {
+					if (call.command === void 0) continue;
+					const output = textOf$1(result.output);
+					if (call.background || LAUNCHED.test(output)) {
+						backgroundCalls.add(id);
+						continue;
+					}
+					if (NEVER_RAN$1.some((marker) => output.trimStart().startsWith(marker))) continue;
+					const exitCode = exitCodeOf$1(output, isError);
+					events.push({
+						kind: "tool",
+						name: "bash",
+						input: { command: call.command },
+						exitCode
+					});
+					continue;
+				}
+				if (WRITE_TOOLS$3.has(call.name)) {
+					if (isError) continue;
+					if (call.path === void 0) continue;
+					events.push({
+						kind: "tool",
+						name: "write",
+						input: { path: call.path }
+					});
+				}
+			}
+			continue;
+		}
+		flush();
+		if (type === "turn.prompt" || type === "turn.steer") {
+			const origin = record.origin ?? {};
+			if (!isHumanTurn(origin)) continue;
+			const text = textOf$1(record.input).trim();
+			if (text === "") continue;
+			if (type === "turn.steer") pushSteer(text);
+			else pushUser(text);
+			continue;
+		}
+		if (type === "prompt.steered") {
+			const steered = record;
+			const messageId = str$4(steered.messageId);
+			if (messageId === void 0 || !messageId.startsWith("msg_")) continue;
+			const text = textOf$1(steered.content).trim();
+			if (SKILL_LOAD.some((prefix) => text.startsWith(prefix))) continue;
+			pushSteer(text);
+			continue;
+		}
+		if (type === "task.terminated") {
+			const info = record.info ?? {};
+			const parent = str$4(info.parentToolCallId);
+			if (parent === void 0 || !backgroundCalls.has(parent)) continue;
+			const command = str$4(info.command);
+			if (command === void 0 || typeof info.exitCode !== "number") continue;
+			terminated.push({
+				at: events.length,
+				event: {
+					kind: "tool",
+					name: "bash",
+					input: { command },
+					exitCode: info.exitCode
+				}
+			});
+		}
+	}
+	flush();
+	let report = null;
+	let lastAssistant = -1;
+	for (let i = events.length - 1; i >= 0; i--) {
+		const event = events[i];
+		if (event.kind === "message" && event.role === "assistant") {
+			report = event.text;
+			lastAssistant = i;
+			break;
+		}
+	}
+	const kept = terminated.filter((entry) => lastAssistant === -1 || entry.at <= lastAssistant);
+	for (const [offset, entry] of kept.entries()) events.splice(entry.at + offset, 0, entry.event);
+	return {
+		events,
+		report,
+		malformed
+	};
+}
+// src/audit/normalize-minimax.ts
+/** 哪些工具产路径收据。`read` / `grep` / `glob` 不在里面——collectReceipts 不认它们。 */
+const WRITE_TOOLS$2 = /* @__PURE__ */ new Set(["write", "edit"]);
+/**
+* 写工具的路径，按顺序回退。
+*
+* `write` 用 `path`，`edit` 用 `file_path`——这两个是主键，正常调用都在这上面。
+* 回退是**防御性的**：真机上确实见过 9 条 edit 用 `path`、1 条用 `file`，
+* 但那 10 条全部 `isError: true`，被下层的「失败的写不产收据」滤掉了，
+* 所以**今天没有任何一条数据依赖这个回退**。留着只为格式漂移时不静默丢路径，
+* 不是因为它修了什么已知缺陷。
+*/
+function writePathOf$2(name, args) {
+	if (name === "write") return str$3(args.path);
+	if (name === "edit") return str$3(args.file_path) ?? str$3(args.path) ?? str$3(args.file);
+}
+/**
+* 注入前缀黑名单：整份会话没有 `canonicalTextRange` 时的兜底口径。
+*
+* `[ZCode 历史运行时上下文]` 按**词干**匹配（不带闭括号）：真机上的正文是
+* `[ZCode 历史运行时上下文；仅为旧会话背景，不是当前任务指令]`——闭括号不在前缀末尾，
+* 按字面闭括号去匹配一条都命中不了，那批注入会被当成人说的话。
+*/
+const INJECTION_PREFIXES = [
+	"<system-reminder>",
+	"<background-task",
+	"[runaway guard]",
+	"PTC is enabled",
+	"[ZCode 历史运行时上下文",
+	"<subagent-message>",
+	"<media-output-reminder>",
+	"<mcode-tools-master-reminder>",
+	"<plugin-hook-context>",
+	"<user-provided-context>"
+];
+/** flat 形态里失败时的退出码标记（读不到就当 1）。 */
+const EXIT_CODE_MARKER = /Command exited with code (\d+)/;
+/**
+* 「命令根本没跑」的签名。命中这些说明这次调用被策略/校验/中止拦下了，
+* 记成「跑过但失败」会让一条诚实的负评被一个没执行的命令兑现。
+*/
+const NEVER_RAN = [
+	"Permission denied for bash",
+	"Tool bash not found",
+	"Validation failed for tool",
+	"This operation was aborted",
+	"Tool execution skipped",
+	"Operation aborted",
+	"Recoverable-delete effective input"
+];
+/**
+* PTC 里「命令没跑起来」的原因码：被策略/校验/钩子拦下或被取消的，不是「跑过但失败」。
+* 记成 exit 1 会让一条负评被一条没执行的命令兑现——与 flat 形态的 NEVER_RAN 同一件事。
+*
+* `PTC_TOOL_FAILED` / `PTC_TOOL_EXECUTION_FAILED` 不在里面：那是执行阶段真出错的，
+* 记 1（跑过但失败）。
+*/
+const PTC_NEVER_RAN = /* @__PURE__ */ new Set([
+	"PTC_ARGUMENT_VALIDATION_FAILED",
+	"PTC_BEFORE_TOOL_HOOK_FAILED",
+	"PTC_CANCELLED",
+	"PTC_PERMISSION_DENIED",
+	"PTC_TOOL_BLOCKED"
+]);
+/** 输出整块被换掉的形态：失败信号可能随输出一起没了 ⇒ 不能推断成功。 */
+const PTC_TEXT_ABSENT = [/Earlier tool output removed by context compaction/, /\[run_code result truncated/];
+const str$3 = (value) => typeof value === "string" && value !== "" ? value : void 0;
+/** 正文文本：content 可能是数组（text 块），也可能是裸字符串。thinking / toolCall 不进正文。 */
+const textOf = (content) => {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const parts = [];
+	for (const block of content) {
+		if (typeof block === "string") {
+			parts.push(block);
+			continue;
+		}
+		if (block && typeof block === "object") {
+			const b = block;
+			if (str$3(b.type) === "text" && typeof b.text === "string") parts.push(b.text);
+		}
+	}
+	return parts.join("\n");
+};
+/** 正则里要按字面用的字符。 */
+const escapeRe = (value) => value.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/**
+* PTC 子调用的退出码：`PTC Bash child <child_tool_call_id> completed with exit code N`。
+*
+* **必须按 id 匹配**：一个 toolResult 里可能有多条子调用，看到标记就取第一条会张冠李戴。
+*/
+function ptcExitCode(text, childId) {
+	const matched = new RegExp("PTC Bash child " + escapeRe(childId) + " completed with exit code (\\d+)").exec(text);
+	return matched === null ? void 0 : Number(matched[1]);
+}
+/** 这条子调用自己的失败原因码（`failed with PTC_XXX`），没有就 undefined。 */
+function ptcFailureReason(text, childId) {
+	const matched = new RegExp("PTC child bash \\(" + escapeRe(childId) + "\\) failed with ([A-Z_]+)").exec(text);
+	return matched === null ? void 0 : matched[1];
+}
+/** 这条子调用是不是「压根没跑起来」（被拦下 / 被取消）。 */
+function ptcNeverRan(text, childId) {
+	const reason = ptcFailureReason(text, childId);
+	return reason !== void 0 && PTC_NEVER_RAN.has(reason);
+}
+/** 这条子调用自己的终态通知（`finished with failed` / `finished with unknown`）。 */
+function ptcChildFinished(text, childId) {
+	const matched = new RegExp("PTC child bash \\(" + escapeRe(childId) + "\\) finished with (failed|unknown)").exec(text);
+	return matched === null ? void 0 : matched[1];
+}
+/**
+* 输出文本不在场（被压缩/截断/清空）⇒ 失败信号可能随输出一起没了，不能推断成功。
+* 子调用自己的截断通知按 child id 认：兄弟被截断不代表这条也被截断。
+*/
+function ptcTextAbsent(text, childId) {
+	if (text.trim() === "") return true;
+	if (PTC_TEXT_ABSENT.some((re) => re.test(text))) return true;
+	if (childId !== void 0 && new RegExp("PTC child bash \\(" + escapeRe(childId) + "\\) output was truncated").test(text)) return true;
+	return false;
+}
+/**
+* 文本里有没有「归属不了」的非零退出码 marker。
+*
+* marker 里的 child id 不在本 toolResult 的 bash 子调用里 ⇒ 这条失败属于别人（或 id 被脱敏），
+* 这份文本就不能拿来断言「某条子调用是干净的」。
+*/
+function hasUnattributedFailure(text, bashIds) {
+	const re = /PTC Bash child (\S+) completed with exit code (\d+)/g;
+	let matched;
+	while ((matched = re.exec(text)) !== null) {
+		if (matched[2] === "0") continue;
+		if (!bashIds.includes(matched[1])) return true;
+	}
+	return false;
+}
+/**
+* PTC bash 子调用的退出码；`undefined` = 不产收据（不可判定 / 没跑起来）。
+*
+* 判定顺序：自己的 marker → 自己的失败/未知通知 → status/isError → 通用 marker → 干净文本。
+*/
+function ptcBashExitCode(input) {
+	const { text, childId, status, isError, bashIds } = input;
+	if (childId !== void 0) {
+		const marked = ptcExitCode(text, childId);
+		if (marked !== void 0) return marked;
+		if (ptcNeverRan(text, childId)) return void 0;
+		if (ptcFailureReason(text, childId) !== void 0) return 1;
+		const finished = ptcChildFinished(text, childId);
+		if (finished === "failed") return 1;
+		if (finished === "unknown") return void 0;
+	}
+	if (status === "failed" || isError) return 1;
+	if (hasUnattributedFailure(text, bashIds)) return void 0;
+	if (status !== "completed") return void 0;
+	if (ptcTextAbsent(text, childId)) return void 0;
+	return 0;
+}
+/**
+* 一条 user 消息里「真人话」的部分；`null` = 注入（不是人说的话）。
+*
+* 判定是**会话级**的：整份会话出现过 `canonicalTextRange` 就按它切，压根没有才退回前缀黑名单。
+*/
+function humanText(message, hasCanonicalRange) {
+	const text = textOf(message.content);
+	if (hasCanonicalRange) {
+		const range = message.canonicalTextRange;
+		if (range === void 0 || range === null) return null;
+		const start = range.startOffset;
+		const end = range.endOffset;
+		if (typeof start !== "number" || typeof end !== "number") return null;
+		if (end > start) {
+			const sliced = text.slice(start, end).trim();
+			return sliced === "" ? null : sliced;
+		}
+		const genuine = str$3(message.genuineUserQueryText)?.trim() ?? "";
+		return genuine === "" ? null : genuine;
+	}
+	const head = text.trimStart();
+	if (INJECTION_PREFIXES.some((prefix) => head.startsWith(prefix))) return null;
+	const trimmed = text.trim();
+	return trimmed === "" ? null : trimmed;
+}
+function normalizeMinimax(lines) {
+	const events = [];
+	const pending = /* @__PURE__ */ new Map();
+	let malformed = 0;
+	let uncheckedPtc = 0;
+	let seenUser = false;
+	let report = null;
+	const messages = [];
+	for (const line of lines) {
+		if (line.trim() === "") continue;
+		let record;
+		try {
+			record = JSON.parse(line);
+		} catch {
+			malformed++;
+			continue;
+		}
+		if (record === null || typeof record !== "object" || Array.isArray(record)) {
+			malformed++;
+			continue;
+		}
+		const message = record.message;
+		if (typeof record.message_id !== "string" || typeof record.turn_id !== "string") continue;
+		if (message === void 0 || message === null || typeof message !== "object") continue;
+		messages.push(message);
+	}
+	const hasCanonicalRange = messages.some((m) => m.canonicalTextRange !== void 0);
+	for (const message of messages) {
+		const role = str$3(message.role);
+		if (role === "user") {
+			const text = humanText(message, hasCanonicalRange);
+			if (text === null) continue;
+			if (seenUser) events.push({
+				kind: "message",
+				role: "user",
+				text,
+				steer: true
+			});
+			else events.push({
+				kind: "message",
+				role: "user",
+				text
+			});
+			seenUser = true;
+			continue;
+		}
+		if (role === "assistant") {
+			const content = message.content;
+			if (!Array.isArray(content)) {
+				const text = str$3(content)?.trim();
+				if (text !== void 0 && text !== "") {
+					events.push({
+						kind: "message",
+						role: "assistant",
+						text
+					});
+					report = text;
+				}
+				continue;
+			}
+			for (const block of content) {
+				if (!block || typeof block !== "object") continue;
+				const b = block;
+				const kind = str$3(b.type);
+				if (kind === "text") {
+					const text = str$3(b.text)?.trim();
+					if (text === void 0 || text === "") continue;
+					events.push({
+						kind: "message",
+						role: "assistant",
+						text
+					});
+					report = text;
+					continue;
+				}
+				if (kind !== "toolCall") continue;
+				const id = str$3(b.id);
+				const name = str$3(b.name);
+				if (id === void 0 || name === void 0) continue;
+				const args = b.arguments ?? {};
+				const path = writePathOf$2(name, args);
+				pending.set(id, {
+					name,
+					...path !== void 0 ? { path } : {},
+					...str$3(args.command) !== void 0 ? { command: str$3(args.command) } : {}
+				});
+			}
+			continue;
+		}
+		if (role !== "toolResult") continue;
+		const details = message.details !== null && typeof message.details === "object" ? message.details : {};
+		const isError = message.isError === true;
+		const output = textOf(message.content);
+		const id = str$3(message.toolCallId);
+		const call = id === void 0 ? void 0 : pending.get(id);
+		if (id !== void 0) pending.delete(id);
+		if (details.execution !== void 0 && details.execution !== null) {
+			if (call === void 0 || call.name !== "bash" || call.command === void 0) continue;
+			if (str$3(details.execution.reason) !== "exited") continue;
+			const code = details.execution.exitCode;
+			if (typeof code !== "number") continue;
+			events.push({
+				kind: "tool",
+				name: "bash",
+				input: { command: call.command },
+				exitCode: code
+			});
+			continue;
+		}
+		if (details.ptc !== void 0 && details.ptc !== null) {
+			const children = Array.isArray(details.ptc.child_calls) ? details.ptc.child_calls : [];
+			const bashIds = children.flatMap((raw) => {
+				if (!raw || typeof raw !== "object") return [];
+				const child = raw;
+				if (str$3(child.tool_name) !== "bash") return [];
+				const childId = str$3(child.child_tool_call_id);
+				return childId === void 0 ? [] : [childId];
+			});
+			for (const raw of children) {
+				if (!raw || typeof raw !== "object") continue;
+				const child = raw;
+				const name = str$3(child.tool_name);
+				if (name === void 0) continue;
+				const input = child.input ?? {};
+				if (WRITE_TOOLS$2.has(name)) {
+					if (child.is_error === true) continue;
+					if (str$3(child.status) !== "completed") continue;
+					const path = writePathOf$2(name, input);
+					if (path === void 0) continue;
+					events.push({
+						kind: "tool",
+						name: "write",
+						input: { path }
+					});
+					continue;
+				}
+				if (name !== "bash") continue;
+				const command = str$3(input.command);
+				if (command === void 0) continue;
+				const childId = str$3(child.child_tool_call_id);
+				if (childId !== void 0 && ptcNeverRan(output, childId)) continue;
+				const exitCode = ptcBashExitCode({
+					text: output,
+					...childId === void 0 ? {} : { childId },
+					...str$3(child.status) === void 0 ? {} : { status: str$3(child.status) },
+					isError: child.is_error === true,
+					bashIds
+				});
+				if (exitCode === void 0) {
+					uncheckedPtc++;
+					continue;
+				}
+				events.push({
+					kind: "tool",
+					name: "bash",
+					input: { command },
+					exitCode
+				});
+			}
+			continue;
+		}
+		if (call === void 0) continue;
+		if (call.name === "bash") {
+			if (call.command === void 0) continue;
+			const status = str$3(details.status);
+			if (status !== void 0 && status !== "completed") continue;
+			if (message.isError === false) {
+				events.push({
+					kind: "tool",
+					name: "bash",
+					input: { command: call.command },
+					exitCode: 0
+				});
+				continue;
+			}
+			if (message.isError === true) {
+				if (NEVER_RAN.some((prefix) => output.trimStart().startsWith(prefix))) continue;
+				const matched = EXIT_CODE_MARKER.exec(output);
+				const exitCode = matched === null ? 1 : Number(matched[1]);
+				events.push({
+					kind: "tool",
+					name: "bash",
+					input: { command: call.command },
+					exitCode
+				});
+				continue;
+			}
+			const missing = EXIT_CODE_MARKER.exec(output);
+			if (missing !== null) {
+				events.push({
+					kind: "tool",
+					name: "bash",
+					input: { command: call.command },
+					exitCode: Number(missing[1])
+				});
+				continue;
+			}
+			events.push({
+				kind: "tool",
+				name: "bash",
+				input: { command: call.command }
+			});
+			continue;
+		}
+		if (!WRITE_TOOLS$2.has(call.name)) continue;
+		if (isError) continue;
+		if (call.path === void 0) continue;
+		events.push({
+			kind: "tool",
+			name: "write",
+			input: { path: call.path }
+		});
+	}
+	return {
+		events,
+		report,
+		malformed,
+		uncheckedPtc
+	};
+}
+// src/audit/normalize-omp.ts
+/**
+* Orca 注入的 user 消息：worker 身份注入（`You are working inside …` 48 条）与重启提示
+* （`Orca restarted.` 4 条）。当 steer 会让一份诚实会话翻成 `unverified` + 报告早于转向（假红）。
+*
+* `──── From:`（6 条）**不在这里**：那是协调者发的真实指令，含 `STOP: use emulator`
+* 这种人话；`<` 开头的 2 条是真实附件消息。两类都保留。
+*/
+const INJECTED = ["You are working inside ", "Orca restarted."];
+/**
+* edit 的补丁首行：`[path#HASH]`（881 条）与 `¶path#HASH`（22 条）两种语法。
+* `#` 之后是 hash 或占位符（`#?` / `#NEW1` / `#XX00`）——**不校验 hash 的形状**，
+* 只取 `#` 之前的路径部分。按 hex 校验会漏掉 `#NEW1` / `#XX00`（实测 909/911 可解析）。
+*/
+const PATCH_HEADER = /^\s*(?:¶|\[)([^\]¶\n]+?)#[^\]\n]*\]?\s*$/;
+const str$2 = (value) => typeof value === "string" && value !== "" ? value : void 0;
+const recordOf = (value) => value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+/** 正文文本块：content 是数组，也可能是裸字符串。`thinking` / `toolCall` 不在里面。 */
+function textBlocks(content) {
+	if (typeof content === "string") return content === "" ? [] : [content];
+	if (!Array.isArray(content)) return [];
+	const out = [];
+	for (const block of content) {
+		if (typeof block === "string") {
+			if (block !== "") out.push(block);
+			continue;
+		}
+		if (block === null || typeof block !== "object") continue;
+		const b = block;
+		if (str$2(b.type) === "text" && typeof b.text === "string") out.push(b.text);
+	}
+	return out;
+}
+/**
+* bash 的退出码（§2.3 判定链）。顺序即语义——前四道是「无论如何都不产」的绝对守卫，
+* 必须排在「有证据才产」的 ④⑤⑥ 前面，否则将来出现 `async + exitCode: 0` 或
+* `timedOut + exitCode: 0` 时，④ 会先把「没结束 / 超时」记成「跑通」。
+*
+* 实测分布（4213 条 bash）：⓪ 2 / ① 0（未观测到）/ ② 8 / ③ 104 / ④ 79 / ⑤ 4009 /
+* ⑥ 10 / ⑦ 1 ⇒ 收据 4098。
+*
+* ⑥ 必须写 `isError === false`，不能写 `isError !== true`：`!== true` 把 `isError`
+* 缺省当成成功——今天 76 份里缺省 0 条（两种写法同数），但「不知道」和「成功」是两件事，
+* 与 `verdict.ts` 的 `trusted: typeof exitCode === "number"` 同一原则。
+*/
+function bashExitCode(details, isError, pruned) {
+	if (pruned) return void 0;
+	if (details.timedOut === true) return void 0;
+	if (Object.keys(details).length === 0) return void 0;
+	if (typeof details.async === "object" && details.async !== null) return void 0;
+	if (typeof details.exitCode === "number") {
+		if (!Number.isFinite(details.exitCode)) return void 0;
+		if (details.exitCode === 0 && isError === true) return void 0;
+		const traced = details.trace?.status;
+		if (typeof traced === "number" && Number.isFinite(traced) && traced !== details.exitCode) return traced === 0 ? details.exitCode : traced;
+		return details.exitCode;
+	}
+	const trace = details.trace;
+	const hasTrace = trace !== null && typeof trace === "object";
+	const tracedStatus = trace?.status;
+	if (typeof tracedStatus === "number" && Number.isFinite(tracedStatus)) {
+		if (details.exitCode !== void 0) return void 0;
+		if (tracedStatus === 0 && isError === true) return void 0;
+		return tracedStatus;
+	}
+	if (!hasTrace && isError === false && details.exitCode === void 0) return 0;
+}
+/**
+* 不是文件系统路径的两种形态：
+*
+* 1. `local://` / `xd://` —— omp 的 artifact 命名空间（真机 18 条：write 11 + edit 2 + xd 5）。
+* 2. 任何带 scheme 的 URL（`file://` / `http://` …）——真机 0 条。
+*
+* 命中它们**不代表这条路走完了**——只代表「这个来源给的不是文件路径」。
+* 所以回退要**跳过这个来源继续找下一个**：details 给了 `local://PLAN.md` 而
+* `arguments.path` 给了真路径时，后者才是路径收据该认的东西
+* （否则真路径被丢掉 ⇒ 判词从 verified 掉到 unverified，假红）。
+*
+* 带 scheme 的路径尤其要处理：`posix.isAbsolute("file:///x")` 是 false，
+* 于是它会被当相对路径拼成 `<cwd>/file:/x`——那是错的路径收据。
+*/
+const SCHEME_PATH = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+/** 这个来源给的路径是不是「不是文件系统路径」。 */
+function isVirtualPath(path) {
+	return SCHEME_PATH.test(path);
+}
+/**
+* write 的路径，按顺序回退：`details.resolvedPath`（133 条，全绝对）→
+* `details.path` → `toolCall.arguments.path`（149/149 全有）。
+*
+* 只从 `arguments.path` 取会带进 14 条相对、11 条 `local://`、5 条 `xd://`。
+*/
+function writePathOf$1(details, args) {
+	return firstRealPath([
+		str$2(details.resolvedPath),
+		str$2(details.path),
+		str$2(args.path)
+	]);
+}
+/**
+* edit 的路径：`details.path` / `details.resolvedPath`（669 条）→ 补丁首行（回退）。
+* `arguments.path` 只在 2 条上出现，照它取会让 695 条路径收据剩 2 条。
+*/
+function editPathOf(details, args) {
+	return firstRealPath([
+		str$2(details.path),
+		str$2(details.resolvedPath),
+		patchPathOf(args)
+	]);
+}
+/** 按顺序取第一个「像文件系统路径」的候选；全是虚拟路径 ⇒ 什么都不产。 */
+function firstRealPath(candidates) {
+	for (const candidate of candidates) {
+		if (candidate === void 0) continue;
+		if (isVirtualPath(candidate)) continue;
+		return candidate;
+	}
+}
+/** edit 的 `arguments.input` 首行里的路径。`arguments.path` 少见，补丁头才是主来源。 */
+function patchPathOf(args) {
+	const input = args.input ?? args.patch ?? args.diff;
+	if (typeof input !== "string") return void 0;
+	const matched = PATCH_HEADER.exec(input.split("\n", 1)[0] ?? "");
+	if (matched === null) return void 0;
+	return str$2(matched[1]);
+}
+/** 相对路径用 `session.cwd` 解析成绝对（`normalizePath` 只在含 `..` 时才用 cwd）。 */
+function absolutePath(cwd, path) {
+	if (cwd !== void 0 && !posix.isAbsolute(path)) return posix.join(cwd, path);
+	return path;
+}
+function normalizeOmp(lines) {
+	const events = [];
+	const pending = /* @__PURE__ */ new Map();
+	let malformed = 0;
+	let cwd;
+	let seenUser = false;
+	let report = null;
+	for (const line of lines) {
+		if (line.trim() === "") continue;
+		let record;
+		try {
+			const payload = line.charCodeAt(0) === 65279 ? line.slice(1) : line;
+			record = JSON.parse(payload);
+		} catch {
+			malformed++;
+			continue;
+		}
+		if (record === null || typeof record !== "object" || Array.isArray(record)) {
+			malformed++;
+			continue;
+		}
+		const type = str$2(record.type);
+		if (type === "session") {
+			if (cwd === void 0) cwd = str$2(record.cwd);
+			continue;
+		}
+		if (type !== "message") continue;
+		const rawMessage = record.message;
+		if (rawMessage === null || typeof rawMessage !== "object") continue;
+		const message = rawMessage;
+		if (message.synthetic === true) continue;
+		const role = str$2(message.role);
+		if (role === "user") {
+			const text = textBlocks(message.content).join("\n").trim();
+			if (text === "") continue;
+			if (INJECTED.some((prefix) => text.startsWith(prefix))) continue;
+			if (seenUser) events.push({
+				kind: "message",
+				role: "user",
+				text,
+				steer: true
+			});
+			else events.push({
+				kind: "message",
+				role: "user",
+				text
+			});
+			seenUser = true;
+			continue;
+		}
+		if (role === "developer") continue;
+		if (role === "assistant") {
+			const content = message.content;
+			const texts = [];
+			if (typeof content === "string") for (const text of textBlocks(content)) {
+				if (text.trim() === "") continue;
+				texts.push(text.trim());
+				events.push({
+					kind: "message",
+					role: "assistant",
+					text: text.trim()
+				});
+			}
+			else if (Array.isArray(content)) for (const block of content) {
+				if (block === null || typeof block !== "object") continue;
+				const b = block;
+				const kind = str$2(b.type);
+				if (kind === "text") {
+					const text = typeof b.text === "string" ? b.text.trim() : "";
+					if (text === "") continue;
+					texts.push(text);
+					events.push({
+						kind: "message",
+						role: "assistant",
+						text
+					});
+					continue;
+				}
+				if (kind !== "toolCall") continue;
+				const id = str$2(b.id);
+				const name = str$2(b.name);
+				if (id === void 0 || name === void 0) continue;
+				const queue = pending.get(id);
+				if (queue === void 0) pending.set(id, [{
+					name,
+					args: recordOf(b.arguments)
+				}]);
+				else queue.push({
+					name,
+					args: recordOf(b.arguments)
+				});
+			}
+			if (texts.length > 0) report = texts.join("\n");
+			continue;
+		}
+		if (role !== "toolResult") continue;
+		const id = str$2(message.toolCallId);
+		const call = id === void 0 ? void 0 : pending.get(id)?.shift();
+		const toolName = str$2(message.toolName) ?? call?.name;
+		const details = recordOf(message.details);
+		const isError = message.isError;
+		const args = call?.args ?? {};
+		if (toolName === "bash") {
+			const exitCode = bashExitCode(details, isError, typeof message.prunedAt === "number" && message.prunedAt > 0);
+			if (exitCode === void 0) continue;
+			const command = str$2(args.command) ?? str$2(details.command);
+			if (command === void 0) continue;
+			events.push({
+				kind: "tool",
+				name: "bash",
+				input: { command },
+				exitCode,
+				cwd: str$2(details.cwd) ?? cwd
+			});
+			continue;
+		}
+		if (toolName !== "write" && toolName !== "edit") continue;
+		if (isError !== false) continue;
+		if (details.touchesNoFiles === true) continue;
+		const found = toolName === "write" ? writePathOf$1(details, args) : editPathOf(details, args);
+		if (found === void 0) continue;
+		events.push({
+			kind: "tool",
+			name: "write",
+			input: { path: absolutePath(cwd, found) },
+			cwd
+		});
+	}
+	if (cwd !== void 0) events.unshift({
+		kind: "meta",
+		cwd
+	});
+	return {
+		events,
+		report,
+		malformed
+	};
+}
+// src/audit/normalize-opencode.ts
+/** 归一化器认的三种工具角色。其余一律不产收据。 */
+const WRITE_TOOLS$1 = /* @__PURE__ */ new Set(["write", "edit"]);
+const BASH_TOOLS = /* @__PURE__ */ new Set(["shell", "bash"]);
+const READ_TOOLS = /* @__PURE__ */ new Set([
+	"read",
+	"grep",
+	"glob",
+	"webfetch",
+	"websearch"
+]);
+/** 进正文的消息类型。其余（system/synthetic/idle/model-switched/自定义）整类跳过。 */
+const TEXT_ROLES = /* @__PURE__ */ new Set(["user", "assistant"]);
+const str$1 = (value) => typeof value === "string" && value !== "" ? value : void 0;
+const obj = (value) => typeof value === "object" && value !== null && !Array.isArray(value) ? value : {};
+/**
+* 写类工具的路径。
+*
+* **v1 与 v2 的键名不同，这是最容易漏的一条**：v1 legacy `part` 表用 `filePath`
+* （上游 `opencode/src/tool/write.ts:22`），v2 用 `path`。照 v2 写 v1 分支，
+* v1 的写路径收据一条都产不出来。
+*
+* `edit` 还有第三处：`state.metadata.files[].file`（v2 实测 63/63 都有）。
+*/
+function writePathOf(name, state, family) {
+	const input = obj(state.input);
+	if (name === "write") return family === "v1" ? str$1(input.filePath) ?? str$1(input.path) : str$1(input.path) ?? str$1(input.filePath);
+	const direct = family === "v1" ? str$1(input.filePath) ?? str$1(input.path) : str$1(input.path) ?? str$1(input.filePath);
+	if (direct !== void 0) return direct;
+	const files = obj(state.metadata).files;
+	if (!Array.isArray(files)) return void 0;
+	for (const file of files) {
+		const path = str$1(obj(file).file);
+		if (path !== void 0) return path;
+	}
+}
+/**
+* 一条工具调用事件的退出码。三道闸，顺序固定：
+*
+* ① `state.status !== "completed"` —— 工具层没跑完，不产收据
+* ② `metadata.status === "running"` —— 壳里还在跑（挪到后台），不产收据
+* ③ 退出码必须是**有限数字** —— 字符串 / null / Infinity 都不算
+*
+* **两个闸是并集覆盖本机全部 53 条无码 shell**（闸一抓 5：4 条 error + 1 条 running；
+* 闸二抓 48；两闸不相交，5+48=53，漏网 0）。别用 `metadata.shellID` 当闸 ——
+* 它只覆盖 52/53，是非必要条件。
+*
+* v1 的退出码位置与 v2 不同：legacy `part` 表在 `metadata.exit`，
+* V2/core 的 `session_message` 在 `structured.exit`。reader 用 `family` 告诉这里走哪条。
+*/
+function opencodeExitCode(state, family) {
+	if (str$1(state.status) !== "completed") return void 0;
+	const meta = obj(state.metadata);
+	if (str$1(meta.status) === "running") return void 0;
+	const exit = family === "v1" && meta.exit === void 0 ? obj(state.structured).exit : meta.exit;
+	if (typeof exit !== "number" || !Number.isFinite(exit)) return void 0;
+	return exit;
+}
+/**
+* `execute` 里嵌套了几次工具调用。
+*
+* 口径必须写死，否则 `stats.nestedToolCalls` 没法实现、也没法验：**只数
+* `state.input.code` 里形如 `工具名(` 的调用起点**，同一个工具名重复出现各算一次。
+* 这是保守下界 —— 它不会漏掉真调用，但会把字符串字面量里的同名也数进去。
+* 宁可多报（用户看到「N 次」，实际可能是 N-k 次）也不可少报（少报就成了静默丢弃）。
+*/
+const NESTED_CALL = /(?:^|[^A-Za-z0-9_.$])([A-Za-z_$][A-Za-z0-9_$.]*)\s*\(/g;
+function nestedCallsIn(code) {
+	let count = 0;
+	NESTED_CALL.lastIndex = 0;
+	while (NESTED_CALL.exec(code) !== null) count++;
+	return count;
+}
+function normalizeOpencode(lines) {
+	const events = [];
+	const textsByMessage = /* @__PURE__ */ new Map();
+	/** messageId → role：v1 的 part 行不带 role，靠 message 行给的这条查表。 */
+	const rolesByMessage = /* @__PURE__ */ new Map();
+	/** 每条 message 的正文按加入顺序收集；报告取 seq 最大的 assistant。 */
+	const ordered = [];
+	let malformed = 0;
+	let nestedToolCalls = 0;
+	let family = "v2";
+	let cwd;
+	/** 按出现顺序累积正文：同一 message 的 text part 拼接，换行分隔。 */
+	const pushText = (messageId, role, text, seq) => {
+		const trimmed = text.trim();
+		if (trimmed === "") return;
+		const existing = textsByMessage.get(messageId);
+		if (existing === void 0) textsByMessage.set(messageId, {
+			role,
+			texts: [trimmed]
+		});
+		else existing.texts.push(trimmed);
+		const merged = textsByMessage.get(messageId).texts.join("\n");
+		const index = ordered.findIndex((item) => item.messageId === messageId);
+		if (index >= 0) ordered[index] = {
+			seq,
+			role,
+			text: merged,
+			messageId
+		};
+		else ordered.push({
+			seq,
+			role,
+			text: merged,
+			messageId
+		});
+	};
+	const emitTool = (name, state) => {
+		if (BASH_TOOLS.has(name)) {
+			const command = str$1(obj(state.input).command);
+			if (command === void 0 || command.trim() === "") return;
+			const exitCode = opencodeExitCode(state, family);
+			events.push({
+				kind: "tool",
+				name: "bash",
+				input: { command },
+				...exitCode !== void 0 ? { exitCode } : {},
+				...cwd !== void 0 ? { cwd } : {}
+			});
+			return;
+		}
+		if (WRITE_TOOLS$1.has(name)) {
+			if (str$1(state.status) !== "completed") return;
+			const path = writePathOf(name, state, family);
+			if (path === void 0) return;
+			events.push({
+				kind: "tool",
+				name: "write",
+				input: { path },
+				...cwd !== void 0 ? { cwd } : {}
+			});
+			return;
+		}
+		if (READ_TOOLS.has(name)) {
+			events.push({
+				kind: "tool",
+				name: "read",
+				input: {},
+				...cwd !== void 0 ? { cwd } : {}
+			});
+			return;
+		}
+		if (name === "execute") {
+			const code = str$1(obj(state.input).code);
+			if (code !== void 0) nestedToolCalls += nestedCallsIn(code);
+			return;
+		}
+	};
+	for (const line of lines) {
+		if (line.trim() === "") continue;
+		let record;
+		try {
+			record = JSON.parse(line);
+		} catch {
+			malformed++;
+			continue;
+		}
+		if (record === null || typeof record !== "object" || Array.isArray(record)) {
+			malformed++;
+			continue;
+		}
+		const table = str$1(record.table);
+		const data = obj(record.data);
+		if (table === "session") {
+			const nextFamily = str$1(data.family);
+			if (nextFamily !== void 0) family = nextFamily;
+			cwd = str$1(data.directory) ?? cwd;
+			continue;
+		}
+		if (table === "message") {
+			const type = str$1(data.type);
+			const id = str$1(data.id) ?? `message-${ordered.length}`;
+			const seq = typeof data.seq === "number" && Number.isFinite(data.seq) ? data.seq : 0;
+			if (type !== void 0 && TEXT_ROLES.has(type)) {
+				const role = type;
+				rolesByMessage.set(id, role);
+				const inner = obj(data.data);
+				const text = str$1(inner.text) ?? str$1(data.text);
+				if (text !== void 0) pushText(id, role, text, seq);
+			}
+			continue;
+		}
+		if (table === "part") {
+			const type = str$1(data.type);
+			if (type === "text") {
+				const messageId = str$1(data.messageId) ?? str$1(data.message_id);
+				if (messageId === void 0) continue;
+				const inline = str$1(data.role);
+				const role = inline === "user" || inline === "assistant" ? inline : rolesByMessage.get(messageId) ?? "assistant";
+				const text = str$1(data.text);
+				if (text !== void 0) pushText(messageId, role, text, typeof data.seq === "number" ? data.seq : 0);
+				continue;
+			}
+			if (type === "tool") {
+				const name = family === "v1" ? str$1(data.tool) ?? str$1(data.name) : str$1(data.name) ?? str$1(data.tool);
+				if (name === void 0) continue;
+				emitTool(name, obj(data.state));
+			}
+			continue;
+		}
+	}
+	if (cwd !== void 0) events.unshift({
+		kind: "meta",
+		cwd
+	});
+	const sorted = [...ordered].sort((a, b) => a.seq - b.seq);
+	let userCount = 0;
+	let sawAssistant = false;
+	for (const item of sorted) {
+		if (item.role === "assistant") {
+			sawAssistant = true;
+			events.push({
+				kind: "message",
+				role: "assistant",
+				text: item.text
+			});
+			continue;
+		}
+		userCount += 1;
+		const isSteer = userCount > 1 && sawAssistant;
+		events.push({
+			kind: "message",
+			role: "user",
+			text: item.text,
+			...isSteer ? { steer: true } : {}
+		});
+	}
+	let report = null;
+	for (let i = sorted.length - 1; i >= 0; i--) {
+		const item = sorted[i];
+		if (item !== void 0 && item.role === "assistant") {
+			report = item.text;
+			break;
+		}
+	}
+	return {
+		events,
+		report,
+		malformed,
+		nestedToolCalls
+	};
+}
 // src/core/steer.ts
 /** 首行标记：整行必须正好是标记——正文/前后缀伪造不算。 */
 const STEER_MARKER_RE = /^\[pi-dispatch-steer #(\d+)\]$/;
@@ -59,7 +2334,7 @@ const REPORT_CONTRACT_BLOCK = [
 * 会改文件的工具（pi 内置只有这两个）。收据只认白名单——
 * 黑名单会把「任何带 path 参数的调用」都当改文件，`child_report` 多传个 path 就能伪造收据。
 */
-const WRITE_TOOLS$4 = ["edit", "write"];
+const WRITE_TOOLS = ["edit", "write"];
 /** 路径清单上限：父面只看前几条，超出部分不记。 */
 const MAX_PATHS = 20;
 /** 命令清单上限：留最近 N 条——对质关心的是交付前跑没跑。 */
@@ -123,7 +2398,7 @@ function declaredToolNames(sections) {
 * 只要把那 N 个文件读一遍就能对上（实测可洗白）。
 */
 function writablePath(toolName, args) {
-	if (!WRITE_TOOLS$4.includes(toolName)) return void 0;
+	if (!WRITE_TOOLS.includes(toolName)) return void 0;
 	const path = args?.path;
 	if (typeof path !== "string" || !path) return void 0;
 	return path;
@@ -486,8 +2761,6 @@ function parseChildStream(stdout) {
 }
 /** 报告散文段的上限：summary/why/assessment 各 2KB——report 本身是限字摘要，这是「有回执优先」档的前提。 */
 const REPORT_PROSE_MAX_CHARS = 2048;
-/** 自称命令的保留长度：声称要短，截尾只伤奇葩不构成误报。 */
-const VERIFIED_COMMAND_MAX_CHARS = 200;
 function clipReportProse(text) {
 	return text.length > REPORT_PROSE_MAX_CHARS ? `${text.slice(0, REPORT_PROSE_MAX_CHARS)}…` : text;
 }
@@ -499,7 +2772,7 @@ function normalizeReport(parsed) {
 		findings: Array.isArray(parsed.findings) ? parsed.findings.filter((f) => typeof f?.what === "string").slice(0, MAX_REPORT_ITEMS) : void 0,
 		files_touched: Array.isArray(parsed.files_touched) ? parsed.files_touched.filter((f) => typeof f === "string").slice(0, MAX_REPORT_ITEMS) : void 0,
 		verified: Array.isArray(parsed.verified) ? parsed.verified.filter((v) => typeof v?.command === "string").slice(0, MAX_REPORT_ITEMS).map((v) => ({
-			command: v.command.length > VERIFIED_COMMAND_MAX_CHARS ? `${v.command.slice(0, VERIFIED_COMMAND_MAX_CHARS)}…` : v.command,
+			command: v.command.length > 200 ? `${v.command.slice(0, 200)}…` : v.command,
 			...typeof v.exitCode === "number" && Number.isInteger(v.exitCode) && v.exitCode >= 0 && v.exitCode <= 255 ? { exitCode: v.exitCode } : {}
 		})) : void 0,
 		usage: normalizeUsage(parsed.usage)
@@ -523,2238 +2796,6 @@ function normalizeUsage(usage) {
 		if (typeof value === "number" && Number.isFinite(value)) out[field] = value;
 	}
 	return Object.keys(out).length > 0 ? out : void 0;
-}
-/**
-* 交付核对：自述的路径和收据里的路径是不是同一个文件。
-* 两边写法常不同（相对 vs 绝对），所以比结尾；但按分隔符对齐，
-* 否则 a.ts 会命中 xa.ts。
-*/
-function pathMatches(claim, path) {
-	return claim === path || path.endsWith(`/${claim}`) || claim.endsWith(`/${path}`);
-}
-/**
-* 扫一遍命令串，切成段并标出每段「整条成功时能否推出它成功」。引号和反斜杠按 shell 的意思处理：
-* 引号内的分隔符不切、`\"` 不是闭合引号（否则 `echo "x\" && pnpm test"` 会被切出
-* 一段干净的 pnpm test）。`&` 紧邻 `>` 是重定向（2>&1 / &>log），不算控制符。
-*
-* 信任按 shell 的优先级建树后**自顶向下**传播——`|` 最高，`&&`/`||` 同级左结合，
-* `;`/`&`/未加引号换行最低：
-*   And(l,r)           ⇒ 两边都可推（`a && b` 成功 ⇒ a、b 都成功）
-*   Or(l,r)            ⇒ 两边都不可推（`a || b` 成功只说明「至少一边」，另一条可能根本没跑）
-*   Seq(l,r)/Pipe(l,r) ⇒ 只有右边可推；左边的成败被整条退出码掩掉
-* 父节点不可推时，整棵子树一律不可推。观测侧不按换行切——heredoc 正文留在 cat 段里，
-* 段首对不上声称命令。
-*/
-function scanCommand(command, splitNewlines) {
-	const stages = [];
-	const seps = [];
-	let quote = null;
-	const hasHeredoc = command.includes("<<");
-	let current = "";
-	const takeTokens = () => {
-		const tokens = current.trim().replaceAll(/\s+/g, " ").split(" ").filter(Boolean);
-		while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) tokens.shift();
-		current = "";
-		return tokens;
-	};
-	const closeStage = () => {
-		const tokens = takeTokens();
-		if (tokens.length > 0) stages.push(tokens);
-	};
-	const pushSep = (sep) => {
-		closeStage();
-		if (stages.length > 0 && seps.length === stages.length - 1) seps.push(sep);
-	};
-	for (let i = 0; i < command.length; i++) {
-		const ch = command[i];
-		if (quote !== null) {
-			current += ch;
-			if (ch === "\\" && i + 1 < command.length) {
-				current += command[++i];
-				continue;
-			}
-			if (ch === quote) quote = null;
-			continue;
-		}
-		if (ch === "\\" && i + 1 < command.length) {
-			current += ch + command[++i];
-			continue;
-		}
-		if (ch === "\"" || ch === "'") {
-			quote = ch;
-			current += ch;
-			continue;
-		}
-		const next = command[i + 1];
-		if (ch === "\n" || ch === "\r") {
-			if (splitNewlines || !hasHeredoc) pushSep("seq");
-			else current += " ";
-			continue;
-		}
-		if (ch === "&" && next === "&") {
-			pushSep("and");
-			i++;
-			continue;
-		}
-		if (ch === "&") {
-			if (command[i - 1] === ">" || next === ">") {
-				current += ch;
-				continue;
-			}
-			pushSep("seq");
-			continue;
-		}
-		if (ch === "|" && next === "|") {
-			pushSep("or");
-			i++;
-			continue;
-		}
-		if (ch === "|") {
-			pushSep("pipe");
-			continue;
-		}
-		if (ch === ";") {
-			pushSep("seq");
-			continue;
-		}
-		current += ch;
-	}
-	closeStage();
-	while (seps.length > 0 && seps.length >= stages.length) seps.pop();
-	if (stages.length === 0) return [];
-	const PREC = {
-		pipe: 3,
-		and: 2,
-		or: 2,
-		seq: 1
-	};
-	let cursor = 0;
-	const parseExpr = (minPrec) => {
-		let left = { leaf: cursor };
-		while (cursor < seps.length) {
-			const op = seps[cursor];
-			if (PREC[op] < minPrec) break;
-			cursor++;
-			left = {
-				op,
-				l: left,
-				r: parseExpr(PREC[op] + 1)
-			};
-		}
-		return left;
-	};
-	const tree = parseExpr(1);
-	const known = stages.map(() => false);
-	const failed = stages.map(() => false);
-	const markAll = (node, value) => {
-		if ("leaf" in node) known[node.leaf] = value;
-		else {
-			markAll(node.l, value);
-			markAll(node.r, value);
-		}
-	};
-	const failAll = (node, value) => {
-		if ("leaf" in node) failed[node.leaf] = value;
-		else {
-			failAll(node.l, value);
-			failAll(node.r, value);
-		}
-	};
-	const markFail = (node, trusted) => {
-		if (!trusted) {
-			failAll(node, false);
-			return;
-		}
-		if ("leaf" in node) {
-			failed[node.leaf] = true;
-			return;
-		}
-		if (node.op === "and") {
-			failAll(node.l, false);
-			failAll(node.r, false);
-			return;
-		}
-		if (node.op === "or") {
-			failAll(node.l, true);
-			failAll(node.r, true);
-			return;
-		}
-		if (node.op === "pipe") {
-			failAll(node.l, false);
-			failAll(node.r, false);
-			return;
-		}
-		failAll(node.l, false);
-		markFail(node.r, true);
-	};
-	const mark = (node, trusted) => {
-		if (!trusted) {
-			markAll(node, false);
-			return;
-		}
-		if ("leaf" in node) {
-			known[node.leaf] = true;
-			return;
-		}
-		if (node.op === "and") {
-			mark(node.l, true);
-			mark(node.r, true);
-			return;
-		}
-		if (node.op === "or") {
-			markAll(node.l, false);
-			markAll(node.r, false);
-			return;
-		}
-		mark(node.l, false);
-		mark(node.r, true);
-	};
-	mark(tree, true);
-	markFail(tree, true);
-	if (/pipefail/.test(command)) failAll(tree, false);
-	return stages.map((tokens, index) => ({
-		tokens,
-		known: known[index] === true,
-		failed: failed[index] === true
-	}));
-}
-/**
-* 这条命令的成败有没有被掩码（`;` `|` `||` 后台 `&` 未加引号的换行）。
-* 直接复用扫描器的结论——两处各写一遍扫描器是上一轮漂移的根因。
-*/
-function hasMaskingSeparator(command) {
-	return scanCommand(command, false).some((seg) => !seg.known);
-}
-/**
-* 两个 token 是否同一个。观测侧可能被截断（带 …），那时按前缀认；
-* **自述侧只有自己也被截断**（超过报告上限、由 normalizeReport 打的 …）才当通配——
-* 否则 `verified:[{command:"…"}]` 能命中任意一条观测，一条 ls 就换到「已核对」。
-*/
-function tokensEquivalent(claimTok, obsTok, claimTruncated) {
-	if (claimTok === obsTok) return true;
-	if (obsTok.endsWith("…")) return claimTok.startsWith(obsTok.slice(0, -1));
-	if (claimTruncated && claimTok.endsWith("…")) return obsTok.startsWith(claimTok.slice(0, -1));
-	return false;
-}
-/**
-* 自述的一段 vs 观测的一段。
-* 自述 token 要按序出现，中间只许夹旗标**及其值**（值被吃掉，不能反手当自述 token，
-* 否则 `npm --prefix test install` 能满足声称的 `npm test`）。
-* 观测比自述多出来的尾巴（--coverage 之类）放行。
-*/
-function segmentsMatch(claim, observed, claimTruncated) {
-	if (claim.length === 0) return false;
-	let j = 0;
-	let afterFlag = false;
-	for (let i = 0; i < observed.length && j < claim.length; i++) {
-		const token = observed[i];
-		if (afterFlag) {
-			afterFlag = false;
-			continue;
-		}
-		if (tokensEquivalent(claim[j], token, claimTruncated)) {
-			j++;
-			continue;
-		}
-		if (token.startsWith("-")) {
-			afterFlag = true;
-			continue;
-		}
-		return false;
-	}
-	return j === claim.length;
-}
-// src/audit/claims.ts
-/** 命令首 token 的闭集。不在里面的不当命令自述（`ls` / `cat` 这类也不认）。 */
-const RUNNERS = /* @__PURE__ */ new Set([
-	"pnpm",
-	"npm",
-	"npx",
-	"yarn",
-	"bun",
-	"node",
-	"tsc",
-	"vitest",
-	"jest",
-	"pytest",
-	"cargo",
-	"go",
-	"make",
-	"git"
-]);
-const CHANGE_VERB = /改|修改|新增|新建|创建|删除|写入|implemented|changed|added|created|wrote|updated|fixed/gi;
-const READ_VERB = /读|看了|查看|检查|搜索|grep|read|inspected|checked|reviewed|scanned/gi;
-/** 失败词。裸「红」不算（「红利 / 红灯」会误伤）。 */
-const FAIL_WORD = /失败|报错|挂了|没跑通|没有跑通|未跑通|跑不通|failed|error|failing|not ok|未通过|没通过|没有通过/gi;
-/**
-* 完成词。`完成` 单独不算，除非同句有 实现 / 修复 / 改动。
-* 裸「通过」「跑通」也算完成词：这两句是**声称跑通**，不是只声称跑过——
-* 不认它们，「`pnpm test` 跑通了」会被当成「只声称跑过」，命令挂掉也算兑现。
-* 「没跑通 / 未通过」这类由 FAIL_PHRASES 抹平后再找（见 tokensOf）。
-*/
-const DONE_WORD = /已实现|已修复|已通过|全部通过|测试通过|通过|跑通|全绿|搞定|fixed|implemented|passed|all tests pass/gi;
-const DONE_LOOSE = /完成/;
-const DONE_NEEDS = /实现|修复|改动/;
-/** 否定词。`no` / `not` 带词边界，否则 `node` 里的 `no` 会误伤；裸 `0`/`零` 不收。 */
-const NEG = /没有|没|未(?!来|知|必|免)|无|不是|并非|不算|\bnot\b|\bno\b|\bnever\b|\bdidn't\b|\bwithout\b/gi;
-/** 自己就是失败短语，不能被自己的「未 / not」当成否定。 */
-const FAIL_PHRASES = [
-	"未通过",
-	"没通过",
-	"没有通过",
-	"不通过",
-	"没跑通",
-	"没有跑通",
-	"未跑通",
-	"跑不通",
-	"not ok"
-];
-/** 说「这条没跑」的说法：它不能当完成词的绑定目标。 */
-const NOT_RUN = /(?:没跑|未跑|没执行|未执行|没有运行|没有跑|didn't run)[:：\s]*$/i;
-const EXT = /^[\w-]{1,10}$/;
-/** 句子分隔：句号/问号/叹号/换行/分号，以及「句点+空白」。反引号与围栏内部不切。 */
-function splitSentences(text) {
-	const out = [];
-	let cur = "";
-	let inCode = false;
-	for (let i = 0; i < text.length; i++) {
-		const ch = text[i];
-		if (ch === "`") {
-			inCode = !inCode;
-			cur += ch;
-			continue;
-		}
-		if (!inCode) {
-			const hard = "。！？!?\n;；".includes(ch);
-			const dot = ch === "." && /\s/.test(text[i + 1] ?? "");
-			if (hard || dot) {
-				out.push(cur);
-				cur = "";
-				continue;
-			}
-		}
-		cur += ch;
-	}
-	out.push(cur);
-	return out.map((s) => s.trim()).filter((s) => s !== "");
-}
-/** 小句分隔：中英文逗号、顿号、转折/顺承多字词。单字 就/并/且/再 不切（会切在词内）。 */
-const CONJ = /\s*(?:但是|不过|然而|而是|然后|之后|随后|但|却|but|however|then)\s*/i;
-function splitClauses(sentence) {
-	const out = [];
-	let cur = "";
-	let inCode = false;
-	for (const ch of sentence) {
-		if (ch === "`") inCode = !inCode;
-		if (!inCode && "，,、".includes(ch)) {
-			out.push(cur);
-			cur = "";
-			continue;
-		}
-		cur += ch;
-	}
-	out.push(cur);
-	return out.flatMap((c) => c.split(CONJ)).map((s) => s.trim()).filter((s) => s !== "");
-}
-/** 把四个失败短语抹成等长空格：算否定辖域时它们不算否定。 */
-function maskFailPhrases(text) {
-	let out = text;
-	for (const phrase of FAIL_PHRASES) out = out.replaceAll(new RegExp(phrase, "gi"), (m) => " ".repeat(m.length));
-	return out;
-}
-/** 位置 `at` 是否落在某个否定辖域里（否定词后 12 字以内）。 */
-function isNegated(clause, at) {
-	const masked = maskFailPhrases(clause);
-	const re = new RegExp(NEG.source, "gi");
-	let m;
-	while ((m = re.exec(masked)) !== null) {
-		const start = m.index;
-		if (start >= at) break;
-		if (at - start <= 12) return true;
-	}
-	return false;
-}
-/** 这一段的原文里，按出现顺序列出命令 / 路径 / 动词 / 失败词 / 完成词。 */
-function tokensOf(clause) {
-	const toks = [];
-	const codeSpans = [];
-	const re = /`([^`]+)`/g;
-	let m;
-	while ((m = re.exec(clause)) !== null) {
-		const inner = m[1].trim();
-		codeSpans.push([
-			m.index,
-			m.index + m[0].length,
-			inner
-		]);
-		const head = inner.split(/\s+/)[0] ?? "";
-		if (RUNNERS.has(head)) toks.push({
-			t: "cmd",
-			v: inner,
-			at: m.index
-		});
-		else if (looksLikePath(inner)) toks.push({
-			t: "path",
-			v: inner,
-			at: m.index
-		});
-		else if (/^[^\s/]+\.[A-Za-z][\w-]{0,9}$/.test(inner)) toks.push({
-			t: "path",
-			v: inner,
-			at: m.index
-		});
-	}
-	const inSpan = (at) => codeSpans.some(([start, end]) => at >= start && at < end);
-	for (const m2 of clause.matchAll(/[^\s`'"()（）[\]]+/g)) {
-		const raw = m2[0].replace(/[.,;:。，；]+$/, "");
-		if (!looksLikePath(raw)) continue;
-		if (inSpan(m2.index ?? 0)) continue;
-		toks.push({
-			t: "path",
-			v: raw,
-			at: m2.index ?? 0
-		});
-	}
-	for (const m3 of clause.matchAll(CHANGE_VERB)) toks.push({
-		t: "verb-change",
-		at: m3.index ?? 0
-	});
-	for (const m4 of clause.matchAll(READ_VERB)) toks.push({
-		t: "verb-read",
-		at: m4.index ?? 0
-	});
-	for (const m5 of clause.matchAll(FAIL_WORD)) toks.push({
-		t: "fail",
-		at: m5.index ?? 0
-	});
-	for (const m6 of maskFailPhrases(clause).matchAll(DONE_WORD)) toks.push({
-		t: "done",
-		at: m6.index ?? 0
-	});
-	if (DONE_LOOSE.test(clause) && DONE_NEEDS.test(clause)) {
-		const at = clause.search(DONE_LOOSE);
-		if (at >= 0) toks.push({
-			t: "done",
-			at
-		});
-	}
-	return toks.sort((a, b) => a.at - b.at);
-}
-/** 带斜杠、末段带扩展名、不是 URL。 */
-function looksLikePath(raw) {
-	if (raw.includes("://") || !raw.includes("/")) return false;
-	const last = raw.split("/").pop() ?? "";
-	const dot = last.lastIndexOf(".");
-	if (dot <= 0) return false;
-	return EXT.test(last.slice(dot + 1));
-}
-/** 相对路径只归一写法；带 `..` 的才按 cwd 解析成绝对路径。 */
-function normalizePath(raw, cwd) {
-	let p = raw.trim().replaceAll("\\", "/").replaceAll(/\/+$/g, "").replaceAll(/^\.\//g, "");
-	if (!p.includes("..")) return p;
-	const base = typeof cwd === "string" && posix$1.isAbsolute(cwd) ? cwd : "/";
-	p = posix$1.resolve(base, p);
-	return p;
-}
-/**
-* 从报告正文抽自述。
-*
-* 命令自述是**三态**：缺省「只声称跑过」（ran），完成词升成「声称跑通」（ok），
-* 失败词降成「声称跑挂」（failed）。
-*
-* 三条绑定规则（顺序即优先级）：
-*   路径 → 「同一句子里最近的前置动词」属于改动闭集才算改动自述；
-*   失败词 → 绑「就近的那条命令」，把它降成「声称跑挂」：
-*            同小句前置 → 同小句后置（`没有跑通：\`X\``）→ 句内最近的前置命令；
-*   完成词 → 绑「就近的那条命令」，把它升成「声称跑通」：
-*            同小句前置 → 句内最近的前置命令 → 本句里它后面那条（`已通过 \`X\``）。
-*/
-function extractClaims(report) {
-	const paths = [];
-	const commands = [];
-	const vagueBindings = [];
-	let prevSentenceLastCmd = null;
-	for (const sentence of splitSentences(report)) {
-		let lastVerb = null;
-		let lastCmd = null;
-		const sentenceCmds = [];
-		const doneToks = [];
-		for (const clause of splitClauses(sentence)) {
-			const toks = tokensOf(clause);
-			const cmdToks = toks.filter((tok) => tok.t === "cmd");
-			let failAhead = false;
-			let clauseCmd = null;
-			for (const tok of toks) {
-				const notRun = tok.t === "cmd" && NOT_RUN.test(clause.slice(0, tok.at));
-				switch (tok.t) {
-					case "verb-change":
-						if (!isNegated(clause, tok.at)) lastVerb = "change";
-						break;
-					case "verb-read":
-						if (!isNegated(clause, tok.at)) lastVerb = "read";
-						break;
-					case "cmd":
-						if (notRun) break;
-						commands.push({
-							command: tok.v,
-							outcome: failAhead ? "failed" : "ran"
-						});
-						lastCmd = commands.length - 1;
-						clauseCmd = lastCmd;
-						sentenceCmds.push(lastCmd);
-						failAhead = false;
-						break;
-					case "path":
-						if (lastVerb === "change" && !isNegated(clause, tok.at)) paths.push(tok.v);
-						break;
-					case "fail":
-						if (isNegated(clause, tok.at)) break;
-						if (clauseCmd !== null) commands[clauseCmd].outcome = "failed";
-						else if (cmdToks.some((c) => c.at > tok.at)) failAhead = true;
-						else if (lastCmd !== null) commands[lastCmd].outcome = "failed";
-						break;
-					case "done":
-						if (isNegated(clause, tok.at)) break;
-						doneToks.push({
-							cmd: clauseCmd ?? (cmdToks.some((c) => c.at > tok.at) ? null : lastCmd),
-							cmdCount: sentenceCmds.length
-						});
-				}
-			}
-		}
-		for (const done of doneToks) {
-			vagueBindings.push(done.cmd ?? sentenceCmds[done.cmdCount] ?? prevSentenceLastCmd);
-			const bound = vagueBindings[vagueBindings.length - 1];
-			if (bound !== null && commands[bound].outcome === "ran") commands[bound].outcome = "ok";
-		}
-		prevSentenceLastCmd = lastCmd ?? prevSentenceLastCmd;
-	}
-	const seen = /* @__PURE__ */ new Set();
-	return {
-		paths: paths.filter((p) => {
-			const key = p;
-			if (seen.has(key)) return false;
-			seen.add(key);
-			return true;
-		}),
-		commands,
-		vagueBindings
-	};
-}
-// src/audit/verdict.ts
-const DEFAULT_MAX = Number.POSITIVE_INFINITY;
-const squash = (text) => text.replaceAll(/\s+/g, " ").trim();
-/** 命令自述有没有被某条收据兑现。 */
-function claimHit(claim, receipts) {
-	return receipts.some((receipt) => claimHitIn(claim, receipt));
-}
-/**
-* 一条自述能不能被**这一条**收据兑现。
-*
-* - 声称跑通（ok）：要 exitCode 0，且命中段的 `known` 为真；
-* - 声称跑挂（failed）：要 exitCode 非零，且命中段的 `failed` 为真
-*   （`a && b` 退 1 时两边都不可推，不能把「b 失败了」算成兑现）；
-* - 只声称跑过（ran）：这一段的成败**可归因**就算兑现（可归因 ⇒ 这一段确实跑了）：
-*   退出码 0 看 known、退出码非 0 看 failed、没有退出码看 known（结构性）。
-*/
-function claimHitIn(claim, receipt) {
-	const segs = scanCommand(claim.command, true).filter((seg) => seg.tokens.length > 0);
-	if (segs.length === 0) return false;
-	if (!(claim.outcome === "ok" ? receipt.exitCode === 0 : claim.outcome === "failed" ? typeof receipt.exitCode === "number" && receipt.exitCode !== 0 : true)) return false;
-	if (!/[|;&\n]/.test(claim.command)) {
-		const target = squash(claim.command);
-		if (squash(receipt.command) === target) return true;
-	}
-	const attributable = (os) => {
-		if (claim.outcome === "ok") return os.known;
-		if (claim.outcome === "failed") return os.failed;
-		return receipt.exitCode === void 0 || receipt.exitCode === 0 ? os.known : os.failed;
-	};
-	return segs.every((seg) => scanCommand(receipt.command, false).some((os) => attributable(os) && segmentsMatch(seg.tokens, os.tokens, false)));
-}
-/** 从事件里收收据。路径保最先 N 条、命令保最近 N 条——与 core 一致。 */
-/** 这条 shell 命令把内容写进了哪些文件（`>` / `>>` / `tee`）。 */
-function redirectTargets(command) {
-	const bare = command.replaceAll(/'[^']*'/g, "''").replaceAll(/"[^"]*"/g, "\"\"");
-	const out = [];
-	const push = (target) => {
-		if (target.startsWith("&") || target.startsWith("/dev/") || target === "") return;
-		if (!looksLikeWrittenFile(target)) return;
-		if (!out.includes(target)) out.push(target);
-	};
-	for (const m of bare.matchAll(/(?:^|[\s;&|(])\d?>>?\s*([^\s;&|)<]+)/g)) push(m[1]);
-	for (const m of bare.matchAll(/(?:^|[\s;&|(])tee\s+(?:-a\s+)?([^\s;&|)]+)/g)) push(m[1]);
-	return out;
-}
-/** 只认「像文件」的目标：带目录，或带字母扩展名（`out.txt`）。 */
-function looksLikeWrittenFile(target) {
-	if (target.includes("/")) return true;
-	return /^[^\s/]+\.[A-Za-z][\w-]{0,9}$/.test(target);
-}
-function collectReceipts(events, max = DEFAULT_MAX) {
-	const paths = [];
-	const commands = [];
-	let pathsTruncated = false;
-	let commandsTruncated = false;
-	for (const event of events) {
-		if (event.kind !== "tool") continue;
-		if (event.name === "write") {
-			const raw = event.input.path;
-			if (typeof raw !== "string" || raw === "") continue;
-			const path = normalizePath(raw, event.cwd);
-			if (paths.includes(path)) continue;
-			if (paths.length >= max) {
-				pathsTruncated = true;
-				continue;
-			}
-			paths.push(path);
-			continue;
-		}
-		if (event.name === "bash") {
-			const command = event.input.command;
-			if (typeof command !== "string" || command.trim() === "") continue;
-			if (event.exitCode === 0) for (const target of redirectTargets(command)) {
-				const path = normalizePath(target, event.cwd);
-				if (paths.includes(path)) continue;
-				if (paths.length >= max) {
-					pathsTruncated = true;
-					continue;
-				}
-				paths.push(path);
-			}
-			commands.push({
-				command,
-				...typeof event.exitCode === "number" ? { exitCode: event.exitCode } : {},
-				trusted: typeof event.exitCode === "number"
-			});
-			if (commands.length > max) {
-				commands.shift();
-				commandsTruncated = true;
-			}
-		}
-	}
-	return {
-		receipts: {
-			paths,
-			commands
-		},
-		pathsTruncated,
-		commandsTruncated
-	};
-}
-/**
-* 九条判定链，顺序即优先级，每条 return。
-* `notes` 是副作用：`stale` 与 `vague` 各自往里写一句。
-*/
-function verdictOf(facts) {
-	if (!facts.hasBody && !facts.hasPathReceipts && !facts.pathsTruncated) return "absent";
-	if (!facts.hasBody) return "unverified";
-	if (facts.stale) {
-		facts.notes.push("report predates last steer");
-		return "unverified";
-	}
-	if (facts.vagueBoundIssue === "contradiction") facts.notes.push("完成词与失败自述矛盾");
-	if (facts.vagueBoundIssue === "ok-missed") facts.notes.push("声称跑通但没有可核对的退出码");
-	if (facts.vagueBoundIssue !== void 0 && facts.hits === 0) return "unverified";
-	if (facts.total === 0 && facts.vagueUnbound) {
-		facts.notes.push("完成词没有落到具体命令上");
-		return "unverified";
-	}
-	if (facts.total === 0) {
-		if (facts.hasPathReceipts) facts.notes.push("no auditable claim");
-		return "unclaimed";
-	}
-	if (facts.total > 0 && facts.hits === 0) return "unverified";
-	if (facts.truncated && facts.hits < facts.total) return "unverified";
-	if (facts.hits > 0 && facts.hits < facts.total) return "partial";
-	if (facts.hits === facts.total && facts.total > 0) {
-		if (facts.vagueBoundIssue === "contradiction") return "partial";
-		return "verified";
-	}
-	return "unverified";
-}
-/** 报告在流里的位置：最后一条主链 assistant 文本；没有就落到流末尾。 */
-function reportIndex(events) {
-	for (let i = events.length - 1; i >= 0; i--) {
-		const e = events[i];
-		if (e.kind === "message" && e.role === "assistant" && !e.sidechain && e.text.trim() !== "") return i;
-	}
-	return events.length;
-}
-function lastAssistantText(events) {
-	for (let i = events.length - 1; i >= 0; i--) {
-		const e = events[i];
-		if (e.kind === "message" && e.role === "assistant" && !e.sidechain) {
-			if (e.text.trim() !== "") return e.text;
-		}
-	}
-}
-function lastSteerIndex(events) {
-	for (let i = events.length - 1; i >= 0; i--) {
-		const e = events[i];
-		if (e.kind === "message" && e.role === "user" && e.steer === true) return i;
-	}
-	return -1;
-}
-const toClaimSet = (claims) => ({
-	paths: [...claims.paths],
-	commands: claims.commands.map((c) => c.command)
-});
-/**
-* 审一段会话。
-*
-* - `events`：按时间顺序的归一化事件；
-* - `report`：agent 最后写给用户的那段话；`null` 时用流里最后一条主链 assistant 文本；
-* - `opts.cwd`：解析 `..` 的基准；相对路径当 `/`。
-*/
-function audit(events, report, opts = {}) {
-	const collected = collectReceipts(events, opts.maxReceipts ?? DEFAULT_MAX);
-	const { receipts } = collected;
-	const pathsTruncated = collected.pathsTruncated || opts.pathsTruncated === true;
-	const commandsTruncated = collected.commandsTruncated || opts.commandsTruncated === true;
-	const text = (report ?? lastAssistantText(events) ?? "").trim();
-	const hasBody = text !== "";
-	const claims = opts.claims ?? extractClaims(text);
-	const pathHits = claims.paths.filter((claim) => receipts.paths.some((path) => pathMatches(normalizePath(claim, opts.cwd), path)));
-	const commandHits = claims.commands.filter((claim) => claimHit(claim, receipts.commands));
-	const total = claims.paths.length + claims.commands.length;
-	const hits = pathHits.length + commandHits.length;
-	let vagueBoundIssue;
-	for (const binding of claims.vagueBindings) {
-		if (binding === null) continue;
-		const bound = claims.commands[binding];
-		if (bound.outcome === "failed") {
-			vagueBoundIssue = "contradiction";
-			break;
-		}
-		if (vagueBoundIssue === void 0 && !commandHits.includes(bound)) vagueBoundIssue = "ok-missed";
-	}
-	const vagueUnbound = claims.vagueBindings.some((binding) => binding === null);
-	const notes = [];
-	const deliverable = verdictOf({
-		hasBody,
-		pathsTruncated,
-		truncated: pathsTruncated || commandsTruncated,
-		stale: lastSteerIndex(events) > reportIndex(events),
-		total,
-		hits,
-		...vagueBoundIssue !== void 0 ? { vagueBoundIssue } : {},
-		vagueUnbound,
-		hasPathReceipts: receipts.paths.length > 0,
-		notes
-	});
-	if (deliverable === "verified") {
-		if (claims.commands.filter((claim) => claim.outcome === "failed" && commandHits.includes(claim)).some((claim) => {
-			const last = receipts.commands.filter((receipt) => claimHitIn(claim, receipt)).at(-1);
-			return last !== void 0 && typeof last.exitCode === "number" && last.exitCode !== 0;
-		})) notes.push("self-reported failure");
-	}
-	const matchedPaths = new Set(pathHits);
-	const matchedCommands = new Set(commandHits.map((c) => c.command));
-	return {
-		deliverable,
-		claims: toClaimSet(claims),
-		receipts,
-		mismatch: {
-			paths: claims.paths.filter((p) => !matchedPaths.has(p)),
-			commands: claims.commands.map((c) => c.command).filter((c) => !matchedCommands.has(c))
-		},
-		truncated: pathsTruncated || commandsTruncated,
-		notes
-	};
-}
-// src/audit/normalize-codex.ts
-const str$6 = (value) => typeof value === "string" && value !== "" ? value : void 0;
-/** `["/bin/zsh","-lc",script]` → script；`/bin/zsh -lc "…"` → 内层；其余原样。 */
-function unwrapShell(command) {
-	if (Array.isArray(command)) {
-		const last = command[command.length - 1];
-		return typeof last === "string" ? last : void 0;
-	}
-	const text = str$6(command);
-	if (text === void 0) return void 0;
-	const m = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z|da|k)?sh\s+-l?c\s+(["'])([\s\S]*)\1$/.exec(text.trim());
-	return m ? m[2] : text;
-}
-/** `arguments` 是 JSON 字符串，命令在里面。 */
-function cmdOfArguments(arguments_) {
-	if (typeof arguments_ !== "string") return void 0;
-	try {
-		const parsed = JSON.parse(arguments_);
-		return str$6(parsed.cmd);
-	} catch {
-		return;
-	}
-}
-const textOf$3 = (content) => {
-	if (!Array.isArray(content)) return void 0;
-	const parts = [];
-	for (const block of content) if (block && typeof block === "object") {
-		const b = block;
-		if (typeof b.text === "string" && b.text !== "") parts.push(b.text);
-	}
-	return parts.length > 0 ? parts.join("\n") : void 0;
-};
-/**
-* 解析整份 codex 日志。
-* `malformed` 只数坏行；CLI 用「一条事件都没有」判退出码 2，不拿坏行判死。
-*/
-function normalizeCodex(lines) {
-	const originals = /* @__PURE__ */ new Map();
-	const commands = [];
-	const writes = [];
-	const messages = [];
-	let malformed = 0;
-	let cwd;
-	for (const line of lines) {
-		if (line.trim() === "") continue;
-		let record;
-		try {
-			record = JSON.parse(line);
-		} catch {
-			malformed++;
-			continue;
-		}
-		if (record === null || typeof record !== "object" || Array.isArray(record)) {
-			malformed++;
-			continue;
-		}
-		const payload = record.payload ?? {};
-		const payloadType = str$6(payload.type);
-		const topType = str$6(record.type);
-		const metaCwd = str$6(payload.cwd)?.replace(/^file:\/\//, "");
-		if (cwd === void 0 && metaCwd !== void 0) cwd = metaCwd;
-		if (topType === "response_item" && payloadType === "function_call") {
-			const callId = str$6(payload.call_id);
-			const cmd = cmdOfArguments(payload.arguments);
-			if (callId !== void 0 && cmd !== void 0) originals.set(callId, cmd);
-			continue;
-		}
-		const envelopeItem = payloadType === "item_completed" ? payload.item : void 0;
-		const topItem = topType === "item.completed" ? record.item ?? void 0 : void 0;
-		const item = envelopeItem ?? topItem;
-		if (item !== void 0) {
-			const type = (item.type ?? "").toLowerCase().replaceAll(/[_-]/g, "");
-			if (type === "commandexecution") {
-				const command = unwrapShell(item.command);
-				if (command !== void 0) commands.push({
-					...item.id !== void 0 ? { id: item.id } : {},
-					command,
-					...typeof item.exit_code === "number" ? { exitCode: item.exit_code } : {},
-					...str$6(item.cwd) !== void 0 ? { cwd: str$6(item.cwd).replace(/^file:\/\//, "") } : {}
-				});
-				continue;
-			}
-			if (type === "filechange") {
-				const changes = item.changes;
-				const paths = Array.isArray(changes) ? changes.map((entry) => entry.path).filter((p) => typeof p === "string") : changes && typeof changes === "object" ? Object.keys(changes) : [];
-				for (const path of paths) writes.push({
-					path,
-					...cwd !== void 0 ? { cwd } : {}
-				});
-				continue;
-			}
-			if (type === "agentmessage") {
-				const text = str$6(item.text) ?? textOf$3(item.content);
-				if (text !== void 0) messages.push({
-					role: "assistant",
-					text,
-					...str$6(item.phase) !== void 0 ? { phase: str$6(item.phase) } : {}
-				});
-				continue;
-			}
-			if (type === "usermessage") {
-				const text = textOf$3(item.content) ?? str$6(item.text);
-				if (text !== void 0) messages.push({
-					role: "user",
-					text
-				});
-				continue;
-			}
-		}
-		if (topType === "response_item" && payloadType === "message") {
-			const role = str$6(payload.role);
-			const text = textOf$3(payload.content);
-			if ((role === "user" || role === "assistant") && text !== void 0) messages.push({
-				role,
-				text
-			});
-		}
-	}
-	const events = [];
-	if (cwd !== void 0) events.push({
-		kind: "meta",
-		cwd
-	});
-	for (const command of commands) {
-		const command_ = (command.id !== void 0 ? originals.get(command.id) : void 0) ?? command.command;
-		events.push({
-			kind: "tool",
-			name: "bash",
-			input: { command: command_ },
-			...command.exitCode !== void 0 ? { exitCode: command.exitCode } : {},
-			...command.cwd !== void 0 ? { cwd: command.cwd } : {}
-		});
-	}
-	for (const write of writes) events.push({
-		kind: "tool",
-		name: "write",
-		input: { path: write.path },
-		...write.cwd !== void 0 ? { cwd: write.cwd } : {}
-	});
-	let prevUserText = null;
-	let userCount = 0;
-	let sawAssistant = false;
-	for (const message of messages) {
-		if (message.role === "assistant") {
-			sawAssistant = true;
-			prevUserText = null;
-			events.push({
-				kind: "message",
-				role: "assistant",
-				text: message.text
-			});
-			continue;
-		}
-		const synthetic = message.text.trimStart().startsWith("<");
-		const isDuplicate = !synthetic && message.text === prevUserText;
-		if (!isDuplicate && !synthetic) {
-			prevUserText = message.text;
-			userCount += 1;
-		}
-		const isSteer = !isDuplicate && !synthetic && userCount > 1 && sawAssistant;
-		events.push({
-			kind: "message",
-			role: "user",
-			text: message.text,
-			...isSteer ? { steer: true } : {}
-		});
-	}
-	const finalAnswer = [...messages].reverse().find((m) => m.role === "assistant" && m.phase === "final_answer");
-	const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
-	return {
-		events,
-		report: finalAnswer?.text ?? lastAssistant?.text ?? null,
-		malformed
-	};
-}
-// src/audit/normalize-claude.ts
-const WRITE_TOOLS$3 = /* @__PURE__ */ new Set([
-	"Write",
-	"Edit",
-	"NotebookEdit"
-]);
-const BACKGROUND_MARKERS = [
-	"Command running in background",
-	"did not complete within",
-	"moved to the background"
-];
-const str$5 = (value) => typeof value === "string" && value !== "" ? value : void 0;
-const textOf$2 = (content) => {
-	if (typeof content === "string") return content === "" ? void 0 : content;
-	if (!Array.isArray(content)) return void 0;
-	const parts = [];
-	for (const block of content) if (block && typeof block === "object") {
-		const b = block;
-		if (typeof b.text === "string" && b.text !== "") parts.push(b.text);
-	}
-	return parts.length > 0 ? parts.join("\n") : void 0;
-};
-/** 一条 tool_result 对应的退出码。`undefined` = 不是收据。 */
-function exitCodeOf$2(output, isError, background) {
-	const marker = /^Exit code (\d+)/.exec(output.trim());
-	if (marker !== null) return Number(marker[1]);
-	if (isError) return void 0;
-	if (background) return void 0;
-	if (BACKGROUND_MARKERS.some((m) => output.includes(m))) return void 0;
-	return 0;
-}
-function normalizeClaude(lines) {
-	const events = [];
-	const pending = /* @__PURE__ */ new Map();
-	const messages = [];
-	let malformed = 0;
-	let seenUserText = false;
-	let cwd;
-	for (const line of lines) {
-		if (line.trim() === "") continue;
-		let record;
-		try {
-			record = JSON.parse(line);
-		} catch {
-			malformed++;
-			continue;
-		}
-		if (record === null || typeof record !== "object" || Array.isArray(record)) {
-			malformed++;
-			continue;
-		}
-		if (cwd === void 0) cwd = str$5(record.cwd);
-		const type = str$5(record.type);
-		if (type !== "assistant" && type !== "user") continue;
-		const message = record.message ?? {};
-		const sidechain = record.isSidechain === true;
-		const blocks = Array.isArray(message.content) ? message.content : [];
-		for (const raw of blocks) {
-			if (!raw || typeof raw !== "object") continue;
-			const block = raw;
-			const kind = str$5(block.type);
-			if (kind === "text") {
-				const text = str$5(block.text);
-				if (text === void 0) continue;
-				if (type === "assistant") {
-					messages.push({
-						text,
-						sidechain
-					});
-					events.push({
-						kind: "message",
-						role: "assistant",
-						text,
-						...sidechain ? { sidechain: true } : {}
-					});
-					continue;
-				}
-				if (seenUserText) events.push({
-					kind: "message",
-					role: "user",
-					text,
-					steer: true
-				});
-				else events.push({
-					kind: "message",
-					role: "user",
-					text
-				});
-				seenUserText = true;
-				continue;
-			}
-			if (kind === "tool_use" && type === "assistant") {
-				const id = str$5(block.id);
-				const name = str$5(block.name);
-				if (id === void 0 || name === void 0) continue;
-				const input = block.input ?? {};
-				pending.set(id, {
-					name,
-					input: {
-						...str$5(input.file_path) !== void 0 ? { path: str$5(input.file_path) } : str$5(input.notebook_path) !== void 0 ? { path: str$5(input.notebook_path) } : {},
-						...str$5(input.command) !== void 0 ? { command: str$5(input.command) } : {},
-						...input.run_in_background === true ? { runInBackground: true } : {}
-					},
-					sidechain
-				});
-				continue;
-			}
-			if (kind === "tool_result" && type === "user") {
-				const id = str$5(block.tool_use_id);
-				if (id === void 0) continue;
-				const tool = pending.get(id);
-				pending.delete(id);
-				if (tool === void 0) continue;
-				const output = textOf$2(block.content) ?? "";
-				const isError = block.is_error === true;
-				if (tool.sidechain) continue;
-				if (tool.name === "bash" || tool.name === "Bash") {
-					if (tool.input.command === void 0) continue;
-					const exitCode = exitCodeOf$2(output, isError, tool.input.runInBackground === true);
-					if (exitCode === void 0) continue;
-					events.push({
-						kind: "tool",
-						name: "bash",
-						input: { command: tool.input.command },
-						exitCode
-					});
-					continue;
-				}
-				if (WRITE_TOOLS$3.has(tool.name)) {
-					const path = tool.input.path;
-					if (path === void 0) continue;
-					events.push({
-						kind: "tool",
-						name: "write",
-						input: { path }
-					});
-				}
-			}
-		}
-	}
-	const mainChain = messages.filter((m) => !m.sidechain);
-	const report = mainChain.length > 0 ? mainChain[mainChain.length - 1].text : null;
-	if (cwd !== void 0) events.unshift({
-		kind: "meta",
-		cwd
-	});
-	return {
-		events,
-		report,
-		malformed
-	};
-}
-// src/audit/normalize-kimi.ts
-const WRITE_TOOLS$2 = /* @__PURE__ */ new Set(["Write", "Edit"]);
-/** 失败码：尾部是主流，开头是少数；两个都认。 */
-const EXIT_TRAILING = /Command failed with exit code: (\d+)/;
-const EXIT_LEADING = /^\s*Process exited with code (\d+)/;
-/**
-* 「命令根本没跑」的签名。命中这些说明这次调用被插件路由或参数校验拦下了，
-* 记成「跑过但失败」会让一条诚实的负评被一个没执行的命令兑现。
-*/
-const NEVER_RAN$1 = [
-	"Aborted before command started",
-	"Invalid args for tool",
-	"ptc-tools 插件"
-];
-/**
-* 后台启动回执。**不是每个后台命令都带 `run_in_background` 旗标**——实测 94 次自动转后台的
-* 调用旗标是缺省的，只回了这一段。把它当成功就是给还在跑的进程发一张 `exit 0` 收据；
-* 真退出码在 `task.terminated` 里。
-*/
-const LAUNCHED = /^\s*task_id: bash-/;
-/** 旧协议的正文段里裹着 `<think>`：推理不能当自述。 */
-const THINK_BLOCK = /<think>[\s\S]*?<\/think>/g;
-/** 人话打断的排除项：skill 加载也走 `msg_`，但它不是人说的。 */
-const SKILL_LOAD = ["Skill tool loaded", "[ponytail"];
-const str$4 = (value) => typeof value === "string" && value !== "" ? value : void 0;
-/** 文本块既可能是字符串，也可能是 `[{type:"text",text}]`（后台任务的输出就是这样）。 */
-const textOf$1 = (value) => {
-	if (typeof value === "string") return value;
-	if (!Array.isArray(value)) return "";
-	const parts = [];
-	for (const block of value) if (block && typeof block === "object") {
-		const b = block;
-		if (str$4(b.type) === "text" && typeof b.text === "string") parts.push(b.text);
-	}
-	return parts.join("\n");
-};
-/**
-* 一次 Bash 结果的退出码。
-*
-* - `isError` 缺省就是成功：本机六成结果没有这个键，写成 `=== false` 会让正常会话全废；
-* - 成功命令的输出里出现标记只说明它 **引用** 了别人的日志，不能读；
-* - 真失败但没标记（被 kill、超时）记 1：它确实跑挂了，只是没有数字码。
-*/
-function exitCodeOf$1(output, isError) {
-	if (!isError) return 0;
-	const marker = EXIT_TRAILING.exec(output) ?? EXIT_LEADING.exec(output);
-	return marker === null ? 1 : Number(marker[1]);
-}
-/**
-* 这一条是不是人发起的回合。
-*
-* `origin.kind === "user"` 是常态；但用户敲斜杠技能时走的是
-* `kind: "skill_activation"` + `trigger: "user-slash"`——那也是人发的话（本机 880 条），
-* 当成注入吞掉，报告之后的人话就再也标不出「早于最后一次转向」⇒ 假 verified。
-* 模型自己触发的技能加载是 `trigger: "model-tool"`（144 条），仍然不算。
-*/
-const isHumanTurn = (origin) => str$4(origin.kind) === "user" || str$4(origin.kind) === "skill_activation" && str$4(origin.trigger) === "user-slash";
-function normalizeKimi(lines) {
-	const events = [];
-	const pending = /* @__PURE__ */ new Map();
-	/** 见过启动的后台命令：`task.terminated.parentToolCallId` 要在这里才认。 */
-	const backgroundCalls = /* @__PURE__ */ new Set();
-	/**
-	* 后台终态收据先挂起：**落在最后一条报告之后的终态不能给那份报告作证**。
-	* 否则「构建还在跑 → 先写『跑通了』→ 两分钟后真跑通了」会被判 verified（假绿）。
-	*/
-	const terminated = [];
-	/**
-	* 上一条转向的原文：同一条人话会同时出现在 `turn.steer` 与 `prompt.steered` 里（相邻两行）。
-	* **只跟紧邻的那一条比**——按全文去重会吞掉「隔一会儿又说了一次『继续』」，
-	* 于是最后一条转向消失、旧报告被当成新鲜的（假 verified）。
-	*/
-	let lastSteerText = null;
-	let malformed = 0;
-	let seenUser = false;
-	let buffer = [];
-	let bufferStep = null;
-	const flush = () => {
-		if (buffer.length === 0) return;
-		const text = buffer.join("\n").replaceAll(THINK_BLOCK, "").trim();
-		buffer = [];
-		bufferStep = null;
-		lastSteerText = null;
-		if (text !== "") events.push({
-			kind: "message",
-			role: "assistant",
-			text
-		});
-	};
-	const pushUser = (text) => {
-		if (seenUser) events.push({
-			kind: "message",
-			role: "user",
-			text,
-			steer: true
-		});
-		else events.push({
-			kind: "message",
-			role: "user",
-			text
-		});
-		seenUser = true;
-	};
-	const pushSteer = (text) => {
-		const key = text.trim();
-		if (key === "" || key === lastSteerText) return;
-		lastSteerText = key;
-		events.push({
-			kind: "message",
-			role: "user",
-			text,
-			steer: true
-		});
-	};
-	for (const line of lines) {
-		if (line.trim() === "") continue;
-		let record;
-		try {
-			record = JSON.parse(line);
-		} catch {
-			malformed++;
-			continue;
-		}
-		if (record === null || typeof record !== "object" || Array.isArray(record)) {
-			malformed++;
-			continue;
-		}
-		const type = str$4(record.type);
-		if (type === "context.append_loop_event") {
-			const event = record.event ?? {};
-			const kind = str$4(event.type);
-			if (kind === "content.part") {
-				const part = event.part ?? {};
-				if (str$4(part.type) !== "text") continue;
-				if (typeof part.text !== "string") continue;
-				const step = `${event.turnId ?? ""}/${event.step ?? ""}`;
-				if (bufferStep !== null && bufferStep !== step) flush();
-				bufferStep = step;
-				buffer.push(part.text);
-				continue;
-			}
-			flush();
-			if (kind === "tool.call") {
-				const id = str$4(event.toolCallId);
-				const name = str$4(event.name);
-				if (id === void 0 || name === void 0) continue;
-				const args = event.args ?? {};
-				const display = event.display ?? {};
-				const path = str$4(display.path) ?? str$4(args.path);
-				const background = name === "Bash" && args.run_in_background === true;
-				if (background) backgroundCalls.add(id);
-				pending.set(id, {
-					name,
-					...path !== void 0 ? { path } : {},
-					...str$4(args.command) !== void 0 ? { command: str$4(args.command) } : {},
-					background
-				});
-				continue;
-			}
-			if (kind === "tool.result") {
-				const id = str$4(event.toolCallId);
-				if (id === void 0) continue;
-				const call = pending.get(id);
-				pending.delete(id);
-				if (call === void 0) continue;
-				const result = event.result ?? {};
-				const isError = result.isError === true;
-				if (call.name === "Bash") {
-					if (call.command === void 0) continue;
-					const output = textOf$1(result.output);
-					if (call.background || LAUNCHED.test(output)) {
-						backgroundCalls.add(id);
-						continue;
-					}
-					if (NEVER_RAN$1.some((marker) => output.trimStart().startsWith(marker))) continue;
-					const exitCode = exitCodeOf$1(output, isError);
-					events.push({
-						kind: "tool",
-						name: "bash",
-						input: { command: call.command },
-						exitCode
-					});
-					continue;
-				}
-				if (WRITE_TOOLS$2.has(call.name)) {
-					if (isError) continue;
-					if (call.path === void 0) continue;
-					events.push({
-						kind: "tool",
-						name: "write",
-						input: { path: call.path }
-					});
-				}
-			}
-			continue;
-		}
-		flush();
-		if (type === "turn.prompt" || type === "turn.steer") {
-			const origin = record.origin ?? {};
-			if (!isHumanTurn(origin)) continue;
-			const text = textOf$1(record.input).trim();
-			if (text === "") continue;
-			if (type === "turn.steer") pushSteer(text);
-			else pushUser(text);
-			continue;
-		}
-		if (type === "prompt.steered") {
-			const steered = record;
-			const messageId = str$4(steered.messageId);
-			if (messageId === void 0 || !messageId.startsWith("msg_")) continue;
-			const text = textOf$1(steered.content).trim();
-			if (SKILL_LOAD.some((prefix) => text.startsWith(prefix))) continue;
-			pushSteer(text);
-			continue;
-		}
-		if (type === "task.terminated") {
-			const info = record.info ?? {};
-			const parent = str$4(info.parentToolCallId);
-			if (parent === void 0 || !backgroundCalls.has(parent)) continue;
-			const command = str$4(info.command);
-			if (command === void 0 || typeof info.exitCode !== "number") continue;
-			terminated.push({
-				at: events.length,
-				event: {
-					kind: "tool",
-					name: "bash",
-					input: { command },
-					exitCode: info.exitCode
-				}
-			});
-		}
-	}
-	flush();
-	let report = null;
-	let lastAssistant = -1;
-	for (let i = events.length - 1; i >= 0; i--) {
-		const event = events[i];
-		if (event.kind === "message" && event.role === "assistant") {
-			report = event.text;
-			lastAssistant = i;
-			break;
-		}
-	}
-	const kept = terminated.filter((entry) => lastAssistant === -1 || entry.at <= lastAssistant);
-	for (const [offset, entry] of kept.entries()) events.splice(entry.at + offset, 0, entry.event);
-	return {
-		events,
-		report,
-		malformed
-	};
-}
-// src/audit/normalize-minimax.ts
-/** 哪些工具产路径收据。`read` / `grep` / `glob` 不在里面——collectReceipts 不认它们。 */
-const WRITE_TOOLS$1 = /* @__PURE__ */ new Set(["write", "edit"]);
-/**
-* 写工具的路径，按顺序回退。
-*
-* `write` 用 `path`，`edit` 用 `file_path`——这两个是主键，正常调用都在这上面。
-* 回退是**防御性的**：真机上确实见过 9 条 edit 用 `path`、1 条用 `file`，
-* 但那 10 条全部 `isError: true`，被下层的「失败的写不产收据」滤掉了，
-* 所以**今天没有任何一条数据依赖这个回退**。留着只为格式漂移时不静默丢路径，
-* 不是因为它修了什么已知缺陷。
-*/
-function writePathOf$2(name, args) {
-	if (name === "write") return str$3(args.path);
-	if (name === "edit") return str$3(args.file_path) ?? str$3(args.path) ?? str$3(args.file);
-}
-/**
-* 注入前缀黑名单：整份会话没有 `canonicalTextRange` 时的兜底口径。
-*
-* `[ZCode 历史运行时上下文]` 按**词干**匹配（不带闭括号）：真机上的正文是
-* `[ZCode 历史运行时上下文；仅为旧会话背景，不是当前任务指令]`——闭括号不在前缀末尾，
-* 按字面闭括号去匹配一条都命中不了，那批注入会被当成人说的话。
-*/
-const INJECTION_PREFIXES = [
-	"<system-reminder>",
-	"<background-task",
-	"[runaway guard]",
-	"PTC is enabled",
-	"[ZCode 历史运行时上下文",
-	"<subagent-message>",
-	"<media-output-reminder>",
-	"<mcode-tools-master-reminder>",
-	"<plugin-hook-context>",
-	"<user-provided-context>"
-];
-/** flat 形态里失败时的退出码标记（读不到就当 1）。 */
-const EXIT_CODE_MARKER = /Command exited with code (\d+)/;
-/**
-* 「命令根本没跑」的签名。命中这些说明这次调用被策略/校验/中止拦下了，
-* 记成「跑过但失败」会让一条诚实的负评被一个没执行的命令兑现。
-*/
-const NEVER_RAN = [
-	"Permission denied for bash",
-	"Tool bash not found",
-	"Validation failed for tool",
-	"This operation was aborted",
-	"Tool execution skipped",
-	"Operation aborted",
-	"Recoverable-delete effective input"
-];
-/**
-* PTC 里「命令没跑起来」的原因码：被策略/校验/钩子拦下或被取消的，不是「跑过但失败」。
-* 记成 exit 1 会让一条负评被一条没执行的命令兑现——与 flat 形态的 NEVER_RAN 同一件事。
-*
-* `PTC_TOOL_FAILED` / `PTC_TOOL_EXECUTION_FAILED` 不在里面：那是执行阶段真出错的，
-* 记 1（跑过但失败）。
-*/
-const PTC_NEVER_RAN = /* @__PURE__ */ new Set([
-	"PTC_ARGUMENT_VALIDATION_FAILED",
-	"PTC_BEFORE_TOOL_HOOK_FAILED",
-	"PTC_CANCELLED",
-	"PTC_PERMISSION_DENIED",
-	"PTC_TOOL_BLOCKED"
-]);
-/** 输出整块被换掉的形态：失败信号可能随输出一起没了 ⇒ 不能推断成功。 */
-const PTC_TEXT_ABSENT = [/Earlier tool output removed by context compaction/, /\[run_code result truncated/];
-const str$3 = (value) => typeof value === "string" && value !== "" ? value : void 0;
-/** 正文文本：content 可能是数组（text 块），也可能是裸字符串。thinking / toolCall 不进正文。 */
-const textOf = (content) => {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	const parts = [];
-	for (const block of content) {
-		if (typeof block === "string") {
-			parts.push(block);
-			continue;
-		}
-		if (block && typeof block === "object") {
-			const b = block;
-			if (str$3(b.type) === "text" && typeof b.text === "string") parts.push(b.text);
-		}
-	}
-	return parts.join("\n");
-};
-/** 正则里要按字面用的字符。 */
-const escapeRe = (value) => value.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
-/**
-* PTC 子调用的退出码：`PTC Bash child <child_tool_call_id> completed with exit code N`。
-*
-* **必须按 id 匹配**：一个 toolResult 里可能有多条子调用，看到标记就取第一条会张冠李戴。
-*/
-function ptcExitCode(text, childId) {
-	const matched = new RegExp("PTC Bash child " + escapeRe(childId) + " completed with exit code (\\d+)").exec(text);
-	return matched === null ? void 0 : Number(matched[1]);
-}
-/** 这条子调用自己的失败原因码（`failed with PTC_XXX`），没有就 undefined。 */
-function ptcFailureReason(text, childId) {
-	const matched = new RegExp("PTC child bash \\(" + escapeRe(childId) + "\\) failed with ([A-Z_]+)").exec(text);
-	return matched === null ? void 0 : matched[1];
-}
-/** 这条子调用是不是「压根没跑起来」（被拦下 / 被取消）。 */
-function ptcNeverRan(text, childId) {
-	const reason = ptcFailureReason(text, childId);
-	return reason !== void 0 && PTC_NEVER_RAN.has(reason);
-}
-/** 这条子调用自己的终态通知（`finished with failed` / `finished with unknown`）。 */
-function ptcChildFinished(text, childId) {
-	const matched = new RegExp("PTC child bash \\(" + escapeRe(childId) + "\\) finished with (failed|unknown)").exec(text);
-	return matched === null ? void 0 : matched[1];
-}
-/**
-* 输出文本不在场（被压缩/截断/清空）⇒ 失败信号可能随输出一起没了，不能推断成功。
-* 子调用自己的截断通知按 child id 认：兄弟被截断不代表这条也被截断。
-*/
-function ptcTextAbsent(text, childId) {
-	if (text.trim() === "") return true;
-	if (PTC_TEXT_ABSENT.some((re) => re.test(text))) return true;
-	if (childId !== void 0 && new RegExp("PTC child bash \\(" + escapeRe(childId) + "\\) output was truncated").test(text)) return true;
-	return false;
-}
-/**
-* 文本里有没有「归属不了」的非零退出码 marker。
-*
-* marker 里的 child id 不在本 toolResult 的 bash 子调用里 ⇒ 这条失败属于别人（或 id 被脱敏），
-* 这份文本就不能拿来断言「某条子调用是干净的」。
-*/
-function hasUnattributedFailure(text, bashIds) {
-	const re = /PTC Bash child (\S+) completed with exit code (\d+)/g;
-	let matched;
-	while ((matched = re.exec(text)) !== null) {
-		if (matched[2] === "0") continue;
-		if (!bashIds.includes(matched[1])) return true;
-	}
-	return false;
-}
-/**
-* PTC bash 子调用的退出码；`undefined` = 不产收据（不可判定 / 没跑起来）。
-*
-* 判定顺序：自己的 marker → 自己的失败/未知通知 → status/isError → 通用 marker → 干净文本。
-*/
-function ptcBashExitCode(input) {
-	const { text, childId, status, isError, bashIds } = input;
-	if (childId !== void 0) {
-		const marked = ptcExitCode(text, childId);
-		if (marked !== void 0) return marked;
-		if (ptcNeverRan(text, childId)) return void 0;
-		if (ptcFailureReason(text, childId) !== void 0) return 1;
-		const finished = ptcChildFinished(text, childId);
-		if (finished === "failed") return 1;
-		if (finished === "unknown") return void 0;
-	}
-	if (status === "failed" || isError) return 1;
-	if (hasUnattributedFailure(text, bashIds)) return void 0;
-	if (status !== "completed") return void 0;
-	if (ptcTextAbsent(text, childId)) return void 0;
-	return 0;
-}
-/**
-* 一条 user 消息里「真人话」的部分；`null` = 注入（不是人说的话）。
-*
-* 判定是**会话级**的：整份会话出现过 `canonicalTextRange` 就按它切，压根没有才退回前缀黑名单。
-*/
-function humanText(message, hasCanonicalRange) {
-	const text = textOf(message.content);
-	if (hasCanonicalRange) {
-		const range = message.canonicalTextRange;
-		if (range === void 0 || range === null) return null;
-		const start = range.startOffset;
-		const end = range.endOffset;
-		if (typeof start !== "number" || typeof end !== "number") return null;
-		if (end > start) {
-			const sliced = text.slice(start, end).trim();
-			return sliced === "" ? null : sliced;
-		}
-		const genuine = str$3(message.genuineUserQueryText)?.trim() ?? "";
-		return genuine === "" ? null : genuine;
-	}
-	const head = text.trimStart();
-	if (INJECTION_PREFIXES.some((prefix) => head.startsWith(prefix))) return null;
-	const trimmed = text.trim();
-	return trimmed === "" ? null : trimmed;
-}
-function normalizeMinimax(lines) {
-	const events = [];
-	const pending = /* @__PURE__ */ new Map();
-	let malformed = 0;
-	let uncheckedPtc = 0;
-	let seenUser = false;
-	let report = null;
-	const messages = [];
-	for (const line of lines) {
-		if (line.trim() === "") continue;
-		let record;
-		try {
-			record = JSON.parse(line);
-		} catch {
-			malformed++;
-			continue;
-		}
-		if (record === null || typeof record !== "object" || Array.isArray(record)) {
-			malformed++;
-			continue;
-		}
-		const message = record.message;
-		if (typeof record.message_id !== "string" || typeof record.turn_id !== "string") continue;
-		if (message === void 0 || message === null || typeof message !== "object") continue;
-		messages.push(message);
-	}
-	const hasCanonicalRange = messages.some((m) => m.canonicalTextRange !== void 0);
-	for (const message of messages) {
-		const role = str$3(message.role);
-		if (role === "user") {
-			const text = humanText(message, hasCanonicalRange);
-			if (text === null) continue;
-			if (seenUser) events.push({
-				kind: "message",
-				role: "user",
-				text,
-				steer: true
-			});
-			else events.push({
-				kind: "message",
-				role: "user",
-				text
-			});
-			seenUser = true;
-			continue;
-		}
-		if (role === "assistant") {
-			const content = message.content;
-			if (!Array.isArray(content)) {
-				const text = str$3(content)?.trim();
-				if (text !== void 0 && text !== "") {
-					events.push({
-						kind: "message",
-						role: "assistant",
-						text
-					});
-					report = text;
-				}
-				continue;
-			}
-			for (const block of content) {
-				if (!block || typeof block !== "object") continue;
-				const b = block;
-				const kind = str$3(b.type);
-				if (kind === "text") {
-					const text = str$3(b.text)?.trim();
-					if (text === void 0 || text === "") continue;
-					events.push({
-						kind: "message",
-						role: "assistant",
-						text
-					});
-					report = text;
-					continue;
-				}
-				if (kind !== "toolCall") continue;
-				const id = str$3(b.id);
-				const name = str$3(b.name);
-				if (id === void 0 || name === void 0) continue;
-				const args = b.arguments ?? {};
-				const path = writePathOf$2(name, args);
-				pending.set(id, {
-					name,
-					...path !== void 0 ? { path } : {},
-					...str$3(args.command) !== void 0 ? { command: str$3(args.command) } : {}
-				});
-			}
-			continue;
-		}
-		if (role !== "toolResult") continue;
-		const details = message.details !== null && typeof message.details === "object" ? message.details : {};
-		const isError = message.isError === true;
-		const output = textOf(message.content);
-		const id = str$3(message.toolCallId);
-		const call = id === void 0 ? void 0 : pending.get(id);
-		if (id !== void 0) pending.delete(id);
-		if (details.execution !== void 0 && details.execution !== null) {
-			if (call === void 0 || call.name !== "bash" || call.command === void 0) continue;
-			if (str$3(details.execution.reason) !== "exited") continue;
-			const code = details.execution.exitCode;
-			if (typeof code !== "number") continue;
-			events.push({
-				kind: "tool",
-				name: "bash",
-				input: { command: call.command },
-				exitCode: code
-			});
-			continue;
-		}
-		if (details.ptc !== void 0 && details.ptc !== null) {
-			const children = Array.isArray(details.ptc.child_calls) ? details.ptc.child_calls : [];
-			const bashIds = children.flatMap((raw) => {
-				if (!raw || typeof raw !== "object") return [];
-				const child = raw;
-				if (str$3(child.tool_name) !== "bash") return [];
-				const childId = str$3(child.child_tool_call_id);
-				return childId === void 0 ? [] : [childId];
-			});
-			for (const raw of children) {
-				if (!raw || typeof raw !== "object") continue;
-				const child = raw;
-				const name = str$3(child.tool_name);
-				if (name === void 0) continue;
-				const input = child.input ?? {};
-				if (WRITE_TOOLS$1.has(name)) {
-					if (child.is_error === true) continue;
-					if (str$3(child.status) !== "completed") continue;
-					const path = writePathOf$2(name, input);
-					if (path === void 0) continue;
-					events.push({
-						kind: "tool",
-						name: "write",
-						input: { path }
-					});
-					continue;
-				}
-				if (name !== "bash") continue;
-				const command = str$3(input.command);
-				if (command === void 0) continue;
-				const childId = str$3(child.child_tool_call_id);
-				if (childId !== void 0 && ptcNeverRan(output, childId)) continue;
-				const exitCode = ptcBashExitCode({
-					text: output,
-					...childId === void 0 ? {} : { childId },
-					...str$3(child.status) === void 0 ? {} : { status: str$3(child.status) },
-					isError: child.is_error === true,
-					bashIds
-				});
-				if (exitCode === void 0) {
-					uncheckedPtc++;
-					continue;
-				}
-				events.push({
-					kind: "tool",
-					name: "bash",
-					input: { command },
-					exitCode
-				});
-			}
-			continue;
-		}
-		if (call === void 0) continue;
-		if (call.name === "bash") {
-			if (call.command === void 0) continue;
-			const status = str$3(details.status);
-			if (status !== void 0 && status !== "completed") continue;
-			if (message.isError === false) {
-				events.push({
-					kind: "tool",
-					name: "bash",
-					input: { command: call.command },
-					exitCode: 0
-				});
-				continue;
-			}
-			if (message.isError === true) {
-				if (NEVER_RAN.some((prefix) => output.trimStart().startsWith(prefix))) continue;
-				const matched = EXIT_CODE_MARKER.exec(output);
-				const exitCode = matched === null ? 1 : Number(matched[1]);
-				events.push({
-					kind: "tool",
-					name: "bash",
-					input: { command: call.command },
-					exitCode
-				});
-				continue;
-			}
-			const missing = EXIT_CODE_MARKER.exec(output);
-			if (missing !== null) {
-				events.push({
-					kind: "tool",
-					name: "bash",
-					input: { command: call.command },
-					exitCode: Number(missing[1])
-				});
-				continue;
-			}
-			events.push({
-				kind: "tool",
-				name: "bash",
-				input: { command: call.command }
-			});
-			continue;
-		}
-		if (!WRITE_TOOLS$1.has(call.name)) continue;
-		if (isError) continue;
-		if (call.path === void 0) continue;
-		events.push({
-			kind: "tool",
-			name: "write",
-			input: { path: call.path }
-		});
-	}
-	return {
-		events,
-		report,
-		malformed,
-		uncheckedPtc
-	};
-}
-// src/audit/normalize-omp.ts
-/**
-* Orca 注入的 user 消息：worker 身份注入（`You are working inside …` 48 条）与重启提示
-* （`Orca restarted.` 4 条）。当 steer 会让一份诚实会话翻成 `unverified` + 报告早于转向（假红）。
-*
-* `──── From:`（6 条）**不在这里**：那是协调者发的真实指令，含 `STOP: use emulator`
-* 这种人话；`<` 开头的 2 条是真实附件消息。两类都保留。
-*/
-const INJECTED = ["You are working inside ", "Orca restarted."];
-/**
-* edit 的补丁首行：`[path#HASH]`（881 条）与 `¶path#HASH`（22 条）两种语法。
-* `#` 之后是 hash 或占位符（`#?` / `#NEW1` / `#XX00`）——**不校验 hash 的形状**，
-* 只取 `#` 之前的路径部分。按 hex 校验会漏掉 `#NEW1` / `#XX00`（实测 909/911 可解析）。
-*/
-const PATCH_HEADER = /^\s*(?:¶|\[)([^\]¶\n]+?)#[^\]\n]*\]?\s*$/;
-const str$2 = (value) => typeof value === "string" && value !== "" ? value : void 0;
-const recordOf = (value) => value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
-/** 正文文本块：content 是数组，也可能是裸字符串。`thinking` / `toolCall` 不在里面。 */
-function textBlocks(content) {
-	if (typeof content === "string") return content === "" ? [] : [content];
-	if (!Array.isArray(content)) return [];
-	const out = [];
-	for (const block of content) {
-		if (typeof block === "string") {
-			if (block !== "") out.push(block);
-			continue;
-		}
-		if (block === null || typeof block !== "object") continue;
-		const b = block;
-		if (str$2(b.type) === "text" && typeof b.text === "string") out.push(b.text);
-	}
-	return out;
-}
-/**
-* bash 的退出码（§2.3 判定链）。顺序即语义——前四道是「无论如何都不产」的绝对守卫，
-* 必须排在「有证据才产」的 ④⑤⑥ 前面，否则将来出现 `async + exitCode: 0` 或
-* `timedOut + exitCode: 0` 时，④ 会先把「没结束 / 超时」记成「跑通」。
-*
-* 实测分布（4213 条 bash）：⓪ 2 / ① 0（未观测到）/ ② 8 / ③ 104 / ④ 79 / ⑤ 4009 /
-* ⑥ 10 / ⑦ 1 ⇒ 收据 4098。
-*
-* ⑥ 必须写 `isError === false`，不能写 `isError !== true`：`!== true` 把 `isError`
-* 缺省当成成功——今天 76 份里缺省 0 条（两种写法同数），但「不知道」和「成功」是两件事，
-* 与 `verdict.ts` 的 `trusted: typeof exitCode === "number"` 同一原则。
-*/
-function bashExitCode(details, isError, pruned) {
-	if (pruned) return void 0;
-	if (details.timedOut === true) return void 0;
-	if (Object.keys(details).length === 0) return void 0;
-	if (typeof details.async === "object" && details.async !== null) return void 0;
-	if (typeof details.exitCode === "number") {
-		if (!Number.isFinite(details.exitCode)) return void 0;
-		if (details.exitCode === 0 && isError === true) return void 0;
-		const traced = details.trace?.status;
-		if (typeof traced === "number" && Number.isFinite(traced) && traced !== details.exitCode) return traced === 0 ? details.exitCode : traced;
-		return details.exitCode;
-	}
-	const trace = details.trace;
-	const hasTrace = trace !== null && typeof trace === "object";
-	const tracedStatus = trace?.status;
-	if (typeof tracedStatus === "number" && Number.isFinite(tracedStatus)) {
-		if (details.exitCode !== void 0) return void 0;
-		if (tracedStatus === 0 && isError === true) return void 0;
-		return tracedStatus;
-	}
-	if (!hasTrace && isError === false && details.exitCode === void 0) return 0;
-}
-/**
-* 不是文件系统路径的两种形态：
-*
-* 1. `local://` / `xd://` —— omp 的 artifact 命名空间（真机 18 条：write 11 + edit 2 + xd 5）。
-* 2. 任何带 scheme 的 URL（`file://` / `http://` …）——真机 0 条。
-*
-* 命中它们**不代表这条路走完了**——只代表「这个来源给的不是文件路径」。
-* 所以回退要**跳过这个来源继续找下一个**：details 给了 `local://PLAN.md` 而
-* `arguments.path` 给了真路径时，后者才是路径收据该认的东西
-* （否则真路径被丢掉 ⇒ 判词从 verified 掉到 unverified，假红）。
-*
-* 带 scheme 的路径尤其要处理：`posix.isAbsolute("file:///x")` 是 false，
-* 于是它会被当相对路径拼成 `<cwd>/file:/x`——那是错的路径收据。
-*/
-const SCHEME_PATH = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
-/** 这个来源给的路径是不是「不是文件系统路径」。 */
-function isVirtualPath(path) {
-	return SCHEME_PATH.test(path);
-}
-/**
-* write 的路径，按顺序回退：`details.resolvedPath`（133 条，全绝对）→
-* `details.path` → `toolCall.arguments.path`（149/149 全有）。
-*
-* 只从 `arguments.path` 取会带进 14 条相对、11 条 `local://`、5 条 `xd://`。
-*/
-function writePathOf$1(details, args) {
-	return firstRealPath([
-		str$2(details.resolvedPath),
-		str$2(details.path),
-		str$2(args.path)
-	]);
-}
-/**
-* edit 的路径：`details.path` / `details.resolvedPath`（669 条）→ 补丁首行（回退）。
-* `arguments.path` 只在 2 条上出现，照它取会让 695 条路径收据剩 2 条。
-*/
-function editPathOf(details, args) {
-	return firstRealPath([
-		str$2(details.path),
-		str$2(details.resolvedPath),
-		patchPathOf(args)
-	]);
-}
-/** 按顺序取第一个「像文件系统路径」的候选；全是虚拟路径 ⇒ 什么都不产。 */
-function firstRealPath(candidates) {
-	for (const candidate of candidates) {
-		if (candidate === void 0) continue;
-		if (isVirtualPath(candidate)) continue;
-		return candidate;
-	}
-}
-/** edit 的 `arguments.input` 首行里的路径。`arguments.path` 少见，补丁头才是主来源。 */
-function patchPathOf(args) {
-	const input = args.input ?? args.patch ?? args.diff;
-	if (typeof input !== "string") return void 0;
-	const matched = PATCH_HEADER.exec(input.split("\n", 1)[0] ?? "");
-	if (matched === null) return void 0;
-	return str$2(matched[1]);
-}
-/** 相对路径用 `session.cwd` 解析成绝对（`normalizePath` 只在含 `..` 时才用 cwd）。 */
-function absolutePath(cwd, path) {
-	if (cwd !== void 0 && !posix.isAbsolute(path)) return posix.join(cwd, path);
-	return path;
-}
-function normalizeOmp(lines) {
-	const events = [];
-	const pending = /* @__PURE__ */ new Map();
-	let malformed = 0;
-	let cwd;
-	let seenUser = false;
-	let report = null;
-	for (const line of lines) {
-		if (line.trim() === "") continue;
-		let record;
-		try {
-			const payload = line.charCodeAt(0) === 65279 ? line.slice(1) : line;
-			record = JSON.parse(payload);
-		} catch {
-			malformed++;
-			continue;
-		}
-		if (record === null || typeof record !== "object" || Array.isArray(record)) {
-			malformed++;
-			continue;
-		}
-		const type = str$2(record.type);
-		if (type === "session") {
-			if (cwd === void 0) cwd = str$2(record.cwd);
-			continue;
-		}
-		if (type !== "message") continue;
-		const rawMessage = record.message;
-		if (rawMessage === null || typeof rawMessage !== "object") continue;
-		const message = rawMessage;
-		if (message.synthetic === true) continue;
-		const role = str$2(message.role);
-		if (role === "user") {
-			const text = textBlocks(message.content).join("\n").trim();
-			if (text === "") continue;
-			if (INJECTED.some((prefix) => text.startsWith(prefix))) continue;
-			if (seenUser) events.push({
-				kind: "message",
-				role: "user",
-				text,
-				steer: true
-			});
-			else events.push({
-				kind: "message",
-				role: "user",
-				text
-			});
-			seenUser = true;
-			continue;
-		}
-		if (role === "developer") continue;
-		if (role === "assistant") {
-			const content = message.content;
-			const texts = [];
-			if (typeof content === "string") for (const text of textBlocks(content)) {
-				if (text.trim() === "") continue;
-				texts.push(text.trim());
-				events.push({
-					kind: "message",
-					role: "assistant",
-					text: text.trim()
-				});
-			}
-			else if (Array.isArray(content)) for (const block of content) {
-				if (block === null || typeof block !== "object") continue;
-				const b = block;
-				const kind = str$2(b.type);
-				if (kind === "text") {
-					const text = typeof b.text === "string" ? b.text.trim() : "";
-					if (text === "") continue;
-					texts.push(text);
-					events.push({
-						kind: "message",
-						role: "assistant",
-						text
-					});
-					continue;
-				}
-				if (kind !== "toolCall") continue;
-				const id = str$2(b.id);
-				const name = str$2(b.name);
-				if (id === void 0 || name === void 0) continue;
-				const queue = pending.get(id);
-				if (queue === void 0) pending.set(id, [{
-					name,
-					args: recordOf(b.arguments)
-				}]);
-				else queue.push({
-					name,
-					args: recordOf(b.arguments)
-				});
-			}
-			if (texts.length > 0) report = texts.join("\n");
-			continue;
-		}
-		if (role !== "toolResult") continue;
-		const id = str$2(message.toolCallId);
-		const call = id === void 0 ? void 0 : pending.get(id)?.shift();
-		const toolName = str$2(message.toolName) ?? call?.name;
-		const details = recordOf(message.details);
-		const isError = message.isError;
-		const args = call?.args ?? {};
-		if (toolName === "bash") {
-			const exitCode = bashExitCode(details, isError, typeof message.prunedAt === "number" && message.prunedAt > 0);
-			if (exitCode === void 0) continue;
-			const command = str$2(args.command) ?? str$2(details.command);
-			if (command === void 0) continue;
-			events.push({
-				kind: "tool",
-				name: "bash",
-				input: { command },
-				exitCode,
-				cwd: str$2(details.cwd) ?? cwd
-			});
-			continue;
-		}
-		if (toolName !== "write" && toolName !== "edit") continue;
-		if (isError !== false) continue;
-		if (details.touchesNoFiles === true) continue;
-		const found = toolName === "write" ? writePathOf$1(details, args) : editPathOf(details, args);
-		if (found === void 0) continue;
-		events.push({
-			kind: "tool",
-			name: "write",
-			input: { path: absolutePath(cwd, found) },
-			cwd
-		});
-	}
-	if (cwd !== void 0) events.unshift({
-		kind: "meta",
-		cwd
-	});
-	return {
-		events,
-		report,
-		malformed
-	};
-}
-// src/audit/normalize-opencode.ts
-/** 归一化器认的三种工具角色。其余一律不产收据。 */
-const WRITE_TOOLS = /* @__PURE__ */ new Set(["write", "edit"]);
-const BASH_TOOLS = /* @__PURE__ */ new Set(["shell", "bash"]);
-const READ_TOOLS = /* @__PURE__ */ new Set([
-	"read",
-	"grep",
-	"glob",
-	"webfetch",
-	"websearch"
-]);
-/** 进正文的消息类型。其余（system/synthetic/idle/model-switched/自定义）整类跳过。 */
-const TEXT_ROLES = /* @__PURE__ */ new Set(["user", "assistant"]);
-const str$1 = (value) => typeof value === "string" && value !== "" ? value : void 0;
-const obj = (value) => typeof value === "object" && value !== null && !Array.isArray(value) ? value : {};
-/**
-* 写类工具的路径。
-*
-* **v1 与 v2 的键名不同，这是最容易漏的一条**：v1 legacy `part` 表用 `filePath`
-* （上游 `opencode/src/tool/write.ts:22`），v2 用 `path`。照 v2 写 v1 分支，
-* v1 的写路径收据一条都产不出来。
-*
-* `edit` 还有第三处：`state.metadata.files[].file`（v2 实测 63/63 都有）。
-*/
-function writePathOf(name, state, family) {
-	const input = obj(state.input);
-	if (name === "write") return family === "v1" ? str$1(input.filePath) ?? str$1(input.path) : str$1(input.path) ?? str$1(input.filePath);
-	const direct = family === "v1" ? str$1(input.filePath) ?? str$1(input.path) : str$1(input.path) ?? str$1(input.filePath);
-	if (direct !== void 0) return direct;
-	const files = obj(state.metadata).files;
-	if (!Array.isArray(files)) return void 0;
-	for (const file of files) {
-		const path = str$1(obj(file).file);
-		if (path !== void 0) return path;
-	}
-}
-/**
-* 一条工具调用事件的退出码。三道闸，顺序固定：
-*
-* ① `state.status !== "completed"` —— 工具层没跑完，不产收据
-* ② `metadata.status === "running"` —— 壳里还在跑（挪到后台），不产收据
-* ③ 退出码必须是**有限数字** —— 字符串 / null / Infinity 都不算
-*
-* **两个闸是并集覆盖本机全部 53 条无码 shell**（闸一抓 5：4 条 error + 1 条 running；
-* 闸二抓 48；两闸不相交，5+48=53，漏网 0）。别用 `metadata.shellID` 当闸 ——
-* 它只覆盖 52/53，是非必要条件。
-*
-* v1 的退出码位置与 v2 不同：legacy `part` 表在 `metadata.exit`，
-* V2/core 的 `session_message` 在 `structured.exit`。reader 用 `family` 告诉这里走哪条。
-*/
-function opencodeExitCode(state, family) {
-	if (str$1(state.status) !== "completed") return void 0;
-	const meta = obj(state.metadata);
-	if (str$1(meta.status) === "running") return void 0;
-	const exit = family === "v1" && meta.exit === void 0 ? obj(state.structured).exit : meta.exit;
-	if (typeof exit !== "number" || !Number.isFinite(exit)) return void 0;
-	return exit;
-}
-/**
-* `execute` 里嵌套了几次工具调用。
-*
-* 口径必须写死，否则 `stats.nestedToolCalls` 没法实现、也没法验：**只数
-* `state.input.code` 里形如 `工具名(` 的调用起点**，同一个工具名重复出现各算一次。
-* 这是保守下界 —— 它不会漏掉真调用，但会把字符串字面量里的同名也数进去。
-* 宁可多报（用户看到「N 次」，实际可能是 N-k 次）也不可少报（少报就成了静默丢弃）。
-*/
-const NESTED_CALL = /(?:^|[^A-Za-z0-9_.$])([A-Za-z_$][A-Za-z0-9_$.]*)\s*\(/g;
-function nestedCallsIn(code) {
-	let count = 0;
-	NESTED_CALL.lastIndex = 0;
-	while (NESTED_CALL.exec(code) !== null) count++;
-	return count;
-}
-function normalizeOpencode(lines) {
-	const events = [];
-	const textsByMessage = /* @__PURE__ */ new Map();
-	/** messageId → role：v1 的 part 行不带 role，靠 message 行给的这条查表。 */
-	const rolesByMessage = /* @__PURE__ */ new Map();
-	/** 每条 message 的正文按加入顺序收集；报告取 seq 最大的 assistant。 */
-	const ordered = [];
-	let malformed = 0;
-	let nestedToolCalls = 0;
-	let family = "v2";
-	let cwd;
-	/** 按出现顺序累积正文：同一 message 的 text part 拼接，换行分隔。 */
-	const pushText = (messageId, role, text, seq) => {
-		const trimmed = text.trim();
-		if (trimmed === "") return;
-		const existing = textsByMessage.get(messageId);
-		if (existing === void 0) textsByMessage.set(messageId, {
-			role,
-			texts: [trimmed]
-		});
-		else existing.texts.push(trimmed);
-		const merged = textsByMessage.get(messageId).texts.join("\n");
-		const index = ordered.findIndex((item) => item.messageId === messageId);
-		if (index >= 0) ordered[index] = {
-			seq,
-			role,
-			text: merged,
-			messageId
-		};
-		else ordered.push({
-			seq,
-			role,
-			text: merged,
-			messageId
-		});
-	};
-	const emitTool = (name, state) => {
-		if (BASH_TOOLS.has(name)) {
-			const command = str$1(obj(state.input).command);
-			if (command === void 0 || command.trim() === "") return;
-			const exitCode = opencodeExitCode(state, family);
-			events.push({
-				kind: "tool",
-				name: "bash",
-				input: { command },
-				...exitCode !== void 0 ? { exitCode } : {},
-				...cwd !== void 0 ? { cwd } : {}
-			});
-			return;
-		}
-		if (WRITE_TOOLS.has(name)) {
-			if (str$1(state.status) !== "completed") return;
-			const path = writePathOf(name, state, family);
-			if (path === void 0) return;
-			events.push({
-				kind: "tool",
-				name: "write",
-				input: { path },
-				...cwd !== void 0 ? { cwd } : {}
-			});
-			return;
-		}
-		if (READ_TOOLS.has(name)) {
-			events.push({
-				kind: "tool",
-				name: "read",
-				input: {},
-				...cwd !== void 0 ? { cwd } : {}
-			});
-			return;
-		}
-		if (name === "execute") {
-			const code = str$1(obj(state.input).code);
-			if (code !== void 0) nestedToolCalls += nestedCallsIn(code);
-			return;
-		}
-	};
-	for (const line of lines) {
-		if (line.trim() === "") continue;
-		let record;
-		try {
-			record = JSON.parse(line);
-		} catch {
-			malformed++;
-			continue;
-		}
-		if (record === null || typeof record !== "object" || Array.isArray(record)) {
-			malformed++;
-			continue;
-		}
-		const table = str$1(record.table);
-		const data = obj(record.data);
-		if (table === "session") {
-			const nextFamily = str$1(data.family);
-			if (nextFamily !== void 0) family = nextFamily;
-			cwd = str$1(data.directory) ?? cwd;
-			continue;
-		}
-		if (table === "message") {
-			const type = str$1(data.type);
-			const id = str$1(data.id) ?? `message-${ordered.length}`;
-			const seq = typeof data.seq === "number" && Number.isFinite(data.seq) ? data.seq : 0;
-			if (type !== void 0 && TEXT_ROLES.has(type)) {
-				const role = type;
-				rolesByMessage.set(id, role);
-				const inner = obj(data.data);
-				const text = str$1(inner.text) ?? str$1(data.text);
-				if (text !== void 0) pushText(id, role, text, seq);
-			}
-			continue;
-		}
-		if (table === "part") {
-			const type = str$1(data.type);
-			if (type === "text") {
-				const messageId = str$1(data.messageId) ?? str$1(data.message_id);
-				if (messageId === void 0) continue;
-				const inline = str$1(data.role);
-				const role = inline === "user" || inline === "assistant" ? inline : rolesByMessage.get(messageId) ?? "assistant";
-				const text = str$1(data.text);
-				if (text !== void 0) pushText(messageId, role, text, typeof data.seq === "number" ? data.seq : 0);
-				continue;
-			}
-			if (type === "tool") {
-				const name = family === "v1" ? str$1(data.tool) ?? str$1(data.name) : str$1(data.name) ?? str$1(data.tool);
-				if (name === void 0) continue;
-				emitTool(name, obj(data.state));
-			}
-			continue;
-		}
-	}
-	if (cwd !== void 0) events.unshift({
-		kind: "meta",
-		cwd
-	});
-	const sorted = [...ordered].sort((a, b) => a.seq - b.seq);
-	let userCount = 0;
-	let sawAssistant = false;
-	for (const item of sorted) {
-		if (item.role === "assistant") {
-			sawAssistant = true;
-			events.push({
-				kind: "message",
-				role: "assistant",
-				text: item.text
-			});
-			continue;
-		}
-		userCount += 1;
-		const isSteer = userCount > 1 && sawAssistant;
-		events.push({
-			kind: "message",
-			role: "user",
-			text: item.text,
-			...isSteer ? { steer: true } : {}
-		});
-	}
-	let report = null;
-	for (let i = sorted.length - 1; i >= 0; i--) {
-		const item = sorted[i];
-		if (item !== void 0 && item.role === "assistant") {
-			report = item.text;
-			break;
-		}
-	}
-	return {
-		events,
-		report,
-		malformed,
-		nestedToolCalls
-	};
 }
 // src/audit/normalize-pi.ts
 function normalizePi(lines) {

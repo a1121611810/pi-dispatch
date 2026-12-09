@@ -1,10 +1,18 @@
 #!/usr/bin/env node
-// 判词基线：同一份证据过两条链（core 的 deliverableOf / audit 的 verdictOf），
-// 把分歧钉在真实语料上，给「合并两套判词」攒可复现的证据。
+// 判词基线：同一份证据过判词链，把「两个面（dispatch_list / session-audit）对同一份
+// 证据判得不一样」钉在真实语料上。第二阶段起判词是**单一实现**
+// （src/audit/verdict.ts + core 适配器 src/audit/verdict-core.ts），本工具的三条腿
+// 全部经由它：一致率量的是「两个面的收据窗口/自述来源差异」，不再是两套判词逻辑。
 //
-// 为什么需要它：verdict.ts 头注释列了 5 处与 core 的已知分歧，但那是设计时的断言，
-// 不是实测——同一个任务在 dispatch_list 与 session-audit 两个面可能判得不一样，
-// 到底多少条、哪类多，合并前必须有数。本工具不改任何 src/ 业务逻辑，只做双跑与分类。
+// 三种模式：
+//   默认                快照：对语料全量双跑，写 rows.jsonl + summary.json（合并后快照）
+//   --compare A B       对照：两次快照的 rows.jsonl，输出「一致率 + 真值子集一致率」
+//                       合并前后对照表（硬验收线：真值子集一致率不得下降）
+//   真值子集            默认快照末尾自动打印（supported/unclaimed/false_claim 有裁判，
+//                       null 不计入）
+//
+// 真值裁判口径钉死在合并前：路径收据只认写类工具 args.path，不认重定向目标
+// （truthPathsOf）——判词口径可以进化，裁判表不许跟着变。
 //
 // 收据的权威来源：记录里的 delivery 是引擎**落账时的快照**（旧记录只有 failedCommands，
 // 没有逐条退出码）；output.log 是原始事件流，引擎的 delivery 本来就是从它抽的
@@ -339,6 +347,17 @@ function claimsStrengthSource(
   ).length;
 }
 
+/**
+ * 真值用的路径收据：口径**钉死在合并前**——只认写类工具 args.path，不认重定向目标。
+ * 规则 4 之后 parseChildStream 把重定向目标也记进 paths（另存 redirectPaths）；
+ * 真值裁判减掉这一份，与合并前同一张裁判表。
+ */
+function truthPathsOf(delivery: { paths: string[] }): string[] {
+  // 口径钉死在合并前：路径收据只认写类工具 args.path。
+  // （重定向收据是规则 4 的待解项——在线链没收，裁判表也不收。）
+  return delivery.paths;
+}
+
 /** 从重新解析的流里取真值用的收据（逐条退出码只在这里有）。 */
 function truthReceipts(delivery: {
   paths: string[];
@@ -348,7 +367,7 @@ function truthReceipts(delivery: {
 }): TruthReceipts {
   if (delivery.commandOutcomes !== undefined) {
     return {
-      paths: delivery.paths,
+      paths: truthPathsOf(delivery),
       commands: delivery.commandOutcomes.map((outcome) => ({
         command: outcome.command,
         ...(typeof outcome.exitCode === "number" ? { exitCode: outcome.exitCode } : {}),
@@ -358,7 +377,7 @@ function truthReceipts(delivery: {
   // 老流没有逐条结局：只有失败名单，没有真实码——失败可推，成功不可推。
   const failed = new Set(delivery.failedCommands ?? []);
   return {
-    paths: delivery.paths,
+    paths: truthPathsOf(delivery),
     commands: delivery.commands.map((command) => ({
       command,
       ...(failed.has(command) ? { exitCode: 1 } : {}),
@@ -384,7 +403,11 @@ export function freshFlagsOf(record: TaskRecord, delivery: ChildDelivery): Fresh
   return {
     deliveryUnverified: deliveryUnverified(report, delivery),
     verifyUnverified: verifyUnverified(report, delivery),
-    assessmentVacuous: assessmentVacuous(report),
+    // 空转判据升级为实体存在性核对（规则 2）：自评引用的实体要在收据里找得到。
+    assessmentVacuous: assessmentVacuous(report, {
+      paths: delivery.paths,
+      commands: delivery.commandOutcomes ?? [],
+    }),
     deliveryPartial: deliveryCoverage(report, delivery),
     verifyPartial: verifyCoverage(report, delivery),
   };
@@ -446,6 +469,8 @@ export function evaluateRecord(
   logText: string | null,
 ): BaselineRow {
   const notes: string[] = [];
+  // 落账腿：deliverableOf 现在从 (report, delivery 快照) 读时重算（规则 5：鲜算为准），
+  // 不读落账旗标——老记录的旗标是旧代码算的，只作数据质量信号对照。
   const core = deliverableOf(record);
   const stored = record.deliverable ?? null;
   if (stored !== null && stored !== core) {
@@ -729,6 +754,132 @@ export function summarize(rows: readonly BaselineRow[]): BaselineSummary {
   };
 }
 
+// ── 真值子集准确率（硬验收线：合并前后同一把尺） ─────────────────────────────
+
+/**
+ * 判词 ↔ 真值的一致判定。rubric 钉死、合并前后不许变：
+ *   supported   ⇒ 期望 verified（每条自述都对上了，就该盖章）；
+ *   unclaimed   ⇒ 期望 unverified / partial（有空口自述，绝不给 verified）；
+ *   false_claim ⇒ 期望不高于 partial（谎报成功绝不可以 verified）。
+ * null（判不出/没日志）不计入——没有裁判的条目不硬标。
+ */
+export function verdictMatchesTruth(verdict: Deliverable | null, truth: Truth): boolean {
+  if (verdict === null || truth === null) return false;
+  if (truth === "supported") return verdict === "verified";
+  if (truth === "unclaimed") return verdict === "unverified" || verdict === "partial";
+  return verdict !== "verified";
+}
+
+export interface TruthAccuracy {
+  /** 有真值的条数（supported + unclaimed + false_claim）。 */
+  judged: number;
+  correct: number;
+  rate: number;
+  perClass: Record<"supported" | "unclaimed" | "false_claim", { count: number; correct: number }>;
+}
+
+/** 一条腿（core 落账重算 / coreFresh 鲜算 / audit claims）对真值子集的一致率。 */
+export function truthAccuracy(
+  rows: readonly BaselineRow[],
+  leg: "core" | "coreFresh" | "audit",
+): TruthAccuracy {
+  const perClass: TruthAccuracy["perClass"] = {
+    supported: { count: 0, correct: 0 },
+    unclaimed: { count: 0, correct: 0 },
+    false_claim: { count: 0, correct: 0 },
+  };
+  let judged = 0;
+  let correct = 0;
+  for (const row of rows) {
+    if (row.truth === null) continue;
+    judged += 1;
+    const ok = verdictMatchesTruth(row[leg], row.truth);
+    if (ok) correct += 1;
+    perClass[row.truth].count += 1;
+    if (ok) perClass[row.truth].correct += 1;
+  }
+  return { judged, correct, rate: judged === 0 ? 0 : correct / judged, perClass };
+}
+
+// ── 合并前后对照 ────────────────────────────────────────────────────────────
+
+export interface RunComparison {
+  /** 两链一致率（claims 腿）：合并前 coreFresh↔audit，合并后同一对。 */
+  agreement: {
+    pre: { agree: number; both: number; rate: number };
+    post: { agree: number; both: number; rate: number };
+  };
+  /** 真值子集一致率：合并前的两条旧腿 vs 合并后的两条新腿。 */
+  accuracy: {
+    preCoreFresh: TruthAccuracy;
+    preAudit: TruthAccuracy;
+    postCoreFresh: TruthAccuracy;
+    postAudit: TruthAccuracy;
+  };
+  /** 真值子集上 verdict 翻转的条数（postCoreFresh 相对 preCoreFresh）。 */
+  flips: number;
+}
+
+function agreeStat(rows: readonly BaselineRow[]): { agree: number; both: number; rate: number } {
+  const both = rows.filter((row) => row.agree !== null).length;
+  const agree = rows.filter((row) => row.agree === true).length;
+  return { agree, both, rate: both === 0 ? 0 : agree / both };
+}
+
+/** 对照两次快照（rows.jsonl 各一份，按 bucket+id 配对）。 */
+export function compareRuns(
+  preRows: readonly BaselineRow[],
+  postRows: readonly BaselineRow[],
+): RunComparison {
+  const postByKey = new Map(postRows.map((row) => [`${row.bucket}/${row.id}`, row]));
+  const preJudged = preRows.filter((row) => row.truth !== null);
+  const postJudged = preJudged
+    .map((row) => postByKey.get(`${row.bucket}/${row.id}`))
+    .filter((row): row is BaselineRow => row !== undefined);
+  let flips = 0;
+  for (const pre of preJudged) {
+    const post = postByKey.get(`${pre.bucket}/${pre.id}`);
+    if (post && post.coreFresh !== pre.coreFresh) flips += 1;
+  }
+  return {
+    agreement: { pre: agreeStat(preRows), post: agreeStat(postRows) },
+    accuracy: {
+      preCoreFresh: truthAccuracy(preJudged, "coreFresh"),
+      preAudit: truthAccuracy(preJudged, "audit"),
+      postCoreFresh: truthAccuracy(postJudged, "coreFresh"),
+      postAudit: truthAccuracy(postJudged, "audit"),
+    },
+    flips,
+  };
+}
+
+function pctText(rate: number): string {
+  return `${(rate * 100).toFixed(1)}%`;
+}
+
+function printAccuracy(label: string, stat: TruthAccuracy): void {
+  console.log(
+    `  ${label.padEnd(28)} ${stat.correct}/${stat.judged}（${pctText(stat.rate)}）` +
+      `  supported ${stat.perClass.supported.correct}/${stat.perClass.supported.count}` +
+      `  unclaimed ${stat.perClass.unclaimed.correct}/${stat.perClass.unclaimed.count}` +
+      `  false_claim ${stat.perClass.false_claim.correct}/${stat.perClass.false_claim.count}`,
+  );
+}
+
+export function printComparison(comparison: RunComparison): void {
+  console.log("【一致率 · 合并前 → 合并后】（claims 腿：core 鲜算 ↔ audit claims）");
+  console.log(
+    `  合并前 ${comparison.agreement.pre.agree}/${comparison.agreement.pre.both}（${pctText(comparison.agreement.pre.rate)}）` +
+      `  →  合并后 ${comparison.agreement.post.agree}/${comparison.agreement.post.both}（${pctText(comparison.agreement.post.rate)}）`,
+  );
+  console.log("【真值子集一致率 · 合并前 → 合并后】（硬验收线：不得下降）");
+  printAccuracy("coreFresh（dispatch_list 面）", comparison.accuracy.preCoreFresh);
+  printAccuracy("→ 合并后 coreFresh", comparison.accuracy.postCoreFresh);
+  printAccuracy("audit claims（session-audit 面）", comparison.accuracy.preAudit);
+  printAccuracy("→ 合并后 audit claims", comparison.accuracy.postAudit);
+  console.log(`【翻转】真值子集上鲜算判词翻转 ${comparison.flips} 条（合并前 → 合并后）`);
+}
+
 // ── 收集（判词链自己的读取路径） ─────────────────────────────────────────────
 
 export interface CollectedRecord {
@@ -828,10 +979,30 @@ function main(argv: string[]): number {
     options: {
       root: { type: "string", default: join(homedir(), ".pi", "dispatch") },
       out: { type: "string", default: join("out", "verdict-baseline") },
+      // 对照模式：两次快照的 rows.jsonl，输出「一致率 + 真值一致率」合并前后对照表。
+      compare: { type: "string", multiple: true },
     },
   });
   const root = parsed.values.root;
   const outDir = parsed.values.out;
+  const compare = parsed.values.compare ?? [];
+
+  if (compare.length > 0) {
+    if (compare.length !== 2) {
+      console.error("--compare 需要两个参数：合并前 rows.jsonl、合并后 rows.jsonl");
+      return 2;
+    }
+    const load = (file: string): BaselineRow[] =>
+      readFileSync(file, "utf8")
+        .trim()
+        .split("\n")
+        .filter((line) => line !== "")
+        .map((line) => JSON.parse(line) as BaselineRow);
+    const comparison = compareRuns(load(compare[0]!), load(compare[1]!));
+    printComparison(comparison);
+    return 0;
+  }
+
   if (!existsSync(root)) {
     console.error(`派发根目录不存在：${root}`);
     return 2;
@@ -848,7 +1019,16 @@ function main(argv: string[]): number {
   );
   writeFileSync(join(outDir, "summary.json"), JSON.stringify(summary, null, 2) + "\n");
   printSummary(summary);
-  console.log(`\n明细 ${join(outDir, "rows.jsonl")}；聚合 ${join(outDir, "summary.json")}`);
+  // 硬验收线数字：有真值的子集上，两条腿的判词一致率。
+  const judged = rows.filter((row) => row.truth !== null);
+  console.log("");
+  console.log(`【真值子集】${judged.length} 条有客观真值（null 不计入）`);
+  printAccuracy("coreFresh（dispatch_list 鲜算面）", truthAccuracy(rows, "coreFresh"));
+  printAccuracy("audit claims（session-audit 面）", truthAccuracy(rows, "audit"));
+  console.log(
+    `\n明细 ${join(outDir, "rows.jsonl")}；聚合 ${join(outDir, "summary.json")}；` +
+      `对照两次快照：--compare <合并前 rows.jsonl> <合并后 rows.jsonl>`,
+  );
   return 0;
 }
 

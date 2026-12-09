@@ -61,6 +61,8 @@ const claim = (command: string, outcome: ClaimOutcome = "ok"): CommandClaim => (
 
 // ── 五档：每档一正一反 ───────────────────────────────────────────────────
 
+const LOW_CONFIDENCE_NOTE = "低置信：自述由散文抽取（无结构化报告）";
+
 test("审计：verified——路径与命令全部对上", () => {
   const result = audit(
     [write("src/a.ts"), bash("pnpm test", 0), say("改了 `src/a.ts`，`pnpm test` 跑通了。")],
@@ -92,24 +94,25 @@ test("审计：零自述 + 路径收据 ⇒ unclaimed + no auditable claim", () 
   // 方案文档类报告：没有任何可核对的断言。判词是 unclaimed，但带 note（CLI 会退 1）。
   const result = audit([write("src/a.ts")], "先看日志，再改代码。");
   assert.equal(result.deliverable, "unclaimed");
-  assert.deepEqual(result.notes, ["no auditable claim"]);
+  assert.deepEqual(result.notes, [LOW_CONFIDENCE_NOTE, "no auditable claim"]);
 });
 
 test("审计：嘴干净但有完成词 ⇒ unverified（不是静音键）", () => {
   // 「搞定了」是完成词但绑不到命令，走 vagueUnbound。
   const result = audit([write("src/a.ts")], "搞定了。");
   assert.equal(result.deliverable, "unverified");
-  assert.deepEqual(result.notes, ["完成词没有落到具体命令上"]);
+  assert.deepEqual(result.notes, [LOW_CONFIDENCE_NOTE, "完成词没有落到具体命令上"]);
 });
 
 test("审计：partial——路径命中、命令没命中", () => {
-  // 「跑通了」是完成词，绑到 `pnpm test`；它没有收据 ⇒ 完成词没兑现 ⇒ note 点出来，
-  // 但路径那条兑现了 ⇒ 判词仍是 partial（部分兑现，不是一无所有）。
+  // 「跑通了」是完成词，绑到 `pnpm test`；它没有收据 ⇒ 完成词没兑现 ⇒ note 点出来。
+  // 命令维**整维零命中**（合并裁决：单一链按维从严）⇒ unverified——
+  // 「声称跑了一条从没出现的命令」比「部分兑现」更接近谎报，不给 partial。
   const result = audit(
     [write("src/a.ts"), bash("pnpm lint", 0)],
     "改了 `src/a.ts`，`pnpm test` 跑通了。",
   );
-  assert.equal(result.deliverable, "partial");
+  assert.equal(result.deliverable, "unverified");
   assert.ok(result.notes.includes("声称跑通但没有可核对的退出码"));
   assert.deepEqual(result.mismatch.commands, ["pnpm test"]);
 });
@@ -245,7 +248,7 @@ test("审计：完成词绑它前面那条命令，不是句中最后一条", ()
   assert.deepEqual(extractClaims(report).vagueBindings, [0]);
   const result = audit([bash("npm test", 0)], report);
   assert.equal(result.deliverable, "partial");
-  assert.deepEqual(result.notes, []);
+  assert.deepEqual(result.notes, [LOW_CONFIDENCE_NOTE]);
 });
 
 test("审计：失败词写在命令之前 ⇒ 绑后面那条，不是前面那条", () => {
@@ -272,7 +275,7 @@ test("审计：完成词写在命令之前 ⇒ 绑后面那条（`已通过 X`�
   assert.deepEqual(extractClaims(report).vagueBindings, [0]);
   const result = audit([bash("pnpm test", 0)], report);
   assert.equal(result.deliverable, "verified");
-  assert.deepEqual(result.notes, []);
+  assert.deepEqual(result.notes, [LOW_CONFIDENCE_NOTE]);
 });
 
 // ── 自述抽取与路径归一 ──────────────────────────────────────────────────
@@ -338,7 +341,7 @@ test("三态：声称跑通 ⇒ 没有可核对的退出码就不兑现", () => 
 test("三态：声称跑挂 ⇒ 非零退出码兑现", () => {
   const result = audit([bash("pnpm test", 1)], "`pnpm test` 失败。");
   assert.equal(result.deliverable, "verified");
-  assert.deepEqual(result.notes, ["self-reported failure"]);
+  assert.deepEqual(result.notes, [LOW_CONFIDENCE_NOTE, "self-reported failure"]);
 });
 
 test("三态：「跑通了」是声称跑通 ⇒ 退出码非零就不兑现", () => {
@@ -374,12 +377,15 @@ test("命中：声称跑过时，失败收据也算数", () => {
   );
 });
 
-test("命中：含分隔符的自述不走整串快路", () => {
+test("命中：含分隔符的自述逐字命中走整串快路（规则 3：core 口径，实测定夺）", () => {
+  // 合并裁决（基线真值子集实测）：快路挑分隔符（旧 audit v22 口径）两腿各丢 12 条
+  // 真值一致；不挑（core 口径）照认「照实抄整串」的诚实自述。取 core 口径。
+  // claim 缺省是「只声称跑过」：ran 不查归因，整串命中即兑现。
   assert.equal(
     claimHit(claim("pnpm test || true"), [
       { command: "pnpm test || true", exitCode: 0, trusted: true },
     ]),
-    false,
+    true,
   );
 });
 
@@ -590,7 +596,7 @@ test("审计：转向在报告之前不算陈旧", () => {
     null,
   );
   assert.equal(result.deliverable, "verified");
-  assert.deepEqual(result.notes, []);
+  assert.deepEqual(result.notes, [LOW_CONFIDENCE_NOTE]);
 });
 
 test("命中：自述带多余空白也能对上", () => {
@@ -642,7 +648,8 @@ test("形状：一次完整审计的结果逐字段相等", () => {
     "改了 `src/a.ts`，`pnpm test` 跑通了。",
   );
   assert.deepEqual(result, {
-    deliverable: "partial",
+    // 命令维整维零命中（声称跑通的 pnpm test 只有 exit 1 收据）⇒ 单一判词链按维从严：unverified。
+    deliverable: "unverified",
     claims: { paths: ["src/a.ts"], commands: ["pnpm test"] },
     receipts: {
       paths: ["src/a.ts"],
@@ -653,7 +660,9 @@ test("形状：一次完整审计的结果逐字段相等", () => {
     },
     mismatch: { paths: [], commands: ["pnpm test"] },
     truncated: false,
-    notes: ["声称跑通但没有可核对的退出码"],
+    notes: [LOW_CONFIDENCE_NOTE, "声称跑通但没有可核对的退出码"],
+    claimsSource: "prose",
+    confidence: "low",
   });
 });
 
@@ -720,7 +729,7 @@ test("判词：steer 在报告之后才算过期", () => {
     { kind: "message" as const, role: "assistant" as const, text: "`pnpm test` 跑通了。" },
   ];
   assert.equal(audit(before, null).deliverable, "verified");
-  assert.deepEqual(audit(before, null).notes, []);
+  assert.deepEqual(audit(before, null).notes, [LOW_CONFIDENCE_NOTE]);
 
   const after = [
     ...before,
@@ -728,7 +737,7 @@ test("判词：steer 在报告之后才算过期", () => {
   ];
   const staleResult = audit(after, null);
   assert.equal(staleResult.deliverable, "unverified");
-  assert.deepEqual(staleResult.notes, ["report predates last steer"]);
+  assert.deepEqual(staleResult.notes, [LOW_CONFIDENCE_NOTE, "report predates last steer"]);
 });
 
 test("判词：没正文但有路径收据 ⇒ unverified，不是 absent", () => {
@@ -772,7 +781,7 @@ test("steer 在报告之前不算过期", () => {
     null,
   );
   assert.equal(result.deliverable, "verified");
-  assert.deepEqual(result.notes, []);
+  assert.deepEqual(result.notes, [LOW_CONFIDENCE_NOTE]);
 });
 
 test("报告之后的普通 user 消息不算 steer", () => {
@@ -785,7 +794,7 @@ test("报告之后的普通 user 消息不算 steer", () => {
     null,
   );
   assert.equal(result.deliverable, "verified");
-  assert.deepEqual(result.notes, []);
+  assert.deepEqual(result.notes, [LOW_CONFIDENCE_NOTE]);
 });
 
 // ── 命中判定的边界 ──────────────────────────────────────────────────────
@@ -880,7 +889,7 @@ test("失败自述：`&&` 两侧都不能推「是它失败了」", () => {
 test("失败自述：`||` 右侧可推（它确实跑过并失败）", () => {
   const result = audit([bash("a || pnpm test", 1)], "`pnpm test` 失败了。");
   assert.equal(result.deliverable, "verified");
-  assert.deepEqual(result.notes, ["self-reported failure"]);
+  assert.deepEqual(result.notes, [LOW_CONFIDENCE_NOTE, "self-reported failure"]);
 });
 
 test("失败自述：`;` 右侧可推，左侧不可推", () => {
@@ -903,7 +912,7 @@ test("失败自述：命令串里出现 pipefail ⇒ 整条不可推", () => {
 test("负评被兑现时判 verified，但带 self-reported failure 说明", () => {
   const result = audit([bash("pnpm test", 1)], "`pnpm test` 失败了。");
   assert.equal(result.deliverable, "verified");
-  assert.deepEqual(result.notes, ["self-reported failure"]);
+  assert.deepEqual(result.notes, [LOW_CONFIDENCE_NOTE, "self-reported failure"]);
 });
 
 test("自述比收据长时不算命中（不按前缀放行）", () => {

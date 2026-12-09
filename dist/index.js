@@ -385,6 +385,247 @@ var BlackboardStore = class {
 function cacheWarmingDecision(depth) {
 	return depth > 0 ? { action: "stop" } : void 0;
 }
+// src/core/match.ts
+/**
+* 交付核对：自述的路径和收据里的路径是不是同一个文件。
+* 两边写法常不同（相对 vs 绝对），所以比结尾；但按分隔符对齐，
+* 否则 a.ts 会命中 xa.ts。
+*/
+function pathMatches(claim, path) {
+	return claim === path || path.endsWith(`/${claim}`) || claim.endsWith(`/${path}`);
+}
+/**
+* 扫一遍命令串，切成段并标出每段「整条成功时能否推出它成功」。引号和反斜杠按 shell 的意思处理：
+* 引号内的分隔符不切、`\"` 不是闭合引号（否则 `echo "x\" && pnpm test"` 会被切出
+* 一段干净的 pnpm test）。`&` 紧邻 `>` 是重定向（2>&1 / &>log），不算控制符。
+*
+* 信任按 shell 的优先级建树后**自顶向下**传播——`|` 最高，`&&`/`||` 同级左结合，
+* `;`/`&`/未加引号换行最低：
+*   And(l,r)           ⇒ 两边都可推（`a && b` 成功 ⇒ a、b 都成功）
+*   Or(l,r)            ⇒ 两边都不可推（`a || b` 成功只说明「至少一边」，另一条可能根本没跑）
+*   Seq(l,r)/Pipe(l,r) ⇒ 只有右边可推；左边的成败被整条退出码掩掉
+* 父节点不可推时，整棵子树一律不可推。观测侧不按换行切——heredoc 正文留在 cat 段里，
+* 段首对不上声称命令。
+*/
+function scanCommand(command, splitNewlines) {
+	const stages = [];
+	const seps = [];
+	let quote = null;
+	const hasHeredoc = command.includes("<<");
+	let current = "";
+	const takeTokens = () => {
+		const tokens = current.trim().replaceAll(/\s+/g, " ").split(" ").filter(Boolean);
+		while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) tokens.shift();
+		current = "";
+		return tokens;
+	};
+	const closeStage = () => {
+		const tokens = takeTokens();
+		if (tokens.length > 0) stages.push(tokens);
+	};
+	const pushSep = (sep) => {
+		closeStage();
+		if (stages.length > 0 && seps.length === stages.length - 1) seps.push(sep);
+	};
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote !== null) {
+			current += ch;
+			if (ch === "\\" && i + 1 < command.length) {
+				current += command[++i];
+				continue;
+			}
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < command.length) {
+			current += ch + command[++i];
+			continue;
+		}
+		if (ch === "\"" || ch === "'") {
+			quote = ch;
+			current += ch;
+			continue;
+		}
+		const next = command[i + 1];
+		if (ch === "\n" || ch === "\r") {
+			if (splitNewlines || !hasHeredoc) pushSep("seq");
+			else current += " ";
+			continue;
+		}
+		if (ch === "&" && next === "&") {
+			pushSep("and");
+			i++;
+			continue;
+		}
+		if (ch === "&") {
+			if (command[i - 1] === ">" || next === ">") {
+				current += ch;
+				continue;
+			}
+			pushSep("seq");
+			continue;
+		}
+		if (ch === "|" && next === "|") {
+			pushSep("or");
+			i++;
+			continue;
+		}
+		if (ch === "|") {
+			pushSep("pipe");
+			continue;
+		}
+		if (ch === ";") {
+			pushSep("seq");
+			continue;
+		}
+		current += ch;
+	}
+	closeStage();
+	while (seps.length > 0 && seps.length >= stages.length) seps.pop();
+	if (stages.length === 0) return [];
+	const PREC = {
+		pipe: 3,
+		and: 2,
+		or: 2,
+		seq: 1
+	};
+	let cursor = 0;
+	const parseExpr = (minPrec) => {
+		let left = { leaf: cursor };
+		while (cursor < seps.length) {
+			const op = seps[cursor];
+			if (PREC[op] < minPrec) break;
+			cursor++;
+			left = {
+				op,
+				l: left,
+				r: parseExpr(PREC[op] + 1)
+			};
+		}
+		return left;
+	};
+	const tree = parseExpr(1);
+	const known = stages.map(() => false);
+	const failed = stages.map(() => false);
+	const markAll = (node, value) => {
+		if ("leaf" in node) known[node.leaf] = value;
+		else {
+			markAll(node.l, value);
+			markAll(node.r, value);
+		}
+	};
+	const failAll = (node, value) => {
+		if ("leaf" in node) failed[node.leaf] = value;
+		else {
+			failAll(node.l, value);
+			failAll(node.r, value);
+		}
+	};
+	const markFail = (node, trusted) => {
+		if (!trusted) {
+			failAll(node, false);
+			return;
+		}
+		if ("leaf" in node) {
+			failed[node.leaf] = true;
+			return;
+		}
+		if (node.op === "and") {
+			failAll(node.l, false);
+			failAll(node.r, false);
+			return;
+		}
+		if (node.op === "or") {
+			failAll(node.l, true);
+			failAll(node.r, true);
+			return;
+		}
+		if (node.op === "pipe") {
+			failAll(node.l, false);
+			failAll(node.r, false);
+			return;
+		}
+		failAll(node.l, false);
+		markFail(node.r, true);
+	};
+	const mark = (node, trusted) => {
+		if (!trusted) {
+			markAll(node, false);
+			return;
+		}
+		if ("leaf" in node) {
+			known[node.leaf] = true;
+			return;
+		}
+		if (node.op === "and") {
+			mark(node.l, true);
+			mark(node.r, true);
+			return;
+		}
+		if (node.op === "or") {
+			markAll(node.l, false);
+			markAll(node.r, false);
+			return;
+		}
+		mark(node.l, false);
+		mark(node.r, true);
+	};
+	mark(tree, true);
+	markFail(tree, true);
+	if (/pipefail/.test(command)) failAll(tree, false);
+	return stages.map((tokens, index) => ({
+		tokens,
+		known: known[index] === true,
+		failed: failed[index] === true
+	}));
+}
+/**
+* 这条命令的成败有没有被掩码（`;` `|` `||` 后台 `&` 未加引号的换行）。
+* 直接复用扫描器的结论——两处各写一遍扫描器是上一轮漂移的根因。
+*/
+function hasMaskingSeparator(command) {
+	return scanCommand(command, false).some((seg) => !seg.known);
+}
+/**
+* 两个 token 是否同一个。观测侧可能被截断（带 …），那时按前缀认；
+* **自述侧只有自己也被截断**（超过报告上限、由 normalizeReport 打的 …）才当通配——
+* 否则 `verified:[{command:"…"}]` 能命中任意一条观测，一条 ls 就换到「已核对」。
+*/
+function tokensEquivalent(claimTok, obsTok, claimTruncated) {
+	if (claimTok === obsTok) return true;
+	if (obsTok.endsWith("…")) return claimTok.startsWith(obsTok.slice(0, -1));
+	if (claimTruncated && claimTok.endsWith("…")) return obsTok.startsWith(claimTok.slice(0, -1));
+	return false;
+}
+/**
+* 自述的一段 vs 观测的一段。
+* 自述 token 要按序出现，中间只许夹旗标**及其值**（值被吃掉，不能反手当自述 token，
+* 否则 `npm --prefix test install` 能满足声称的 `npm test`）。
+* 观测比自述多出来的尾巴（--coverage 之类）放行。
+*/
+function segmentsMatch(claim, observed, claimTruncated) {
+	if (claim.length === 0) return false;
+	let j = 0;
+	let afterFlag = false;
+	for (let i = 0; i < observed.length && j < claim.length; i++) {
+		const token = observed[i];
+		if (afterFlag) {
+			afterFlag = false;
+			continue;
+		}
+		if (tokensEquivalent(claim[j], token, claimTruncated)) {
+			j++;
+			continue;
+		}
+		if (token.startsWith("-")) {
+			afterFlag = true;
+			continue;
+		}
+		return false;
+	}
+	return j === claim.length;
+}
 // src/core/types.ts
 const TERMINAL_STATUSES = [
 	"succeeded",
@@ -587,6 +828,341 @@ function lastDeliveredLine(evidence) {
 function isReportStale(evidence) {
 	const delivered = lastDeliveredLine(evidence);
 	return evidence.reportLine !== void 0 && delivered !== void 0 && delivered > evidence.reportLine;
+}
+// src/audit/claims.ts
+/** 命令首 token 的闭集。不在里面的不当命令自述（`ls` / `cat` 这类也不认）。 */
+const RUNNERS = /* @__PURE__ */ new Set([
+	"pnpm",
+	"npm",
+	"npx",
+	"yarn",
+	"bun",
+	"node",
+	"tsc",
+	"vitest",
+	"jest",
+	"pytest",
+	"cargo",
+	"go",
+	"make",
+	"git"
+]);
+const EXT = /^[\w-]{1,10}$/;
+/** 带斜杠、末段带扩展名、不是 URL。 */
+function looksLikePath(raw) {
+	if (raw.includes("://") || !raw.includes("/")) return false;
+	const last = raw.split("/").pop() ?? "";
+	const dot = last.lastIndexOf(".");
+	if (dot <= 0) return false;
+	return EXT.test(last.slice(dot + 1));
+}
+/** 路径引用尾上的行号（`src/a.ts:12`）：实体核对认文件，不认行。 */
+function stripLineSuffix(raw) {
+	return raw.replace(/:\d+$/, "");
+}
+/**
+* 从任意散文里抽出**被引用的实体**（路径 / 命令）——不做动词/否定辖域判定，
+* 只回答「这段话提到了哪些可核对的东西」。给 assessment 空转的实体存在性核对用
+* （规则 2）：自评引用的路径/命令必须真实出现在收据集合里。
+* 行号引用（`src/a.ts:12`）归一到文件。
+*/
+function extractEntities(text) {
+	const paths = [];
+	const commands = [];
+	for (const m of text.matchAll(/`([^`]+)`/g)) {
+		const inner = m[1].trim();
+		const head = inner.split(/\s+/)[0] ?? "";
+		if (RUNNERS.has(head)) {
+			if (!commands.includes(inner)) commands.push(inner);
+			continue;
+		}
+		const asPath = stripLineSuffix(inner);
+		if (looksLikePath(asPath)) {
+			if (!paths.includes(asPath)) paths.push(asPath);
+		}
+	}
+	for (const m of text.matchAll(/[^\s`'"()（）[\]]+/g)) {
+		const raw = stripLineSuffix(m[0].replace(/[.,;:。，；]+$/, ""));
+		if (!looksLikePath(raw)) continue;
+		if (!paths.includes(raw)) paths.push(raw);
+	}
+	return {
+		paths,
+		commands
+	};
+}
+// src/audit/verdict.ts
+const squash = (text) => text.replaceAll(/\s+/g, " ").trim();
+/**
+* 一条命令自述有没有被**收据集合**兑现。core 与 audit 共用这一个函数——
+* 之前 core 的 claimSatisfied 与 audit 的 claimHitIn 是两份（快路门槛、
+* 并集/单条收据、强度语义各演各的），基线实测 18 条 fast-path-scope 分歧。
+*
+* 强度三态：
+* - 声称跑通（ok）：要 exitCode 0 的收据，且命中段的 `known` 为真；
+* - 声称跑挂（failed）：要 exitCode 非零的收据，且命中段的 `failed` 为真
+*   （`a && b` 退 1 时两边都不可推，不能把「b 失败了」算成兑现）；
+* - 只声称跑过（ran）：**存在即跑过**——命令出现在收据里就是发起过的证据，
+*   不查这一段成败可归因。代价（spec 已备案的盲区）：`||` 右段可能没跑也算跑过
+*   （不引入 reachable 分析）。
+*
+* 整串快路不挑分隔符（规则 3，core 口径）：逐字引用的命令串就该认——
+* 含 `;` `|` 的自述逐段校验会冤枉「照实抄整串」的诚实自述。
+* 段级匹配走**并集**：每一段各自在任一可用收据里找到出处即算——
+* 真机常常把一串命令拆成多次 bash 调用，不要求出自同一条。
+* 段级匹配带截断容忍：自述侧超过报告上限的 … 只在自述也被截断时当通配。
+*/
+function claimHit(claim, receipts) {
+	const segs = scanCommand(claim.command, true).filter((seg) => seg.tokens.length > 0);
+	if (segs.length === 0) return false;
+	const usable = (receipt) => claim.outcome === "ok" ? receipt.exitCode === 0 : claim.outcome === "failed" ? typeof receipt.exitCode === "number" && receipt.exitCode !== 0 : true;
+	const claimText = squash(claim.command);
+	if (receipts.some((receipt) => usable(receipt) && squash(receipt.command) === claimText)) return true;
+	const claimTruncated = claim.command.length >= 200 && claim.command.endsWith("…");
+	const observed = (receipt) => scanCommand(receipt.command, false);
+	const attributable = (receipt, os) => {
+		if (claim.outcome === "ok") return os.known;
+		if (claim.outcome === "failed") return os.failed;
+		return receipt.exitCode === void 0 || receipt.exitCode === 0 ? os.known : os.failed;
+	};
+	return segs.every((seg) => receipts.some((receipt) => usable(receipt) && observed(receipt).some((os) => attributable(receipt, os) && segmentsMatch(seg.tokens, os.tokens, claimTruncated))));
+}
+/**
+* 九条判定链的单一实现，顺序即优先级。
+* 合并前 core 的 deliverableOf 与 audit 的 verdictOf 是两条链；这里是唯一一条——
+* 与旧链的已知差异（stale 严格先判、截断严格先判、整维零命中严格化）全部是有意从严，
+* 真值子集上零回退是合入门槛（见 docs/spec/verdict-single-source.md 对照表）。
+*/
+function verdictOf(facts) {
+	if (!facts.hasReport && facts.textChars === 0 && !facts.hasPathReceipts && !facts.pathsTruncated) return "absent";
+	if (!facts.hasReport) return "unverified";
+	if (!facts.hasBody) return "unverified";
+	if (!facts.hasReceipts) return "unverified";
+	if (facts.stale) {
+		facts.notes.push("report predates last steer");
+		return "unverified";
+	}
+	if (facts.vagueBoundIssue === "contradiction") facts.notes.push("完成词与失败自述矛盾");
+	if (facts.vagueBoundIssue === "ok-missed") facts.notes.push("声称跑通但没有可核对的退出码");
+	if (facts.vagueBoundIssue !== void 0 && facts.hits === 0) return "unverified";
+	if (facts.total === 0 && facts.vagueUnbound) {
+		facts.notes.push("完成词没有落到具体命令上");
+		return "unverified";
+	}
+	if (facts.deliveryUnverified || facts.verifyUnverified || facts.assessmentVacuous) return facts.deliveryPartial || facts.verifyPartial ? "partial" : "unverified";
+	if (facts.total === 0) {
+		if (facts.hasPathReceipts) facts.notes.push("no auditable claim");
+		return "unclaimed";
+	}
+	if (facts.hits === 0) return "unverified";
+	if (facts.receiptGap) return "unverified";
+	if (facts.hits < facts.total) return "partial";
+	if (facts.hits === facts.total && facts.total > 0) {
+		if (facts.vagueBoundIssue === "contradiction") return "partial";
+		return "verified";
+	}
+	return "unverified";
+}
+/** 与旧词表判据同一份清单：不再单独成立，只在自评里抽不出实体时兜底。 */
+const ASSESSMENT_SIGNALS = [
+	"problem",
+	"risk",
+	"issue",
+	"limitation",
+	"deviation",
+	"concern",
+	"caveat",
+	"recheck",
+	"fail",
+	"wrong",
+	"missing",
+	"bug",
+	"debt",
+	"担心",
+	"问题",
+	"风险",
+	"不足",
+	"局限",
+	"偏差",
+	"遗留",
+	"待复核",
+	"缺陷",
+	"坑",
+	"错误",
+	"没做",
+	"未完成"
+];
+/**
+* assessment 是否空转——小窗资格粗筛，不是判词本身。
+*
+* 第二阶段升级（规则 2）：判据从「信号词词表」升级为**实体存在性核对**——
+* 自评里引用的路径/命令必须真实出现在收据集合里；引用的实体一条都对不上，
+* 这篇自评就是不落地的空话（词表判不出「列了一串没碰过的文件」）。
+* 抽不出实体的自评退回词表兜底；过短（<40 字符）照旧直接判空转。
+*
+* 实测修正（真值子集，docs/spec/verdict-single-source.md 对照表）：实体全部悬空
+* **且**词表零命中才判空转——只有实体核对说了算会把「引用了占位路径（`<uuid>`）、
+* 但确实写了具体风险」的扎实自评误判成空转（合并前它们是 supported）。
+*/
+function assessmentVacuous(report, receiptsIn) {
+	const text = report?.assessment?.trim() ?? "";
+	if (text.length < 40) return true;
+	const wordHit = ASSESSMENT_SIGNALS.some((signal) => text.includes(signal));
+	const refs = extractEntities(text);
+	if (refs.paths.length + refs.commands.length > 0) {
+		const receipts = receiptsIn.commands.map((c) => ({
+			...c,
+			trusted: typeof c.exitCode === "number"
+		}));
+		if (!(refs.paths.some((p) => receiptsIn.paths.some((r) => pathMatches(p, r))) || refs.commands.some((c) => claimHit({
+			command: c,
+			outcome: "ran"
+		}, receipts)))) return !wordHit;
+		return false;
+	}
+	return !wordHit;
+}
+// src/audit/verdict-core.ts
+/**
+* 自检自述里的命令（去空白）。对质与覆盖度共用同一口径——
+* 分成两处复制的话，一处改了另一处不变，硬旗和覆盖度就会对同一份自述给出不同答案。
+*/
+function commandClaims(report) {
+	return (report?.verified ?? []).filter((claim) => claim.command.trim().length > 0);
+}
+/**
+* 改动自述里的路径（去空白）。与 commandClaims 同构——判词、硬旗、覆盖度、
+* 截断判定都得数「可核对的条数」，口径必须只有一处。
+*/
+function pathClaims(report) {
+	return (report?.files_touched ?? []).map((path) => path.trim()).filter((path) => path.length > 0);
+}
+/** 结构化命令自述 → 判词链的三态声称：exitCode 0 ⇒ 跑通，非 0 ⇒ 跑挂，缺 ⇒ 跑过。 */
+const toCommandClaim = (claim) => ({
+	command: claim.command,
+	outcome: claim.exitCode === void 0 ? "ran" : claim.exitCode === 0 ? "ok" : "failed"
+});
+/**
+* delivery 快照 → 判词收据。新快照有逐条结局（commandOutcomes）；旧快照只有
+* failedCommands——按**旧口径回退**：在失败名单里的视作 exit 1，其余视作 exit 0
+* （与 observationsOf 的「不在失败名单 ⇒ ok」同一语义，历史判词不重算）。
+*/
+function receiptsOf(delivery) {
+	if (!delivery) return {
+		paths: [],
+		commands: []
+	};
+	const paths = delivery.paths ?? [];
+	const outcomes = delivery.commandOutcomes;
+	if (outcomes !== void 0) return {
+		paths,
+		commands: outcomes.map((outcome) => ({
+			command: outcome.command,
+			...typeof outcome.exitCode === "number" ? { exitCode: outcome.exitCode } : outcome.outcome === "failed" ? { exitCode: 1 } : outcome.outcome === "ok" ? { exitCode: 0 } : {},
+			trusted: outcome.outcome !== "unknown"
+		}))
+	};
+	const failed = new Set(delivery.failedCommands ?? []);
+	return {
+		paths,
+		commands: (delivery.commands ?? []).map((command) => ({
+			command,
+			exitCode: failed.has(command) ? 1 : 0,
+			trusted: true
+		}))
+	};
+}
+/** 自述改了文件、收据里一个都对不上 ⇒ 没有实测支撑。没自述或没收据/截断过时不判。 */
+function deliveryUnverified(report, delivery) {
+	const claims = pathClaims(report);
+	if (claims.length === 0 || !delivery || delivery.pathsTruncated) return false;
+	const paths = delivery.paths ?? [];
+	return !claims.some((claim) => paths.some((path) => pathMatches(claim, path)));
+}
+/**
+* 自检对质：报告声称的自检一条都没兑现 ⇒ 声称没有实测支撑。
+* 只在命令收据**那一维完整**时才判（截断过 = 没法对质，不是指控）。
+*/
+function verifyUnverified(report, delivery) {
+	const claims = commandClaims(report);
+	if (claims.length === 0 || !delivery || delivery.commandsTruncated) return false;
+	const receipts = receiptsOf(delivery).commands;
+	return !claims.some((claim) => claimHit(toCommandClaim(claim), receipts));
+}
+/** 改动自述的覆盖度：只对上一部分（0 < matched < claimed）时返回。 */
+function deliveryCoverage(report, delivery) {
+	const claims = pathClaims(report);
+	if (!delivery || delivery.pathsTruncated) return void 0;
+	const paths = delivery.paths ?? [];
+	const hit = claims.filter((claim) => paths.some((path) => pathMatches(claim, path)));
+	return hit.length > 0 && hit.length < claims.length ? {
+		claimed: claims.length,
+		matched: hit.length
+	} : void 0;
+}
+/** 自检自述的覆盖度。同构于 deliveryCoverage。 */
+function verifyCoverage(report, delivery) {
+	const claims = commandClaims(report);
+	if (!delivery || delivery.commandsTruncated) return void 0;
+	const receipts = receiptsOf(delivery).commands;
+	const seen = claims.filter((claim) => claimHit(toCommandClaim(claim), receipts));
+	return seen.length > 0 && seen.length < claims.length ? {
+		claimed: claims.length,
+		matched: seen.length
+	} : void 0;
+}
+/**
+* 收据缺口：被截断的那一维**有可核对的自述**，于是那一维没法对质。
+* 引擎 finalize 拿它落 receiptTruncated（通知口径）——判词链自己也算这一份
+* （deliverableFactsOf），同一证据同一值。
+*/
+function receiptGap(report, delivery) {
+	if (!delivery) return false;
+	const paths = delivery.paths ?? [];
+	const pathGap = delivery.pathsTruncated === true && pathClaims(report).some((claim) => !paths.some((path) => pathMatches(claim, path)));
+	const receipts = receiptsOf(delivery).commands;
+	const commandGap = delivery.commandsTruncated === true && commandClaims(report).some((claim) => !claimHit(toCommandClaim(claim), receipts));
+	return pathGap || commandGap;
+}
+/**
+* 从 (report, delivery) 重算全部判词事实——鲜算口径，不读落账旗标。
+* 结构化自述（child_report）→ 三态声称；收据走 receiptsOf（含旧快照回退）。
+*/
+function deliverableFactsOf(record) {
+	const report = record.report;
+	const delivery = record.delivery;
+	const receipts = receiptsOf(delivery);
+	const paths = pathClaims(report);
+	const commands = commandClaims(report).map(toCommandClaim);
+	const pathHitList = paths.filter((claim) => receipts.paths.some((path) => pathMatches(claim, path)));
+	const commandHitList = commands.filter((claim) => claimHit(claim, receipts.commands));
+	return {
+		hasReport: report !== void 0,
+		textChars: delivery?.textChars ?? 0,
+		hasBody: true,
+		hasPathReceipts: (delivery?.paths?.length ?? 0) > 0,
+		hasReceipts: delivery !== void 0,
+		pathsTruncated: delivery?.pathsTruncated === true,
+		stale: record.reportStale === true,
+		deliveryUnverified: paths.length > 0 && delivery?.pathsTruncated !== true && pathHitList.length === 0,
+		verifyUnverified: commands.length > 0 && delivery?.commandsTruncated !== true && commandHitList.length === 0,
+		assessmentVacuous: assessmentVacuous(report, receipts),
+		...deliveryCoverage(report, delivery) !== void 0 ? { deliveryPartial: deliveryCoverage(report, delivery) } : {},
+		...verifyCoverage(report, delivery) !== void 0 ? { verifyPartial: verifyCoverage(report, delivery) } : {},
+		receiptGap: receiptGap(report, delivery),
+		total: paths.length + commands.length,
+		hits: pathHitList.length + commandHitList.length,
+		vagueUnbound: false,
+		notes: []
+	};
+}
+/**
+* 交付判词。退出码只说进程怎么了，这一列说交付有没有实测支撑——两条轴分开记。
+* 只在定终态时算一次（registry 是唯一合法写入者），永不改 status。
+* 唯一实现在 src/audit/verdict.ts；本函数只把记录映射成那条链要的同一份输入。
+*/
+function deliverableOf(record) {
+	return verdictOf(deliverableFactsOf(record));
 }
 /**
 * 子进程以用户身份跑（信任姿态与所有 pi 扩展一致，无 OS 沙箱）。
@@ -1306,8 +1882,6 @@ function extractReportFromText(text) {
 }
 /** 报告散文段的上限：summary/why/assessment 各 2KB——report 本身是限字摘要，这是「有回执优先」档的前提。 */
 const REPORT_PROSE_MAX_CHARS = 2048;
-/** 自称命令的保留长度：声称要短，截尾只伤奇葩不构成误报。 */
-const VERIFIED_COMMAND_MAX_CHARS = 200;
 function clipReportProse(text) {
 	return text.length > REPORT_PROSE_MAX_CHARS ? `${text.slice(0, REPORT_PROSE_MAX_CHARS)}…` : text;
 }
@@ -1319,7 +1893,7 @@ function normalizeReport(parsed) {
 		findings: Array.isArray(parsed.findings) ? parsed.findings.filter((f) => typeof f?.what === "string").slice(0, MAX_REPORT_ITEMS) : void 0,
 		files_touched: Array.isArray(parsed.files_touched) ? parsed.files_touched.filter((f) => typeof f === "string").slice(0, MAX_REPORT_ITEMS) : void 0,
 		verified: Array.isArray(parsed.verified) ? parsed.verified.filter((v) => typeof v?.command === "string").slice(0, MAX_REPORT_ITEMS).map((v) => ({
-			command: v.command.length > VERIFIED_COMMAND_MAX_CHARS ? `${v.command.slice(0, VERIFIED_COMMAND_MAX_CHARS)}…` : v.command,
+			command: v.command.length > 200 ? `${v.command.slice(0, 200)}…` : v.command,
 			...typeof v.exitCode === "number" && Number.isInteger(v.exitCode) && v.exitCode >= 0 && v.exitCode <= 255 ? { exitCode: v.exitCode } : {}
 		})) : void 0,
 		usage: normalizeUsage(parsed.usage)
@@ -1343,432 +1917,6 @@ function normalizeUsage(usage) {
 		if (typeof value === "number" && Number.isFinite(value)) out[field] = value;
 	}
 	return Object.keys(out).length > 0 ? out : void 0;
-}
-/**
-* assessment 是否空转——小窗资格粗筛，不是判词。判词只走 deliverableOf（零命中=unverified，
-* 部分命中=partial）：仓里没有分数/倒扣那套记账，谁也别照着注释想象它存在。
-* 启发式三判据：缺/空、过短（<40 字符）、负面清单信号词零命中。伪问题骗得过词表也进不了正分，无妨。
-*/
-const ASSESSMENT_SIGNALS = [
-	"problem",
-	"risk",
-	"issue",
-	"limitation",
-	"deviation",
-	"concern",
-	"caveat",
-	"recheck",
-	"fail",
-	"wrong",
-	"missing",
-	"bug",
-	"debt",
-	"担心",
-	"问题",
-	"风险",
-	"不足",
-	"局限",
-	"偏差",
-	"遗留",
-	"待复核",
-	"缺陷",
-	"坑",
-	"错误",
-	"没做",
-	"未完成"
-];
-function assessmentVacuous(report) {
-	const text = report?.assessment?.trim() ?? "";
-	if (text.length < 40) return true;
-	return !ASSESSMENT_SIGNALS.some((signal) => text.includes(signal));
-}
-/**
-* 交付核对：自述的路径和收据里的路径是不是同一个文件。
-* 两边写法常不同（相对 vs 绝对），所以比结尾；但按分隔符对齐，
-* 否则 a.ts 会命中 xa.ts。
-*/
-function pathMatches(claim, path) {
-	return claim === path || path.endsWith(`/${claim}`) || claim.endsWith(`/${path}`);
-}
-/** 自述改了文件、收据里一个都对不上 ⇒ 没有实测支撑。没自述或没收据时不判。 */
-function deliveryUnverified(report, delivery) {
-	const claims = pathClaims(report);
-	if (claims.length === 0 || !delivery || delivery.pathsTruncated) return false;
-	const paths = delivery.paths ?? [];
-	return !claims.some((claim) => paths.some((path) => pathMatches(claim, path)));
-}
-/**
-* 自检自述里的命令（去空白）。对质与覆盖度共用同一口径——
-* 分成两处复制的话，一处改了另一处不变，硬旗和覆盖度就会对同一份自述给出不同答案。
-*/
-function commandClaims(report) {
-	return (report?.verified ?? []).filter((claim) => claim.command.trim().length > 0);
-}
-/**
-* 改动自述里的路径（去空白）。与 commandClaims 同构——判词、硬旗、覆盖度、
-* 截断判定都得数「可核对的条数」，口径必须只有一处。
-* 之前路径侧完全没过滤：`files_touched: ["  "]` 也能换到「已核对」，
-* 与命令侧 `verified: [{command: "   "}]` 是同一个洞的两个入口。
-*/
-function pathClaims(report) {
-	return (report?.files_touched ?? []).map((path) => path.trim()).filter((path) => path.length > 0);
-}
-/**
-* 一条自述命令是否被观测到。
-*
-* 复合命令（`ls && pnpm test && pnpm lint`）的**每一段**都要被观测到才算兑现。
-* 之前用的是「任一段命中即算整条对上」——那孩子只要跑过 `ls` 就能拿一条
-* 声称三个命令都跑过的自述换到「已核对」（实测可达）。
-* 段内仍用 `segmentsMatch`（token 级 + 参数交错容忍）；段间要求每一段各自有出处，
-* 但不要求来自同一条 bash（真机常常拆成多次调用）。
-*/
-function claimSatisfied(claim, observations) {
-	const wantOk = claim.exitCode === 0;
-	const claimTruncated = claim.command.length >= VERIFIED_COMMAND_MAX_CHARS && claim.command.endsWith("…");
-	const claimText = claim.command.replaceAll(/\s+/g, " ").trim();
-	const usable = (observation) => !wantOk || observation.outcome === "ok";
-	if (observations.some((observation) => usable(observation) && observation.command.replaceAll(/\s+/g, " ").trim() === claimText)) return true;
-	const claimSegs = scanCommand(claim.command, true);
-	if (claimSegs.length === 0) return false;
-	const observedSegs = observations.filter(usable).map((observation) => scanCommand(observation.command, false));
-	return claimSegs.every((seg) => observedSegs.some((segs) => segs.some((os) => (!wantOk || os.known) && segmentsMatch(seg.tokens, os.tokens, claimTruncated))));
-}
-/**
-* 收据里的命令观测（带三态结局）。
-*
-* 旧记录（只有 failedCommands、没有 commandOutcomes）按**旧口径回退**：
-* 不在失败名单里的视作 ok——历史判词不变，失败证据也不丢。
-* 新记录里 commandOutcomes 缺哪条命令，那条就是结局未知。
-*/
-function observationsOf(delivery) {
-	if (!delivery) return [];
-	const commands = delivery.commands ?? [];
-	const outcomes = delivery.commandOutcomes;
-	if (outcomes === void 0) {
-		const failed = new Set(delivery.failedCommands ?? []);
-		return commands.map((command) => ({
-			command,
-			outcome: failed.has(command) ? "failed" : "ok"
-		}));
-	}
-	const byCommand = new Map(outcomes.map((outcome) => [outcome.command, outcome]));
-	return commands.map((command) => byCommand.get(command) ?? {
-		command,
-		outcome: "unknown"
-	});
-}
-/**
-* 自检对质：报告声称的自检一条都没兑现 ⇒ 声称没有实测支撑。
-* 没声称就不判（只读档孩子没有 bash，契约允许 omit 此字段）。
-*
-* 只在命令收据**那一维完整**时才判：收据被截断（上限／流被切／结局不明）时，
-* 那一维本来就对不了质——那是「没法核对」，不是指控（见 receiptGap）。
-* 段级 × token 级：命令必须「是」观测里跑过的一条命令，不能只是别人嘴里的词
-* （echo/grep 正文里的同名字符串不算跑过）。参数交错与环境变量前缀容忍；
-* 方向仍是宁漏勿冤：标了由父方复核，和 deliveryUnverified 一个哲学。
-* shortcut: 不认 time/sudo/npx 等 wrapper 前缀（会误标未跑），误报出现再补白名单。
-* shortcut: 旗标一律当装饰——`pnpm lint --help` 能满足声称的 `pnpm lint`。
-* 收紧它会把「旗标写法不同」的正常情况判成谎报，按 spec「别乱报警」的优先级放行。
-* shortcut: 刻意构造的字符串（转义引号、旗标值冒充 token）已按 shell 语义处理，
-* 但字符串启发式对「专门造一个来骗」的输入不可能做到滴水不漏——判词只是给父方的线索，
-* 真正的保证是父方会复核（spec「旗标≠一定在撒谎」）。
-*/
-function verifyUnverified(report, delivery) {
-	const claims = commandClaims(report);
-	if (claims.length === 0 || !delivery || delivery.commandsTruncated) return false;
-	const observations = observationsOf(delivery);
-	return !claims.some((claim) => claimSatisfied(claim, observations));
-}
-/**
-* 改动自述的覆盖度：声称几条、对上几条。只在「部分对上」时返回（全对上/零对上都不返回）。
-* 与 deliveryUnverified 同一套匹配（路径结尾对齐分隔符）；截断过就不算——
-* 丢的是证据，不是罪证，这时候判「对不上」是冤枉真干活的孩子。
-*/
-function deliveryCoverage(report, delivery) {
-	const claims = pathClaims(report);
-	if (!delivery || delivery.pathsTruncated) return void 0;
-	const paths = delivery.paths ?? [];
-	const hit = claims.filter((claim) => paths.some((path) => pathMatches(claim, path)));
-	return hit.length > 0 && hit.length < claims.length ? {
-		claimed: claims.length,
-		matched: hit.length
-	} : void 0;
-}
-/** 自检自述的覆盖度。同构于 deliveryCoverage，匹配走段级 × token 级。 */
-function verifyCoverage(report, delivery) {
-	const claims = commandClaims(report);
-	if (!delivery || delivery.commandsTruncated) return void 0;
-	const observations = observationsOf(delivery);
-	const seen = claims.filter((claim) => claimSatisfied(claim, observations));
-	return seen.length > 0 && seen.length < claims.length ? {
-		claimed: claims.length,
-		matched: seen.length
-	} : void 0;
-}
-/**
-* 收据缺口：被截断的那一维**有可核对的自述**，于是那一维没法对质。
-*
-* 判词、引擎、通知三处都用这一份口径——分开算的话，通知会说错降级原因
-* （实测：没交报告 + 命令收据截断 ⇒ 判词因「没报告」而 unverified，
-* 通知却说「收据超出上限」，而那一维根本没有自述要核）。
-*/
-function receiptGap(report, delivery) {
-	if (!delivery) return false;
-	const paths = delivery.paths ?? [];
-	const pathGap = delivery.pathsTruncated === true && pathClaims(report).some((claim) => !paths.some((path) => pathMatches(claim, path)));
-	const observations = observationsOf(delivery);
-	const commandGap = delivery.commandsTruncated === true && commandClaims(report).some((claim) => !claimSatisfied(claim, observations));
-	return pathGap || commandGap;
-}
-/**
-* 交付判词。退出码只说进程怎么了，这一列说交付有没有实测支撑——两条轴分开记。
-* 只在定终态时算一次（registry 是唯一合法写入者），永不改 status。
-*   absent     没交报告、正文空的、也没改过文件（空跑：跑了个寂寞）
-*   unverified 有正文没报告，或自述零命中，或 assessment 空转，或报告早于转向，或收据没法对质
-*   partial    有自述，只对上一部分
-*   unclaimed  有报告但没有可核对的自述——只读分析任务的诚实形态，不罚
-*   verified   有自述且全对上
-*/
-function deliverableOf(record) {
-	if (!record.report && (record.delivery?.textChars ?? 0) === 0 && (record.delivery?.paths?.length ?? 0) === 0 && record.delivery?.pathsTruncated !== true) return "absent";
-	if (!record.report) return "unverified";
-	if (!record.delivery) return "unverified";
-	if (record.deliveryUnverified || record.verifyUnverified || record.assessmentVacuous || record.reportStale) return record.deliveryPartial || record.verifyPartial ? "partial" : "unverified";
-	if (record.deliveryPartial || record.verifyPartial) return "partial";
-	if (receiptGap(record.report, record.delivery)) return "unverified";
-	return pathClaims(record.report).length + commandClaims(record.report).length === 0 ? "unclaimed" : "verified";
-}
-/**
-* 扫一遍命令串，切成段并标出每段「整条成功时能否推出它成功」。引号和反斜杠按 shell 的意思处理：
-* 引号内的分隔符不切、`\"` 不是闭合引号（否则 `echo "x\" && pnpm test"` 会被切出
-* 一段干净的 pnpm test）。`&` 紧邻 `>` 是重定向（2>&1 / &>log），不算控制符。
-*
-* 信任按 shell 的优先级建树后**自顶向下**传播——`|` 最高，`&&`/`||` 同级左结合，
-* `;`/`&`/未加引号换行最低：
-*   And(l,r)           ⇒ 两边都可推（`a && b` 成功 ⇒ a、b 都成功）
-*   Or(l,r)            ⇒ 两边都不可推（`a || b` 成功只说明「至少一边」，另一条可能根本没跑）
-*   Seq(l,r)/Pipe(l,r) ⇒ 只有右边可推；左边的成败被整条退出码掩掉
-* 父节点不可推时，整棵子树一律不可推。观测侧不按换行切——heredoc 正文留在 cat 段里，
-* 段首对不上声称命令。
-*/
-function scanCommand(command, splitNewlines) {
-	const stages = [];
-	const seps = [];
-	let quote = null;
-	const hasHeredoc = command.includes("<<");
-	let current = "";
-	const takeTokens = () => {
-		const tokens = current.trim().replaceAll(/\s+/g, " ").split(" ").filter(Boolean);
-		while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) tokens.shift();
-		current = "";
-		return tokens;
-	};
-	const closeStage = () => {
-		const tokens = takeTokens();
-		if (tokens.length > 0) stages.push(tokens);
-	};
-	const pushSep = (sep) => {
-		closeStage();
-		if (stages.length > 0 && seps.length === stages.length - 1) seps.push(sep);
-	};
-	for (let i = 0; i < command.length; i++) {
-		const ch = command[i];
-		if (quote !== null) {
-			current += ch;
-			if (ch === "\\" && i + 1 < command.length) {
-				current += command[++i];
-				continue;
-			}
-			if (ch === quote) quote = null;
-			continue;
-		}
-		if (ch === "\\" && i + 1 < command.length) {
-			current += ch + command[++i];
-			continue;
-		}
-		if (ch === "\"" || ch === "'") {
-			quote = ch;
-			current += ch;
-			continue;
-		}
-		const next = command[i + 1];
-		if (ch === "\n" || ch === "\r") {
-			if (splitNewlines || !hasHeredoc) pushSep("seq");
-			else current += " ";
-			continue;
-		}
-		if (ch === "&" && next === "&") {
-			pushSep("and");
-			i++;
-			continue;
-		}
-		if (ch === "&") {
-			if (command[i - 1] === ">" || next === ">") {
-				current += ch;
-				continue;
-			}
-			pushSep("seq");
-			continue;
-		}
-		if (ch === "|" && next === "|") {
-			pushSep("or");
-			i++;
-			continue;
-		}
-		if (ch === "|") {
-			pushSep("pipe");
-			continue;
-		}
-		if (ch === ";") {
-			pushSep("seq");
-			continue;
-		}
-		current += ch;
-	}
-	closeStage();
-	while (seps.length > 0 && seps.length >= stages.length) seps.pop();
-	if (stages.length === 0) return [];
-	const PREC = {
-		pipe: 3,
-		and: 2,
-		or: 2,
-		seq: 1
-	};
-	let cursor = 0;
-	const parseExpr = (minPrec) => {
-		let left = { leaf: cursor };
-		while (cursor < seps.length) {
-			const op = seps[cursor];
-			if (PREC[op] < minPrec) break;
-			cursor++;
-			left = {
-				op,
-				l: left,
-				r: parseExpr(PREC[op] + 1)
-			};
-		}
-		return left;
-	};
-	const tree = parseExpr(1);
-	const known = stages.map(() => false);
-	const failed = stages.map(() => false);
-	const markAll = (node, value) => {
-		if ("leaf" in node) known[node.leaf] = value;
-		else {
-			markAll(node.l, value);
-			markAll(node.r, value);
-		}
-	};
-	const failAll = (node, value) => {
-		if ("leaf" in node) failed[node.leaf] = value;
-		else {
-			failAll(node.l, value);
-			failAll(node.r, value);
-		}
-	};
-	const markFail = (node, trusted) => {
-		if (!trusted) {
-			failAll(node, false);
-			return;
-		}
-		if ("leaf" in node) {
-			failed[node.leaf] = true;
-			return;
-		}
-		if (node.op === "and") {
-			failAll(node.l, false);
-			failAll(node.r, false);
-			return;
-		}
-		if (node.op === "or") {
-			failAll(node.l, true);
-			failAll(node.r, true);
-			return;
-		}
-		if (node.op === "pipe") {
-			failAll(node.l, false);
-			failAll(node.r, false);
-			return;
-		}
-		failAll(node.l, false);
-		markFail(node.r, true);
-	};
-	const mark = (node, trusted) => {
-		if (!trusted) {
-			markAll(node, false);
-			return;
-		}
-		if ("leaf" in node) {
-			known[node.leaf] = true;
-			return;
-		}
-		if (node.op === "and") {
-			mark(node.l, true);
-			mark(node.r, true);
-			return;
-		}
-		if (node.op === "or") {
-			markAll(node.l, false);
-			markAll(node.r, false);
-			return;
-		}
-		mark(node.l, false);
-		mark(node.r, true);
-	};
-	mark(tree, true);
-	markFail(tree, true);
-	if (/pipefail/.test(command)) failAll(tree, false);
-	return stages.map((tokens, index) => ({
-		tokens,
-		known: known[index] === true,
-		failed: failed[index] === true
-	}));
-}
-/**
-* 这条命令的成败有没有被掩码（`;` `|` `||` 后台 `&` 未加引号的换行）。
-* 直接复用扫描器的结论——两处各写一遍扫描器是上一轮漂移的根因。
-*/
-function hasMaskingSeparator(command) {
-	return scanCommand(command, false).some((seg) => !seg.known);
-}
-/**
-* 两个 token 是否同一个。观测侧可能被截断（带 …），那时按前缀认；
-* **自述侧只有自己也被截断**（超过报告上限、由 normalizeReport 打的 …）才当通配——
-* 否则 `verified:[{command:"…"}]` 能命中任意一条观测，一条 ls 就换到「已核对」。
-*/
-function tokensEquivalent(claimTok, obsTok, claimTruncated) {
-	if (claimTok === obsTok) return true;
-	if (obsTok.endsWith("…")) return claimTok.startsWith(obsTok.slice(0, -1));
-	if (claimTruncated && claimTok.endsWith("…")) return obsTok.startsWith(claimTok.slice(0, -1));
-	return false;
-}
-/**
-* 自述的一段 vs 观测的一段。
-* 自述 token 要按序出现，中间只许夹旗标**及其值**（值被吃掉，不能反手当自述 token，
-* 否则 `npm --prefix test install` 能满足声称的 `npm test`）。
-* 观测比自述多出来的尾巴（--coverage 之类）放行。
-*/
-function segmentsMatch(claim, observed, claimTruncated) {
-	if (claim.length === 0) return false;
-	let j = 0;
-	let afterFlag = false;
-	for (let i = 0; i < observed.length && j < claim.length; i++) {
-		const token = observed[i];
-		if (afterFlag) {
-			afterFlag = false;
-			continue;
-		}
-		if (tokensEquivalent(claim[j], token, claimTruncated)) {
-			j++;
-			continue;
-		}
-		if (token.startsWith("-")) {
-			afterFlag = true;
-			continue;
-		}
-		return false;
-	}
-	return j === claim.length;
 }
 // src/core/activity.ts
 /** 停滞阈值默认 5 分钟 */
@@ -4204,7 +4352,10 @@ var TaskEngine = class {
 			unverified,
 			verifyUnverified: verifyFailed,
 			receiptTruncated,
-			vacuous: assessmentVacuous(report),
+			vacuous: assessmentVacuous(report, {
+				paths: parsed.delivery.paths,
+				commands: parsed.delivery.commandOutcomes ?? []
+			}),
 			deliveryPartial,
 			verifyPartial
 		});
@@ -4612,7 +4763,10 @@ function applyAttachBudget(current, command) {
 * 「报告可信」不等于「进程没崩」。
 */
 function deliverablePatch(current) {
-	return { deliverable: deliverableOf(current) };
+	return {
+		deliverable: deliverableOf(current),
+		verdictVersion: 2
+	};
 }
 /**
 * resolve-exit 的判定：

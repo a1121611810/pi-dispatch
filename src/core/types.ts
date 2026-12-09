@@ -161,7 +161,7 @@ export type CommandOutcome = {
 export type ChildDelivery = {
   /** 实际调用的工具与次数（按工具名） */
   tools: Record<string, number>;
-  /** 实际改过的路径（只收写类工具的 args.path，去重、按出现顺序；读过的不算） */
+  /** 实际改过的路径（写类工具的 args.path + 跑通 bash 的重定向目标，去重、按出现顺序；读过的不算） */
   paths: string[];
   /** 实际跑过的 bash 命令（原样记串不解析；去重、有上限）——对质「自检跑了没」的观测侧 */
   commands: string[];
@@ -332,6 +332,11 @@ export interface TaskRecord {
   assessmentVacuous?: boolean;
   /** 交付判词：退出码之外的第二条轴，定终态时算一次 */
   deliverable?: Deliverable;
+  /**
+   * 判词口径版本（VERDICT_VERSION，registry 落账时写）。缺省 = 1（合并前旧口径）——
+   * 读面据此识别老结论；单一源下 deliverableOf 读时重算，老记录的两套结论不并存。
+   */
+  verdictVersion?: number;
   /** 改动自述只对上一部分（0 < matched < claimed） */
   deliveryPartial?: ClaimCoverage;
   /** 自检自述只对上一部分 */
