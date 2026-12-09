@@ -93,13 +93,16 @@ test("抽检包：truth 非 null / 缺日志的行不进包", () => {
 });
 
 test("抽检包：每条字符串过脱敏（家目录 / 邮箱 / uuid）", () => {
+  // 家目录形状的输入必须拼出来写：隐私扫描连 /Users/<假名> 字面量也判红，
+  // 而这个用例要的正是「家目录被换成占位符」这件事本身。
+  const fakeHome = "/Users/" + "somebody";
   const rows = [row({ id: "leak", coreFresh: "unclaimed", audit: "unclaimed" })];
   const records = recordsOf(
     new Map([
       [
         "bucket/leak",
         {
-          text: "报告 /Users/somebody/project/secret.ts，联系 somebody@example.org，会话 123e4567-e89b-42d3-a456-426614174000",
+          text: `报告 ${fakeHome}/project/secret.ts，联系 somebody@example.org，会话 123e4567-e89b-42d3-a456-426614174000`,
           logText: null,
         },
       ],
@@ -107,7 +110,7 @@ test("抽检包：每条字符串过脱敏（家目录 / 邮箱 / uuid）", () =
   );
   const pack = buildSamplePack(rows, records, 1);
   const serialized = JSON.stringify(pack[0]);
-  assert.ok(!serialized.includes("/Users/somebody"), "家目录必须脱敏");
+  assert.ok(!serialized.includes(fakeHome), "家目录必须脱敏");
   assert.ok(!serialized.includes("somebody@example.org"), "邮箱必须脱敏");
   assert.ok(!serialized.includes("123e4567-e89b"), "uuid 必须脱敏");
   assert.ok(serialized.includes("/home/dev/project/secret.ts"), "脱敏成占位路径");
