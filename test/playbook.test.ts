@@ -359,14 +359,19 @@ test("独立性：core 里提到 playbook 的文件只有两道缝内的已知�
 
 test("独立性：core 不 import src/playbook 的任何一行（删掉它 core 照样编译）", () => {
   const coreDir = join(repoRoot, "src", "core");
+  // 判词合并（第二阶段）后，core → audit/verdict 是**有意的**依赖：判词唯一实现
+  // 在 src/audit/verdict.ts，core 侧 deliverableOf 委托给它（其余 audit 模块仍不许碰）。
+  const ALLOWED_OUT_OF_CORE = new Set(["../audit/verdict.ts", "../audit/verdict-core.ts"]);
   for (const file of readdirSync(coreDir)) {
     if (!file.endsWith(".ts")) continue;
     const text = readFileSync(join(coreDir, file), "utf8");
     const specifiers = [...text.matchAll(/from\s+"([^"]+)"/g)].map((m) => m[1]!);
     for (const specifier of specifiers) {
       assert.ok(
-        specifier.startsWith("./") || specifier.startsWith("node:"),
-        `${file} 的 import「${specifier}」出了 core——依赖方向只能是 playbook → core`,
+        specifier.startsWith("./") ||
+          specifier.startsWith("node:") ||
+          ALLOWED_OUT_OF_CORE.has(specifier),
+        `${file} 的 import「${specifier}」出了 core——依赖方向只能是 playbook → core（判词唯一实现的两个委托口除外）`,
       );
     }
     assert.ok(!specifiers.some((s) => s.includes("playbook")), `${file} 不许 import playbook 模块`);

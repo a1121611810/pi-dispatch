@@ -1,5 +1,9 @@
 # 判词基线：双跑工具、口径与实测数字
 
+> 第二阶段（2026-12-10）已合并判词：统一语义、六条规则的落地形态与合并前后对照见
+> **docs/spec/verdict-single-source.md**（唯一口径）。本文档保留为合并前的基线记录；
+> 下面的「未解问题」一节在合并文档里逐条落了地（含两条被实测否决/修正的规则）。
+
 第一阶段产物（2026-12-09，本机语料快照）。目标：合并 core `deliverableOf` 与 audit `verdictOf`
 之前，先在真实派发记录上把「两链对同一份证据判得不一样」钉成可复现的数字。**不改任何
 `src/` 业务逻辑**——只加 `scripts/verdict-baseline.ts`、`test/verdict-baseline.test.ts` 与本文件。

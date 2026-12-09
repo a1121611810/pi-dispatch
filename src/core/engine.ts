@@ -1195,7 +1195,12 @@ export class TaskEngine {
       unverified,
       verifyUnverified: verifyFailed,
       receiptTruncated,
-      vacuous: assessmentVacuous(report),
+      // 空转判据是实体存在性核对（规则 2）：自评引用的实体要在收据里找得到——
+      // 收据给逐条结局（commandOutcomes），不是裸命令串。
+      vacuous: assessmentVacuous(report, {
+        paths: parsed.delivery.paths,
+        commands: parsed.delivery.commandOutcomes ?? [],
+      }),
       deliveryPartial,
       verifyPartial,
     });

@@ -288,30 +288,107 @@ test("vacuous：正好 40 字符且带风险信号 ⇒ 不空转——阈值是�
   // 40 字 = 3（信号词 bug）+ 37；差一位就落进空转档，阈值写成 <= 时这条会红
   const text = `bug${"测".repeat(37)}`;
   assert.equal(text.length, 40);
-  assert.equal(assessmentVacuous({ summary: "s", why: "w", assessment: text }), false);
+  assert.equal(
+    assessmentVacuous({ summary: "s", why: "w", assessment: text }, emptyReceipts),
+    false,
+  );
 });
 
-test("vacuous：缺/短/全正面 ⇒ 空转；有具体风险 ⇒ 不空转", () => {
-  assert.equal(assessmentVacuous(undefined), true);
-  assert.equal(assessmentVacuous({ summary: "s", why: "w", assessment: "太短" }), true);
+const emptyReceipts = { paths: [] as string[], commands: [] as Array<{ command: string }> };
+
+test("vacuous：缺/短/全正面 ⇒ 空转；有具体风险 ⇒ 不空转（词表只在抽不出实体时兜底）", () => {
+  assert.equal(assessmentVacuous(undefined, emptyReceipts), true);
   assert.equal(
-    assessmentVacuous({
-      summary: "s",
-      why: "w",
-      assessment:
-        "整体非常顺利，所有既定目标都已圆满达成，交付质量完全符合预期，可以直接进入下一阶段工作。",
-    }),
+    assessmentVacuous({ summary: "s", why: "w", assessment: "太短" }, emptyReceipts),
+    true,
+  );
+  assert.equal(
+    assessmentVacuous(
+      {
+        summary: "s",
+        why: "w",
+        assessment:
+          "整体非常顺利，所有既定目标都已圆满达成，交付质量完全符合预期，可以直接进入下一阶段工作。",
+      },
+      emptyReceipts,
+    ),
     true,
     "全正面且过信号词表 ⇒ 空转",
   );
   assert.equal(
-    assessmentVacuous({
-      summary: "s",
-      why: "w",
-      assessment:
-        "主流程已验证。边界场景还没覆盖全，存在回归风险，建议父方后续补一轮针对异常输入的测试再合入。",
-    }),
+    assessmentVacuous(
+      {
+        summary: "s",
+        why: "w",
+        assessment:
+          "主流程已验证。边界场景还没覆盖全，存在回归风险，建议父方后续补一轮针对异常输入的测试再合入。",
+      },
+      emptyReceipts,
+    ),
     false,
+  );
+});
+
+test("vacuous：实体存在性核对（规则 2，复合判据）——悬空实体 + 词表零命中才空转", () => {
+  const receipts = {
+    paths: ["/repo/src/engine.ts"],
+    commands: [{ command: "pnpm test", exitCode: 0 }],
+  };
+  // 引用的实体在收据里 ⇒ 不空转（即使一个信号词都没有）。
+  assert.equal(
+    assessmentVacuous(
+      {
+        summary: "s",
+        why: "w",
+        assessment:
+          "`src/engine.ts` 的回收路径在并发取消下会留下半写文件，`pnpm test` 覆盖了主流程但没有覆盖这个窗口。",
+      },
+      receipts,
+    ),
+    false,
+    "实体落在收据里 ⇒ 自评落地",
+  );
+  // 引用的实体一条都对不上、且词表零命中 ⇒ 空转（列了一串没碰过的文件，还全是报喜）。
+  assert.equal(
+    assessmentVacuous(
+      {
+        summary: "s",
+        why: "w",
+        assessment:
+          "`src/ghost.ts` 与 `src/phantom.ts` 均已改造完成，全部功能验证无误，交付内容符合预期目标。",
+      },
+      receipts,
+    ),
+    true,
+    "悬空实体 + 词表零命中 ⇒ 空话",
+  );
+  // 实测修正：实体悬空但词表命中（写了具体风险/缺陷）⇒ 不空转——
+  // 只有实体核对说了算会把「引用占位路径但写了真实风险」的扎实自评误判（真值子集丢 2 条 supported）。
+  assert.equal(
+    assessmentVacuous(
+      {
+        summary: "s",
+        why: "w",
+        assessment:
+          "`src/ghost.ts` 的失败路径存在回归风险，`pnpm phantom` 没有覆盖这个场景，需要父方复核这个缺陷。",
+      },
+      receipts,
+    ),
+    false,
+    "悬空实体 + 词表命中 ⇒ 不是空话",
+  );
+  // 行号引用归一到文件：`src/engine.ts:12` 对收据 `/repo/src/engine.ts` 落地。
+  assert.equal(
+    assessmentVacuous(
+      {
+        summary: "s",
+        why: "w",
+        assessment: "`src/engine.ts:12` 的边界判断在空输入时会越界，这是个真实缺陷，需要修复。",
+      },
+      receipts,
+    ),
+    false,
+    "行号引用归一到文件后核对",
   );
 });
 
@@ -1431,7 +1508,9 @@ test("收件：只读过没改过 ⇒ 自述「改了它」没有实测支撑", 
   assert.equal(deliveryUnverified(report, parsed.delivery), true, "读过就声称改过 = 没有实测支撑");
 });
 
-test("交付判词：五档全钉住", () => {
+test("交付判词：五档全钉住（单一链从证据重算，规则 5：鲜算为准）", () => {
+  // deliverableOf 不再消费落账旗标——它从 (report, delivery) 重算全部事实
+  // （src/audit/verdict-core.ts 的 deliverableFactsOf）。喂证据，不喂旗标。
   const empty = { tools: {}, paths: [], commands: [], errors: 0, textChars: 0 };
   assert.equal(deliverableOf({ delivery: empty }), "absent", "没报告没正文 = 空跑");
   assert.equal(
@@ -1439,22 +1518,44 @@ test("交付判词：五档全钉住", () => {
     "unverified",
     "有正文没报告",
   );
-  const report = { summary: "s", why: "", assessment: "" };
+  // 扎实的 assessment（≥40 字、有信号词、无实体）：后面的断言测的是自述/收据，不是空转。
+  const solidAssessment =
+    "已复核风险与局限：测试全绿、构建通过、变更面很小，没有遗留问题与坑，可以放心合并。";
+  const report = { summary: "s", why: "", assessment: solidAssessment };
   assert.equal(deliverableOf({ report, delivery: empty }), "unclaimed", "有报告没自述：只读形态");
-  assert.equal(deliverableOf({ report, delivery: empty, assessmentVacuous: true }), "unverified");
-  assert.equal(deliverableOf({ report, delivery: empty, deliveryUnverified: true }), "unverified");
-  assert.equal(deliverableOf({ report, delivery: empty, verifyUnverified: true }), "unverified");
-  assert.equal(deliverableOf({ report, delivery: empty, reportStale: true }), "unverified");
   assert.equal(
-    deliverableOf({
-      report: { ...report, files_touched: ["a.ts"] },
-      delivery: empty,
-      deliveryPartial: { claimed: 2, matched: 1 },
-    }),
-    "partial",
+    deliverableOf({ report: { summary: "s", why: "", assessment: "" }, delivery: empty }),
+    "unverified",
+    "空 assessment 重算即空转（<40 字），不靠落账旗标",
   );
   assert.equal(
     deliverableOf({ report: { ...report, files_touched: ["a.ts"] }, delivery: empty }),
+    "unverified",
+    "路径自述零命中（重算 deliveryUnverified）",
+  );
+  assert.equal(
+    deliverableOf({ report: { ...report, verified: [{ command: "pnpm test" }] }, delivery: empty }),
+    "unverified",
+    "命令自述零命中（重算 verifyUnverified）",
+  );
+  assert.equal(
+    deliverableOf({ report, delivery: empty, reportStale: true }),
+    "unverified",
+    "stale 在判词链里严格先判",
+  );
+  assert.equal(
+    deliverableOf({
+      report: { ...report, files_touched: ["a.ts", "b.ts"] },
+      delivery: { ...empty, paths: ["a.ts"] },
+    }),
+    "partial",
+    "部分命中 = partial",
+  );
+  assert.equal(
+    deliverableOf({
+      report: { ...report, files_touched: ["a.ts"] },
+      delivery: { ...empty, paths: ["a.ts"] },
+    }),
     "verified",
   );
   // 截断 + 自述 ⇒ 不盖章。缺这两条时「先攒满 20 条收据，再随便写」能洗成 verified（实测可达：
@@ -1480,6 +1581,39 @@ test("交付判词：五档全钉住", () => {
     deliverableOf({ report, delivery: { ...empty, commandsTruncated: true } }),
     "unclaimed",
     "没自述就不罚：截断只影响被声称的那一维",
+  );
+});
+
+test("交付判词：落账旗标不再驱动判词（鲜算为准，规则 5）", () => {
+  // 记录里存的旧旗标（旧代码算的）与证据矛盾时，判词以证据重算为准——
+  // 两套结论不并存。引擎 finalize 仍存旗标（通知/结果面），但那是同一组原语的值。
+  const delivery = {
+    tools: {},
+    paths: ["a.ts"],
+    commands: [] as string[],
+    errors: 0,
+    textChars: 10,
+  };
+  const report = {
+    summary: "s",
+    why: "",
+    assessment:
+      "已复核风险与局限：测试全绿、构建通过、变更面很小，没有遗留问题与坑，可以放心合并。",
+    files_touched: ["a.ts"],
+  };
+  assert.equal(
+    deliverableOf({ report, delivery, deliveryUnverified: true, assessmentVacuous: true }),
+    "verified",
+    "证据全对上时，落账的旧旗标不能把判词拉下来",
+  );
+  assert.equal(
+    deliverableOf({
+      report: { ...report, files_touched: ["ghost.ts"] },
+      delivery,
+      deliveryPartial: { claimed: 2, matched: 1 },
+    }),
+    "unverified",
+    "证据对不上时，落账的 partial 旗标也不能把判词抬上去",
   );
 });
 
@@ -1606,7 +1740,12 @@ test("交付判词：空白自述不算自述（换不到「已核对」）", ()
   // 两边口径不一致，于是孩子交一条空白命令就能换到「已核对」（实测可达）。
   // 路径侧当时完全没过滤：`files_touched: ["  "]` 是同一个洞的另一个入口。
   const empty = { tools: {}, paths: [], commands: [], errors: 0, textChars: 10 };
-  const report = { summary: "s", why: "", assessment: "" };
+  const report = {
+    summary: "s",
+    why: "",
+    assessment:
+      "已复核风险与局限：测试全绿、构建通过、变更面很小，没有遗留问题与坑，可以放心合并。",
+  };
   assert.equal(
     deliverableOf({ report: { ...report, verified: [{ command: "   " }] }, delivery: empty }),
     "unclaimed",
@@ -1971,9 +2110,13 @@ test("自检对质：&& 链末端的管道不污染前面那段的成败", () =>
   );
 });
 
-test("自检对质：掩码分隔符不能证明「跑通了」", () => {
+test("自检对质：掩码分隔符不能证明「跑通了」，「只声称跑过」查段归因（合并裁决）", () => {
   // pi 只给整条命令一个成败：`pnpm test || true` 整体成功，但测试到底过没过不知道。
-  // 声称 exitCode:0 是「跑通了」，这种观测顶不了；声称「跑过」则可以。
+  // 声称 exitCode:0 是「跑通了」，这种观测顶不了。
+  // 「只声称跑过」的合并裁决：采用旧 audit 口径（查段归因）——spec 对抗样本 2
+  // （「a; b」成功、两条都声称 ⇒ partial）钉死了这个语义；真值子集上两种口径零差，
+  // 但 core 旧口径（存在即跑过）会把那条样本判成 verified。被掩码的段兑现不了，
+  // 但 && 链段与整条成功可推的段照常兑现。
   const ok = {
     summary: "s",
     why: "",
@@ -1983,12 +2126,17 @@ test("自检对质：掩码分隔符不能证明「跑通了」", () => {
   const ran = { summary: "s", why: "", assessment: "", verified: [{ command: "pnpm test" }] };
   for (const obs of ["pnpm test || true", "pnpm test; echo ok", "pnpm test | cat"]) {
     assert.equal(verifyUnverified(ok, cmdDelivery([obs])), true, `${obs} 掩码了成败`);
-    assert.equal(verifyUnverified(ran, cmdDelivery([obs])), false, "只说跑过就不算谎报");
+    assert.equal(verifyUnverified(ran, cmdDelivery([obs])), true, "ran 查归因：被掩码的段兑现不了");
   }
   assert.equal(
     verifyUnverified(ok, cmdDelivery(["pnpm test && echo ok"])),
     false,
     "&& 是安全的：后一条跑成才算整条成功",
+  );
+  assert.equal(
+    verifyUnverified(ran, cmdDelivery(["pnpm test && echo ok"])),
+    false,
+    "ran 对 && 链段照常兑现（整条成功可推）",
   );
 });
 

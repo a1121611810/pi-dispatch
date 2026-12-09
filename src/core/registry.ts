@@ -130,8 +130,13 @@ export function applyAttachBudget(
  * 「报告可信」不等于「进程没崩」。
  */
 function deliverablePatch(current: TaskRecord): Partial<TaskRecord> {
-  return { deliverable: deliverableOf(current) };
+  // verdictVersion 随判词口径走（单一源见 src/audit/verdict.ts）：口径再变时，
+  // 读面按版本识别老结论，老记录由 deliverableOf 读时重算（鲜算为准，规则 5）。
+  return { deliverable: deliverableOf(current), verdictVersion: VERDICT_VERSION };
 }
+
+/** 当前判词口径版本。1 = 合并前（core/audit 双链）；2 = 单一源（第二阶段）。 */
+export const VERDICT_VERSION = 2;
 
 /**
  * resolve-exit 的判定：

@@ -923,29 +923,48 @@ test("状态机：判词取核对结果，不取退出码——空跑退 0 是 s
 });
 
 test("状态机：判词四档——unclaimed / unverified / partial / verified", () => {
+  // 判词从 (report, delivery) 重算（单一实现，规则 5：鲜算为准）——
+  // 喂证据，不喂旗标。
   const delivery = { tools: {}, paths: [], commands: [], errors: 0, textChars: 10 };
   const base: TaskRecord = { id: "v", status: "running", task: "t", startedAt: 1, delivery };
   const resolve = (rec: TaskRecord) =>
     applyResolveExit(rec, { kind: "resolve-exit", id: "v", exitCode: 0 })?.patch.deliverable;
-  const report = { summary: "s", why: "w", assessment: "有风险" };
+  // 扎实的 assessment：≥40 字、有信号词——不然空转判据（<40 字即空转）会把 unclaimed 拉成 unverified。
+  const report = {
+    summary: "s",
+    why: "w",
+    assessment:
+      "已复核风险与局限：测试全绿、构建通过、变更面很小，没有遗留问题与坑，可以放心合并。",
+  };
+
+  // 判词落账带口径版本（VERDICT_VERSION）：读面按版本识别老结论，口径再变时重放。
+  assert.equal(
+    applyResolveExit({ ...base, report }, { kind: "resolve-exit", id: "v", exitCode: 0 })?.patch
+      .verdictVersion,
+    2,
+  );
 
   assert.equal(resolve({ ...base, report }), "unclaimed", "有报告没自述：只读任务的诚实形态");
   assert.equal(
-    resolve({ ...base, report: { ...report, files_touched: ["a.ts"] }, deliveryUnverified: true }),
+    resolve({ ...base, report: { ...report, files_touched: ["a.ts"] } }),
     "unverified",
-    "有自述零命中",
+    "有自述零命中（重算出来，不靠 deliveryUnverified 旗标）",
   );
   assert.equal(
     resolve({
       ...base,
-      report: { ...report, files_touched: ["a.ts"] },
-      deliveryPartial: { claimed: 5, matched: 1 },
+      report: { ...report, files_touched: ["a.ts", "b.ts"] },
+      delivery: { ...delivery, paths: ["a.ts"] },
     }),
     "partial",
     "有自述只对上一部分",
   );
   assert.equal(
-    resolve({ ...base, report: { ...report, files_touched: ["a.ts"] } }),
+    resolve({
+      ...base,
+      report: { ...report, files_touched: ["a.ts"] },
+      delivery: { ...delivery, paths: ["a.ts"] },
+    }),
     "verified",
     "有自述全对上",
   );

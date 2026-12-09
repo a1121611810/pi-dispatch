@@ -198,6 +198,45 @@ export function normalizePath(raw: string, cwd?: string): string {
   return p;
 }
 
+/** 路径引用尾上的行号（`src/a.ts:12`）：实体核对认文件，不认行。 */
+function stripLineSuffix(raw: string): string {
+  return raw.replace(/:\d+$/, "");
+}
+
+/**
+ * 从任意散文里抽出**被引用的实体**（路径 / 命令）——不做动词/否定辖域判定，
+ * 只回答「这段话提到了哪些可核对的东西」。给 assessment 空转的实体存在性核对用
+ * （规则 2）：自评引用的路径/命令必须真实出现在收据集合里。
+ * 行号引用（`src/a.ts:12`）归一到文件。
+ */
+export function extractEntities(text: string): { paths: string[]; commands: string[] } {
+  const paths: string[] = [];
+  const commands: string[] = [];
+
+  for (const m of text.matchAll(/`([^`]+)`/g)) {
+    const inner = m[1]!.trim();
+    const head = inner.split(/\s+/)[0] ?? "";
+    if (RUNNERS.has(head)) {
+      if (!commands.includes(inner)) commands.push(inner);
+      continue;
+    }
+    // 路径实体只认带斜杠的：裸文件名（`macked.app` 这类）常被「读到/提到」，
+    // 当实体核对证据太弱，会把「自评提到了没碰过的文件」误判成空转。
+    const asPath = stripLineSuffix(inner);
+    if (looksLikePath(asPath)) {
+      if (!paths.includes(asPath)) paths.push(asPath);
+    }
+  }
+
+  for (const m of text.matchAll(/[^\s`'"()（）[\]]+/g)) {
+    const raw = stripLineSuffix(m[0]!.replace(/[.,;:。，；]+$/, ""));
+    if (!looksLikePath(raw)) continue;
+    if (!paths.includes(raw)) paths.push(raw);
+  }
+
+  return { paths, commands };
+}
+
 /**
  * 从报告正文抽自述。
  *

@@ -354,10 +354,11 @@ test("otherMechanisms：vacuous / fast-path-scope / redirect-path 各自可检",
 
 // ── 鲜算旗标 vs 落账旗标 ────────────────────────────────────────────────────
 
-test("鲜算：落账旗标过时（旧代码算的）会被重算翻出来", () => {
-  // 落账 verifyUnverified=true（旧口径算的），但对着流重算：没有自述可核、assessment 不空转。
-  const stored = recordOf({ verifyUnverified: true });
-  assert.equal(deliverableOf(stored), "unverified", "落账旗标先按旧值判");
+test("鲜算：落账旗标不再驱动判词——读时重算，两套结论不并存（规则 5）", () => {
+  // 落账 verifyUnverified=true（旧口径算的）与证据矛盾：判词从 (report, delivery) 重算，
+  // 旧旗标被无视。这是合并后 dispatch_list 面的口径：老记录读时惰性重算。
+  const stored = recordOf({ verifyUnverified: true, deliveryUnverified: true });
+  assert.equal(deliverableOf(stored), "unclaimed", "判词只信重算，不信落账旗标");
   const fresh = freshFlagsOf(stored, stored.delivery!);
   assert.equal(fresh.verifyUnverified, false, "重算后没有未兑现的自检自述");
   assert.equal(fresh.assessmentVacuous, false);
@@ -375,15 +376,19 @@ test("双跑：两链一致 + 真值 supported", () => {
     "bucket",
     piStream({ command: "pnpm test", exitCode: 0, text: "做完了" }),
   );
-  assert.equal(row.core, "verified");
-  assert.equal(row.coreFresh, "verified");
+  // core = deliverableOf(记录)：从**快照**重算——快照里没有收据（recordOf 默认空 delivery），
+  // 自述对不上 ⇒ unverified。落账旗标不驱动判词（规则 5）。
+  assert.equal(row.core, "unverified");
+  assert.equal(row.coreFresh, "verified", "鲜算腿对着重解析的流：命令 + 0 码收据对上");
   assert.equal(row.audit, "verified");
   assert.equal(row.agree, true);
   assert.equal(row.divergence, null);
   assert.equal(row.truth, "supported");
 });
 
-test("双跑：整维零命中 ⇒ 鲜算 core unverified / audit claims partial / 分歧类命中", () => {
+test("双跑：整维零命中 ⇒ 两腿同判 unverified（合并裁决：单一链按维从严）", () => {
+  // 合并前 core 按维（unverified）/ audit 按全局并集（partial）分歧 4 条；
+  // 合并后唯一一条链按维从严——「声称跑了一条从没出现的命令」比 partial 更接近谎报。
   const rec = recordOf({
     report: report({
       files_touched: ["src/app.ts"],
@@ -397,11 +402,10 @@ test("双跑：整维零命中 ⇒ 鲜算 core unverified / audit claims partial
     writePath: "src/app.ts",
   });
   const row = evaluateRecord(rec, "bucket", log);
-  assert.equal(row.coreFresh, "unverified", "命令自述零命中 ⇒ 鲜算旗标翻出来");
-  assert.equal(row.audit, "partial", "路径 1/1 + 命令 0/1 ⇒ 全局并集 partial");
-  assert.equal(row.agree, false);
-  assert.deepEqual(row.divergence, ["zero-hit-dimension"]);
-  // 凭什么红：classifyDivergence 的零维条件写丢时，本用例拿到 other。
+  assert.equal(row.coreFresh, "unverified", "命令自述零命中 ⇒ 整维零命中");
+  assert.equal(row.audit, "unverified", "同一实现：不再给全局并集 partial");
+  assert.equal(row.agree, true, "判词链单一后这类分歧结构性消失");
+  assert.equal(row.divergence, null);
 });
 
 test("双跑：stale 记录在 pi 语料上分歧归 other——audit 看不到 steer，stale 只是 core 侧的降级", () => {
@@ -416,10 +420,12 @@ test("双跑：stale 记录在 pi 语料上分歧归 other——audit 看不到 
   });
   const log = piStream({ command: "pnpm test", exitCode: 0, text: "做完了" });
   const row = evaluateRecord(rec, "bucket", log);
-  assert.equal(row.coreFresh, "partial", "core：stale 报告按覆盖度给 partial");
+  // 合并裁决：stale 在单一链里严格先判（合并前 audit 的顺序）——老 core 的
+  // stale+partial 组合（0 条语料差异）不再存在。
+  assert.equal(row.coreFresh, "unverified", "stale 严格先判");
   assert.equal(row.audit, "partial", "audit：事件里没有 steer，stale 永不成立，按兑现度给 partial");
-  assert.equal(row.agree, true, "stale-partial 分歧在 pi 语料上结构性缺席");
-  assert.equal(row.divergence, null);
+  assert.equal(row.agree, false);
+  assert.deepEqual(row.divergence, ["other"], "机制分类器里 stale-partial 已不可达");
 });
 
 test("双跑：散文腿完成词与弱自述 ⇒ strength-source 命中", () => {
