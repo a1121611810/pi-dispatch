@@ -31,6 +31,8 @@ pnpm check:discipline             # 纪律检查：src 行为变了要有测试�
 
 纪律检查的那条规则（收尾清单）只在 `scripts/discipline.ts` 里实现一次，钩子与 CI 都调它。
 
+推之前跑**全量**破坏点：`pnpm check:breakpoints` 不带过滤参数——过滤跑的子集不算验证（全量才会撞上的用例，子集漏得无声无息）。执法点是 `.vite-hooks/pre-push`：推送的提交碰到 `src/` `test/` `scripts/` `package.json` 就自动跑全量；`git push --no-verify` 能绕过，但 CI 会拦。
+
 ## 摸代码：先 codegraph，后读文件
 
 结构问题（X 怎么工作 / X 怎么调到 Y / 摸一片区域）先 `codegraph_explore`，返回的源码视为已读，别再开文件复核。改符号前用 `codegraph_callers` / `codegraph_impact` 拉影响面——正好喂「改动收尾」的 scope 清单。索引不覆盖 `docs/spec/*.html`：规格对质照旧读文件。MCP 掉线时 `codegraph` CLI 等价；查不到先等几秒再怀疑（新文件约 4s 进图）。

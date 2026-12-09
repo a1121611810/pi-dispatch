@@ -1,0 +1,6 @@
+#!/bin/sh
+# vite-plus 的 dispatcher 调本脚本（项目自有部分）。
+# 推前门禁：本次推送碰到破坏点输入（src/ test/ scripts/ package.json …）⇒ 跑全量破坏点。
+# 规则与判定在 scripts/prepush-breakpoints.ts（纯函数 + 夹具用例），这里只是接线。
+# 已知上限：git push --no-verify 能绕过 ⇒ CI 才是执法点（与 pre-commit 同一条边界）。
+exec node scripts/prepush-breakpoints.ts

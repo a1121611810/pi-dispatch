@@ -1634,6 +1634,25 @@ const CASES: Breakpoint[] = [
     red: "并发锁：正常结束后锁消失；SIGTERM 也释放",
     why: "被 SIGTERM 带走时不释放 ⇒ 下一次运行误判有活锁，或接管时机错乱",
   },
+  // ── 推前门禁 ────────────────────────────────────────────────────────────
+  {
+    feature: "推前门禁：碰破坏点输入必须跑全量",
+    file: "scripts/prepush-breakpoints.ts",
+    from: "  return files.some(isBreakpointInput);",
+    to: "  return false;",
+    test: "test/prepush-breakpoints.test.ts",
+    red: "推前门禁：碰 scripts/ 改动必须跑全量（纯文档跳过）",
+    why: "判定恒假 ⇒ 钩子永远跳过 ⇒ 「推 scripts/ 改动只跑子集」的事故原样重演",
+  },
+  {
+    feature: "推前门禁：全量不带过滤参数",
+    file: "scripts/prepush-breakpoints.ts",
+    from: '  return { cmd: "pnpm", args: ["check:breakpoints"] };',
+    to: '  return { cmd: "pnpm", args: ["check:breakpoints", "并发锁"] };',
+    test: "test/prepush-breakpoints.test.ts",
+    red: "推前门禁：全量命令不带过滤参数",
+    why: "全量变子集：过滤跑绿不等于全量绿（嵌套验红撞锁那条只有全量才撞上）",
+  },
   // ── 隔离与黑板地基 ──────────────────────────────────────────────────────
   {
     feature: "isolation 写错值要退回",
