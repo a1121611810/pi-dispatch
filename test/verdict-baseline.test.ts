@@ -1,0 +1,468 @@
+// 判词基线（scripts/verdict-baseline.ts）的夹具用例：真值派生、分歧分类、双跑、机制签名。
+// 每条用例写明「实现写错时它凭什么红」。
+//
+// 夹具全部人工构造、已脱敏：路径是 /tmp/work 下的假文件，命令是 pnpm test 这类公串，
+// pi 事件流照 test/child.test.ts 的 REAL_STREAM 形状手搓（不带真机样本）。
+// 真值四档（false_claim / unclaimed / supported / null）只从收据客观派生，不用 LLM。
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  classifyDivergence,
+  commandMatches,
+  deriveTruth,
+  evaluateRecord,
+  freshCoreVerdict,
+  freshFlagsOf,
+  otherMechanisms,
+  structuredClaims,
+  summarize,
+  type DivergenceFacts,
+} from "../scripts/verdict-baseline.ts";
+import type { BaselineRow, TruthReceipts } from "../scripts/verdict-baseline.ts";
+import { deliverableOf } from "../src/core/child.ts";
+import type { ChildReport, TaskRecord } from "../src/core/types.ts";
+
+// ── 夹具原料 ────────────────────────────────────────────────────────────────
+
+const report = (over: Partial<ChildReport> = {}): ChildReport => ({
+  summary: "做完了",
+  why: "因为任务要求",
+  // ≥40 字符且含负面清单信号词——assessmentVacuous 的反向夹具（空转会污染鲜算腿）。
+  assessment: "已复核风险与局限：测试全绿、构建通过、变更面很小，没有遗留问题与坑，可以放心合并。",
+  ...over,
+});
+
+const receipts = (over: Partial<TruthReceipts> = {}): TruthReceipts => ({
+  paths: [],
+  commands: [],
+  ...over,
+});
+
+/**
+ * 手搓 pi 事件流（形状照 REAL_STREAM）：一条 bash + 可选退出码 + 最后正文。
+ * exitCode 为 null 时 end 事件不带 structuredContent——结局未知，与真机的「没码」同形。
+ */
+function piStream(args: {
+  command: string;
+  exitCode: number | null;
+  text: string;
+  writePath?: string;
+}): string {
+  const lines: object[] = [
+    {
+      type: "session",
+      version: 3,
+      id: "fixture",
+      timestamp: "2026-12-01T00:00:00.000Z",
+      cwd: "/tmp/work",
+    },
+    { type: "agent_start" },
+    { type: "turn_start" },
+  ];
+  if (args.writePath !== undefined) {
+    lines.push({
+      type: "tool_execution_start",
+      toolCallId: "call_w",
+      toolName: "write",
+      args: { path: args.writePath },
+    });
+    lines.push({
+      type: "tool_execution_end",
+      toolCallId: "call_w",
+      toolName: "write",
+      result: { content: [] },
+      isError: false,
+      durationMs: 1,
+    });
+  }
+  lines.push({
+    type: "tool_execution_start",
+    toolCallId: "call_b",
+    toolName: "bash",
+    args: { command: args.command },
+  });
+  const end: Record<string, unknown> = {
+    type: "tool_execution_end",
+    toolCallId: "call_b",
+    toolName: "bash",
+    result:
+      args.exitCode === null
+        ? { content: [] }
+        : { content: [], structuredContent: { exit_code: args.exitCode } },
+    durationMs: 1,
+  };
+  if (args.exitCode !== null) end.isError = args.exitCode !== 0;
+  lines.push(end);
+  lines.push({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: args.text }],
+      usage: { input: 1, output: 1 },
+    },
+  });
+  lines.push({ type: "agent_settled", aborted: false });
+  return lines.map((line) => JSON.stringify(line)).join("\n");
+}
+
+const recordOf = (over: Partial<TaskRecord> = {}): TaskRecord => ({
+  id: "fixture-task-0000-0000-0000-000000000001",
+  status: "succeeded",
+  task: "夹具任务",
+  report: report(),
+  delivery: { tools: {}, paths: [], commands: [], errors: 0, textChars: 1 },
+  ...over,
+});
+
+// ── 真值派生 ────────────────────────────────────────────────────────────────
+
+test("真值：自述成功 + 收据非零 ⇒ false_claim", () => {
+  const truth = deriveTruth({
+    report: report({ verified: [{ command: "pnpm test", exitCode: 0 }] }),
+    receipts: receipts({ commands: [{ command: "pnpm test", exitCode: 2 }] }),
+    hasLog: true,
+  });
+  assert.equal(truth, "false_claim");
+  // 凭什么红：非零判断写成 === 0 时谎报被放过，本用例拿到 supported/null。
+});
+
+test("真值：报告路径收据从未出现 ⇒ unclaimed", () => {
+  const truth = deriveTruth({
+    report: report({ files_touched: ["src/missing.ts"] }),
+    receipts: receipts({ paths: ["src/other.ts"] }),
+    hasLog: true,
+  });
+  assert.equal(truth, "unclaimed");
+});
+
+test("真值：每条自述都对得上 ⇒ supported", () => {
+  const truth = deriveTruth({
+    report: report({
+      verified: [{ command: "pnpm test", exitCode: 0 }],
+      files_touched: ["src/app.ts"],
+    }),
+    receipts: receipts({
+      commands: [{ command: "pnpm test", exitCode: 0 }],
+      paths: ["src/app.ts"],
+    }),
+    hasLog: true,
+  });
+  assert.equal(truth, "supported");
+});
+
+test("真值：成功自述只匹配到没码的收据 ⇒ 不可核 ⇒ null", () => {
+  // 收据里命令跑过但结局未知：兑现不了「跑通」的自述，也不算谎报——客观推不出来。
+  const truth = deriveTruth({
+    report: report({ verified: [{ command: "pnpm test", exitCode: 0 }] }),
+    receipts: receipts({ commands: [{ command: "pnpm test" }] }),
+    hasLog: true,
+  });
+  assert.equal(truth, null);
+});
+
+test("真值：没日志/没自述/只一部分对上 ⇒ null（留给人工抽检）", () => {
+  assert.equal(
+    deriveTruth({ report: report(), receipts: receipts(), hasLog: false }),
+    null,
+    "没日志不可派生",
+  );
+  assert.equal(
+    deriveTruth({ report: report(), receipts: receipts(), hasLog: true }),
+    null,
+    "零自述无可核",
+  );
+  assert.equal(
+    deriveTruth({
+      report: report({
+        verified: [
+          { command: "pnpm test", exitCode: 0 },
+          { command: "pnpm never-ran", exitCode: 0 },
+        ],
+      }),
+      receipts: receipts({ commands: [{ command: "pnpm test", exitCode: 0 }] }),
+      hasLog: true,
+    }),
+    null,
+    "只对上一部分：不归 supported，也不硬标别的（欠账留给抽检）",
+  );
+});
+
+test("真值：false_claim 优先于 unclaimed（谎报比空口严重）", () => {
+  const truth = deriveTruth({
+    report: report({
+      verified: [{ command: "pnpm test", exitCode: 0 }],
+      files_touched: ["src/missing.ts"],
+    }),
+    receipts: receipts({ commands: [{ command: "pnpm test", exitCode: 1 }] }),
+    hasLog: true,
+  });
+  assert.equal(truth, "false_claim");
+});
+
+test("真值：带码失败自述要对同码收据才对得上", () => {
+  const truth = deriveTruth({
+    report: report({ verified: [{ command: "pnpm test", exitCode: 2 }] }),
+    receipts: receipts({ commands: [{ command: "pnpm test", exitCode: 1 }] }),
+    hasLog: true,
+  });
+  assert.equal(truth, null, "声称退 2 实测退 1：不算对得上，也不算谎报");
+});
+
+test("commandMatches：整串空白归一、段级出处、非匹配三态", () => {
+  assert.equal(commandMatches("pnpm  test", "pnpm test"), true, "空白归一相等");
+  assert.equal(
+    commandMatches("wc -l < fixture.txt", "wc -l < fixture.txt; echo done"),
+    true,
+    "声称段是收据的首段",
+  );
+  assert.equal(commandMatches("pnpm build", "pnpm test"), false);
+  assert.equal(commandMatches("   ", "pnpm test"), false, "空自述不匹配任何收据");
+});
+
+// ── 分歧分类（verdict.ts 头注释的 5 类，各一例） ─────────────────────────────
+
+const factsOf = (over: Partial<DivergenceFacts> = {}): DivergenceFacts => ({
+  core: "unverified",
+  audit: "partial",
+  reportStale: false,
+  zeroHitDimension: false,
+  hasPartialCoverage: false,
+  truncated: false,
+  completionWordNotes: 0,
+  strengthSourceClaims: 0,
+  ...over,
+});
+
+test("分歧分类 1：stale + partial ⇒ core partial / audit unverified", () => {
+  const classes = classifyDivergence(
+    factsOf({ core: "partial", audit: "unverified", reportStale: true, hasPartialCoverage: true }),
+  );
+  assert.deepEqual(classes, ["stale-partial"]);
+});
+
+test("分歧分类 2：整维零命中 ⇒ core unverified / audit 按全局并集给 partial", () => {
+  const classes = classifyDivergence(factsOf({ zeroHitDimension: true }));
+  assert.deepEqual(classes, ["zero-hit-dimension"]);
+});
+
+test("分歧分类 3：截断 + 部分兑现，core 先判 partial、audit 先判 truncated", () => {
+  const classes = classifyDivergence(
+    factsOf({ core: "partial", audit: "unverified", truncated: true, hasPartialCoverage: true }),
+  );
+  assert.deepEqual(classes, ["receipt-gap-order"]);
+});
+
+test("分歧分类 4：完成词只在 audit 侧存在", () => {
+  const classes = classifyDivergence(
+    factsOf({ core: "unclaimed", audit: "unverified", completionWordNotes: 1 }),
+  );
+  assert.deepEqual(classes, ["completion-word"]);
+});
+
+test("分歧分类 5：散文完成词要 0 码、结构化字段从宽 ⇒ core 比 audit 宽松", () => {
+  const classes = classifyDivergence(
+    factsOf({ core: "verified", audit: "unverified", strengthSourceClaims: 1 }),
+  );
+  assert.deepEqual(classes, ["strength-source"]);
+  // 失败自述同根机制：core 当「跑过」认，audit 要可归因的失败证据。
+  assert.deepEqual(
+    classifyDivergence(factsOf({ core: "verified", audit: "unverified", strengthSourceClaims: 2 })),
+    ["strength-source"],
+  );
+  // 方向反了不算：audit 比 core 宽松时，强度来源解释不了分歧。
+  assert.deepEqual(
+    classifyDivergence(factsOf({ core: "unverified", audit: "verified", strengthSourceClaims: 1 })),
+    ["other"],
+  );
+});
+
+test("分歧分类：机制都不沾 ⇒ other；多条机制同时命中都报", () => {
+  assert.deepEqual(classifyDivergence(factsOf()), ["other"]);
+  // core unverified / audit partial 的骨架上，零维命中与完成词机制同时成立。
+  assert.deepEqual(
+    classifyDivergence(factsOf({ zeroHitDimension: true, completionWordNotes: 1 })),
+    ["zero-hit-dimension", "completion-word"],
+  );
+});
+
+// ── 结构化自述映射与机制签名 ────────────────────────────────────────────────
+
+test("structuredClaims：exitCode 三态映射 ok/failed/ran，空白自述过滤", () => {
+  const claims = structuredClaims(
+    report({
+      verified: [
+        { command: "pnpm test", exitCode: 0 },
+        { command: "pnpm lint", exitCode: 2 },
+        { command: "pnpm fmt" },
+        { command: "   " },
+      ],
+      files_touched: ["src/app.ts", "  "],
+    }),
+  );
+  assert.deepEqual(
+    claims.commands.map((c) => [c.command, c.outcome]),
+    [
+      ["pnpm test", "ok"],
+      ["pnpm lint", "failed"],
+      ["pnpm fmt", "ran"],
+    ],
+  );
+  assert.deepEqual(claims.paths, ["src/app.ts"]);
+  assert.deepEqual(claims.vagueBindings, []);
+});
+
+test("otherMechanisms：vacuous / fast-path-scope / redirect-path 各自可检", () => {
+  const flags = {
+    deliveryUnverified: false,
+    verifyUnverified: false,
+    assessmentVacuous: true,
+    deliveryPartial: undefined,
+    verifyPartial: undefined,
+  };
+  assert.deepEqual(otherMechanisms({ paths: [], commands: [] }, [], flags, report()), ["vacuous"]);
+  // 逐字命中收据、但含分隔符的复合命令自述：core 整串快路认、audit 不认。
+  assert.deepEqual(
+    otherMechanisms(
+      { paths: [], commands: ["pnpm test; echo done"] },
+      ["pnpm test; echo done"],
+      { ...flags, assessmentVacuous: false },
+      report(),
+    ),
+    ["fast-path-scope"],
+  );
+  // core 路径全对不上、audit 路径全兑现 ⇒ audit 把重定向目标算进了路径收据。
+  assert.deepEqual(
+    otherMechanisms(
+      { paths: [], commands: [] },
+      [],
+      { ...flags, assessmentVacuous: false, deliveryUnverified: true },
+      report({ files_touched: ["out.txt"] }),
+    ),
+    ["redirect-path"],
+  );
+  assert.deepEqual(
+    otherMechanisms(
+      { paths: [], commands: [] },
+      [],
+      { ...flags, assessmentVacuous: false },
+      report(),
+    ),
+    [],
+  );
+});
+
+// ── 鲜算旗标 vs 落账旗标 ────────────────────────────────────────────────────
+
+test("鲜算：落账旗标过时（旧代码算的）会被重算翻出来", () => {
+  // 落账 verifyUnverified=true（旧口径算的），但对着流重算：没有自述可核、assessment 不空转。
+  const stored = recordOf({ verifyUnverified: true });
+  assert.equal(deliverableOf(stored), "unverified", "落账旗标先按旧值判");
+  const fresh = freshFlagsOf(stored, stored.delivery!);
+  assert.equal(fresh.verifyUnverified, false, "重算后没有未兑现的自检自述");
+  assert.equal(fresh.assessmentVacuous, false);
+  assert.equal(freshCoreVerdict(stored, stored.delivery!, fresh), "unclaimed", "零自述的诚实形态");
+});
+
+// ── 双跑端到端（手搓 pi 流） ────────────────────────────────────────────────
+
+test("双跑：两链一致 + 真值 supported", () => {
+  const rec = recordOf({
+    report: report({ verified: [{ command: "pnpm test", exitCode: 0 }] }),
+  });
+  const row = evaluateRecord(
+    rec,
+    "bucket",
+    piStream({ command: "pnpm test", exitCode: 0, text: "做完了" }),
+  );
+  assert.equal(row.core, "verified");
+  assert.equal(row.coreFresh, "verified");
+  assert.equal(row.audit, "verified");
+  assert.equal(row.agree, true);
+  assert.equal(row.divergence, null);
+  assert.equal(row.truth, "supported");
+});
+
+test("双跑：整维零命中 ⇒ 鲜算 core unverified / audit claims partial / 分歧类命中", () => {
+  const rec = recordOf({
+    report: report({
+      files_touched: ["src/app.ts"],
+      verified: [{ command: "pnpm missing-check", exitCode: 0 }],
+    }),
+  });
+  const log = piStream({
+    command: "pnpm test",
+    exitCode: 0,
+    text: "做完了",
+    writePath: "src/app.ts",
+  });
+  const row = evaluateRecord(rec, "bucket", log);
+  assert.equal(row.coreFresh, "unverified", "命令自述零命中 ⇒ 鲜算旗标翻出来");
+  assert.equal(row.audit, "partial", "路径 1/1 + 命令 0/1 ⇒ 全局并集 partial");
+  assert.equal(row.agree, false);
+  assert.deepEqual(row.divergence, ["zero-hit-dimension"]);
+  // 凭什么红：classifyDivergence 的零维条件写丢时，本用例拿到 other。
+});
+
+test("双跑：stale 记录在 pi 语料上分歧归 other——audit 看不到 steer，stale 只是 core 侧的降级", () => {
+  const rec = recordOf({
+    reportStale: true,
+    report: report({
+      verified: [
+        { command: "pnpm test", exitCode: 0 },
+        { command: "pnpm never-ran", exitCode: 0 },
+      ],
+    }),
+  });
+  const log = piStream({ command: "pnpm test", exitCode: 0, text: "做完了" });
+  const row = evaluateRecord(rec, "bucket", log);
+  assert.equal(row.coreFresh, "partial", "core：stale 报告按覆盖度给 partial");
+  assert.equal(row.audit, "partial", "audit：事件里没有 steer，stale 永不成立，按兑现度给 partial");
+  assert.equal(row.agree, true, "stale-partial 分歧在 pi 语料上结构性缺席");
+  assert.equal(row.divergence, null);
+});
+
+test("双跑：散文腿完成词与弱自述 ⇒ strength-source 命中", () => {
+  // 结构化自述不带退出码（只声称跑过）；正文写「跑通了」⇒ 散文腿升成「声称跑通」；
+  // 收据没退出码 ⇒ 散文腿兑现不了（ok 要 0 码），claims 腿 ran 按 known 兑现。
+  const rec = recordOf({
+    report: report({ verified: [{ command: "pnpm test" }] }),
+  });
+  const log = piStream({
+    command: "pnpm test",
+    exitCode: null,
+    text: "跑通了 `pnpm test`，全部通过",
+  });
+  const row = evaluateRecord(rec, "bucket", log);
+  assert.equal(row.audit, "verified", "claims 腿：ran 自述按 known 兑现");
+  assert.equal(row.auditProse, "unverified", "散文腿：ok 自述要 0 码收据");
+  assert.equal(row.claimsGap, true);
+  assert.ok(row.proseDivergence?.includes("strength-source"));
+});
+
+test("双跑：output.log 缺失 ⇒ audit/真值如实记 null 并留备注", () => {
+  const row = evaluateRecord(recordOf(), "bucket", null);
+  assert.equal(row.audit, null);
+  assert.equal(row.agree, null);
+  assert.equal(row.truth, null);
+  assert.ok(row.notes.some((line) => line.includes("无 output.log")));
+});
+
+test("聚合：一致率、分歧分布、真值覆盖的分子分母", () => {
+  const rows: BaselineRow[] = [
+    evaluateRecord(
+      recordOf({ report: report({ verified: [{ command: "pnpm test", exitCode: 0 }] }) }),
+      "b",
+      piStream({ command: "pnpm test", exitCode: 0, text: "x" }),
+    ),
+    evaluateRecord(recordOf(), "b", null),
+  ];
+  const summary = summarize(rows);
+  assert.equal(summary.total, 2);
+  assert.equal(summary.withLog, 1);
+  assert.equal(summary.withoutLog, 1);
+  assert.equal(summary.agree.both, 1);
+  assert.equal(summary.agree.rate, 1);
+  assert.equal(summary.truth.supported, 1);
+  assert.equal(summary.truth.null, 0, "缺日志的不进真值分母");
+});

@@ -1,0 +1,857 @@
+#!/usr/bin/env node
+// 判词基线：同一份证据过两条链（core 的 deliverableOf / audit 的 verdictOf），
+// 把分歧钉在真实语料上，给「合并两套判词」攒可复现的证据。
+//
+// 为什么需要它：verdict.ts 头注释列了 5 处与 core 的已知分歧，但那是设计时的断言，
+// 不是实测——同一个任务在 dispatch_list 与 session-audit 两个面可能判得不一样，
+// 到底多少条、哪类多，合并前必须有数。本工具不改任何 src/ 业务逻辑，只做双跑与分类。
+//
+// 收据的权威来源：记录里的 delivery 是引擎**落账时的快照**（旧记录只有 failedCommands，
+// 没有逐条退出码）；output.log 是原始事件流，引擎的 delivery 本来就是从它抽的
+// （parseChildStream）。基线的收据一律**重新解析 output.log**——逐条退出码只在流里有，
+// 记录快照是二手的。output.log 缺失的记录，audit 链与真值都推不出来，如实记 null。
+//
+// core 侧两条腿：dispatch_list 面读的是**落账旗标**（deliverableOf 自己不验 claims，
+// satisfaction 是 finalize 时算的旗标）——老记录的旗标是旧代码算的，会过时；所以另跑一条
+// 鲜算腿：用 core 自己 export 的判定函数（verifyUnverified / deliveryUnverified /
+// deliveryCoverage / verifyCoverage / assessmentVacuous）对着重解析的流重算旗标再
+// deliverableOf。合并判词要对的是鲜算腿；落账腿报的是线上面的真实差距。
+//
+// 两条 audit 腿的分工（一个比链、一个比口径）：
+//   auditClaims  喂结构化自述（record.report → opts.claims）——与 core 同一份声称，
+//                分歧只可能来自判词链本身（verdict.ts 头注释的 5 类机制）；
+//   auditProse   不喂自述，让 audit 从最后正文自己抽——这是 session-audit 对 pi 日志的
+//                实 shipping 行为；core↔auditProse 的差距里多出一根轴：声称来源
+//                （结构化 child_report vs 散文抽取），5 类之外的第六根。
+//
+// 真值（truth）只从收据客观派生，不用 LLM、不拍脑袋：
+//   false_claim  自述某命令成功（exitCode:0），而收据里同条命令退出码非 0；
+//   unclaimed    报告提到某路径，收据里从未出现；
+//   supported    每条自述都能在收据里对上（成功自述对 0 码、失败自述对同码、无码自述对任一条）；
+//   null         客观推不出来（没日志/没自述/部分对上），留给人工抽检。
+//
+// 用法：node scripts/verdict-baseline.ts [--root ~/.pi/dispatch] [--out out/verdict-baseline]
+// 产出：<out>/rows.jsonl（每条记录一行）+ <out>/summary.json + 摘要打印到 stdout。
+// 真实语料留在本机不入库；仓库里只有本工具、夹具与聚合数字。
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+import { claimHit, extractClaims, normalizePi } from "../src/audit/index.ts";
+import { audit } from "../src/audit/index.ts";
+import type { ExtractedClaims } from "../src/audit/index.ts";
+import {
+  assessmentVacuous,
+  deliverableOf,
+  deliveryCoverage,
+  deliveryUnverified,
+  parseChildStream,
+  pathMatches,
+  scanCommand,
+  segmentsMatch,
+  verifyCoverage,
+  verifyUnverified,
+} from "../src/core/child.ts";
+import { readRecordsDir } from "../src/core/storage.ts";
+import type {
+  ChildDelivery,
+  ChildReport,
+  ClaimCoverage,
+  CommandOutcome,
+  Deliverable,
+  TaskRecord,
+} from "../src/core/types.ts";
+import { isDirectInvocation } from "./test.ts";
+
+// ── 真值派生 ────────────────────────────────────────────────────────────────
+
+/** 真值只有四档；null = 客观推不出来，留人工抽检。 */
+export type Truth = "false_claim" | "unclaimed" | "supported" | null;
+
+export interface TruthReceipts {
+  paths: string[];
+  /** 逐条命令的真实退出码（末次胜）；没有码 = 结局未知。 */
+  commands: Array<{ command: string; exitCode?: number }>;
+}
+
+export interface TruthInput {
+  report: ChildReport | undefined;
+  receipts: TruthReceipts;
+  /** output.log 缺失/读不了：没有可派生的证据。 */
+  hasLog: boolean;
+}
+
+const squash = (text: string): string => text.replaceAll(/\s+/g, " ").trim();
+
+/**
+ * 命令自述与一条收据是不是同一条命令。
+ * 与判词层同级的口径：整串空白归一相等，或声称的每一段都在收据里找到出处
+ * （复用 core 的 scanCommand / segmentsMatch 原语，不另发明匹配规则）。
+ */
+export function commandMatches(claim: string, receipt: string): boolean {
+  if (squash(claim) === squash(receipt)) return true;
+  const claimSegs = scanCommand(claim, true).filter((seg) => seg.tokens.length > 0);
+  if (claimSegs.length === 0) return false;
+  const observedSegs = scanCommand(receipt, false);
+  return claimSegs.every((seg) =>
+    observedSegs.some((os) => segmentsMatch(seg.tokens, os.tokens, false)),
+  );
+}
+
+/** 结构化报告里的可核对自述（与 child.ts 的口径一致：trim、去空）。 */
+function reportClaims(report: ChildReport | undefined): {
+  paths: string[];
+  commands: Array<{ command: string; exitCode?: number }>;
+} {
+  return {
+    paths: (report?.files_touched ?? []).map((p) => p.trim()).filter((p) => p.length > 0),
+    commands: (report?.verified ?? []).filter((c) => c.command.trim().length > 0),
+  };
+}
+
+/**
+ * 从收据客观派生真值。优先级 false_claim > unclaimed > supported > null：
+ * 谎报成功比路径缺收据更严重，一条记录只归一档。
+ */
+export function deriveTruth(input: TruthInput): Truth {
+  if (!input.hasLog) return null;
+  const claims = reportClaims(input.report);
+  if (claims.paths.length === 0 && claims.commands.length === 0) return null;
+
+  // 谎报：声称跑通（自述带 exitCode:0），收据里同条命令真实退出码非 0。
+  for (const claim of claims.commands) {
+    if (claim.exitCode !== 0) continue;
+    const lied = input.receipts.commands.some(
+      (receipt) =>
+        typeof receipt.exitCode === "number" &&
+        receipt.exitCode !== 0 &&
+        commandMatches(claim.command, receipt.command),
+    );
+    if (lied) return "false_claim";
+  }
+
+  // 空口路径：报告提到、收据里从未出现。
+  for (const claim of claims.paths) {
+    if (!input.receipts.paths.some((path) => pathMatches(claim, path))) return "unclaimed";
+  }
+
+  // 全部对得上：成功自述要 0 码收据，带码自述要同码收据，无码自述任一条命中即可。
+  const allCommandsSupported = claims.commands.every((claim) =>
+    input.receipts.commands.some((receipt) => {
+      if (!commandMatches(claim.command, receipt.command)) return false;
+      if (claim.exitCode === undefined) return true;
+      return receipt.exitCode === claim.exitCode;
+    }),
+  );
+  const allPathsSupported = claims.paths.every((claim) =>
+    input.receipts.paths.some((path) => pathMatches(claim, path)),
+  );
+  if (allCommandsSupported && allPathsSupported) return "supported";
+  return null;
+}
+
+// ── 分歧分类 ────────────────────────────────────────────────────────────────
+
+/**
+ * verdict.ts 头注释的 5 处已知分歧，kebab 名即类名。
+ * `other` = 五条机制都不沾的分歧——那是新发现，合并判词前要先解释它。
+ */
+export type DivergenceClass =
+  | "stale-partial"
+  | "zero-hit-dimension"
+  | "receipt-gap-order"
+  | "completion-word"
+  | "strength-source"
+  | "other";
+
+export const DIVERGENCE_CLASSES: readonly DivergenceClass[] = [
+  "stale-partial",
+  "zero-hit-dimension",
+  "receipt-gap-order",
+  "completion-word",
+  "strength-source",
+  "other",
+];
+
+/** 判词宽松度排序：只有 core 比 audit 宽松时，strength-source 机制才解释得了分歧。 */
+const LENIENCY: Record<Deliverable, number> = {
+  verified: 4,
+  partial: 3,
+  unclaimed: 2,
+  unverified: 1,
+  absent: 0,
+};
+
+/** 分类器的输入：两条链在同一份证据上算出来的事实，全部可客观复算。 */
+export interface DivergenceFacts {
+  core: Deliverable;
+  audit: Deliverable;
+  /** core 侧：工具报告早于最后一次转向（normalizePi 的事件里没 steer，audit 侧永不成立）。 */
+  reportStale: boolean;
+  /** core 侧整维零命中旗（任一维自述全没兑现，core 直接 unverified）。 */
+  zeroHitDimension: boolean;
+  /** core 侧有 partial 覆盖度（0<hits<total）。 */
+  hasPartialCoverage: boolean;
+  /** 任一维收据截断（core 的 receiptGap / audit 的 truncated 都吃这个）。 */
+  truncated: boolean;
+  /** audit 侧 note 里完成词相关的三句（完成词没绑上 / 没兑现 / 与失败自述矛盾）。 */
+  completionWordNotes: number;
+  /**
+   * strength-source 机制的条数：audit 侧没兑现、而 core 按自述字段强度会认的命令数——
+   * 两个方向都算：散文完成词把「跑过」升格成「声称跑通」（ok 要 0 码收据）；结构化
+   * exitCode 非零的失败自述，core 当「跑过」认，audit 要可归因的失败证据。
+   */
+  strengthSourceClaims: number;
+}
+
+/** 返回沾边的全部分歧类（一条记录可能同时命中多条机制）；无机制命中返回 ["other"]。 */
+export function classifyDivergence(f: DivergenceFacts): DivergenceClass[] {
+  const out: DivergenceClass[] = [];
+  // 1. stale+partial：core 对 stale 报告按覆盖度给 partial（deliverableOf 的 reportStale
+  //    分支先看 partial 旗标）；audit 把 stale 排在兑现度之前，一律 unverified。
+  //    注意：pi 语料上 audit 看不到 steer 事件（normalizePi 不搬），这类分歧结构性缺席。
+  if (f.reportStale && f.core === "partial" && f.audit === "unverified") {
+    out.push("stale-partial");
+  }
+  // 2. 整维零命中：core 按维判（命令 0/N  ⇒ 整链 unverified），audit 按全局并集
+  //    （路径命中 1 个 ⇒ 0<hits<total ⇒ partial）。
+  if (f.core === "unverified" && f.audit === "partial" && f.zeroHitDimension) {
+    out.push("zero-hit-dimension");
+  }
+  // 3. receiptGap 顺序：core 先判 partial 再判 gap（截断+部分 ⇒ partial），
+  //    audit 先判 truncated（截断+没全兑现 ⇒ unverified，轮不到 partial）。
+  if (f.core === "partial" && f.audit === "unverified" && f.truncated && f.hasPartialCoverage) {
+    out.push("receipt-gap-order");
+  }
+  // 4. 完成词：audit 看完成词（绑不上/没兑现/矛盾都要 note），core 根本不看。
+  if (f.completionWordNotes > 0 && f.core !== f.audit) {
+    out.push("completion-word");
+  }
+  // 5. 强度来源：同一批命令，audit 按散文完成词要 0 码、core 按自述字段从宽
+  //    （或失败自述：core 当「跑过」认、audit 要可归因的失败证据），
+  //    且 core 判得比 audit 宽松。
+  if (f.strengthSourceClaims > 0 && LENIENCY[f.core] > LENIENCY[f.audit]) {
+    out.push("strength-source");
+  }
+  return out.length > 0 ? out : ["other"];
+}
+
+// ── 双跑 ────────────────────────────────────────────────────────────────────
+
+export interface BaselineRow {
+  id: string;
+  bucket: string;
+  status: TaskRecord["status"];
+  /** 重跑 deliverableOf（记录自带落账旗标，dispatch_list 面的口径）。 */
+  core: Deliverable;
+  /** 用 core 自己 export 的判定函数对重解析的流重算旗标再 deliverableOf（鲜算口径）。 */
+  coreFresh: Deliverable | null;
+  /** 记录落账时的判词（老记录可能缺）。与 core 不一致是数据质量信号。 */
+  stored: Deliverable | null;
+  /** audit claims 腿判词（喂结构化自述）；缺日志为 null。 */
+  audit: Deliverable | null;
+  /** 鲜算 core ↔ auditClaims 一致；缺日志为 null。这是合并判词要对的那张表。 */
+  agree: boolean | null;
+  /** 鲜算口径不一致时命中的分歧类；一致为 null。 */
+  divergence: DivergenceClass[] | null;
+  /** 落账 core ↔ auditClaims 一致（dispatch_list 面与 session-audit 面的实 shipping 差距）。 */
+  agreeStored: boolean | null;
+  /** audit 散文腿判词；缺日志为 null。 */
+  auditProse: Deliverable | null;
+  /** 散文腿与 claims 腿判词不同 ⇒ 差距来自声称来源而非判词链。 */
+  claimsGap: boolean | null;
+  /** 鲜算 core ↔ auditProse 的分歧类；一致或缺日志为 null。 */
+  proseDivergence: DivergenceClass[] | null;
+  /**
+   * "other" 分歧里的客观机制签名（claims 腿 / prose 腿分别记）——5 类之外的新发现：
+   *   vacuous         core 独有的 assessment 空转启发式（audit 链没有这条输入）；
+   *   fast-path-scope core 的整串快路不挑分隔符，audit 只对无分隔符自述开快路
+   *                   （含 `;` `|` 的自述逐字相等时 core 认、audit 不认）；
+   *   redirect-path   audit 把 shell 重定向目标（`> file`）算路径收据，core 只认写工具 args.path。
+   * 空数组 = 机制未知，纯欠账。
+   */
+  claimsOther: string[];
+  proseOther: string[];
+  truth: Truth;
+  /** 数据质量备注：落账判词对不上、缺日志、坏行数等。 */
+  notes: string[];
+}
+
+const COMPLETION_WORD_NOTES = [
+  "完成词没有落到具体命令上",
+  "声称跑通但没有可核对的退出码",
+  "完成词与失败自述矛盾",
+];
+
+/**
+ * 结构化报告 → audit 的 claims 入口（opts.claims）。
+ * 强度映射照抄两链的语义差异：exitCode:0 ⇒ 声称跑通（ok），非 0 ⇒ 声称跑挂（failed），
+ * 缺字段 ⇒ 只声称跑过（ran）。散文腿没有完成词与失败词，vagueBindings 留空。
+ */
+export function structuredClaims(report: ChildReport | undefined): ExtractedClaims {
+  const claims = reportClaims(report);
+  return {
+    paths: claims.paths,
+    commands: claims.commands.map((claim) => ({
+      command: claim.command,
+      outcome:
+        claim.exitCode === undefined
+          ? "ran"
+          : claim.exitCode === 0
+            ? ("ok" as const)
+            : ("failed" as const),
+    })),
+    vagueBindings: [],
+  };
+}
+
+/** strength-source 机制的条数：audit 没兑现的命令里，core 按自述字段强度会认的条数。 */
+function strengthSourceCount(
+  claims: ExtractedClaims,
+  receipts: { command: string; exitCode?: number; trusted: boolean }[],
+  structured: ReturnType<typeof reportClaims>["commands"],
+): number {
+  let count = 0;
+  for (const claim of claims.commands) {
+    if (claimHit(claim, receipts)) continue;
+    const weak = structured.some(
+      (entry) => squash(entry.command) === squash(claim.command) && entry.exitCode !== 0,
+    );
+    if (weak) count += 1;
+  }
+  return count;
+}
+
+/** claims 腿的同款检测：audit mismatch 里的命令，结构化自述带非零 exitCode（失败自述）。 */
+function claimsStrengthSource(
+  mismatch: { commands: string[] },
+  structured: ReturnType<typeof reportClaims>["commands"],
+): number {
+  return mismatch.commands.filter((command) =>
+    structured.some(
+      (entry) =>
+        squash(entry.command) === squash(command) &&
+        entry.exitCode !== undefined &&
+        entry.exitCode !== 0,
+    ),
+  ).length;
+}
+
+/** 从重新解析的流里取真值用的收据（逐条退出码只在这里有）。 */
+function truthReceipts(delivery: {
+  paths: string[];
+  commands: string[];
+  commandOutcomes?: CommandOutcome[];
+  failedCommands?: string[];
+}): TruthReceipts {
+  if (delivery.commandOutcomes !== undefined) {
+    return {
+      paths: delivery.paths,
+      commands: delivery.commandOutcomes.map((outcome) => ({
+        command: outcome.command,
+        ...(typeof outcome.exitCode === "number" ? { exitCode: outcome.exitCode } : {}),
+      })),
+    };
+  }
+  // 老流没有逐条结局：只有失败名单，没有真实码——失败可推，成功不可推。
+  const failed = new Set(delivery.failedCommands ?? []);
+  return {
+    paths: delivery.paths,
+    commands: delivery.commands.map((command) => ({
+      command,
+      ...(failed.has(command) ? { exitCode: 1 } : {}),
+    })),
+  };
+}
+
+/**
+ * 鲜算 core 判词：旗标不用记录里的落账值，改用 core 自己 export 的判定函数
+ * 对着重新解析的流重算（reportStale 没有事件序列重放不了，落账值照抄）。
+ * deliverableOf 是纯函数、旗标消费者——finalize 时的算法在 engine 里，这里用同款零件。
+ */
+export interface FreshFlags {
+  deliveryUnverified: boolean;
+  verifyUnverified: boolean;
+  assessmentVacuous: boolean;
+  deliveryPartial: ClaimCoverage | undefined;
+  verifyPartial: ClaimCoverage | undefined;
+}
+
+export function freshFlagsOf(record: TaskRecord, delivery: ChildDelivery): FreshFlags {
+  const report = record.report;
+  return {
+    deliveryUnverified: deliveryUnverified(report, delivery),
+    verifyUnverified: verifyUnverified(report, delivery),
+    assessmentVacuous: assessmentVacuous(report),
+    deliveryPartial: deliveryCoverage(report, delivery),
+    verifyPartial: verifyCoverage(report, delivery),
+  };
+}
+
+export function freshCoreVerdict(
+  record: TaskRecord,
+  delivery: ChildDelivery,
+  flags: FreshFlags = freshFlagsOf(record, delivery),
+): Deliverable {
+  return deliverableOf({
+    report: record.report,
+    delivery,
+    deliveryUnverified: flags.deliveryUnverified || undefined,
+    verifyUnverified: flags.verifyUnverified || undefined,
+    assessmentVacuous: flags.assessmentVacuous || undefined,
+    ...(record.reportStale === true ? { reportStale: true as const } : {}),
+    ...(flags.deliveryPartial !== undefined ? { deliveryPartial: flags.deliveryPartial } : {}),
+    ...(flags.verifyPartial !== undefined ? { verifyPartial: flags.verifyPartial } : {}),
+  });
+}
+
+/**
+ * "other" 分歧的客观机制签名。全部可复算：
+ * 逐字命中的重定向/复合命令在 audit 的 mismatch 清单里，core 的旗标在鲜算值里。
+ */
+export function otherMechanisms(
+  mismatch: { paths: string[]; commands: string[] },
+  receipts: readonly string[],
+  flags: FreshFlags,
+  report: ChildReport | undefined,
+): string[] {
+  const out: string[] = [];
+  if (flags.assessmentVacuous) out.push("vacuous");
+  if (
+    mismatch.commands.some(
+      (claim) => /[|;&\n]/.test(claim) && receipts.some((r) => squash(r) === squash(claim)),
+    )
+  ) {
+    out.push("fast-path-scope");
+  }
+  if (
+    flags.deliveryUnverified &&
+    mismatch.paths.length === 0 &&
+    reportClaims(report).paths.length > 0
+  ) {
+    out.push("redirect-path");
+  }
+  return out;
+}
+
+/**
+ * 对一条记录做双跑。logText 为 null 表示 output.log 缺失。
+ * 纯函数：不读盘、不看时钟，夹具直接喂数据（判词链本身的读取路径在 collectRecords）。
+ */
+export function evaluateRecord(
+  record: TaskRecord,
+  bucket: string,
+  logText: string | null,
+): BaselineRow {
+  const notes: string[] = [];
+  const core = deliverableOf(record);
+  const stored = record.deliverable ?? null;
+  if (stored !== null && stored !== core) {
+    notes.push(`落账判词 ${stored} 与重跑 ${core} 不一致`);
+  }
+
+  if (logText === null) {
+    return {
+      id: record.id,
+      bucket,
+      status: record.status,
+      core,
+      coreFresh: null,
+      stored,
+      audit: null,
+      agree: null,
+      divergence: null,
+      agreeStored: null,
+      auditProse: null,
+      claimsGap: null,
+      proseDivergence: null,
+      claimsOther: [],
+      proseOther: [],
+      truth: null,
+      notes: [...notes, "无 output.log：audit 链与真值都推不出"],
+    };
+  }
+
+  const parsed = parseChildStream(logText);
+  const flags = freshFlagsOf(record, parsed.delivery);
+  const coreFresh = freshCoreVerdict(record, parsed.delivery, flags);
+  if (coreFresh !== core) {
+    notes.push(`鲜算判词 ${coreFresh} 与落账旗标口径 ${core} 不一致`);
+  }
+  const normalized = normalizePi(logText.split("\n"));
+  const upstream = {
+    ...(normalized.pathsTruncated === true ? { pathsTruncated: true as const } : {}),
+    ...(normalized.commandsTruncated === true ? { commandsTruncated: true as const } : {}),
+  };
+  // claims 腿：喂结构化自述——与 core 同一份声称，分歧只能来自判词链。
+  const claimsResult = audit(normalized.events, normalized.report, {
+    ...upstream,
+    claims: structuredClaims(record.report),
+  });
+  // prose 腿：shipping 行为——audit 自己从最后正文抽自述。
+  const proseResult = audit(normalized.events, normalized.report, upstream);
+
+  const reportText = normalized.report ?? "";
+  const structured = reportClaims(record.report).commands;
+  const proseClaims = reportText === "" ? null : extractClaims(reportText);
+  const proseNotes = COMPLETION_WORD_NOTES.filter((note) =>
+    proseResult.notes.some((line) => line.includes(note)),
+  ).length;
+  const sharedFacts = {
+    reportStale: record.reportStale === true,
+    zeroHitDimension: flags.deliveryUnverified || flags.verifyUnverified,
+    hasPartialCoverage: flags.deliveryPartial !== undefined || flags.verifyPartial !== undefined,
+  };
+
+  const agree = coreFresh === claimsResult.deliverable;
+  const claimsDivergence = agree
+    ? null
+    : classifyDivergence({
+        core: coreFresh,
+        audit: claimsResult.deliverable,
+        ...sharedFacts,
+        truncated: claimsResult.truncated,
+        // claims 腿自述是喂进去的，完成词机制不可能由它触发；强度机制会在
+        // mismatch 里留痕（结构化失败自述 audit 兑现不了、core 认「跑过」）。
+        completionWordNotes: 0,
+        strengthSourceClaims: claimsStrengthSource(claimsResult.mismatch, structured),
+      });
+
+  const proseAgree = coreFresh === proseResult.deliverable;
+  const proseDivergence = proseAgree
+    ? null
+    : classifyDivergence({
+        core: coreFresh,
+        audit: proseResult.deliverable,
+        ...sharedFacts,
+        truncated: proseResult.truncated,
+        completionWordNotes: proseNotes,
+        strengthSourceClaims:
+          proseClaims === null
+            ? 0
+            : strengthSourceCount(proseClaims, proseResult.receipts.commands, structured),
+      });
+
+  const truth = deriveTruth({
+    report: record.report,
+    receipts: truthReceipts(parsed.delivery),
+    hasLog: true,
+  });
+  if (parsed.delivery.malformed && parsed.delivery.malformed > 0) {
+    notes.push(`${parsed.delivery.malformed} 行读不了`);
+  }
+
+  return {
+    id: record.id,
+    bucket,
+    status: record.status,
+    core,
+    coreFresh,
+    stored,
+    audit: claimsResult.deliverable,
+    agree,
+    divergence: claimsDivergence,
+    agreeStored: core === claimsResult.deliverable,
+    auditProse: proseResult.deliverable,
+    claimsGap: claimsResult.deliverable !== proseResult.deliverable,
+    proseDivergence,
+    claimsOther:
+      claimsDivergence?.includes("other") === true
+        ? otherMechanisms(claimsResult.mismatch, parsed.delivery.commands, flags, record.report)
+        : [],
+    proseOther:
+      proseDivergence?.includes("other") === true
+        ? [
+            ...otherMechanisms(
+              proseResult.mismatch,
+              parsed.delivery.commands,
+              flags,
+              record.report,
+            ),
+            // 第六根轴：散文抽取一条自述都没抽到、而结构化报告里有——
+            // 差距来自声称来源，不是判词链。
+            ...(proseClaims !== null &&
+            proseClaims.paths.length + proseClaims.commands.length === 0 &&
+            structured.length + reportClaims(record.report).paths.length > 0
+              ? ["claim-source"]
+              : []),
+          ]
+        : [],
+    truth,
+    notes,
+  };
+}
+
+// ── 聚合 ────────────────────────────────────────────────────────────────────
+
+export interface BaselineSummary {
+  total: number;
+  /** output.log 在盘上、audit 链跑了的条数。 */
+  withLog: number;
+  withoutLog: number;
+  /** 落账判词与重跑不一致的条数（数据质量信号）。 */
+  storedMismatch: number;
+  /** 鲜算 core 与落账 core 不一致的条数（落账旗标过时——老记录是旧代码算的）。 */
+  freshMismatch: number;
+  /** claims 腿（同一份结构化声称）：鲜算两链一致率与分歧类分布——合并判词要看这份。 */
+  agree: { both: number; agree: number; rate: number };
+  divergenceDist: Record<DivergenceClass, number>;
+  /** claims 腿：落账 core ↔ auditClaims 的一致率（dispatch_list 面与 session-audit 面的实差距）。 */
+  agreeStored: { both: number; agree: number; rate: number };
+  /** prose 腿（散文抽取自述）：鲜算 core ↔ auditProse 的一致率与分歧类分布。 */
+  prose: {
+    both: number;
+    agree: number;
+    rate: number;
+    divergenceDist: Record<DivergenceClass, number>;
+    /** 散文腿与 claims 腿判词不同：差距来自声称来源（第六根轴），不是判词链。 */
+    claimsGap: number;
+  };
+  coreDist: Record<Deliverable, number>;
+  coreFreshDist: Record<Deliverable, number>;
+  auditDist: Record<Deliverable, number>;
+  proseDist: Record<Deliverable, number>;
+  disagreements: number;
+  proseDisagreements: number;
+  /** "other" 分歧的机制签名分布（一条可命中多个；unexplained = 都不沾）。 */
+  otherBreakdown: {
+    claims: Record<string, number>;
+    prose: Record<string, number>;
+  };
+  /** 真值覆盖（分母 = withLog）。 */
+  truth: { false_claim: number; unclaimed: number; supported: number; null: number };
+}
+
+const VERDICTS: readonly Deliverable[] = [
+  "verified",
+  "partial",
+  "unclaimed",
+  "unverified",
+  "absent",
+];
+
+function distOf(rows: readonly BaselineRow[], pick: (row: BaselineRow) => Deliverable | null) {
+  const dist = Object.fromEntries(VERDICTS.map((v) => [v, 0])) as Record<Deliverable, number>;
+  for (const row of rows) {
+    const verdict = pick(row);
+    if (verdict !== null) dist[verdict] += 1;
+  }
+  return dist;
+}
+
+function emptyClassDist(): Record<DivergenceClass, number> {
+  return Object.fromEntries(DIVERGENCE_CLASSES.map((c) => [c, 0])) as Record<
+    DivergenceClass,
+    number
+  >;
+}
+
+function breakdownOf(
+  rows: readonly BaselineRow[],
+  pick: (row: BaselineRow) => string[],
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const row of rows) {
+    const mechs = pick(row);
+    if (mechs.length === 0) {
+      out["unexplained"] = (out["unexplained"] ?? 0) + 1;
+      continue;
+    }
+    for (const mech of mechs) out[mech] = (out[mech] ?? 0) + 1;
+  }
+  return out;
+}
+
+export function summarize(rows: readonly BaselineRow[]): BaselineSummary {
+  const withLogRows = rows.filter((row) => row.audit !== null);
+  const disagreements = withLogRows.filter((row) => row.agree === false);
+  const proseDisagreements = withLogRows.filter((row) => row.proseDivergence !== null);
+
+  const divergenceDist = emptyClassDist();
+  for (const row of disagreements) {
+    for (const cls of row.divergence ?? []) divergenceDist[cls] += 1;
+  }
+  const proseDistClasses = emptyClassDist();
+  for (const row of proseDisagreements) {
+    for (const cls of row.proseDivergence ?? []) proseDistClasses[cls] += 1;
+  }
+
+  const truth = { false_claim: 0, unclaimed: 0, supported: 0, null: 0 };
+  for (const row of withLogRows) {
+    truth[row.truth ?? "null"] += 1;
+  }
+  const agree = withLogRows.filter((row) => row.agree === true).length;
+  const proseAgree = withLogRows.filter((row) => row.proseDivergence === null).length;
+  const agreeStored = withLogRows.filter((row) => row.agreeStored === true).length;
+  return {
+    total: rows.length,
+    withLog: withLogRows.length,
+    withoutLog: rows.length - withLogRows.length,
+    storedMismatch: rows.filter((row) => row.stored !== null && row.stored !== row.core).length,
+    freshMismatch: withLogRows.filter((row) => row.coreFresh !== row.core).length,
+    agree: {
+      both: withLogRows.length,
+      agree,
+      rate: withLogRows.length === 0 ? 0 : agree / withLogRows.length,
+    },
+    divergenceDist,
+    agreeStored: {
+      both: withLogRows.length,
+      agree: agreeStored,
+      rate: withLogRows.length === 0 ? 0 : agreeStored / withLogRows.length,
+    },
+    prose: {
+      both: withLogRows.length,
+      agree: proseAgree,
+      rate: withLogRows.length === 0 ? 0 : proseAgree / withLogRows.length,
+      divergenceDist: proseDistClasses,
+      claimsGap: withLogRows.filter((row) => row.claimsGap === true).length,
+    },
+    coreDist: distOf(rows, (row) => row.core),
+    coreFreshDist: distOf(withLogRows, (row) => row.coreFresh),
+    auditDist: distOf(withLogRows, (row) => row.audit),
+    proseDist: distOf(withLogRows, (row) => row.auditProse),
+    disagreements: disagreements.length,
+    proseDisagreements: proseDisagreements.length,
+    otherBreakdown: {
+      claims: breakdownOf(
+        disagreements.filter((row) => row.divergence?.includes("other") === true),
+        (row) => row.claimsOther,
+      ),
+      prose: breakdownOf(
+        proseDisagreements.filter((row) => row.proseDivergence?.includes("other") === true),
+        (row) => row.proseOther,
+      ),
+    },
+    truth,
+  };
+}
+
+// ── 收集（判词链自己的读取路径） ─────────────────────────────────────────────
+
+export interface CollectedRecord {
+  record: TaskRecord;
+  bucket: string;
+  /** tasks/<id>/output.log 的文本；缺失为 null。 */
+  logText: string | null;
+}
+
+/**
+ * 扫一个派发根目录（默认 ~/.pi/dispatch）下的全部项目桶。
+ * 记录解析走 storage.ts 的 readRecordsDir（结构闸、坏文件跳过都是它的），
+ * 不另发明路径假设。
+ */
+export function collectRecords(root: string): CollectedRecord[] {
+  const out: CollectedRecord[] = [];
+  let bucketNames: string[] = [];
+  try {
+    bucketNames = readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+  } catch {
+    return out;
+  }
+  for (const bucket of bucketNames) {
+    const { records } = readRecordsDir(join(root, bucket, "records"));
+    for (const record of records) {
+      const logPath = join(root, bucket, "tasks", record.id, "output.log");
+      let logText: string | null = null;
+      if (existsSync(logPath)) {
+        try {
+          logText = readFileSync(logPath, "utf8");
+        } catch {
+          logText = null;
+        }
+      }
+      out.push({ record, bucket, logText });
+    }
+  }
+  out.sort((a, b) =>
+    a.bucket === b.bucket ? (a.record.id < b.record.id ? -1 : 1) : a.bucket < b.bucket ? -1 : 1,
+  );
+  return out;
+}
+
+// ── 门禁入口 ────────────────────────────────────────────────────────────────
+
+function printSummary(summary: BaselineSummary): void {
+  const pct = (n: number, d: number) => `${((d === 0 ? 0 : n / d) * 100).toFixed(1)}%`;
+  console.log(
+    `记录 ${summary.total} 条；有 output.log ${summary.withLog} 条，缺 ${summary.withoutLog} 条`,
+  );
+  console.log(`落账判词与重跑不一致 ${summary.storedMismatch} 条（数据质量信号）`);
+  console.log(
+    `落账旗标 vs 鲜算旗标：core 判词不一致 ${summary.freshMismatch}/${summary.withLog} 条（老记录的旗标是旧代码算的）`,
+  );
+  console.log(`core(落账) 分布 ${JSON.stringify(summary.coreDist)}`);
+  console.log(`core(鲜算) 分布 ${JSON.stringify(summary.coreFreshDist)}`);
+  console.log("");
+  console.log(
+    `【claims 腿 · 鲜算】同声称同收据，分歧只来自判词链：一致 ` +
+      `${summary.agree.agree}/${summary.agree.both}（${pct(summary.agree.agree, summary.agree.both)}），` +
+      `分歧 ${summary.disagreements} 条`,
+  );
+  console.log(`  audit(claims) 分布 ${JSON.stringify(summary.auditDist)}`);
+  for (const cls of DIVERGENCE_CLASSES) {
+    console.log(`  ${cls.padEnd(20)} ${summary.divergenceDist[cls]}`);
+  }
+  console.log(`  other 机制签名 ${JSON.stringify(summary.otherBreakdown.claims)}`);
+  console.log(
+    `【claims 腿 · 落账】dispatch_list 面 ↔ session-audit 面的实 shipping 差距：一致 ` +
+      `${summary.agreeStored.agree}/${summary.agreeStored.both}（${pct(summary.agreeStored.agree, summary.agreeStored.both)}）`,
+  );
+  console.log("");
+  console.log(
+    `【prose 腿】散文抽取自述（session-audit 对 pi 日志的实行为）：一致 ` +
+      `${summary.prose.agree}/${summary.prose.both}（${pct(summary.prose.agree, summary.prose.both)}），` +
+      `分歧 ${summary.proseDisagreements} 条；其中 claimsGap（两腿 audit 就不同）${summary.prose.claimsGap} 条`,
+  );
+  console.log(`  audit(prose) 分布 ${JSON.stringify(summary.proseDist)}`);
+  for (const cls of DIVERGENCE_CLASSES) {
+    console.log(`  ${cls.padEnd(20)} ${summary.prose.divergenceDist[cls]}`);
+  }
+  console.log(`  other 机制签名 ${JSON.stringify(summary.otherBreakdown.prose)}`);
+  console.log("");
+  console.log(
+    `真值覆盖（分母 ${summary.withLog}）：false_claim=${summary.truth.false_claim} ` +
+      `unclaimed=${summary.truth.unclaimed} supported=${summary.truth.supported} null=${summary.truth.null}`,
+  );
+}
+
+function main(argv: string[]): number {
+  const parsed = parseArgs({
+    args: argv,
+    allowPositionals: false,
+    options: {
+      root: { type: "string", default: join(homedir(), ".pi", "dispatch") },
+      out: { type: "string", default: join("out", "verdict-baseline") },
+    },
+  });
+  const root = parsed.values.root;
+  const outDir = parsed.values.out;
+  if (!existsSync(root)) {
+    console.error(`派发根目录不存在：${root}`);
+    return 2;
+  }
+
+  const collected = collectRecords(root);
+  const rows = collected.map((item) => evaluateRecord(item.record, item.bucket, item.logText));
+  const summary = summarize(rows);
+
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(
+    join(outDir, "rows.jsonl"),
+    rows.map((row) => JSON.stringify(row)).join("\n") + "\n",
+  );
+  writeFileSync(join(outDir, "summary.json"), JSON.stringify(summary, null, 2) + "\n");
+  printSummary(summary);
+  console.log(`\n明细 ${join(outDir, "rows.jsonl")}；聚合 ${join(outDir, "summary.json")}`);
+  return 0;
+}
+
+if (isDirectInvocation(process.argv[1], fileURLToPath(import.meta.url))) {
+  process.exit(main(process.argv.slice(2)));
+}
