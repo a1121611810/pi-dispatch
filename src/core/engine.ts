@@ -1266,6 +1266,8 @@ export class TaskEngine {
       receiptTruncated: record.receiptTruncated,
       assessmentVacuous: record.assessmentVacuous,
       deliverable: record.deliverable,
+      // 判词链的附加事实（note）——父方靠它分清「没干成」与「没东西可核」。
+      ...(record.notes && record.notes.length > 0 ? { notes: record.notes } : {}),
       deliveryPartial: record.deliveryPartial,
       verifyPartial: record.verifyPartial,
       outputTruncated: record.outputTruncated ?? false,

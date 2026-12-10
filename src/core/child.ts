@@ -1116,9 +1116,11 @@ function normalizeUsage(usage: ChildUsage | undefined): ChildUsage | undefined {
 // 判词的唯一实现在 src/audit/verdict.ts（单一源：收据层 + 兜底散文层 → 单一 Verdict），
 // core 侧只留适配器（src/audit/verdict-core.ts：记录 → VerdictFacts）。
 // 这里只做再导出，保持既有调用方（engine / registry / 通知 / 测试 / 基线工具）的 import 路径不变。
-export { assessmentVacuous } from "../audit/verdict.ts";
+export { assessmentVacuous, NO_AUDITABLE_SURFACE_NOTE } from "../audit/verdict.ts";
 export {
   deliverableOf,
+  deliverableNotesOf,
+  deliverableVerdictOf,
   deliveryCoverage,
   deliveryUnverified,
   receiptGap,

@@ -333,6 +333,12 @@ export interface TaskRecord {
   /** 交付判词：退出码之外的第二条轴，定终态时算一次 */
   deliverable?: Deliverable;
   /**
+   * 判词链的附加事实（note）——与 deliverable 同一次算出（deliverableVerdictOf）。
+   * 只加事实、不改判词。父方靠它分清「没干成」与「没东西可核」
+   * （第七阶段：`no auditable surface`）。
+   */
+  notes?: string[];
+  /**
    * 判词口径版本（VERDICT_VERSION，registry 落账时写）。缺省 = 1（合并前旧口径）——
    * 读面据此识别老结论；单一源下 deliverableOf 读时重算，老记录的两套结论不并存。
    */
@@ -406,6 +412,8 @@ export interface DispatchResult {
   assessmentVacuous?: boolean;
   /** 交付判词：退出码之外的第二条轴 */
   deliverable?: Deliverable;
+  /** 判词链的附加事实（note；与 deliverable 同一次算出） */
+  notes?: string[];
   /** 改动自述只对上一部分 */
   deliveryPartial?: ClaimCoverage;
   /** 自检自述只对上一部分 */

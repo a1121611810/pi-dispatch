@@ -10,7 +10,8 @@ import { audit, verdictOf, type CommandReceipt, type SessionEvent } from "../src
 import type { ExtractedClaims } from "../src/audit/index.ts";
 import { collectReceipts } from "../src/audit/index.ts";
 import { deliverableFactsOf, receiptsOf } from "../src/audit/verdict-core.ts";
-import { deliverableOf, parseChildStream } from "../src/core/child.ts";
+import { NO_AUDITABLE_SURFACE_NOTE } from "../src/audit/verdict.ts";
+import { deliverableNotesOf, deliverableOf, parseChildStream } from "../src/core/child.ts";
 import type { ChildDelivery, ChildReport, Deliverable } from "../src/core/types.ts";
 
 // ── 夹具原料 ────────────────────────────────────────────────────────────────
@@ -325,4 +326,53 @@ test("规则 4：在线 / 离线 / 裁判表三处对重定向写盘证据给同
     // 裁判表：真值收据的路径 = 在线解析出的 delivery.paths
     assert.deepEqual(truthPathsOf({ paths: online }), expected, `裁判表口径不符：${command}`);
   }
+});
+
+// ── 第七阶段：「无可核面」note（no auditable surface） ──────────────────────
+//
+// 这一笔任务压根没有可核对的东西——零自述、零路径收据、零命令收据。
+// 它不是「没干成」（退出码那一轴说了算），也不是「说了但核不上」（unverified）。
+// 父方看到 unverified / unclaimed 会误读成后者，所以判词链多记一条 note：
+// **只加 note，不改判词**（五档判词与 CLI 退出码表都不动）。
+
+test("无可核面：零自述 + 零收据 ⇒ 两个面都多一条 note（判词不动）", () => {
+  const d = delivery({ textChars: 10 });
+  const r = report();
+  // 判词一档没动：仍然是 unclaimed（有报告、零自述）。
+  assert.equal(deliverableOf({ report: r, delivery: d }), "unclaimed");
+  assert.deepEqual(deliverableNotesOf({ report: r, delivery: d }), [NO_AUDITABLE_SURFACE_NOTE]);
+  // 离线面同一份证据：同一条 note。
+  const offline = audit(eventsOf(d), r.summary, { claims: claimsOf(r) });
+  assert.equal(offline.deliverable, "unclaimed");
+  assert.ok(offline.notes.includes(NO_AUDITABLE_SURFACE_NOTE), "离线面也要有这条 note");
+});
+
+test("无可核面：跑了只读命令 ⇒ 不触发（有命令收据就不是「没东西可核」）", () => {
+  // 边界（Owner 抽检样本 #1/#5/#7/#10）：无报告但有 9~15 条只读收据
+  // ⇒ 那是「干活没交报告」，不是「没东西可核」。
+  const d = delivery({
+    commands: ["ls"],
+    commandOutcomes: [{ command: "ls", exitCode: 0, outcome: "ok" }],
+  });
+  assert.deepEqual(deliverableNotesOf({ report: undefined, delivery: d }), []);
+  assert.deepEqual(deliverableNotesOf({ report: report(), delivery: d }), []);
+});
+
+test("无可核面：有自述 ⇒ 不触发（那是「说了核不上」，unverified 的活）", () => {
+  const d = delivery();
+  const notes = deliverableNotesOf({ report: report({ files_touched: ["a.ts"] }), delivery: d });
+  assert.deepEqual(notes, [], "有自述零命中：判词 unverified，不加「无可核面」");
+});
+
+test("无可核面：收据被截断 ⇒ 不触发（证据不全 ≠ 没东西可核）", () => {
+  const notes = deliverableNotesOf({
+    report: report(),
+    delivery: delivery({ pathsTruncated: true, commandsTruncated: true }),
+  });
+  assert.deepEqual(notes, []);
+});
+
+test("无可核面：收据本体缺席 ⇒ 不判（没有快照 ≠ 孩子没跑过东西）", () => {
+  // core 侧 delivery 缺失 = 账上没有收据，不是「孩子什么都没跑」。
+  assert.deepEqual(deliverableNotesOf({ report: undefined, delivery: undefined }), []);
 });

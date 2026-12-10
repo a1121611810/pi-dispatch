@@ -175,8 +175,10 @@ export function deliverableFactsOf(record: DeliverableInput): VerdictFacts {
     textChars: delivery?.textChars ?? 0,
     hasBody: true, // 收到了 report 对象 = 有报告（正文长度只参与 absent 判定）
     hasPathReceipts: (delivery?.paths?.length ?? 0) > 0,
+    hasCommandReceipts: receipts.commands.length > 0,
     hasReceipts: delivery !== undefined,
     pathsTruncated: delivery?.pathsTruncated === true,
+    commandsTruncated: delivery?.commandsTruncated === true,
     stale: record.reportStale === true,
     deliveryUnverified:
       paths.length > 0 && delivery?.pathsTruncated !== true && pathHitList.length === 0,
@@ -198,10 +200,30 @@ export function deliverableFactsOf(record: DeliverableInput): VerdictFacts {
 }
 
 /**
+ * 判词 + note（**同一次计算**）：note 是判词链产出的附加事实，只加事实、不改判词。
+ * 第七阶段「无可核面」那条 note 靠这条路从判词对象走到父方看得见的面
+ * （记录 / 通知 / dispatch_list）——不另开一条算口径。
+ */
+export function deliverableVerdictOf(record: DeliverableInput): {
+  deliverable: Deliverable;
+  notes: string[];
+} {
+  const facts = deliverableFactsOf(record);
+  const deliverable = verdictOf(facts);
+  // verdictOf 往 facts.notes 里追加（链上的 note 都落这儿）——取的就是这一份。
+  return { deliverable, notes: facts.notes };
+}
+
+/**
  * 交付判词。退出码只说进程怎么了，这一列说交付有没有实测支撑——两条轴分开记。
  * 只在定终态时算一次（registry 是唯一合法写入者），永不改 status。
  * 唯一实现在 src/audit/verdict.ts；本函数只把记录映射成那条链要的同一份输入。
  */
 export function deliverableOf(record: DeliverableInput): Deliverable {
-  return verdictOf(deliverableFactsOf(record));
+  return deliverableVerdictOf(record).deliverable;
+}
+
+/** 判词链给出的 note 清单（父方可见的那一份）。与 deliverableOf 同源同算。 */
+export function deliverableNotesOf(record: DeliverableInput): string[] {
+  return deliverableVerdictOf(record).notes;
 }

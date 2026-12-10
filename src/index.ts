@@ -9,7 +9,12 @@ import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
 import { changelogTransformer } from "./changelog.ts";
 import { BLACKBOARD_READ, BLACKBOARD_WRITE, BlackboardStore } from "./core/blackboard.ts";
 import { cacheWarmingDecision } from "./core/cache-warming.ts";
-import { CHILD_REPORT_SCHEMA, CHILD_REPORT_TOOL_NAME, parseChildStream } from "./core/child.ts";
+import {
+  CHILD_REPORT_SCHEMA,
+  CHILD_REPORT_TOOL_NAME,
+  NO_AUDITABLE_SURFACE_NOTE,
+  parseChildStream,
+} from "./core/child.ts";
 import { TaskEngine } from "./core/engine.ts";
 import { parseDepth } from "./core/gates.ts";
 import { NotificationCenter } from "./core/notifications.ts";
@@ -437,6 +442,9 @@ export function deliver(pi: ExtensionAPI, notifications: NotificationCenter): vo
     const text = batch
       .map((n) => {
         const partial = n.deliveryPartial ?? n.verifyPartial;
+        // 判词链的附加事实（note）：父方靠它分清「没干成」与「没东西可核」。
+        const notes = n.notes ?? [];
+        const rest = notes.filter((note) => note !== NO_AUDITABLE_SURFACE_NOTE);
         const hint = [
           // 「空跑」是成功才有的说法：退出码 0 却什么都没交。失败的调用说这句是在报假账。
           n.deliverable === "absent"
@@ -457,6 +465,12 @@ export function deliver(pi: ExtensionAPI, notifications: NotificationCenter): vo
               : "｜交付判词为「未核实」（查 dispatch_list 看原因）"
             : "",
           n.reportStale ? "｜工具报告早于最后一次转向（以最终正文为准）" : "",
+          // 「无可核面」：这一笔压根没有可核对的东西——不是没干成，是没东西可核。
+          // 父方看到 unverified/unclaimed 会误读成「孩子在声称什么却核不上」。
+          notes.includes(NO_AUDITABLE_SURFACE_NOTE)
+            ? "｜无可核面：这一笔没有收据也没有可核对的自述（不是没干成，是没东西可核）"
+            : "",
+          rest.length > 0 ? `｜判词备注：${rest.join("、")}` : "",
           n.steers ? steerHint(n.steers) : "",
           n.budgetExhausted ? "｜预算到点（降级交付）" : "",
           n.thinking?.adjusted && n.thinking.requested && n.thinking.effective
@@ -597,6 +611,7 @@ function registerTools(pi: ExtensionAPI, current: () => TaskEngine, projectRoot:
           receiptTruncated: r.receiptTruncated,
           assessmentVacuous: r.assessmentVacuous,
           deliverable: r.deliverable,
+          ...(r.notes && r.notes.length > 0 ? { notes: r.notes } : {}),
           deliveryPartial: r.deliveryPartial,
           verifyPartial: r.verifyPartial,
           outputPath: r.outputPath,

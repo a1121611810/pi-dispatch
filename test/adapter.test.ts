@@ -1868,3 +1868,72 @@ test("deliver：被队列上限挤掉的终态通知要说出来（不能静默�
   assert.match(sent[0]!, /挤掉/, "丢掉的条数要出现在通知里（父方得知道有终态没送到）");
   assert.match(sent[0]!, /3 条/, "丢了几条要说几");
 });
+
+test("适配层：终态通知在「无可核面」时说清是「没东西可核」", async () => {
+  // 父方看到 unverified / unclaimed 会误读成「孩子在声称什么却核不上」。
+  // 「无可核面」这条 note 必须走到通知里（第七阶段的功能点）。
+  const registry = new TaskRegistry();
+  const notifications = new NotificationCenter();
+  notifications.attach(registry as never);
+  await registry.submit({
+    kind: "spawn",
+    record: { id: "nosurface-1", status: "queued", task: "t" },
+  });
+  await registry.submit({ kind: "transition", id: "nosurface-1", to: "running" });
+  await registry.submit({
+    kind: "attach-report",
+    id: "nosurface-1",
+    report: {
+      summary: "说了句话",
+      why: "w",
+      assessment:
+        "已复核风险与局限：测试全绿、构建通过、变更面很小，没有遗留问题与坑，可以放心合并。",
+    },
+    channel: "prompt-json",
+    delivery: { tools: {}, paths: [], commands: [], errors: 0, textChars: 12 },
+  });
+  await registry.submit({ kind: "resolve-exit", id: "nosurface-1", exitCode: 0 });
+  const sent: string[] = [];
+  deliver(
+    { sendMessage: (m: { content?: string }) => sent.push(m.content ?? "") } as never,
+    notifications,
+  );
+  assert.match(sent[0]!, /无可核面/, "通知里要分得清「没干成」与「没东西可核」");
+});
+
+test("适配层：dispatch_list 的行带 notes 列（无可核面那条要能被父方查到）", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-notes-list-"));
+  const project = mkdtempSync(join(tmpdir(), "dispatch-proj-notes-list-"));
+  mkdirSync(join(project, ".git"), { recursive: true });
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    new Storage(`${home}/.pi/dispatch`, project).persistRecord({
+      id: "notes-0001",
+      status: "succeeded",
+      task: "干活",
+      deliverable: "unclaimed",
+      notes: ["no auditable surface"],
+    });
+    const { pi, handlers, tools } = fakePi();
+    entry(pi as never);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(project));
+    const def = tools.get("dispatch_list") as {
+      execute: () => Promise<{ content: Array<{ text: string }> }>;
+    };
+    let out = await def.execute();
+    for (let i = 0; i < 20 && JSON.parse(out.content[0]!.text).total === 0; i++) {
+      await new Promise((resolve) => setImmediate(resolve));
+      out = await def.execute();
+    }
+    const row = (
+      JSON.parse(out.content[0]!.text) as {
+        records: Array<{ id: string; notes?: string[] }>;
+      }
+    ).records.find((r) => r.id === "notes-0001")!;
+    assert.deepEqual(row.notes, ["no auditable surface"]);
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});

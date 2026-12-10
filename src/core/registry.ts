@@ -1,4 +1,4 @@
-import { deliverableOf } from "./child.ts";
+import { deliverableVerdictOf } from "./child.ts";
 import {
   isTerminal,
   type ClaimCoverage,
@@ -132,7 +132,14 @@ export function applyAttachBudget(
 function deliverablePatch(current: TaskRecord): Partial<TaskRecord> {
   // verdictVersion 随判词口径走（单一源见 src/audit/verdict.ts）：口径再变时，
   // 读面按版本识别老结论，老记录由 deliverableOf 读时重算（鲜算为准，规则 5）。
-  return { deliverable: deliverableOf(current), verdictVersion: VERDICT_VERSION };
+  // notes 与判词同一次算出来（deliverableVerdictOf）——父方要看得见「无可核面」
+  // 这条 note，不能让它只躺在判词对象里（第七阶段）。
+  const { deliverable, notes } = deliverableVerdictOf(current);
+  return {
+    deliverable,
+    ...(notes.length > 0 ? { notes } : {}),
+    verdictVersion: VERDICT_VERSION,
+  };
 }
 
 /** 当前判词口径版本。1 = 合并前（core/audit 双链）；2 = 单一源（第二阶段）。 */

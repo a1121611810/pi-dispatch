@@ -1003,3 +1003,25 @@ test("状态机：失败终态也带判词（没有交付 ⇒ absent）", () => 
     "失败且什么都没交 ⇒ absent（不是 undefined）",
   );
 });
+
+test("状态机：终态落账带 note（无可核面）——记录面就看得见，父方不必反推", () => {
+  // 第七阶段：判词链多一条 note，note 与判词同一次算出、一起落账。
+  // 父方从 dispatch_list 的记录面就能分清「没干成」与「没东西可核」。
+  const delivery = { tools: {}, paths: [], commands: [], errors: 0, textChars: 10 };
+  const current: TaskRecord = {
+    id: "v",
+    status: "running",
+    task: "t",
+    startedAt: 1,
+    delivery,
+    report: {
+      summary: "说了句话",
+      why: "w",
+      assessment:
+        "已复核风险与局限：测试全绿、构建通过、变更面很小，没有遗留问题与坑，可以放心合并。",
+    },
+  };
+  const patch = applyResolveExit(current, { kind: "resolve-exit", id: "v", exitCode: 0 })?.patch;
+  assert.equal(patch?.deliverable, "unclaimed", "判词不动：仍然是 unclaimed");
+  assert.deepEqual(patch?.notes, ["no auditable surface"], "note 要跟着判词一起落账");
+});
