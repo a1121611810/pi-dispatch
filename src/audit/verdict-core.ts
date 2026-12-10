@@ -14,34 +14,13 @@ import type {
   CommandOutcome,
   Deliverable,
 } from "../core/types.ts";
-import type { CommandClaim, Receipts } from "./types.ts";
+import { reportClaims, toCommandClaim } from "./report-claims.ts";
+import type { Receipts } from "./types.ts";
 import { assessmentVacuous, claimHit, verdictOf, type VerdictFacts } from "./verdict.ts";
 
 // ── 自述（结构化 child_report） ──────────────────────────────────────────────
-
-/**
- * 自检自述里的命令（去空白）。对质与覆盖度共用同一口径——
- * 分成两处复制的话，一处改了另一处不变，硬旗和覆盖度就会对同一份自述给出不同答案。
- */
-function commandClaims(
-  report: ChildReport | undefined,
-): Array<{ command: string; exitCode?: number }> {
-  return (report?.verified ?? []).filter((claim) => claim.command.trim().length > 0);
-}
-
-/**
- * 改动自述里的路径（去空白）。与 commandClaims 同构——判词、硬旗、覆盖度、
- * 截断判定都得数「可核对的条数」，口径必须只有一处。
- */
-function pathClaims(report: ChildReport | undefined): string[] {
-  return (report?.files_touched ?? []).map((path) => path.trim()).filter((path) => path.length > 0);
-}
-
-/** 结构化命令自述 → 判词链的三态声称：exitCode 0 ⇒ 跑通，非 0 ⇒ 跑挂，缺 ⇒ 跑过。 */
-const toCommandClaim = (claim: { command: string; exitCode?: number }): CommandClaim => ({
-  command: claim.command,
-  outcome: claim.exitCode === undefined ? "ran" : claim.exitCode === 0 ? "ok" : "failed",
-});
+// 映射的唯一实现处在 ./report-claims.ts（reportClaims / toCommandClaim）——
+// 在线（本文件）与离线（normalize-pi.ts → session-audit CLI）共用同一份。
 
 // ── 收据（delivery 快照 → 判词链的 Receipts） ───────────────────────────────
 
@@ -91,7 +70,7 @@ export function deliveryUnverified(
   report: ChildReport | undefined,
   delivery: ChildDelivery | undefined,
 ): boolean {
-  const claims = pathClaims(report);
+  const claims = reportClaims(report).paths;
   if (claims.length === 0 || !delivery || delivery.pathsTruncated) return false;
   const paths = delivery.paths ?? [];
   return !claims.some((claim) => paths.some((path) => pathMatches(claim, path)));
@@ -105,7 +84,7 @@ export function verifyUnverified(
   report: ChildReport | undefined,
   delivery: ChildDelivery | undefined,
 ): boolean {
-  const claims = commandClaims(report);
+  const claims = reportClaims(report).commands;
   if (claims.length === 0 || !delivery || delivery.commandsTruncated) return false;
   const receipts = receiptsOf(delivery).commands;
   return !claims.some((claim) => claimHit(toCommandClaim(claim), receipts));
@@ -116,7 +95,7 @@ export function deliveryCoverage(
   report: ChildReport | undefined,
   delivery: ChildDelivery | undefined,
 ): ClaimCoverage | undefined {
-  const claims = pathClaims(report);
+  const claims = reportClaims(report).paths;
   if (!delivery || delivery.pathsTruncated) return undefined;
   const paths = delivery.paths ?? [];
   const hit = claims.filter((claim) => paths.some((path) => pathMatches(claim, path)));
@@ -130,7 +109,7 @@ export function verifyCoverage(
   report: ChildReport | undefined,
   delivery: ChildDelivery | undefined,
 ): ClaimCoverage | undefined {
-  const claims = commandClaims(report);
+  const claims = reportClaims(report).commands;
   if (!delivery || delivery.commandsTruncated) return undefined;
   const receipts = receiptsOf(delivery).commands;
   const seen = claims.filter((claim) => claimHit(toCommandClaim(claim), receipts));
@@ -152,11 +131,11 @@ export function receiptGap(
   const paths = delivery.paths ?? [];
   const pathGap =
     delivery.pathsTruncated === true &&
-    pathClaims(report).some((claim) => !paths.some((path) => pathMatches(claim, path)));
+    reportClaims(report).paths.some((claim) => !paths.some((path) => pathMatches(claim, path)));
   const receipts = receiptsOf(delivery).commands;
   const commandGap =
     delivery.commandsTruncated === true &&
-    commandClaims(report).some((claim) => !claimHit(toCommandClaim(claim), receipts));
+    reportClaims(report).commands.some((claim) => !claimHit(toCommandClaim(claim), receipts));
   return pathGap || commandGap;
 }
 
@@ -184,8 +163,8 @@ export function deliverableFactsOf(record: DeliverableInput): VerdictFacts {
   const delivery = record.delivery;
   const receipts = receiptsOf(delivery);
 
-  const paths = pathClaims(report);
-  const commands = commandClaims(report).map(toCommandClaim);
+  const paths = reportClaims(report).paths;
+  const commands = reportClaims(report).commands.map(toCommandClaim);
   const pathHitList = paths.filter((claim) =>
     receipts.paths.some((path) => pathMatches(claim, path)),
   );

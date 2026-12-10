@@ -1108,6 +1108,9 @@ test("形状：pi 一条会话归一化后逐字段相等", () => {
       { kind: "message", role: "assistant", text: "改了 `src/a.ts`，`pnpm test` 跑通了。" },
     ],
     report: "改了 `src/a.ts`，`pnpm test` 跑通了。",
+    // 流里没有 child_report（两种通道都没有）⇒ 抽不出结构化自述，CLI 退回散文层。
+    claims: null,
+    claimsReport: null,
     malformed: 0,
     pathsTruncated: false,
     commandsTruncated: false,

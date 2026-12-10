@@ -18,7 +18,8 @@ import {
   normalizeOpencode,
   normalizePi,
 } from "../audit/index.ts";
-import type { AuditResult, SessionEvent } from "../audit/index.ts";
+import type { AuditResult, ExtractedClaims, SessionEvent } from "../audit/index.ts";
+import type { ChildReport } from "../core/types.ts";
 import { readOpencodeSource } from "./opencode-source.ts";
 
 const FORMATS = ["codex", "claude", "pi", "kimi", "minimax", "omp", "opencode"] as const;
@@ -234,7 +235,18 @@ async function main(argv: string[]): Promise<number> {
     maxReceipts?: number;
     pathsTruncated?: boolean;
     commandsTruncated?: boolean;
+    claims?: ExtractedClaims;
+    claimsReport?: ChildReport;
   } = { ...upstream };
+  // pi 的归一化会抽出结构化自述（child_report）：抽得出 ⇒ 只以它为准（规则 1：
+  // 不跑散文抽取，confidence=high），并带来源报告供空转判据核对 assessment；
+  // 抽不出 = null，audit 退回散文层（confidence=low）。其它 harness 没有这一层。
+  const structured = normalized as {
+    claims?: ExtractedClaims | null;
+    claimsReport?: ChildReport | null;
+  };
+  if (structured.claims != null) options.claims = structured.claims;
+  if (structured.claimsReport != null) options.claimsReport = structured.claimsReport;
   if (parsed.values.cwd !== undefined) options.cwd = parsed.values.cwd;
   if (parsed.values.max !== undefined) {
     const max = Number(parsed.values.max);
