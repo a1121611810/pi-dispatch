@@ -13,10 +13,14 @@
 //   src/core/tool-calls.ts 的 `Object.values(receipt.args ?? {})`：`??` 变异体是 `||`。
 //   `receipt.args` 只可能是对象或 undefined（产收据时由 toolCallArgsOf 定死），
 //   两个运算符在「对象 / undefined」上同义 ⇒ 真等价，不是漏网的判据。
+//   src/audit/receipts.ts 的 `event.toolOutcome ?? "unknown"`：同上——`toolOutcome`
+//   的取值只有 "ok" / "failed" / "unknown" / undefined，没有 falsy 的合法值，
+//   `??` 与 `||` 同义 ⇒ 真等价。
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { normalizePi } from "../src/audit/normalize-pi.ts";
+import { collectReceipts } from "../src/audit/receipts.ts";
 import { deliverableOf } from "../src/audit/verdict-core.ts";
 import { audit } from "../src/audit/verdict.ts";
 import { parseChildStream } from "../src/core/child.ts";
@@ -284,4 +288,45 @@ test("原语：领头标识符认不出来就不是工具自述", () => {
   assert.equal(toolNameOfClaim("123 blackboard_read"), undefined, "标识符不能以数字开头");
   assert.equal(toolNameOfClaim("!blackboard_read"), undefined);
   assert.equal(toolNameOfClaim("blackboard_read("), "blackboard_read");
+});
+
+test("离线面：失败的工具事件不产收据，未知的置截断位，撞上限丢证据", () => {
+  // 离线面收的是事件（不是 delivery）：失败/未知的工具事件照样不产可核对收据，
+  // 未知的另置「这一维证据不全」的位，撞到上限丢条目也置位。
+  const failed = collectReceipts([
+    {
+      kind: "tool",
+      name: "blackboard_write",
+      input: { args: { text: "board-x" } },
+      toolOutcome: "failed",
+    },
+  ]);
+  assert.deepEqual(failed.receipts.toolCalls, [], "失败的调用不产收据");
+  assert.equal(failed.toolCallsTruncated, false, "失败不是「证据丢了」");
+
+  const unknown = collectReceipts([
+    { kind: "tool", name: "blackboard_write", input: {}, toolOutcome: "unknown" },
+  ]);
+  assert.deepEqual(unknown.receipts.toolCalls, []);
+  assert.equal(unknown.toolCallsTruncated, true, "结局不可知 ⇒ 那一维不可判定");
+
+  const capped = collectReceipts(
+    [
+      {
+        kind: "tool",
+        name: "blackboard_write",
+        input: { args: { text: "a" } },
+        toolOutcome: "ok",
+      },
+      {
+        kind: "tool",
+        name: "blackboard_read",
+        input: {},
+        toolOutcome: "ok",
+      },
+    ],
+    1,
+  );
+  assert.equal(capped.receipts.toolCalls.length, 1, "上限只留一条");
+  assert.equal(capped.toolCallsTruncated, true, "撞上限丢证据 ⇒ 置位");
 });

@@ -706,11 +706,12 @@ function takeToolEvent(event: StreamEvent, acc: StreamAcc): void {
       acc.pendingTools.delete(callId);
       const receipt = toolReceiptOf(pendingTool.name, outcome.outcome, pendingTool.args);
       if (receipt !== undefined) {
-        if (acc.toolCalls.length >= MAX_TOOL_CALLS) {
+        // 上限与命令维同一口径：先记再淘汰（留最近 N 条），撞顶丢证据 ⇒ 置位。
+        acc.toolCalls.push(receipt);
+        if (acc.toolCalls.length > MAX_TOOL_CALLS) {
           acc.toolCalls.shift();
           acc.lostToolCall = true;
         }
-        acc.toolCalls.push(receipt);
       } else if (outcome.outcome === "unknown") {
         acc.lostToolCall = true;
       }

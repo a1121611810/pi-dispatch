@@ -782,12 +782,11 @@ function collectReceipts(events, max = DEFAULT_MAX) {
 				if (event.toolOutcome === "unknown") toolCallsTruncated = true;
 				continue;
 			}
-			if (toolCalls.length >= max) {
+			toolCalls.push(receipt);
+			if (toolCalls.length > max) {
 				toolCalls.shift();
 				toolCallsTruncated = true;
-				continue;
 			}
-			toolCalls.push(receipt);
 			continue;
 		}
 		if (event.name === "write") {
@@ -2880,11 +2879,11 @@ function takeToolEvent(event, acc) {
 			acc.pendingTools.delete(callId);
 			const receipt = toolReceiptOf(pendingTool.name, outcome.outcome, pendingTool.args);
 			if (receipt !== void 0) {
-				if (acc.toolCalls.length >= MAX_TOOL_CALLS) {
+				acc.toolCalls.push(receipt);
+				if (acc.toolCalls.length > MAX_TOOL_CALLS) {
 					acc.toolCalls.shift();
 					acc.lostToolCall = true;
 				}
-				acc.toolCalls.push(receipt);
 			} else if (outcome.outcome === "unknown") acc.lostToolCall = true;
 		}
 		const pending = acc.pendingWrites.get(callId);

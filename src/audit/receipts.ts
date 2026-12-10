@@ -42,12 +42,12 @@ export function collectReceipts(
         if (event.toolOutcome === "unknown") toolCallsTruncated = true;
         continue;
       }
-      if (toolCalls.length >= max) {
+      // 上限与命令维同一口径：先记再淘汰（留最近 N 条），撞顶丢证据 ⇒ 置位。
+      toolCalls.push(receipt);
+      if (toolCalls.length > max) {
         toolCalls.shift();
         toolCallsTruncated = true;
-        continue;
       }
-      toolCalls.push(receipt);
       continue;
     }
     if (event.name === "write") {
