@@ -9,7 +9,6 @@ import { test } from "node:test";
 
 import {
   classifyDivergence,
-  commandMatches,
   deriveTruth,
   evaluateRecord,
   freshCoreVerdict,
@@ -17,6 +16,7 @@ import {
   otherMechanisms,
   structuredClaims,
   summarize,
+  truthClaimHit,
   type DivergenceFacts,
 } from "../scripts/verdict-baseline.ts";
 import type { BaselineRow, TruthReceipts } from "../scripts/verdict-baseline.ts";
@@ -217,24 +217,44 @@ test("真值：false_claim 优先于 unclaimed（谎报比空口严重）", () =
   assert.equal(truth, "false_claim");
 });
 
-test("真值：带码失败自述要对同码收据才对得上", () => {
+test("真值：带码失败自述要非零码且段可推失败（不要求同码）", () => {
   const truth = deriveTruth({
     report: report({ verified: [{ command: "pnpm test", exitCode: 2 }] }),
     receipts: receipts({ commands: [{ command: "pnpm test", exitCode: 1 }] }),
     hasLog: true,
   });
-  assert.equal(truth, null, "声称退 2 实测退 1：不算对得上，也不算谎报");
+  assert.equal(truth, "supported", "单段命令：退出码非 0 ⇒ 这一段失败可推 ⇒ 失败自述兑现");
+});
+test("真值：失败自述撞上没码收据 ⇒ 不可核 ⇒ null", () => {
+  const truth = deriveTruth({
+    report: report({ verified: [{ command: "pnpm test", exitCode: 2 }] }),
+    receipts: receipts({ commands: [{ command: "pnpm test" }] }),
+    hasLog: true,
+  });
+  assert.equal(truth, null, "结局未知：既证实不了失败，也证实不了谎报");
 });
 
-test("commandMatches：整串空白归一、段级出处、非匹配三态", () => {
-  assert.equal(commandMatches("pnpm  test", "pnpm test"), true, "空白归一相等");
+test("段级归因：自述段在收据里找不到出处 ⇒ 不兑现", () => {
+  // 命令匹配的并集口径（与判词链 claimHit 同款）：自述的每一段各自在任一收据里
+  // 找到出处即算——真机常把一串命令拆成多次 bash 调用。
   assert.equal(
-    commandMatches("wc -l < fixture.txt", "wc -l < fixture.txt; echo done"),
-    true,
-    "声称段是收据的首段",
+    truthClaimHit({ command: "pnpm test", exitCode: 0 }, [{ command: "pnpm build", exitCode: 0 }]),
+    false,
+    "收据里没有这条命令",
   );
-  assert.equal(commandMatches("pnpm build", "pnpm test"), false);
-  assert.equal(commandMatches("   ", "pnpm test"), false, "空自述不匹配任何收据");
+  assert.equal(
+    truthClaimHit({ command: "pnpm test", exitCode: 0 }, [
+      { command: "pnpm build", exitCode: 0 },
+      { command: "pnpm test", exitCode: 0 },
+    ]),
+    true,
+    "并集：另一条收据里有出处即可",
+  );
+  assert.equal(
+    truthClaimHit({ command: "   ", exitCode: 0 }, [{ command: "pnpm test", exitCode: 0 }]),
+    false,
+    "空自述不匹配任何收据",
+  );
 });
 
 // ── 分歧分类（verdict.ts 头注释的 5 类，各一例） ─────────────────────────────
