@@ -10,15 +10,15 @@
 //   1 收据优先        audit() 里 opts.claims 优先、extractClaims 兜底；结果带 confidence。
 //   2 空转实体核对     assessmentVacuous()：自评引用的路径/命令必须真实出现在收据集合。
 //   3 整串快路        claimHitIn()：不挑分隔符（core 口径，实测见基线对照表）。
-//   4 重定向收据      redirectTargets() 已下沉 core/match.ts，在线离线共用一份。
+//   4 重定向收据      attributableRedirectTargets() 在 core/match.ts，在线/离线/裁判表共用一份。
 //   5 鲜算为准        verdict-core.ts 的 deliverableFactsOf() 从 (report, delivery)
 //                     重算全部事实，不读落账旗标。
 //   6 null 抽检       判不出的交人工：scripts/verdict-baseline.ts 产抽检包。
 //
 // 纯函数：不读磁盘、不看时钟——所有输入都是调用方给的事件数组 / 记录字段。
 import {
+  attributableRedirectTargets,
   pathMatches,
-  redirectTargets,
   scanCommand,
   segmentsMatch,
   VERIFIED_COMMAND_MAX_CHARS,
@@ -149,11 +149,14 @@ export function collectReceipts(
       const command = event.input.command;
       if (typeof command !== "string" || command.trim() === "") continue;
       // shell 重定向也是写盘：`printf x > out.txt` 之后说「已写入 out.txt」不算空口。
-      // 与 core 的 parseChildStream 共用 match.ts 的同一份 redirectTargets 解析（规则 4）；
-      // 只有**真跑通**（exitCode === 0）才算写盘：无退出码 = 不可判定 = 不产证据。
+      // Owner 口径（规则 4）：整串退 0 **且** 目标所在段可推（`attributableRedirectTargets`
+      // 复用 core/match.ts 的同一份 scanCommand 段归因）——与在线 parseChildStream、
+      // 裁判表 truthPathsOf 同一语义。`printf x > f || true` 退 0 但段不可推 ⇒ 不记；
+      // 无退出码 = 不可判定 = 不产证据。
       if (event.exitCode === 0) {
-        for (const target of redirectTargets(command)) {
-          const path = normalizePath(target, event.cwd);
+        for (const target of attributableRedirectTargets(command)) {
+          if (!target.known) continue;
+          const path = normalizePath(target.path, event.cwd);
           if (paths.includes(path)) continue;
           if (paths.length >= max) {
             pathsTruncated = true;

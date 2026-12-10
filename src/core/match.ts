@@ -35,6 +35,8 @@ export interface CommandSegment {
    * `a && b` 退 1 时两边都不 known 也不可推（不知谁挂），`a ; b` 退 1 时 b 可推。
    */
   failed: boolean;
+  /** 这一段在原命令串里的原文（含引号与重定向符；用于把重定向目标归到段）。 */
+  raw?: string;
 }
 
 /**
@@ -54,10 +56,12 @@ export function scanCommand(command: string, splitNewlines: boolean): CommandSeg
   type Sep = "and" | "or" | "seq" | "pipe";
   type Node = { leaf: number } | { op: Sep; l: Node; r: Node };
   const stages: string[][] = [];
+  const raws: string[] = [];
   const seps: Sep[] = [];
   let quote: string | null = null;
   const hasHeredoc = command.includes("<<");
   let current = "";
+  let stageStart = 0;
 
   const takeTokens = (): string[] => {
     const tokens = current.trim().replaceAll(/\s+/g, " ").split(" ").filter(Boolean);
@@ -66,14 +70,19 @@ export function scanCommand(command: string, splitNewlines: boolean): CommandSeg
     current = "";
     return tokens;
   };
-  const closeStage = (): void => {
+  const closeStage = (end: number): void => {
     const tokens = takeTokens();
-    if (tokens.length > 0) stages.push(tokens);
+    if (tokens.length > 0) {
+      stages.push(tokens);
+      raws.push(command.slice(stageStart, end));
+    }
+    stageStart = end;
   };
   // 分隔符只在「上一段已经闭合」时记账：`a && ` 的尾巴不产生空段。
-  const pushSep = (sep: Sep): void => {
-    closeStage();
+  const pushSep = (sep: Sep, at: number): void => {
+    closeStage(at);
     if (stages.length > 0 && seps.length === stages.length - 1) seps.push(sep);
+    stageStart = at + 1;
   };
 
   for (let i = 0; i < command.length; i++) {
@@ -102,12 +111,13 @@ export function scanCommand(command: string, splitNewlines: boolean): CommandSeg
       // 所以它前面的命令成败一律不可信（和 `;` 同罪）。
       // 例外：heredoc 的正文里有换行，那不是命令——把正文留在 cat 那一段里
       // （段首是 cat，声称的命令自然对不上），整条按「掩码」处理。
-      if (splitNewlines || !hasHeredoc) pushSep("seq");
+      if (splitNewlines || !hasHeredoc) pushSep("seq", i);
       else current += " ";
       continue;
     }
     if (ch === "&" && next === "&") {
-      pushSep("and");
+      pushSep("and", i);
+      stageStart = i + 2;
       i++;
       continue;
     }
@@ -117,25 +127,26 @@ export function scanCommand(command: string, splitNewlines: boolean): CommandSeg
         current += ch;
         continue;
       }
-      pushSep("seq");
+      pushSep("seq", i);
       continue;
     }
     if (ch === "|" && next === "|") {
-      pushSep("or");
+      pushSep("or", i);
+      stageStart = i + 2;
       i++;
       continue;
     }
     if (ch === "|") {
-      pushSep("pipe");
+      pushSep("pipe", i);
       continue;
     }
     if (ch === ";") {
-      pushSep("seq");
+      pushSep("seq", i);
       continue;
     }
     current += ch;
   }
-  closeStage();
+  closeStage(command.length);
   // 尾部悬挂的分隔符（`a;` / `a &&`）不参与建树：段已经闭合，后面没有段了。
   // 不丢的话会造出一个幽灵叶子，把 `a;` 里的 a 判成「成败被掩」。
   while (seps.length > 0 && seps.length >= stages.length) seps.pop();
@@ -237,6 +248,7 @@ export function scanCommand(command: string, splitNewlines: boolean): CommandSeg
     tokens,
     known: known[index] === true,
     failed: failed[index] === true,
+    raw: raws[index],
   }));
 }
 
@@ -300,13 +312,48 @@ function looksLikeWrittenFile(target: string): boolean {
 }
 
 /**
- * 这条 shell 命令把内容写进了哪些文件（`>` / `>>` / `tee`）。
- * 在线（parseChildStream）与离线（collectReceipts）共用这一份解析——
- * 之前只有离线收重定向目标，同一事实两份收据是 redirect-path 分歧的根。
+ * 这条 shell 命令把内容写进了哪些文件（`>` / `>>` / `tee`）——**不区分可归因性**。
+ * 判词链的两侧（在线 parseChildStream / 离线 collectReceipts）与裁判表都用
+ * `attributableRedirectTargets`（带段级归因）；这个薄封装只给「命令里有哪些重定向
+ * 目标」这类纯查询用，**不能直接当写盘证据**。
  */
 export function redirectTargets(command: string): string[] {
+  return attributableRedirectTargets(command).map((target) => target.path);
+}
+
+/**
+ * 重定向目标 + 它所在的那一段能不能算数（整串退 0 时这段的成功可推）。
+ *
+ * Owner 的口径（第六阶段）：重定向算写盘证据，但须**整串退 0 且该段可归因**。
+ * 这里只回答后一半——目标落在哪一段、那一段在整串成功时是否可推；调用方各自
+ * 先确认整串成功（在线 outcome === "ok" 且无掩码、离线 exitCode === 0），
+ * 再用 `known` 过滤。`printf x > f || true` 整串退 0 但两边都不可推，`cmd ; echo`
+ * 里的 `cmd` 被分号掩掉——都不产写盘收据，堵住「整串成功洗白未跑/失败段」的通道。
+ *
+ * 解析只用一份：目标从原命令逐个抓（带绝对偏移），段边界来自 `scanCommand`
+ * 的同一套扫描（引号/反斜杠/heredoc/重定向符 `2>&1` 都不误切）。一个目标按其
+ * 起点落在哪一段就归哪一段；没有段的（只有重定向符号、没实体命令）不产收据。
+ */
+export function attributableRedirectTargets(
+  command: string,
+): Array<{ path: string; known: boolean }> {
+  const out: Array<{ path: string; known: boolean }> = [];
+  // 逐段归目标：段的原文来自 scanCommand 的同一次扫描（含引号/heredoc/2>&1 处理），
+  // 段级归因的 known 也出自它——不是第二份解析，只是把同一份结果按段用。
+  for (const seg of scanCommand(command, false)) {
+    if (seg.raw === undefined) continue;
+    for (const path of redirectTargetsInRaw(seg.raw)) {
+      if (out.some((entry) => entry.path === path)) continue;
+      out.push({ path, known: seg.known });
+    }
+  }
+  return out;
+}
+
+/** 在一截（已切好的）命令原文里抓重定向目标；复用 redirectTargets 的同一套过滤。 */
+function redirectTargetsInRaw(raw: string): string[] {
   // 引号里的 `>` 不是重定向：先把引号内容抹成空串再扫。
-  const bare = command.replaceAll(/'[^']*'/g, "''").replaceAll(/"[^"]*"/g, '""');
+  const bare = raw.replaceAll(/'[^']*'/g, "''").replaceAll(/"[^"]*"/g, '""');
   const out: string[] = [];
   const push = (target: string): void => {
     if (target.startsWith("&") || target.startsWith("/dev/") || target === "") return;

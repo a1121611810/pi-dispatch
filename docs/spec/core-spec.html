@@ -2629,7 +2629,9 @@
         <p><b>收据的口径决定这套判词可不可信：</b></p>
         <ul>
           <li>
-            路径只收<b>写类工具</b>的 <code>args.path</code>。<code>read/grep/find/ls</code> 不算——
+            路径收两类：<b>写类工具</b>的 <code>args.path</code>，以及
+            <b>跑通的 bash 里的重定向目标</b>（<code>&gt; file</code> / <code>&gt;&gt; file</code> /
+            <code>tee file</code>）。<code>read/grep/find/ls</code> 不算——
             读过不等于改过，否则把声称改过的文件读一遍就能对上；
           </li>
           <li>
@@ -2695,7 +2697,17 @@
             再随便写」的洗白通道；
           </li>
           <li>
-            <code>bash</code>/<code>sed</code> 改的文件进不了收据（没有 <code>args.path</code>），
+            <b>重定向写盘（规则 4）</b>：<code>printf x &gt; out.txt</code> 之后说「已写入
+            <code>out.txt</code>」不算空口。但收据只认<b>整串退 0 且该段可归因</b>的重定向：
+            目标所在的段必须能由整串退出码推出来（<code>&amp;&amp;</code> 链上的段、管道右段—— 复用
+            <code>scanCommand</code> 的段级归因）。<code>printf x &gt; f || true</code>、
+            <code>cmd ; echo</code> 这类整串退 0 但段不可推的写法<b>不产收据</b>，
+            堵住「整串成功洗白没跑/失败的段」；结局未知（无退出码）同样不产收据。
+            离线审计面与判词基线用<b>同一份</b>解析与同一口径——同一份证据，三处同一答案。
+          </li>
+          <li>
+            <code>sed -i</code> 改的文件仍进不了收据（重定向只认 <code>&gt;</code> /
+            <code>tee</code>），
             自述这些文件会被判没有实测支撑。旗标的意思是「没有实测支撑」，不是「一定在撒谎」。
           </li>
         </ul>
