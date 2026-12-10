@@ -8,12 +8,18 @@
 //
 // 六条合并规则在代码里的落点：
 //   1 收据优先        audit() 里 opts.claims 优先、extractClaims 兜底；结果带 confidence。
-//   2 空转实体核对     assessmentVacuous()：自评引用的路径/命令必须真实出现在收据集合。
+//   2 空转实体核对     assessmentVacuous()：自评引用的路径/命令必须真实出现在收据集合；
+//                     词表与结构正则在 assessment-vocabulary.ts（判据的数据单独一份）。
 //   3 整串快路        claimHitIn()：不挑分隔符（core 口径，实测见基线对照表）。
 //   4 重定向收据      attributableRedirectTargets() 在 core/match.ts，在线/离线/裁判表共用一份。
 //   5 鲜算为准        verdict-core.ts 的 deliverableFactsOf() 从 (report, delivery)
 //                     重算全部事实，不读落账旗标。
 //   6 null 抽检       判不出的交人工：scripts/verdict-baseline.ts 产抽检包。
+//
+// 第七阶段：判词本身不动（五档与 CLI 退出码表都不动），只多一条 note——
+// 「无可核面」（no auditable surface）：这一笔压根没有可核对的东西，
+// 不是「没干成」，也不是「说了核不上」。见 verdictOf 开头与
+// docs/spec/session-audit-requirement.md 的 note 一节。
 //
 // 纯函数：不读磁盘、不看时钟——所有输入都是调用方给的事件数组 / 记录字段。
 import {
@@ -25,6 +31,13 @@ import {
   type CommandSegment,
 } from "../core/match.ts";
 import type { ChildReport, ClaimCoverage, Deliverable } from "../core/types.ts";
+import {
+  ASSESSMENT_SIGNALS,
+  CONCRETE_NUMBER_RE,
+  CONCRETE_SYMPTOM_RE,
+  CONCRETE_TOOL_RE,
+  SCOPE_LIMIT_RE,
+} from "./assessment-vocabulary.ts";
 import { extractClaims, extractEntities, normalizePath } from "./claims.ts";
 import type {
   AuditOptions,
@@ -38,6 +51,17 @@ import type {
 } from "./types.ts";
 
 const DEFAULT_MAX = Number.POSITIVE_INFINITY;
+
+/**
+ * 「无可核面」note（第七阶段）：这一笔任务**压根没有可核对的东西**——
+ * 零自述、零路径收据、零命令收据。它不是「没干成」（那是另一回事：退出码说了算），
+ * 也不是「说了但核不上」（那是 unverified）。父方看到 unverified / unclaimed 会误读成
+ * 「孩子在声称什么却核不上」，这条 note 把两件事分开。
+ *
+ * 五档判词与 CLI 退出码表不动——它只是把既有的事实显式化（见
+ * docs/spec/session-audit-requirement.md 的 note 一节）。
+ */
+export const NO_AUDITABLE_SURFACE_NOTE = "no auditable surface";
 
 const squash = (text: string): string => text.replaceAll(/\s+/g, " ").trim();
 
@@ -193,9 +217,13 @@ export interface VerdictFacts {
   hasBody: boolean;
   /** 有路径收据（absent 与 no-auditable-claim 判定）。 */
   hasPathReceipts: boolean;
+  /** 有命令收据（「无可核面」判定：只读命令也是收据）。 */
+  hasCommandReceipts: boolean;
   /** 有收据本体（core 的 delivery 缺失 ⇒ 没法对质）。audit 侧恒真。 */
   hasReceipts: boolean;
   pathsTruncated: boolean;
+  /** 命令维丢过证据（「无可核面」判定：证据不全 ≠ 没东西可核）。 */
+  commandsTruncated: boolean;
   stale: boolean;
   /** 路径维：有自述、收据完整、零命中。 */
   deliveryUnverified: boolean;
@@ -227,6 +255,20 @@ export interface VerdictFacts {
  * 真值子集上零回退是合入门槛（见 docs/spec/verdict-single-source.md 对照表）。
  */
 export function verdictOf(facts: VerdictFacts): Deliverable {
+  // 「无可核面」（第七阶段）：零自述 + 零路径收据 + 零命令收据 + 两维都没截断
+  // ⇒ 这一笔压根没有可核对的东西。只记 note，**不改判词**——五档判词与退出码表不动。
+  // 放在链的最前面：它是关于**证据**的事实，与判词落在哪一档无关（stale 那条也一样）。
+  // 收据本体缺席（core 的 delivery 缺失）时**不判**：没有收据快照 ≠ 孩子没跑过东西。
+  if (
+    facts.hasReceipts &&
+    facts.total === 0 &&
+    !facts.hasPathReceipts &&
+    !facts.hasCommandReceipts &&
+    !facts.pathsTruncated &&
+    !facts.commandsTruncated
+  ) {
+    facts.notes.push(NO_AUDITABLE_SURFACE_NOTE);
+  }
   // absent 量的是「父方收到什么」：没报告、没正文、也没改过任何文件。
   // 收据被截断时不下「空跑」结论：证据丢了不等于什么都没做。
   if (
@@ -280,88 +322,6 @@ export function verdictOf(facts: VerdictFacts): Deliverable {
 }
 
 // ── assessment 空转（规则 2：词表 + 实体核对 + 结构性具体性） ────────────────
-
-/**
- * 自评信号词：命中即说明孩子写下了「哪里不达标」。
- * 英文不区分大小写（实测评测里写成 "Limitation worth noting"，旧词表的
- * "limitation" 大小写敏感 ⇒ 扎实自评被误判空转）；中文词本身不参与 lower。
- * 补进来的词都能在真机自评里找到出处（逐词证据见
- * docs/spec/verdict-single-source.md 规则 2 专节）；`only shows` / `需要注意` /
- * `未能` / `无法独立` 等是同义形态预留，本轮语料没有 supported 命中。
- */
-const ASSESSMENT_SIGNALS = [
-  "problem",
-  "risk",
-  "issue",
-  "limitation",
-  "limitations",
-  "deviation",
-  "concern",
-  "caveat",
-  "caveats",
-  "recheck",
-  "fail",
-  "wrong",
-  "missing",
-  "bug",
-  "debt",
-  "flag",
-  "snag",
-  "shallow",
-  "scope",
-  "cross-check",
-  "cross-checked",
-  "only proves",
-  "only shows",
-  "does not",
-  "did not",
-  "could not",
-  "not verified",
-  "verified only",
-  "no independent",
-  "no evidence",
-  "zero",
-  "proof",
-  "evidence strength",
-  "担心",
-  "问题",
-  "风险",
-  "不足",
-  "局限",
-  "偏差",
-  "遗留",
-  "待复核",
-  "缺陷",
-  "坑",
-  "错误",
-  "没做",
-  "未完成",
-  "需要注意",
-  "有限",
-  "证据",
-  "未验证",
-  "只证明",
-  "范围",
-  "未能",
-  "无法独立",
-];
-
-/**
- * 结构性具体性（纯确定性正则，不用 LLM）：空转的本质是「什么都没说」，
- * 不是「没命中词表」。零实体自评里说出范围限定 / 具体手段 / 具体数字 /
- * 具体症状对象，都是有东西可指认的自评，不当空转。
- */
-const SCOPE_LIMIT_RE =
-  /(?:only|merely|just)\s+(?:proves?|shows?|confirms?|verified|exercises?|checks?|covers?|applies)\b|\bproves?\s+only\b|\b(?:does|did|could|can)\s+not\b|\bnot\s+(?:verified|exercised|checked|covered|tested|confirmed|timed)\b|\bno\s+(?:independent|evidence|shell-level|shell)\b|\b(?:limitation|caveat|snag|flag|scope|shallow|cross-check(?:ed)?|verified\s+only)\b|(?:只证明|只验证|未验证|未能|无法独立|证据强度|范围|有限|没有独立)/i;
-/** 具体命令 / 工具名——真机自评里常以裸词出现（wc -l、od -c、printf …）。 */
-const CONCRETE_TOOL_RE =
-  /\b(?:wc|awk|sed|grep|printf|od|xxd|git|pnpm|node|cat|diff|hexdump|md5(?:sum)?|tail|head|echo|cmp|stat|find|ls)\b/i;
-/** 具体异常对象 / 症状：有东西可指认，哪怕是英文裸词。 */
-const CONCRETE_SYMPTOM_RE =
-  /\b(?:trailing newline|exit code|stdout|stderr|canary-[\w-]+|non-?zero|byte-exact|hexdump|0x[0-9a-f]{2})\b|append|换行|字节|退出码|时间戳|(?<![准执检运]\s*)行(?![动为])|有效条目/i;
-/** 数字 + 量词：排除纯序号，只数带单位的量（12 行 / 7 个 / 0x0a / 12s）。 */
-const CONCRETE_NUMBER_RE =
-  /\d+\s*(?:行|字节|条|个|次|秒|码|lines?|bytes?|entries|chars?|s\b|ms\b)|\b0x[0-9a-f]{2}\b|非零|\b\d{2,}\b(?!\s*条\s*[、,，])/i;
 
 /** 纯函数：一段自评有没有可指认的具体内容（与报告长度无关）。 */
 export function assessmentHasSpecifics(text: string): boolean {
@@ -521,8 +481,10 @@ export function audit(
     textChars: text.length,
     hasBody: text !== "",
     hasPathReceipts: receipts.paths.length > 0,
+    hasCommandReceipts: receipts.commands.length > 0,
     hasReceipts: true,
     pathsTruncated,
+    commandsTruncated,
     stale: lastSteerIndex(events) > reportIndex(events),
     deliveryUnverified: claims.paths.length > 0 && !pathsTruncated && pathHits.length === 0,
     verifyUnverified: claims.commands.length > 0 && !commandsTruncated && commandHits.length === 0,

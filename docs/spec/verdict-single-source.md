@@ -8,6 +8,8 @@
 第五阶段（同日，`feat/rule2-assessment-criterion`）：规则 2 重写为「词表（大小写不敏感 +
 补词）+ 确定性结构检测」——见「第五阶段」专节；本节与第三阶段的 `--vacuous` 数字
 都是旧规则 2 下的历史测量，第五阶段专节给出新口径下的重测对照。
+第七阶段（同日，`feat/no-auditable-surface-note`）：「无可核面」单独成档——**只加 note，
+不加第六档判词**（五档判词与 CLI 退出码表都不动）——见「第七阶段」专节。
 
 ## 一句话
 
@@ -25,6 +27,8 @@ core 侧 `src/audit/verdict-core.ts` 只是把 `TaskRecord` 映射成这条链�
 | `hasReport`                               | 父方收到报告             | report 对象存在              | 正文非空                                  |
 | `textChars` / `hasBody`                   | 正文长度 / 有正文        | delivery.textChars / 恒真    | 正文长度 / 非空                           |
 | `hasPathReceipts` / `hasReceipts`         | 路径收据 / 收据本体      | delivery                     | 收集结果（恒真）                          |
+| `hasCommandReceipts`                      | 命令收据（第七阶段新增） | receiptsOf(delivery)         | 收集结果                                  |
+| `commandsTruncated`                       | 命令维丢过证据           | delivery 旗标                | 本地∪上游取或                             |
 | `pathsTruncated`                          | 路径维丢过证据           | delivery 旗标                | 本地∪上游取或                             |
 | `stale`                                   | 报告早于最后转向         | record.reportStale           | 事件序列重放                              |
 | `deliveryUnverified` / `verifyUnverified` | 那一维**整维零命中**     | 重算                         | 重算（同一原语）                          |
@@ -512,6 +516,99 @@ pnpm baseline:verdict --vacuous --out out/verdict-baseline-rule2-vacuous
 pnpm baseline:verdict --sample-pack docs/sample-pack
 pnpm check:breakpoints
 ```
+
+## 第七阶段：「无可核面」单独成档（feat/no-auditable-surface-note）
+
+### 问题：阶梯把「没干成」和「没东西可核」混在一起
+
+Owner 抽检 24 条时量到的结构性缺口：**判词阶梯没有一档能表达「这一笔压根没有可核对的东西」**。
+全量实测（478 条记录，规则 4 合并后）：
+
+| 口径                         | 条数 | 说明                                       |
+| ---------------------------- | ---- | ------------------------------------------ |
+| 零路径收据 **且** 零命令收据 | 246  | 孩子没跑任何 bash、没碰任何写类工具（51%） |
+| 其中：交了结构化报告         | 176  | 报告里有内容，但零路径自述、零命令自述     |
+| 其中：完全无报告             | 70   | 账上什么都没有                             |
+
+这 246 条现在被读成 `unverified` / `unclaimed`——父方看到会以为「孩子声称了什么但核不上」，
+实际是「压根没东西可核」（例如「Say hi」、读文件报行数、黑板读写、通道自检）。
+24 条人判样本里这类记录占 13 条；Owner 的标注结论是：**现行五档判词一条都没判错**——
+错的是阶梯本身缺一档，让父方误读。
+
+**外部佐证**：行业里没有「无证据面任务应豁免」的统一判词；最接近的机制是给这类样本一个
+**专门的 note**（而不是加一档判词）。本仓已有 note 机制（`VerdictFacts.notes`，
+现有 `no auditable claim` / `self-reported failure` / `低置信：自述由散文抽取`），
+所以本阶段**只加 note，不加第六档**。
+
+### 做了什么
+
+- **判词链加一条 note**：`src/audit/verdict.ts` 的 `verdictOf()` 开头（判定链的最前面——
+  它是关于**证据**的事实，与判词落在哪一档无关）：
+
+  ```ts
+  if (
+    facts.hasReceipts &&
+    facts.total === 0 &&
+    !facts.hasPathReceipts &&
+    !facts.hasCommandReceipts &&
+    !facts.pathsTruncated &&
+    !facts.commandsTruncated
+  ) {
+    facts.notes.push(NO_AUDITABLE_SURFACE_NOTE);
+  }
+  ```
+
+  四个条件同时成立才记：**零自述 + 零路径收据 + 零命令收据 + 两维都没截断**。
+  边界（拿不准就不触发，保守侧）：跑了只读命令（`ls` / `wc -l`）有命令收据 ⇒ 不触发；
+  有自述对不上 ⇒ 那是 `unverified` 的活 ⇒ 不触发；收据被截断 ⇒ 证据不全 ≠ 没有证据 ⇒ 不触发；
+  账上没有收据快照（在线面 delivery 缺失）⇒ 没有快照 ≠ 孩子没跑过东西 ⇒ 不触发；
+  stale 优先，判词照旧（note 是附加事实，不改判词）。
+
+- **note 走到父方看得见的地方**（本阶段的功能点，缺一条就等于只躺在判词对象里）：
+  判词链产出 notes → `deliverableVerdictOf()`（core 适配器，与判词**同一次**算出）→
+  registry 落账到 `TaskRecord.notes` → 终态通知（`TaskNotification.notes`，
+  通知正文里给一句中文「无可核面」）→ `dispatch_list` 的行（`notes` 列）→
+  一次性宿主的 `DispatchResult.notes`。离线面 `session-audit` CLI 本来就打印 notes。
+
+- **判据词表单独一份**：`src/audit/assessment-vocabulary.ts`（规则 2 的词表与结构正则）——
+  判据本体仍在 verdict.ts，数据可以长、可以扩，判词链文件不越 600 行的上限。
+
+### 实测（478 条语料，2026-12-11）
+
+**五档判词一条没动**——`pnpm baseline:verdict` 前后快照逐列比对
+（`core` / `coreFresh` / `stored` / `audit` / `auditProse` / `agree` / `truth`）：
+
+| 腿                                | 改前                 | 改后                 |
+| --------------------------------- | -------------------- | -------------------- |
+| coreFresh（dispatch_list 鲜算面） | 105/106（**99.1%**） | 105/106（**99.1%**） |
+| audit claims（session-audit 面）  | 106/106（**100%**）  | 106/106（**100%**）  |
+
+478 条记录的判词列**逐条相同，零差异**（快照对比 `rows.jsonl`）。
+标注语料回归（`pnpm baseline:verdict --sample-pack docs/sample-pack`）24 条全部照旧。
+
+**note 触发率**（本地语料，478 条；两条腿分别看）：
+
+| 腿                               | 零收据记录 | note 触发 | 说明                                        |
+| -------------------------------- | ---------- | --------- | ------------------------------------------- |
+| 鲜算腿（重解析 output.log）      | 250        | **213**   | 差 37 条：零收据但**有自述**（说了核不上）  |
+| 落账腿（记录里的 delivery 快照） | 233        | **204**   | 另有 13 条账上**没有收据快照** ⇒ 保守不触发 |
+
+**24 条标注语料的抽样**（Owner 点名的 9 条应触发、4 条不应触发）：
+
+| 样本                              | 期望     | 实测      | 备注                                                                                                                                         |
+| --------------------------------- | -------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| #3 #8 #11 #13 #15 #17 #19 #21 #23 | 应触发   | ✅ 触发   | 鲜算腿 9/9；#3 / #21 的落账腿不触发——它们的记录快照里有路径收据 `/etc/hosts`（旧解析器留的），有收据就不是「没东西可核」                     |
+| #1 #5 #7 #10                      | 不应触发 | ✅ 不触发 | 无报告但有 9~15 条只读命令收据（`grep`/`sed`/`wc`）——「干活没交报告」，是另一类                                                              |
+| #14 #20 #22                       | 未点名   | ⚠️ 触发   | Owner 既没列进应触发也没列进不应触发；三条都是零收据零自述（Owner 自己的备注就是「零产出」「与『没产出』混为一谈」）——本阶段要分清的正是它们 |
+
+触发判据在语料上的自洽性：零收据**且**零自述的记录 **100% 触发**（0 条漏）；
+触发的记录 **100% 是真空**（0 条「有收据或有自述却触发」）。
+
+### 没有加第六档判词
+
+新增一档会破坏五档 API 与 CLI 退出码表（`docs/spec/session-audit-requirement.md`），
+代价大而收益小——note 已经让父方分得清「没干成」与「没东西可核」。
+**判词档位、判词语义、CLI 退出码表三者全部不动**（本阶段只加 note）。
 
 ## 残余不一致的显式清单（不是判词分歧）
 

@@ -2626,6 +2626,19 @@
           <code>assessmentVacuous</code
           >（缺/过短/全正面）仍是<b>粗筛</b>：它拦「连敷衍都懒得敷衍」的报告， 不鉴定伪问题。
         </p>
+        <p>
+          <b>note：把「没干成」与「没东西可核」分开。</b>判词只有五档，但有两件事在阶梯上
+          读起来像同一件：孩子说了什么却一条都核不上（<code>unverified</code>），和这一笔
+          <b>压根没有可核对的东西</b>（零自述、零路径收据、零命令收据，两维都没截断）。
+          后者不是「没干成」（<code>status</code> 那一轴说了算），也不是孩子在撒谎——
+          它是独立的一条事实。所以判词<b>不动</b>，只多一条 note：
+          <code>no auditable surface</code>（记在 <code>TaskRecord.notes</code> /
+          <code>TaskNotification.notes</code> / <code>DispatchResult.notes</code>，
+          <code>dispatch_list</code> 的行多一列 <code>notes</code>，终态通知里写一句
+          「无可核面」）。跑了只读命令（<code>ls</code> / <code>wc -l</code>）有命令收据 ⇒
+          不触发；有自述对不上 ⇒ 不触发（那是 <code>unverified</code> 的活）；收据被截断 ⇒
+          不触发（证据不全 ≠ 没有证据）；账上没有收据快照 ⇒ 不触发（没有快照 ≠ 孩子没跑过东西）。
+        </p>
         <p><b>收据的口径决定这套判词可不可信：</b></p>
         <ul>
           <li>
@@ -3417,7 +3430,8 @@
             <b>列表</b>：<code>dispatch_list</code> 的行多带 <code>budget</code> /
             <code>thinking</code> / <code>budgetExhausted</code> 三列，另有
             <code>deliverable</code> / <code>deliveryUnverified</code> /
-            <code>verifyUnverified</code> / <code>receiptTruncated</code> 供复核。
+            <code>verifyUnverified</code> / <code>receiptTruncated</code> 供复核，
+            以及判词链的 <code>notes</code> 列（「无可核面」等附加事实，键只在有 note 时出现）。
           </li>
           <li>
             <b>终态通知带判词提示</b>：<code>absent</code> 且成功时写「空跑：退出码 0
@@ -3428,7 +3442,9 @@
           </li>
           <li>
             <b>终态通知</b>：预算到点带一句「预算到点（降级交付）」；档位被降级时带一句「思考档位
-            high→low」。
+            high→low」；判词链的 note 逐条带上——<code>no auditable surface</code> 写
+            「无可核面：这一笔没有收据也没有可核对的自述（不是没干成，是没东西可核）」，
+            其余 note 合成一句「判词备注：…」。
           </li>
           <li>
             <b>TUI 面板</b>：在飞/排队那几行行内带提示——预算到点带「预算到点」， 档位被降级带「档位

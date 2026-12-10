@@ -11,6 +11,11 @@ export interface TaskNotification {
   at: number;
   /** 交付判词：退出码之外的第二条轴 */
   deliverable?: Deliverable;
+  /**
+   * 判词链的附加事实（note）——与 deliverable 同一次算出。
+   * 父方靠它分清「没干成」与「没东西可核」（`no auditable surface`）。
+   */
+  notes?: string[];
   /** 改动自述只对上一部分 */
   deliveryPartial?: ClaimCoverage;
   /** 自检自述只对上一部分 */
@@ -82,6 +87,7 @@ export class NotificationCenter {
         status: next.status,
         at: next.finishedAt ?? Date.now(),
         ...(next.deliverable ? { deliverable: next.deliverable } : {}),
+        ...(next.notes && next.notes.length > 0 ? { notes: [...next.notes] } : {}),
         ...(next.deliveryPartial ? { deliveryPartial: next.deliveryPartial } : {}),
         ...(next.verifyPartial ? { verifyPartial: next.verifyPartial } : {}),
         ...(next.deliveryUnverified ? { deliveryUnverified: true } : {}),
