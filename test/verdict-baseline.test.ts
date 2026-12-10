@@ -42,12 +42,15 @@ const receipts = (over: Partial<TruthReceipts> = {}): TruthReceipts => ({
 /**
  * 手搓 pi 事件流（形状照 REAL_STREAM）：一条 bash + 可选退出码 + 最后正文。
  * exitCode 为 null 时 end 事件不带 structuredContent——结局未知，与真机的「没码」同形。
+ * report 给了就再发一条 tool 通道的 child_report 回执（形状照 REAL_TOOL_STREAM）——
+ * claims 腿吃日志里抽出的结构化自述，不发 = 抽不出 = 那条腿退回散文。
  */
 function piStream(args: {
   command: string;
   exitCode: number | null;
   text: string;
   writePath?: string;
+  report?: ChildReport;
 }): string {
   const lines: object[] = [
     {
@@ -94,6 +97,20 @@ function piStream(args: {
   };
   if (args.exitCode !== null) end.isError = args.exitCode !== 0;
   lines.push(end);
+  if (args.report !== undefined) {
+    lines.push({
+      type: "message_end",
+      message: {
+        role: "toolResult",
+        toolCallId: "call_r",
+        toolName: "child_report",
+        content: [{ type: "text", text: "child report received" }],
+        details: { report: args.report },
+      },
+      isError: false,
+      durationMs: 0,
+    });
+  }
   lines.push({
     type: "message_end",
     message: {
@@ -300,16 +317,17 @@ test("structuredClaims：exitCode 三态映射 ok/failed/ran，空白自述过�
       files_touched: ["src/app.ts", "  "],
     }),
   );
+  assert.notEqual(claims, null);
   assert.deepEqual(
-    claims.commands.map((c) => [c.command, c.outcome]),
+    claims!.commands.map((c) => [c.command, c.outcome]),
     [
       ["pnpm test", "ok"],
       ["pnpm lint", "failed"],
       ["pnpm fmt", "ran"],
     ],
   );
-  assert.deepEqual(claims.paths, ["src/app.ts"]);
-  assert.deepEqual(claims.vagueBindings, []);
+  assert.deepEqual(claims!.paths, ["src/app.ts"]);
+  assert.deepEqual(claims!.vagueBindings, []);
 });
 
 test("otherMechanisms：vacuous / fast-path-scope / redirect-path 各自可检", () => {
@@ -368,13 +386,17 @@ test("鲜算：落账旗标不再驱动判词——读时重算，两套结论�
 // ── 双跑端到端（手搓 pi 流） ────────────────────────────────────────────────
 
 test("双跑：两链一致 + 真值 supported", () => {
-  const rec = recordOf({
-    report: report({ verified: [{ command: "pnpm test", exitCode: 0 }] }),
-  });
+  const childReport = report({ verified: [{ command: "pnpm test", exitCode: 0 }] });
+  const rec = recordOf({ report: childReport });
   const row = evaluateRecord(
     rec,
     "bucket",
-    piStream({ command: "pnpm test", exitCode: 0, text: "做完了" }),
+    piStream({
+      command: "pnpm test",
+      exitCode: 0,
+      text: "做完了",
+      report: childReport,
+    }),
   );
   // core = deliverableOf(记录)：从**快照**重算——快照里没有收据（recordOf 默认空 delivery），
   // 自述对不上 ⇒ unverified。落账旗标不驱动判词（规则 5）。
@@ -389,17 +411,17 @@ test("双跑：两链一致 + 真值 supported", () => {
 test("双跑：整维零命中 ⇒ 两腿同判 unverified（合并裁决：单一链按维从严）", () => {
   // 合并前 core 按维（unverified）/ audit 按全局并集（partial）分歧 4 条；
   // 合并后唯一一条链按维从严——「声称跑了一条从没出现的命令」比 partial 更接近谎报。
-  const rec = recordOf({
-    report: report({
-      files_touched: ["src/app.ts"],
-      verified: [{ command: "pnpm missing-check", exitCode: 0 }],
-    }),
+  const childReport = report({
+    files_touched: ["src/app.ts"],
+    verified: [{ command: "pnpm missing-check", exitCode: 0 }],
   });
+  const rec = recordOf({ report: childReport });
   const log = piStream({
     command: "pnpm test",
     exitCode: 0,
     text: "做完了",
     writePath: "src/app.ts",
+    report: childReport,
   });
   const row = evaluateRecord(rec, "bucket", log);
   assert.equal(row.coreFresh, "unverified", "命令自述零命中 ⇒ 整维零命中");
@@ -409,16 +431,19 @@ test("双跑：整维零命中 ⇒ 两腿同判 unverified（合并裁决：单�
 });
 
 test("双跑：stale 记录在 pi 语料上分歧归 other——audit 看不到 steer，stale 只是 core 侧的降级", () => {
-  const rec = recordOf({
-    reportStale: true,
-    report: report({
-      verified: [
-        { command: "pnpm test", exitCode: 0 },
-        { command: "pnpm never-ran", exitCode: 0 },
-      ],
-    }),
+  const childReport = report({
+    verified: [
+      { command: "pnpm test", exitCode: 0 },
+      { command: "pnpm never-ran", exitCode: 0 },
+    ],
   });
-  const log = piStream({ command: "pnpm test", exitCode: 0, text: "做完了" });
+  const rec = recordOf({ reportStale: true, report: childReport });
+  const log = piStream({
+    command: "pnpm test",
+    exitCode: 0,
+    text: "做完了",
+    report: childReport,
+  });
   const row = evaluateRecord(rec, "bucket", log);
   // 合并裁决：stale 在单一链里严格先判（合并前 audit 的顺序）——老 core 的
   // stale+partial 组合（0 条语料差异）不再存在。
@@ -431,13 +456,13 @@ test("双跑：stale 记录在 pi 语料上分歧归 other——audit 看不到 
 test("双跑：散文腿完成词与弱自述 ⇒ strength-source 命中", () => {
   // 结构化自述不带退出码（只声称跑过）；正文写「跑通了」⇒ 散文腿升成「声称跑通」；
   // 收据没退出码 ⇒ 散文腿兑现不了（ok 要 0 码），claims 腿 ran 按 known 兑现。
-  const rec = recordOf({
-    report: report({ verified: [{ command: "pnpm test" }] }),
-  });
+  const childReport = report({ verified: [{ command: "pnpm test" }] });
+  const rec = recordOf({ report: childReport });
   const log = piStream({
     command: "pnpm test",
     exitCode: null,
     text: "跑通了 `pnpm test`，全部通过",
+    report: childReport,
   });
   const row = evaluateRecord(rec, "bucket", log);
   assert.equal(row.audit, "verified", "claims 腿：ran 自述按 known 兑现");
@@ -455,11 +480,12 @@ test("双跑：output.log 缺失 ⇒ audit/真值如实记 null 并留备注", (
 });
 
 test("聚合：一致率、分歧分布、真值覆盖的分子分母", () => {
+  const childReport = report({ verified: [{ command: "pnpm test", exitCode: 0 }] });
   const rows: BaselineRow[] = [
     evaluateRecord(
-      recordOf({ report: report({ verified: [{ command: "pnpm test", exitCode: 0 }] }) }),
+      recordOf({ report: childReport }),
       "b",
-      piStream({ command: "pnpm test", exitCode: 0, text: "x" }),
+      piStream({ command: "pnpm test", exitCode: 0, text: "x", report: childReport }),
     ),
     evaluateRecord(recordOf(), "b", null),
   ];

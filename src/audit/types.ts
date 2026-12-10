@@ -1,6 +1,6 @@
 // 会话审计的中间模型与结果形状。
 // 判词枚举直接复用 core 的那一份——五档只许有一个定义处。
-import type { Deliverable } from "../core/types.ts";
+import type { ChildReport, Deliverable } from "../core/types.ts";
 
 /**
  * 命令自述的声称强度，三态：
@@ -99,4 +99,18 @@ export interface AuditOptions {
   commandsTruncated?: boolean;
   /** 结构化自述：给了就不跑散文抽取。 */
   claims?: ExtractedClaims;
+  /**
+   * 结构化自述的来源报告（child_report）：与 claims 同一份时，判词链拿它的
+   * assessment 走空转判据（规则 2 的实体核对——空转是结构化报告的核对项）。
+   * 散文层不给这个字段：散文自述没有对应的 assessment 全文，不判空转。
+   */
+  claimsReport?: ChildReport;
+  /**
+   * 结构化自述在场时，是否对 claimsReport.assessment 跑空转判据（规则 2）。
+   * 默认 false：真值子集实测把 audit claims 一致率从 87.0% 拉到 65.9%
+   * （docs/spec/verdict-single-source.md 第三阶段对照表）——两链一致率随之
+   * 49.2%→81.1%，但硬验收线（真值子集不得下降）不许。规则 2 本身的修订
+   * 待 Owner 裁决；回归工具显式开它来复现这份测量。
+   */
+  judgeVacuous?: boolean;
 }

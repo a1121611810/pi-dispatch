@@ -3,13 +3,26 @@
 // 不另写解析器：pi 的流格式（`parseChildStream`）本来就带「工具轨迹 + 正文」，
 // 派发引擎的判词也是从这一份数据算的。这里只做搬运：
 //   路径收据 ← delivery.paths；命令收据 ← delivery.commands（退出码照抄 core 观测到的真实码）；
-//   报告 ← 最后一条 assistant 的文本。
-import { parseChildStream } from "../core/child.ts";
-import type { SessionEvent } from "./types.ts";
+//   报告 ← 最后一条 assistant 的文本；
+//   结构化自述 ← 从日志里抽 child_report（tool 通道优先，退 prompt-json fenced 块——
+//     与在线引擎 finalize 的同一份抽取），映射走 audit 侧唯一的 report-claims.ts。
+import { extractReportFromText, parseChildStream } from "../core/child.ts";
+import type { ChildReport } from "../core/types.ts";
+import { claimsOfReport } from "./report-claims.ts";
+import type { ExtractedClaims, SessionEvent } from "./types.ts";
 
 export interface NormalizedPi {
   events: SessionEvent[];
   report: string | null;
+  /**
+   * 从日志里抽出的结构化自述（child_report → claimsOfReport），
+   * 与在线面同一份 schema、同一份映射。抽不出（两种通道都没有）= null——
+   * CLI 据此退回散文层（confidence=low）。报告在但清单为空 ⇒ 空清单：
+   * 结构化来源的零自述就是零自述（规则 1：不回头抽散文）。
+   */
+  claims: ExtractedClaims | null;
+  /** claims 的来源报告（判词链拿它的 assessment 走空转判据）；claims 为 null 时它是 null。 */
+  claimsReport: ChildReport | null;
   malformed: number;
   /** 上游（core 的 delivery 窗口）已经截断过：判词层要当证据不全处理。 */
   pathsTruncated: boolean;
@@ -44,9 +57,16 @@ export function normalizePi(lines: Iterable<string>): NormalizedPi {
   const text = parsed.text.trim();
   if (text !== "") events.push({ kind: "message", role: "assistant", text });
 
+  // 结构化自述：与在线引擎同一份通道优先序（tool 通道 → prompt-json fenced 块）。
+  // 解析层过不了结构闸（summary 非空字符串等）就是抽不出——null，退回散文层；
+  // 不做任何猜测或补全。
+  const structuredReport = parsed.toolReport ?? extractReportFromText(parsed.text).report;
+
   return {
     events,
     report: text === "" ? null : text,
+    claims: structuredReport !== null ? claimsOfReport(structuredReport) : null,
+    claimsReport: structuredReport,
     // 解析器数了坏行（core 只在 >0 时出这个键）——别再吞掉：
     // 吞掉的话 CLI 那条「N 行读不了」的 note 永不出现，父方以为读全了。
     malformed: parsed.delivery.malformed ?? 0,

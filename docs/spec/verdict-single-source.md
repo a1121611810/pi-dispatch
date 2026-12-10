@@ -2,6 +2,7 @@
 
 第二阶段产物（2026-12-10）。判词合并前基线见 `docs/plan/verdict-baseline.md`（第一阶段数字）；
 本文档是合并后的**唯一口径**。两处冲突时以本文档为准，改动理由在各规则小节写明。
+第三阶段（同日，`feat/audit-structured-claims`）：离线面结构化自述抽取——实现与实测见文末专节。
 
 ## 一句话
 
@@ -14,19 +15,20 @@ core 侧 `src/audit/verdict-core.ts` 只是把 `TaskRecord` 映射成这条链�
 
 判定链只消费一份事实（`VerdictFacts`），不认识证据形状——这是「同证据同答案」的结构保证：
 
-| 事实                                      | 含义                     | core 适配器                  | audit 适配器                |
-| ----------------------------------------- | ------------------------ | ---------------------------- | --------------------------- |
-| `hasReport`                               | 父方收到报告             | report 对象存在              | 正文非空                    |
-| `textChars` / `hasBody`                   | 正文长度 / 有正文        | delivery.textChars / 恒真    | 正文长度 / 非空             |
-| `hasPathReceipts` / `hasReceipts`         | 路径收据 / 收据本体      | delivery                     | 收集结果（恒真）            |
-| `pathsTruncated`                          | 路径维丢过证据           | delivery 旗标                | 本地∪上游取或               |
-| `stale`                                   | 报告早于最后转向         | record.reportStale           | 事件序列重放                |
-| `deliveryUnverified` / `verifyUnverified` | 那一维**整维零命中**     | 重算                         | 重算（同一原语）            |
-| `assessmentVacuous`                       | 自评空转（实体核对）     | 重算                         | 恒假（无结构化 assessment） |
-| `deliveryPartial` / `verifyPartial`       | 那一维部分命中           | 重算                         | 重算                        |
-| `receiptGap`                              | 截断且那一维有自述对不上 | 重算                         | 重算                        |
-| `total` / `hits`                          | 自述数 / 兑现数          | 重算                         | 重算                        |
-| `vagueBoundIssue` / `vagueUnbound`        | 完成词绑定问题           | 恒无（结构化自述不带完成词） | 散文抽取                    |
+| 事实                                      | 含义                     | core 适配器                  | audit 适配器                              |
+| ----------------------------------------- | ------------------------ | ---------------------------- | ----------------------------------------- |
+| `hasReport`                               | 父方收到报告             | report 对象存在              | 正文非空                                  |
+| `textChars` / `hasBody`                   | 正文长度 / 有正文        | delivery.textChars / 恒真    | 正文长度 / 非空                           |
+| `hasPathReceipts` / `hasReceipts`         | 路径收据 / 收据本体      | delivery                     | 收集结果（恒真）                          |
+| `pathsTruncated`                          | 路径维丢过证据           | delivery 旗标                | 本地∪上游取或                             |
+| `stale`                                   | 报告早于最后转向         | record.reportStale           | 事件序列重放                              |
+| `deliveryUnverified` / `verifyUnverified` | 那一维**整维零命中**     | 重算                         | 重算（同一原语）                          |
+| `assessmentVacuous`                       | 自评空转（实体核对）     | 重算                         | 默认关（第三阶段：opt-in 才重算，同原语） |
+| `deliveryPartial` / `verifyPartial`       | 那一维部分命中           | 重算                         | 重算                                      |
+| `receiptGap`                              | 截断且那一维有自述对不上 | 重算                         | 重算                                      |
+| `total` / `hits`                          | 自述数 / 兑现数          | 重算                         | 重算                                      |
+| `vagueBoundIssue` / `vagueUnbound`        | 完成词绑定问题           | 恒无（结构化自述不带完成词） | 散文抽取                                  |
+| claims / claimsReport（opts）             | 结构化自述及其来源报告   | record 的 child_report       | 日志抽取（第三阶段）                      |
 
 判定链顺序（九条，每条 return）：
 
@@ -117,6 +119,9 @@ edit/write 白名单，与真值裁判同口径）。这是两个**收据适配�
 
 ## 合并前后对照（硬验收线：真值子集一致率不得下降）
 
+> 裁判口径提醒：本节与第三阶段对照表的量尺（整串退出码裁判表）与判词链（段级归因）
+> 不一致——详见第三阶段「裁判口径提醒」；修表后本文所有真值子集数字需重测。
+
 ```
 【一致率 · 合并前 → 合并后】（claims 腿：core 鲜算 ↔ audit claims）
   合并前 209/465（44.9%）  →  合并后 229/465（49.2%）
@@ -134,15 +139,107 @@ pnpm baseline:verdict --compare <合并前 rows.jsonl> --compare <合并后 rows
 
 合并前快照在旧提交（`ad710f4`）上跑同一工具即可复现。
 
+## 第三阶段：离线面结构化自述抽取（feat/audit-structured-claims）
+
+### 做了什么
+
+- **抽取层唯一实现** `src/audit/report-claims.ts`：`ChildReport → ExtractedClaims`
+  （files_touched → 路径自述；verified → 命令自述，exitCode 三态映射 ok/failed/ran）。
+  core 适配器（verdict-core.ts）与离线归一化（normalize-pi.ts）都从这一份取——
+  合并前 core 与基线工具各有一份本地拷贝（trim/去空/三态映射写得到处都是），现收敛为一。
+- **离线抽取**（normalizePi）：从 pi 的 JSONL 里抽 child_report，通道优先序与在线引擎
+  finalize 完全相同：tool 通道（structuredContent > details.report > details）→
+  prompt-json fenced 块（extractReportFromText）；都抽不出 = null。
+- **失败即弃，不猜不编**：解析层过不了结构闸（summary 必须是非空字符串）就是抽不出；
+  CLI 退回散文层（confidence=low）。报告在但清单为空 ⇒ 空清单——结构化来源的零自述就是
+  零自述（规则 1：不回头抽散文）。
+- **CLI 接线**：session-audit 审 pi 日志有结构化自述时只以它为准（confidence=high）；
+  其它 harness（claude/codex/kimi/omp/opencode/minimax）的日志没有结构化自述通道——
+  明确不支持，不造。
+- 判词链输入新增两个 opt：`claimsReport`（结构化自述的来源报告）与 `judgeVacuous`
+  （空转判据开关，见下节）。
+
+### 空转判据（规则 2）离线生效的实测代价——默认关
+
+结构化自述 + 来源报告在场时，判词链**可以**对 assessment 跑与 core 同一原语的空转判据
+（`opts.judgeVacuous: true`；基线 `pnpm baseline:verdict --vacuous` 可复现）。实测
+（465 条语料，2026-12-10）：
+
+| 档位            | 两链一致率       | audit claims 真值子集 |
+| --------------- | ---------------- | --------------------- |
+| 默认（关）      | 231/465（49.7%） | 120/138（87.0%）      |
+| --vacuous（开） | 377/465（81.1%） | 91/138（65.9%）       |
+
+开了一致率 +31.4pp，但 audit claims 真值子集 87.0%→65.9%：31 条 supported 从 verified
+降成 unverified（assessment 空转降级——这些行 coreFresh 同样判错，两链因此一致），
+2 条 unclaimed 从 verified 判回 unverified（判对）。**硬验收线不许** ⇒ 默认关；
+规则 2 本身的修订待 Owner 裁决（它同时压着 coreFresh 的 68.1%），裁决前离线面只抽不传
+（claimsReport 在场，判词链默认不消费）。
+
+> **规则 2 独立复核（Owner 抽检，2026-12-10）**：上面这组 --vacuous 数字是「现行规则 2 +
+> 旧裁判表」下的对照。逐条实测 31 条 vacuous 降级：全部走「零实体」分支——extractEntities
+> 从 assessment 抽出 0 路径 0 命令，判据退化成 20 个固定词的**大小写敏感**子串匹配
+> （"Limitation worth noting" 不命中 "limitation"，31 条里大小写归一后能命中信号词的
+> 只有 10 条）；且 31 条中 15 条提到具体命令名、16 条含具体数字、9 条含明确范围限定
+> （only proves / does not / shallow）——是扎实自评被误伤。所以「默认关」是硬验收线下的
+> 当前决定，不否定机制本身；规则 2 重写（判据与裁判表都修）后，默认档与 --vacuous 档都需重测。
+
+### 收据窗口测量（先测后做：不做）
+
+- pi 日志的两条链**同走 parseChildStream 的 MAX_PATHS/MAX_COMMANDS=20 窗口**（离线经
+  normalizePi → events 继承同一窗口与截断旗）——窗口早已对齐；「离线默认不截断」只对
+  没有上游窗口的非 pi 格式成立，那些格式两面前提不同，没有可比窗口。
+- 真值子集 138 条：0 条触界、0 条收据变化。全量 465 条：6 条触界（截断旗已置），其中
+  1 条离线 collectReceipts(∞) 与 (20) 收据不同（重定向目标溢出 20），但该条已带截断旗、
+  判词按「证据不全」处理——窗口对齐不改变任何判词。
+- 结论：离线改 20 或在线放宽，真值子集一致率影响都是 0（无事可做）。
+
+### 第三阶段合并前后对照（硬验收线：真值子集一致率不得下降）
+
+> **裁判口径提醒**（Owner 抽检发现，2026-12-10）：真值裁判表（deriveTruth）用**整串
+> 退出码**比较，判词链用**段级归因**（含管道/复合命令的整串退出码归不到段）——两口径
+> 不一致。实测全量：66.3% 的收据命令含分隔符；8/9 条「如实报告失败」的自述因此无法被
+> 裁判确认；false_claim=0 主要是管道把证据洗掉了，不等于没谎报。本文所有真值子集数字
+> 都在这张裁判表上量；修表是后续阶段的事，修完需重测（届时默认档与 --vacuous 档都要重跑）。
+
+```
+【一致率 · 合并前 → 合并后】（claims 腿：core 鲜算 ↔ audit claims，默认档）
+  合并前 229/465（49.2%）  →  合并后 231/465（49.7%）
+【真值子集一致率 · 合并前 → 合并后】（supported 130 + unclaimed 8 = 138 条）
+  coreFresh    94/138（68.1%） → 94/138（68.1%）  零变化
+  audit claims 120/138（87.0%） → 120/138（87.0%）  零变化
+【实验档 · --vacuous】（pnpm baseline:verdict --vacuous 复现）
+  两链一致率 377/465（81.1%）；audit claims 91/138（65.9%）
+  ——真值子集掉 21.1pp，硬验收线不许，故默认关
+```
+
+翻转说明（默认档，共 3 条，真值全为 null、不进硬验收线）：
+
+- 两条 `unclaimed → unverified`：记录里存了 report，但日志两种通道都抽不出——claims 腿
+  改吃**日志**（CLI 的实行为）后如实退回散文，恰好与 coreFresh 一致（一致率因此 +2）。
+- 一条 `unclaimed → partial`：日志里有 child_report 但记录没存——抽出自述后部分兑现。
+  复跑：
+
+```bash
+pnpm baseline:verdict                    # 默认档（写 out/verdict-baseline/）
+pnpm baseline:verdict --vacuous          # 实验档：空转判据离线生效（out/verdict-baseline-vacuous/）
+pnpm baseline:verdict --compare <合并前 rows.jsonl> <合并后 rows.jsonl>
+```
+
+合并前快照在旧提交（`a864101`）上跑同一工具即可复现。
+
 ## 残余不一致的显式清单（不是判词分歧）
 
 合并后两链一致率 49.2%，残余全部是**输入适配器**差异，按显式规则处理：
 
 1. **重定向收据**（规则 4 待解）：audit 收、core 不收，3+ 条判词不同。
-2. **空转判据的输入不对称**：core 有结构化 assessment（判空转）；session-audit CLI
-   只有日志正文（不判）。基线的 claims 腿显式传结构化自述，亦复如此。
-3. **收据窗口**：在线引擎截断在 MAX_PATHS/MAX_COMMANDS=20；离线 CLI 默认不截断
-   （spec：收据默认不截断，`--max N` 显式上限）。窗口不同时收据不是同一份。
+2. **空转判据的输入不对称**：已实现 opt-in（第三阶段：claimsReport + judgeVacuous，
+   与 core 同一原语），但默认关——真值子集实测开着它 audit claims 87.0%→65.9%，
+   硬验收线不许。规则 2 本身的修订待 Owner 裁决（它同时压着 coreFresh 的 68.1%）。
+3. ~~收据窗口~~ **已实测对齐（第三阶段，不做变更）**：pi 日志两条链同走 parseChildStream
+   的 20 窗口（离线经 normalizePi 继承窗口与截断旗）；真值子集 0/138 触界，全量 6/465 触界
+   且截断旗已置——离线改 20 或在线放宽，真值子集影响都是 0。「离线默认不截断」只对无上游
+   窗口的非 pi 格式成立，两面对它们没有可比窗口。
 4. **旧快照退出码合成**：无逐条结局的旧快照按旧口径回退（失败⇒1、跑通⇒0）；
    事件流的收据不合成（normalizePi 明言不编造退出码）。旧记录两面的命令证据精度不同。
 
@@ -150,10 +247,14 @@ pnpm baseline:verdict --compare <合并前 rows.jsonl> --compare <合并后 rows
 
 1. **规则 2 的放宽**：实体悬空 + 词表命中 ⇒ 不空转（字面是「悬空即空转」）。救回 2 条
    supported，代价是「全正面 + 列没碰过的文件」若带否定式信号词（「无风险」含「风险」）
-   会漏判——词表的子串盲区仍在。
+   会漏判——词表的子串盲区仍在。**第三阶段复核升级**：判据本身有硬 bug（大小写敏感）
+   且对零实体自评退化成固定词表，31 条扎实自评被误伤（见第三阶段专节的复核块）。
+   重写方向：词表大小写不敏感 + 否定/限定结构检测，裁判表同步修段级归因。
 2. **规则 4 的方向**：重定向算不算写盘证据。算（改真值定义）：3 条 unclaimed 变 supported，
    core 在线链要不要跟着收？不算：维持现状的不对称。
-3. **49.2% 一致率的胃口**：要不要把空转判据也喂给离线 pi 面（pi 日志里有结构化报告，
-   只是 CLI 没抽）——那需要 session-audit CLI 解析 child_report，是另一个功能点。
+3. ~~49.2% 一致率的胃口~~ **已落地并量化（第三阶段）**：child_report 抽取做了，空转判据
+   也接进了统一判词输入（opt-in）。量化结论：开了一致率 49.7%→81.1%，但 audit claims
+   真值子集 87.0%→65.9%——硬验收线不许，默认关。要不要默认开，等同于「规则 2 判词降级的
+   存废」本身，归第 1 条一起裁。
 4. **抽检包**（`docs/sample-pack/`）：24 条 null 样本等标注。标注结果回来后，
    「零自述 ⇒ unclaimed」「部分对上 ⇒ partial」的边界应以它为准再校。

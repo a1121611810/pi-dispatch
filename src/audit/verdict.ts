@@ -390,6 +390,9 @@ const toClaimSet = (claims: ExtractedClaims): ClaimSet => ({
  * - `opts.cwd`：解析 `..` 的基准；相对路径当 `/`；
  * - `opts.claims`：结构化自述（pi 的 child_report）——**收据优先**（规则 1）：
  *   给了就不跑散文抽取，结果 confidence=high；没给才抽散文，confidence=low。
+ * - `opts.claimsReport`：`opts.claims` 的来源报告——`opts.judgeVacuous` 开时判词链
+ *   对它的 assessment 跑空转判据（规则 2），与 core 适配器同一原语；默认关（实测见
+ *   docs/spec/verdict-single-source.md 第三阶段对照表），散文层不给。
  */
 export function audit(
   events: readonly SessionEvent[],
@@ -449,8 +452,15 @@ export function audit(
     stale: lastSteerIndex(events) > reportIndex(events),
     deliveryUnverified: claims.paths.length > 0 && !pathsTruncated && pathHits.length === 0,
     verifyUnverified: claims.commands.length > 0 && !commandsTruncated && commandHits.length === 0,
-    // audit 侧没有结构化 assessment 字段：散文层不判空转（空转是结构化报告的核对项）。
-    assessmentVacuous: false,
+    // 空转判据（规则 2）：默认关——离线结构化自述能抽出来了，但真值子集实测
+    // （spec 第三阶段对照表）开着它会把 audit claims 一致率从 87.0% 拉到 65.9%，
+    // 硬验收线不许；规则 2 本身的修订待 Owner 裁决。显式 opt-in（opts.judgeVacuous）
+    // 时与 core 适配器同一原语核对 assessment（自评引用的实体要真实出现在收据集合）。
+    // 散文层不判——散文自述没有对应的 assessment 全文，硬判就是词表猜测。
+    assessmentVacuous:
+      opts.judgeVacuous === true && opts.claims !== undefined && opts.claimsReport !== undefined
+        ? assessmentVacuous(opts.claimsReport, receipts)
+        : false,
     deliveryPartial:
       claims.paths.length > 0 && pathHits.length > 0 && pathHits.length < claims.paths.length
         ? { claimed: claims.paths.length, matched: pathHits.length }

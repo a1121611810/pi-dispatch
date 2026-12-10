@@ -26,11 +26,13 @@
 // deliverableOf。合并判词要对的是鲜算腿；落账腿报的是线上面的真实差距。
 //
 // 两条 audit 腿的分工（一个比链、一个比口径）：
-//   auditClaims  喂结构化自述（record.report → opts.claims）——与 core 同一份声称，
-//                分歧只可能来自判词链本身（verdict.ts 头注释的 5 类机制）；
+//   auditClaims  喂从日志里抽出的结构化自述（normalizePi 的 claims/claimsReport——
+//                tool 通道优先，退 prompt-json；与 session-audit CLI 同一条路径），
+//                claimsReport 在场时空转判据生效；抽不出则这条腿如实退回散文。
+//                与 core 同一份声称时，分歧只可能来自判词链本身与收据适配器差异；
 //   auditProse   不喂自述，让 audit 从最后正文自己抽——这是 session-audit 对 pi 日志的
-//                实 shipping 行为；core↔auditProse 的差距里多出一根轴：声称来源
-//                （结构化 child_report vs 散文抽取），5 类之外的第六根。
+//                实 shipping 行为（第三阶段之前）；core↔auditProse 的差距里多出一根轴：
+//                声称来源（结构化 child_report vs 散文抽取），5 类之外的第六根。
 //
 // 真值（truth）只从收据客观派生，不用 LLM、不拍脑袋：
 //   false_claim  自述某命令成功（exitCode:0），而收据里同条命令退出码非 0；
@@ -50,6 +52,7 @@ import { parseArgs } from "node:util";
 import { claimHit, extractClaims, normalizePi } from "../src/audit/index.ts";
 import { audit } from "../src/audit/index.ts";
 import type { ExtractedClaims } from "../src/audit/index.ts";
+import { claimsOfReport, reportClaims } from "../src/audit/report-claims.ts";
 import {
   assessmentVacuous,
   deliverableOf,
@@ -108,16 +111,8 @@ export function commandMatches(claim: string, receipt: string): boolean {
   );
 }
 
-/** 结构化报告里的可核对自述（与 child.ts 的口径一致：trim、去空）。 */
-function reportClaims(report: ChildReport | undefined): {
-  paths: string[];
-  commands: Array<{ command: string; exitCode?: number }>;
-} {
-  return {
-    paths: (report?.files_touched ?? []).map((p) => p.trim()).filter((p) => p.length > 0),
-    commands: (report?.verified ?? []).filter((c) => c.command.trim().length > 0),
-  };
-}
+// 结构化报告里的可核对自述：实现已统一到 src/audit/report-claims.ts（reportClaims）——
+// 判词链（verdict-core）与真值裁判从这里取同一份，不再各写一份。
 
 /**
  * 从收据客观派生真值。优先级 false_claim > unclaimed > supported > null：
@@ -294,26 +289,13 @@ const COMPLETION_WORD_NOTES = [
 ];
 
 /**
- * 结构化报告 → audit 的 claims 入口（opts.claims）。
- * 强度映射照抄两链的语义差异：exitCode:0 ⇒ 声称跑通（ok），非 0 ⇒ 声称跑挂（failed），
- * 缺字段 ⇒ 只声称跑过（ran）。散文腿没有完成词与失败词，vagueBindings 留空。
+ * 结构化报告 → audit 的 claims 入口。实现唯一在 src/audit/report-claims.ts
+ * （claimsOfReport）：exitCode 三态映射（0 ⇒ ok / 非 0 ⇒ failed / 缺 ⇒ ran），
+ * trim 去空，vagueBindings 留空（结构化自述不带完成词）。
+ * 保留此导出是为了既有用例（test/verdict-baseline.test.ts）的 import 路径不变。
  */
-export function structuredClaims(report: ChildReport | undefined): ExtractedClaims {
-  const claims = reportClaims(report);
-  return {
-    paths: claims.paths,
-    commands: claims.commands.map((claim) => ({
-      command: claim.command,
-      outcome:
-        claim.exitCode === undefined
-          ? "ran"
-          : claim.exitCode === 0
-            ? ("ok" as const)
-            : ("failed" as const),
-    })),
-    vagueBindings: [],
-  };
-}
+export const structuredClaims: (report: ChildReport | undefined) => ExtractedClaims | null =
+  claimsOfReport;
 
 /** strength-source 机制的条数：audit 没兑现的命令里，core 按自述字段强度会认的条数。 */
 function strengthSourceCount(
@@ -467,7 +449,9 @@ export function evaluateRecord(
   record: TaskRecord,
   bucket: string,
   logText: string | null,
+  opts: { judgeVacuous?: boolean } = {},
 ): BaselineRow {
+  const { judgeVacuous = false } = opts;
   const notes: string[] = [];
   // 落账腿：deliverableOf 现在从 (report, delivery 快照) 读时重算（规则 5：鲜算为准），
   // 不读落账旗标——老记录的旗标是旧代码算的，只作数据质量信号对照。
@@ -510,10 +494,16 @@ export function evaluateRecord(
     ...(normalized.pathsTruncated === true ? { pathsTruncated: true as const } : {}),
     ...(normalized.commandsTruncated === true ? { commandsTruncated: true as const } : {}),
   };
-  // claims 腿：喂结构化自述——与 core 同一份声称，分歧只能来自判词链。
+  // claims 腿：喂从**日志里抽出**的结构化自述（normalizePi 的 claims/claimsReport——
+  // 与 session-audit CLI 对 pi 日志的实行为同一条路径：tool 通道优先，退 prompt-json；
+  // 抽不出则退回散文层）。空转判据（规则 2）默认关：实测开着它 audit claims 真值
+  // 一致率 87.0%→65.9%，硬验收线不许（spec 第三阶段对照表）——--vacuous 显式开，
+  // 复现这份测量；规则 2 本身的修订待 Owner 裁决。
   const claimsResult = audit(normalized.events, normalized.report, {
     ...upstream,
-    claims: structuredClaims(record.report),
+    ...(normalized.claims !== null ? { claims: normalized.claims } : {}),
+    ...(normalized.claimsReport !== null ? { claimsReport: normalized.claimsReport } : {}),
+    ...(judgeVacuous ? { judgeVacuous: true } : {}),
   });
   // prose 腿：shipping 行为——audit 自己从最后正文抽自述。
   const proseResult = audit(normalized.events, normalized.report, upstream);
@@ -981,11 +971,16 @@ function main(argv: string[]): number {
       out: { type: "string", default: join("out", "verdict-baseline") },
       // 对照模式：两次快照的 rows.jsonl，输出「一致率 + 真值一致率」合并前后对照表。
       compare: { type: "string", multiple: true },
+      // 复现测量：claims 腿开空转判据（规则 2 离线生效的实验档）。默认关——
+      // 真值子集实测 audit claims 87.0%→65.9%，硬验收线不许（spec 第三阶段对照表）；
+      // 规则 2 本身的修订待 Owner 裁决。
+      vacuous: { type: "boolean", default: false },
     },
   });
   const root = parsed.values.root;
   const outDir = parsed.values.out;
   const compare = parsed.values.compare ?? [];
+  const judgeVacuous = parsed.values.vacuous === true;
 
   if (compare.length > 0) {
     if (compare.length !== 2) {
@@ -1009,7 +1004,9 @@ function main(argv: string[]): number {
   }
 
   const collected = collectRecords(root);
-  const rows = collected.map((item) => evaluateRecord(item.record, item.bucket, item.logText));
+  const rows = collected.map((item) =>
+    evaluateRecord(item.record, item.bucket, item.logText, { judgeVacuous }),
+  );
   const summary = summarize(rows);
 
   mkdirSync(outDir, { recursive: true });
