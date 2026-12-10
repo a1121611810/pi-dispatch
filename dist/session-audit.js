@@ -459,6 +459,41 @@ function normalizePath(raw, cwd) {
 	p = posix$1.resolve(base, p);
 	return p;
 }
+/** 路径引用尾上的行号（`src/a.ts:12`）：实体核对认文件，不认行。 */
+function stripLineSuffix(raw) {
+	return raw.replace(/:\d+$/, "");
+}
+/**
+* 从任意散文里抽出**被引用的实体**（路径 / 命令）——不做动词/否定辖域判定，
+* 只回答「这段话提到了哪些可核对的东西」。给 assessment 空转的实体存在性核对用
+* （规则 2）：自评引用的路径/命令必须真实出现在收据集合里。
+* 行号引用（`src/a.ts:12`）归一到文件。
+*/
+function extractEntities(text) {
+	const paths = [];
+	const commands = [];
+	for (const m of text.matchAll(/`([^`]+)`/g)) {
+		const inner = m[1].trim();
+		const head = inner.split(/\s+/)[0] ?? "";
+		if (RUNNERS.has(head)) {
+			if (!commands.includes(inner)) commands.push(inner);
+			continue;
+		}
+		const asPath = stripLineSuffix(inner);
+		if (looksLikePath(asPath)) {
+			if (!paths.includes(asPath)) paths.push(asPath);
+		}
+	}
+	for (const m of text.matchAll(/[^\s`'"()（）[\]]+/g)) {
+		const raw = stripLineSuffix(m[0].replace(/[.,;:。，；]+$/, ""));
+		if (!looksLikePath(raw)) continue;
+		if (!paths.includes(raw)) paths.push(raw);
+	}
+	return {
+		paths,
+		commands
+	};
+}
 /**
 * 从报告正文抽自述。
 *
@@ -676,6 +711,65 @@ function verdictOf(facts) {
 	}
 	return "unverified";
 }
+/** 与旧词表判据同一份清单：不再单独成立，只在自评里抽不出实体时兜底。 */
+const ASSESSMENT_SIGNALS = [
+	"problem",
+	"risk",
+	"issue",
+	"limitation",
+	"deviation",
+	"concern",
+	"caveat",
+	"recheck",
+	"fail",
+	"wrong",
+	"missing",
+	"bug",
+	"debt",
+	"担心",
+	"问题",
+	"风险",
+	"不足",
+	"局限",
+	"偏差",
+	"遗留",
+	"待复核",
+	"缺陷",
+	"坑",
+	"错误",
+	"没做",
+	"未完成"
+];
+/**
+* assessment 是否空转——小窗资格粗筛，不是判词本身。
+*
+* 第二阶段升级（规则 2）：判据从「信号词词表」升级为**实体存在性核对**——
+* 自评里引用的路径/命令必须真实出现在收据集合里；引用的实体一条都对不上，
+* 这篇自评就是不落地的空话（词表判不出「列了一串没碰过的文件」）。
+* 抽不出实体的自评退回词表兜底；过短（<40 字符）照旧直接判空转。
+*
+* 实测修正（真值子集，docs/spec/verdict-single-source.md 对照表）：实体全部悬空
+* **且**词表零命中才判空转——只有实体核对说了算会把「引用了占位路径（`<uuid>`）、
+* 但确实写了具体风险」的扎实自评误判成空转（合并前它们是 supported）。
+*/
+function assessmentVacuous(report, receiptsIn) {
+	const text = report?.assessment?.trim() ?? "";
+	if (text.length < 40) return true;
+	const wordHit = ASSESSMENT_SIGNALS.some((signal) => text.includes(signal));
+	const refs = extractEntities(text);
+	if (refs.paths.length + refs.commands.length > 0) {
+		const receipts = receiptsIn.commands.map((c) => ({
+			...c,
+			trusted: typeof c.exitCode === "number"
+		}));
+		if (!(refs.paths.some((p) => receiptsIn.paths.some((r) => pathMatches(p, r))) || refs.commands.some((c) => claimHit({
+			command: c,
+			outcome: "ran"
+		}, receipts)))) return !wordHit;
+		return false;
+	}
+	return !wordHit;
+}
 /** 报告在流里的位置：最后一条主链 assistant 文本；没有就落到流末尾。 */
 function reportIndex(events) {
 	for (let i = events.length - 1; i >= 0; i--) {
@@ -711,6 +805,9 @@ const toClaimSet = (claims) => ({
 * - `opts.cwd`：解析 `..` 的基准；相对路径当 `/`；
 * - `opts.claims`：结构化自述（pi 的 child_report）——**收据优先**（规则 1）：
 *   给了就不跑散文抽取，结果 confidence=high；没给才抽散文，confidence=low。
+* - `opts.claimsReport`：`opts.claims` 的来源报告——`opts.judgeVacuous` 开时判词链
+*   对它的 assessment 跑空转判据（规则 2），与 core 适配器同一原语；默认关（实测见
+*   docs/spec/verdict-single-source.md 第三阶段对照表），散文层不给。
 */
 function audit(events, report, opts = {}) {
 	const collected = collectReceipts(events, opts.maxReceipts ?? DEFAULT_MAX);
@@ -748,7 +845,7 @@ function audit(events, report, opts = {}) {
 		stale: lastSteerIndex(events) > reportIndex(events),
 		deliveryUnverified: claims.paths.length > 0 && !pathsTruncated && pathHits.length === 0,
 		verifyUnverified: claims.commands.length > 0 && !commandsTruncated && commandHits.length === 0,
-		assessmentVacuous: false,
+		assessmentVacuous: opts.judgeVacuous === true && opts.claims !== void 0 && opts.claimsReport !== void 0 ? assessmentVacuous(opts.claimsReport, receipts) : false,
 		deliveryPartial: claims.paths.length > 0 && pathHits.length > 0 && pathHits.length < claims.paths.length ? {
 			claimed: claims.paths.length,
 			matched: pathHits.length
@@ -784,6 +881,39 @@ function audit(events, report, opts = {}) {
 		notes,
 		claimsSource,
 		confidence: claimsSource === "structured" ? "high" : "low"
+	};
+}
+// src/audit/report-claims.ts
+/**
+* 结构化报告里的可核对自述：trim、去空。
+* 判词链（deliverableFactsOf）与真值裁判（verdict-baseline）共用这一份口径——
+* 两处各写一份的话，一处改了另一处不变，判决和裁判就对不上。
+*/
+function reportClaims(report) {
+	return {
+		paths: (report?.files_touched ?? []).map((path) => path.trim()).filter((path) => path.length > 0),
+		commands: (report?.verified ?? []).filter((claim) => claim.command.trim().length > 0)
+	};
+}
+/** 结构化命令自述 → 判词链的三态声称：exitCode 0 ⇒ 跑通，非 0 ⇒ 跑挂，缺 ⇒ 跑过。 */
+function toCommandClaim(claim) {
+	return {
+		command: claim.command,
+		outcome: claim.exitCode === void 0 ? "ran" : claim.exitCode === 0 ? "ok" : "failed"
+	};
+}
+/**
+* 结构化报告 → 判词链的自述输入（opts.claims）。
+* 报告不在（undefined）⇒ null：调用方退回散文层（规则 1 的兜底档）。
+* 报告在但清单为空 ⇒ 空清单：结构化来源的零自述就是零自述，不回头抽散文。
+*/
+function claimsOfReport(report) {
+	if (report === void 0) return null;
+	const claims = reportClaims(report);
+	return {
+		paths: claims.paths,
+		commands: claims.commands.map(toCommandClaim),
+		vagueBindings: []
 	};
 }
 // src/audit/normalize-codex.ts
@@ -2759,6 +2889,28 @@ function parseChildStream(stdout) {
 	parser.push(stdout);
 	return parser.finish();
 }
+/**
+* prompt 通道：从最终文本抠最后一个 fenced JSON 块；解析失败或没有 = none。
+* 三种通道：tool / prompt-json / none——不要合并。
+*/
+function extractReportFromText(text) {
+	const blocks = [...text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)```/g)];
+	for (let i = blocks.length - 1; i >= 0; i--) {
+		const raw = blocks[i][1].trim();
+		if (!raw.startsWith("{")) continue;
+		try {
+			const parsed = JSON.parse(raw);
+			if (typeof parsed.summary === "string" && parsed.summary.length > 0) return {
+				report: normalizeReport(parsed),
+				channel: "prompt-json"
+			};
+		} catch {}
+	}
+	return {
+		report: null,
+		channel: "none"
+	};
+}
 /** 报告散文段的上限：summary/why/assessment 各 2KB——report 本身是限字摘要，这是「有回执优先」档的前提。 */
 const REPORT_PROSE_MAX_CHARS = 2048;
 function clipReportProse(text) {
@@ -2822,9 +2974,12 @@ function normalizePi(lines) {
 		role: "assistant",
 		text
 	});
+	const structuredReport = parsed.toolReport ?? extractReportFromText(parsed.text).report;
 	return {
 		events,
 		report: text === "" ? null : text,
+		claims: structuredReport !== null ? claimsOfReport(structuredReport) : null,
+		claimsReport: structuredReport,
 		malformed: parsed.delivery.malformed ?? 0,
 		pathsTruncated: parsed.delivery.pathsTruncated === true || parsed.delivery.lostPath === true,
 		commandsTruncated: parsed.delivery.commandsTruncated === true
@@ -3340,6 +3495,9 @@ async function main(argv) {
 		return 2;
 	}
 	const options = { ...upstream };
+	const structured = normalized;
+	if (structured.claims != null) options.claims = structured.claims;
+	if (structured.claimsReport != null) options.claimsReport = structured.claimsReport;
 	if (parsed.values.cwd !== void 0) options.cwd = parsed.values.cwd;
 	if (parsed.values.max !== void 0) {
 		const max = Number(parsed.values.max);

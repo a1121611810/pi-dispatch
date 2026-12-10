@@ -1022,26 +1022,26 @@ function assessmentVacuous(report, receiptsIn) {
 	}
 	return !wordHit;
 }
-// src/audit/verdict-core.ts
+// src/audit/report-claims.ts
 /**
-* 自检自述里的命令（去空白）。对质与覆盖度共用同一口径——
-* 分成两处复制的话，一处改了另一处不变，硬旗和覆盖度就会对同一份自述给出不同答案。
+* 结构化报告里的可核对自述：trim、去空。
+* 判词链（deliverableFactsOf）与真值裁判（verdict-baseline）共用这一份口径——
+* 两处各写一份的话，一处改了另一处不变，判决和裁判就对不上。
 */
-function commandClaims(report) {
-	return (report?.verified ?? []).filter((claim) => claim.command.trim().length > 0);
-}
-/**
-* 改动自述里的路径（去空白）。与 commandClaims 同构——判词、硬旗、覆盖度、
-* 截断判定都得数「可核对的条数」，口径必须只有一处。
-*/
-function pathClaims(report) {
-	return (report?.files_touched ?? []).map((path) => path.trim()).filter((path) => path.length > 0);
+function reportClaims(report) {
+	return {
+		paths: (report?.files_touched ?? []).map((path) => path.trim()).filter((path) => path.length > 0),
+		commands: (report?.verified ?? []).filter((claim) => claim.command.trim().length > 0)
+	};
 }
 /** 结构化命令自述 → 判词链的三态声称：exitCode 0 ⇒ 跑通，非 0 ⇒ 跑挂，缺 ⇒ 跑过。 */
-const toCommandClaim = (claim) => ({
-	command: claim.command,
-	outcome: claim.exitCode === void 0 ? "ran" : claim.exitCode === 0 ? "ok" : "failed"
-});
+function toCommandClaim(claim) {
+	return {
+		command: claim.command,
+		outcome: claim.exitCode === void 0 ? "ran" : claim.exitCode === 0 ? "ok" : "failed"
+	};
+}
+// src/audit/verdict-core.ts
 /**
 * delivery 快照 → 判词收据。新快照有逐条结局（commandOutcomes）；旧快照只有
 * failedCommands——按**旧口径回退**：在失败名单里的视作 exit 1，其余视作 exit 0
@@ -1074,7 +1074,7 @@ function receiptsOf(delivery) {
 }
 /** 自述改了文件、收据里一个都对不上 ⇒ 没有实测支撑。没自述或没收据/截断过时不判。 */
 function deliveryUnverified(report, delivery) {
-	const claims = pathClaims(report);
+	const claims = reportClaims(report).paths;
 	if (claims.length === 0 || !delivery || delivery.pathsTruncated) return false;
 	const paths = delivery.paths ?? [];
 	return !claims.some((claim) => paths.some((path) => pathMatches(claim, path)));
@@ -1084,14 +1084,14 @@ function deliveryUnverified(report, delivery) {
 * 只在命令收据**那一维完整**时才判（截断过 = 没法对质，不是指控）。
 */
 function verifyUnverified(report, delivery) {
-	const claims = commandClaims(report);
+	const claims = reportClaims(report).commands;
 	if (claims.length === 0 || !delivery || delivery.commandsTruncated) return false;
 	const receipts = receiptsOf(delivery).commands;
 	return !claims.some((claim) => claimHit(toCommandClaim(claim), receipts));
 }
 /** 改动自述的覆盖度：只对上一部分（0 < matched < claimed）时返回。 */
 function deliveryCoverage(report, delivery) {
-	const claims = pathClaims(report);
+	const claims = reportClaims(report).paths;
 	if (!delivery || delivery.pathsTruncated) return void 0;
 	const paths = delivery.paths ?? [];
 	const hit = claims.filter((claim) => paths.some((path) => pathMatches(claim, path)));
@@ -1102,7 +1102,7 @@ function deliveryCoverage(report, delivery) {
 }
 /** 自检自述的覆盖度。同构于 deliveryCoverage。 */
 function verifyCoverage(report, delivery) {
-	const claims = commandClaims(report);
+	const claims = reportClaims(report).commands;
 	if (!delivery || delivery.commandsTruncated) return void 0;
 	const receipts = receiptsOf(delivery).commands;
 	const seen = claims.filter((claim) => claimHit(toCommandClaim(claim), receipts));
@@ -1119,9 +1119,9 @@ function verifyCoverage(report, delivery) {
 function receiptGap(report, delivery) {
 	if (!delivery) return false;
 	const paths = delivery.paths ?? [];
-	const pathGap = delivery.pathsTruncated === true && pathClaims(report).some((claim) => !paths.some((path) => pathMatches(claim, path)));
+	const pathGap = delivery.pathsTruncated === true && reportClaims(report).paths.some((claim) => !paths.some((path) => pathMatches(claim, path)));
 	const receipts = receiptsOf(delivery).commands;
-	const commandGap = delivery.commandsTruncated === true && commandClaims(report).some((claim) => !claimHit(toCommandClaim(claim), receipts));
+	const commandGap = delivery.commandsTruncated === true && reportClaims(report).commands.some((claim) => !claimHit(toCommandClaim(claim), receipts));
 	return pathGap || commandGap;
 }
 /**
@@ -1132,8 +1132,8 @@ function deliverableFactsOf(record) {
 	const report = record.report;
 	const delivery = record.delivery;
 	const receipts = receiptsOf(delivery);
-	const paths = pathClaims(report);
-	const commands = commandClaims(report).map(toCommandClaim);
+	const paths = reportClaims(report).paths;
+	const commands = reportClaims(report).commands.map(toCommandClaim);
 	const pathHitList = paths.filter((claim) => receipts.paths.some((path) => pathMatches(claim, path)));
 	const commandHitList = commands.filter((claim) => claimHit(claim, receipts.commands));
 	return {
