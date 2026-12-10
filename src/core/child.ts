@@ -2,7 +2,11 @@ import { spawn } from "node:child_process";
 import { constants as osConstants } from "node:os";
 
 import { BLACKBOARD_READ, BLACKBOARD_WRITE } from "./blackboard.ts";
-import { hasMaskingSeparator, VERIFIED_COMMAND_MAX_CHARS } from "./match.ts";
+import {
+  attributableRedirectTargets,
+  hasMaskingSeparator,
+  VERIFIED_COMMAND_MAX_CHARS,
+} from "./match.ts";
 import { steerSeqFromText, textOfContent, type SteerEvidence } from "./steer.ts";
 import type {
   ChildDelivery,
@@ -19,8 +23,10 @@ import type {
 // 匹配原语（scanCommand / segmentsMatch / pathMatches / redirectTargets）已下沉到
 // ./match.ts——判词唯一实现（src/audit/verdict.ts）与在线链共用一份，这里只做再导出。
 export {
+  attributableRedirectTargets,
   hasMaskingSeparator,
   pathMatches,
+  redirectTargets,
   scanCommand,
   segmentsMatch,
   VERIFIED_COMMAND_MAX_CHARS,
@@ -532,8 +538,8 @@ function writablePath(toolName: string, args: { path?: unknown } | undefined): s
   // 白名单而不是黑名单。黑名单只排读类工具，于是**任何**带 `path` 参数的工具调用成功
   // 都会被当成「改过文件」——`child_report` 多传一个 `path` 就能凭空造一条收据换到
   // 「已核对」（实测可达）。pi 内置的写类工具只有 edit / write。
-  // shortcut: `sed -i` / `cat >` 这类 bash 副作用没有 args.path，进不了路径收据——
-  // 全程用 bash 改文件又不写正文的孩子可能被判 absent。要么看 worktree，要么认这个盲区。
+  // `sed -i` 这类 bash 副作用没有 args.path，进不了路径收据——重定向收据只认
+  // `>` / `>>` / `tee`，`sed -i` 本身仍是已知盲区。
   if (!WRITE_TOOLS.includes(toolName)) return undefined;
   const path = args?.path;
   if (typeof path !== "string" || !path) return undefined;
@@ -685,6 +691,15 @@ function takeToolEvent(event: StreamEvent, acc: StreamAcc): void {
     if (pending.command !== undefined) {
       recordCommandText(pending.command, acc);
       recordCommandOutcome(pending.command, outcome, acc);
+      // 重定向写盘证据（规则 4）：整串成功 + 目标所在段可推，才算改过那个文件。
+      // 与离线 collectReceipts / 裁判表 truthPathsOf 共用 attributableRedirectTargets
+      // （同一份 scanCommand 段归因，不是第二份解析）。`printf x > f || true` 整串退 0
+      // 但段不可推 ⇒ 不记；`cmd ; echo` 的前段被分号掩掉 ⇒ 不记。
+      if (outcome.outcome === "ok" && outcome.exitCode === 0) {
+        for (const target of attributableRedirectTargets(pending.command)) {
+          if (target.known) recordPath(target.path, acc);
+        }
+      }
 
       // 结局未知（既没退出码也没 isError）：命令确实观测到了，只是成败不可知。
       // 这一维的收据**不可判定** ⇒ 记 lostCommand（与路径侧同构）⇒ 判词按「没法核对」

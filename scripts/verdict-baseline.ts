@@ -406,13 +406,11 @@ function claimsStrengthSource(
 }
 
 /**
- * 真值用的路径收据：口径**钉死在合并前**——只认写类工具 args.path，不认重定向目标。
- * 规则 4 之后 parseChildStream 把重定向目标也记进 paths（另存 redirectPaths）；
- * 真值裁判减掉这一份，与合并前同一张裁判表。
+ * 真值用的路径收据：与在线 parseChildStream / 离线 collectReceipts 同一口径（规则 4）。
+ * `delivery.paths` 本身已由 parseChildStream 记入符合「整串退 0 + 段可归因」的重定向
+ * 目标；裁判表不再另写第二份解析——三处共用 core/match.ts 的 attributableRedirectTargets。
  */
-function truthPathsOf(delivery: { paths: string[] }): string[] {
-  // 口径钉死在合并前：路径收据只认写类工具 args.path。
-  // （重定向收据是规则 4 的待解项——在线链没收，裁判表也不收。）
+export function truthPathsOf(delivery: { paths: string[] }): string[] {
   return delivery.paths;
 }
 

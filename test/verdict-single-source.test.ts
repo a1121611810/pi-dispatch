@@ -5,10 +5,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { truthPathsOf } from "../scripts/verdict-baseline.ts";
 import { audit, verdictOf, type CommandReceipt, type SessionEvent } from "../src/audit/index.ts";
 import type { ExtractedClaims } from "../src/audit/index.ts";
+import { collectReceipts } from "../src/audit/index.ts";
 import { deliverableFactsOf, receiptsOf } from "../src/audit/verdict-core.ts";
-import { deliverableOf } from "../src/core/child.ts";
+import { deliverableOf, parseChildStream } from "../src/core/child.ts";
 import type { ChildDelivery, ChildReport, Deliverable } from "../src/core/types.ts";
 
 // ── 夹具原料 ────────────────────────────────────────────────────────────────
@@ -270,4 +272,57 @@ test("裁决：截断严格先判（receiptGap 排在 partial 之前）", () => 
     delivery: delivery({ paths: ["a.ts", "x.ts"], pathsTruncated: true }),
   });
   assert.equal(verdictOf(facts), "unverified", "截断 + 有自述对不上 ⇒ 不盖章");
+});
+
+// ── 规则 4：重定向写盘证据三处同口径 ──────────────────────────────────────
+
+test("规则 4：在线 / 离线 / 裁判表三处对重定向写盘证据给同一答案", () => {
+  // 三处口径必须一致（Owner 裁决）：重定向算写盘证据，但须**整串退 0 且该段可归因**。
+  //   在线 parseChildStream —— 派发链记路径收据；
+  //   离线 collectReceipts   —— 审计链记路径收据；
+  //   裁判表 truthPathsOf   —— 基线真值用的路径收据。
+  // 三者共用 core/match.ts 的 attributableRedirectTargets，不是三份解析。
+  const cases: Array<[string, number | undefined, string[]]> = [
+    ["printf x > f.txt && wc -c f.txt", 0, ["f.txt"]],
+    ["cat x | tee out.ts", 0, ["out.ts"]],
+    ["printf x > f.txt || true", 0, []],
+    ["printf x > f.txt ; echo done", 0, []],
+    ["printf x > f.txt && false", 1, []],
+    ["cat x | tee out.ts || true", 0, []],
+    ["printf x > f.txt", undefined, []],
+  ];
+  for (const [command, exitCode, expected] of cases) {
+    // 在线：pi 事件流 → delivery.paths
+    const stream = [
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "rd1",
+        toolName: "bash",
+        args: { command },
+      }),
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "rd1",
+        toolName: "bash",
+        result: exitCode === undefined ? {} : { structuredContent: { exit_code: exitCode } },
+        isError: false,
+      }),
+    ].join("\n");
+    const online = parseChildStream(stream).delivery.paths ?? [];
+    assert.deepEqual(online, expected, `在线口径不符：${command}`);
+
+    // 离线：同一条 bash 事件（退出码照抄）→ collectReceipts 的路径收据
+    const offline = collectReceipts([
+      {
+        kind: "tool",
+        name: "bash",
+        input: { command },
+        ...(exitCode === undefined ? {} : { exitCode }),
+      },
+    ]).receipts.paths;
+    assert.deepEqual(offline, expected, `离线口径不符：${command}`);
+
+    // 裁判表：真值收据的路径 = 在线解析出的 delivery.paths
+    assert.deepEqual(truthPathsOf({ paths: online }), expected, `裁判表口径不符：${command}`);
+  }
 });

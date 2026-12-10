@@ -977,3 +977,23 @@ test("没有退出码的命令不算写成功（不可判定 ≠ 成功）", () 
   assert.deepEqual(result.receipts.paths, [], "无退出码不产路径收据");
   assert.notEqual(result.deliverable, "verified");
 });
+
+test("规则 4：整串退 0 还不够——重定向所在段不可归因就不产收据", () => {
+  // Owner 口径：重定向算写盘证据，但须**整串退 0 且该段可归因**。
+  // 整串退 0 只说明「至少有一条路成功」，掩掉的分段仍不可推——
+  // `printf x > f || true` 整串退 0，但 `||` 两边都不可推；
+  // `cmd ; echo` 的前段被分号掩掉；失败段同理。
+  // 与在线 parseChildStream、裁判表 truthPathsOf 同一套 attributableRedirectTargets。
+  for (const [command, exitCode] of [
+    ["printf x > f.txt || true", 0],
+    ["printf x > f.txt ; echo done", 0],
+    ["printf x > f.txt && false", 1],
+    ["cat x | tee out.ts || true", 0],
+  ] as const) {
+    const result = audit([bash(command, exitCode)], "已写入 `f.txt`、`out.ts`。");
+    assert.deepEqual(result.receipts.paths, [], `${command} 不该产路径收据`);
+  }
+  // 镜像：&& 链上可归因的目标照常进收据（段可推才记）。
+  const ok = audit([bash("printf x > f.txt && wc -c f.txt", 0)], "已写入 `f.txt`。");
+  assert.deepEqual(ok.receipts.paths, ["f.txt"]);
+});

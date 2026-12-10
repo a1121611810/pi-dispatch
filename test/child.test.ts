@@ -631,6 +631,45 @@ test("收件：成功的命令照记（失败才不算，别把好的一起砍�
   assert.deepEqual(parseChildStream(stream).delivery.commands, ["pnpm test"]);
 });
 
+// ── 规则 4：重定向写盘证据（整串退 0 + 段级可归因） ────────────────────────
+/** 手搓一次 bash 调用的 pi 事件流：command 是工具参数，exitCode 放进结构化结果。 */
+function bashRedirectStream(command: string, exitCode: number | null): string {
+  return [
+    `{"type":"tool_execution_start","toolCallId":"rd1","toolName":"bash","args":{"command":${JSON.stringify(command)}}}`,
+    `{"type":"tool_execution_end","toolCallId":"rd1","toolName":"bash","result":${
+      exitCode === null ? "{}" : `{"structuredContent":{"exit_code":${exitCode}}}`
+    },"isError":false}`,
+  ].join("\n");
+}
+test("规则 4 在线：整串退 0 且段可归因 ⇒ 重定向目标进路径收据", () => {
+  const parsed = parseChildStream(
+    bashRedirectStream("printf x > canary.txt && wc -c canary.txt", 0),
+  );
+  assert.deepEqual(parsed.delivery.paths, ["canary.txt"]);
+  // tee 同理：整串成功、tee 在右段可推。
+  const tee = parseChildStream(bashRedirectStream("cat x | tee out.ts", 0));
+  assert.deepEqual(tee.delivery.paths, ["out.ts"]);
+});
+test("规则 4 在线：|| true / ; 尾段 / 失败段 ⇒ 不产路径收据（无洗白通道）", () => {
+  for (const [command, exit] of [
+    ["printf x > f.txt || true", 0],
+    ["printf x > f.txt ; echo done", 0],
+    ["printf x > f.txt && false", 1],
+    ["cat x | tee out.ts || true", 0],
+    ["printf x > f.txt", null], // 结局未知：既没退出码也没 isError ⇒ ok 但不是整串退 0
+  ] as const) {
+    const parsed = parseChildStream(bashRedirectStream(command, exit));
+    assert.deepEqual(parsed.delivery.paths, [], `${command} 不该产路径收据`);
+  }
+});
+test("规则 4 在线：整串退 0 但写盘段被掩码 ⇒ 只记可归因的目标", () => {
+  const parsed = parseChildStream(
+    bashRedirectStream("printf x > a.txt ; printf y > b.txt && wc -c b.txt", 0),
+  );
+  // a 在分号左段（不可推），b 在 && 链上（可推）。
+  assert.deepEqual(parsed.delivery.paths, ["b.txt"]);
+});
+
 test("收件：pi 的真实退出码进命令收据（exit_code:1 不算跑通）", () => {
   // pi 的 bash 把真实退出码放在 result.structuredContent.exit_code——旧口径压根没读它，
   // 于是「有码却没 isError」的失败在账上长得跟成功一模一样。

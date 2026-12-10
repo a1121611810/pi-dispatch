@@ -24,23 +24,30 @@ function pathMatches(claim, path) {
 */
 function scanCommand(command, splitNewlines) {
 	const stages = [];
+	const raws = [];
 	const seps = [];
 	let quote = null;
 	const hasHeredoc = command.includes("<<");
 	let current = "";
+	let stageStart = 0;
 	const takeTokens = () => {
 		const tokens = current.trim().replaceAll(/\s+/g, " ").split(" ").filter(Boolean);
 		while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) tokens.shift();
 		current = "";
 		return tokens;
 	};
-	const closeStage = () => {
+	const closeStage = (end) => {
 		const tokens = takeTokens();
-		if (tokens.length > 0) stages.push(tokens);
+		if (tokens.length > 0) {
+			stages.push(tokens);
+			raws.push(command.slice(stageStart, end));
+		}
+		stageStart = end;
 	};
-	const pushSep = (sep) => {
-		closeStage();
+	const pushSep = (sep, at) => {
+		closeStage(at);
 		if (stages.length > 0 && seps.length === stages.length - 1) seps.push(sep);
+		stageStart = at + 1;
 	};
 	for (let i = 0; i < command.length; i++) {
 		const ch = command[i];
@@ -64,12 +71,13 @@ function scanCommand(command, splitNewlines) {
 		}
 		const next = command[i + 1];
 		if (ch === "\n" || ch === "\r") {
-			if (splitNewlines || !hasHeredoc) pushSep("seq");
+			if (splitNewlines || !hasHeredoc) pushSep("seq", i);
 			else current += " ";
 			continue;
 		}
 		if (ch === "&" && next === "&") {
-			pushSep("and");
+			pushSep("and", i);
+			stageStart = i + 2;
 			i++;
 			continue;
 		}
@@ -78,25 +86,26 @@ function scanCommand(command, splitNewlines) {
 				current += ch;
 				continue;
 			}
-			pushSep("seq");
+			pushSep("seq", i);
 			continue;
 		}
 		if (ch === "|" && next === "|") {
-			pushSep("or");
+			pushSep("or", i);
+			stageStart = i + 2;
 			i++;
 			continue;
 		}
 		if (ch === "|") {
-			pushSep("pipe");
+			pushSep("pipe", i);
 			continue;
 		}
 		if (ch === ";") {
-			pushSep("seq");
+			pushSep("seq", i);
 			continue;
 		}
 		current += ch;
 	}
-	closeStage();
+	closeStage(command.length);
 	while (seps.length > 0 && seps.length >= stages.length) seps.pop();
 	if (stages.length === 0) return [];
 	const PREC = {
@@ -192,7 +201,8 @@ function scanCommand(command, splitNewlines) {
 	return stages.map((tokens, index) => ({
 		tokens,
 		known: known[index] === true,
-		failed: failed[index] === true
+		failed: failed[index] === true,
+		raw: raws[index]
 	}));
 }
 /**
@@ -247,12 +257,35 @@ function looksLikeWrittenFile(target) {
 	return /^[^\s/]+\.[A-Za-z][\w-]{0,9}$/.test(target);
 }
 /**
-* 这条 shell 命令把内容写进了哪些文件（`>` / `>>` / `tee`）。
-* 在线（parseChildStream）与离线（collectReceipts）共用这一份解析——
-* 之前只有离线收重定向目标，同一事实两份收据是 redirect-path 分歧的根。
+* 重定向目标 + 它所在的那一段能不能算数（整串退 0 时这段的成功可推）。
+*
+* Owner 的口径（第六阶段）：重定向算写盘证据，但须**整串退 0 且该段可归因**。
+* 这里只回答后一半——目标落在哪一段、那一段在整串成功时是否可推；调用方各自
+* 先确认整串成功（在线 outcome === "ok" 且无掩码、离线 exitCode === 0），
+* 再用 `known` 过滤。`printf x > f || true` 整串退 0 但两边都不可推，`cmd ; echo`
+* 里的 `cmd` 被分号掩掉——都不产写盘收据，堵住「整串成功洗白未跑/失败段」的通道。
+*
+* 解析只用一份：目标从原命令逐个抓（带绝对偏移），段边界来自 `scanCommand`
+* 的同一套扫描（引号/反斜杠/heredoc/重定向符 `2>&1` 都不误切）。一个目标按其
+* 起点落在哪一段就归哪一段；没有段的（只有重定向符号、没实体命令）不产收据。
 */
-function redirectTargets(command) {
-	const bare = command.replaceAll(/'[^']*'/g, "''").replaceAll(/"[^"]*"/g, "\"\"");
+function attributableRedirectTargets(command) {
+	const out = [];
+	for (const seg of scanCommand(command, false)) {
+		if (seg.raw === void 0) continue;
+		for (const path of redirectTargetsInRaw(seg.raw)) {
+			if (out.some((entry) => entry.path === path)) continue;
+			out.push({
+				path,
+				known: seg.known
+			});
+		}
+	}
+	return out;
+}
+/** 在一截（已切好的）命令原文里抓重定向目标；复用 redirectTargets 的同一套过滤。 */
+function redirectTargetsInRaw(raw) {
+	const bare = raw.replaceAll(/'[^']*'/g, "''").replaceAll(/"[^"]*"/g, "\"\"");
 	const out = [];
 	const push = (target) => {
 		if (target.startsWith("&") || target.startsWith("/dev/") || target === "") return;
@@ -642,8 +675,9 @@ function collectReceipts(events, max = DEFAULT_MAX) {
 		if (event.name === "bash") {
 			const command = event.input.command;
 			if (typeof command !== "string" || command.trim() === "") continue;
-			if (event.exitCode === 0) for (const target of redirectTargets(command)) {
-				const path = normalizePath(target, event.cwd);
+			if (event.exitCode === 0) for (const target of attributableRedirectTargets(command)) {
+				if (!target.known) continue;
+				const path = normalizePath(target.path, event.cwd);
 				if (paths.includes(path)) continue;
 				if (paths.length >= max) {
 					pathsTruncated = true;
@@ -2691,6 +2725,9 @@ function takeToolEvent(event, acc) {
 		if (pending.command !== void 0) {
 			recordCommandText(pending.command, acc);
 			recordCommandOutcome(pending.command, outcome, acc);
+			if (outcome.outcome === "ok" && outcome.exitCode === 0) {
+				for (const target of attributableRedirectTargets(pending.command)) if (target.known) recordPath(target.path, acc);
+			}
 			if (outcome.outcome === "unknown") acc.lostCommand = true;
 		}
 	}
