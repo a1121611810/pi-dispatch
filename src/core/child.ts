@@ -8,6 +8,12 @@ import {
   VERIFIED_COMMAND_MAX_CHARS,
 } from "./match.ts";
 import { steerSeqFromText, textOfContent, type SteerEvidence } from "./steer.ts";
+import {
+  isToolReceiptTool,
+  toolCallArgsOf,
+  toolReceiptOf,
+  type ToolCallReceipt,
+} from "./tool-calls.ts";
 import type {
   ChildDelivery,
   ChildReport,
@@ -399,6 +405,8 @@ const MAX_PATHS = 20;
 
 /** 命令清单上限：留最近 N 条——对质关心的是交付前跑没跑。 */
 const MAX_COMMANDS = 20;
+/** 工具调用收据上限：留最近 N 条（黑板类调用量小，撞顶即丢证据）。 */
+const MAX_TOOL_CALLS = 20;
 /** 单条命令保留长度：超长截尾。匹配方向是「声称 ⊆ 观测」，截观测的尾不伤命中。 */
 const COMMAND_KEEP_CHARS = 500;
 
@@ -421,6 +429,9 @@ interface StreamAcc {
   /** 有收据但配不上 toolCallId 的维度：结局未知，按「证据丢了」处理 */
   lostPath: boolean;
   lostCommand: boolean;
+  /** 工具调用维度（黑板类）的收据与丢证据位 */
+  toolCalls: ToolCallReceipt[];
+  lostToolCall: boolean;
   /** 收据撞到上限丢过条目：截断是丢了证据，判「对不上」时要放行 */
   pathsTruncated: boolean;
   commandsTruncated: boolean;
@@ -441,6 +452,11 @@ interface StreamAcc {
    * end 事件带 toolCallId 但不带 args，所以收据只能在 start 时暂存、end 时再定去留。
    */
   pendingWrites: Map<string, { path?: string; command?: string }>;
+  /**
+   * 已发起但还没收到 end 的**工具调用**（黑板类）：toolCallId → 工具名 + 参数。
+   * 与 pendingWrites 同一套「start 暂存、end 定去留」——失败的调用不产收据。
+   */
+  pendingTools: Map<string, { name: string; args?: Record<string, string> }>;
 }
 
 /** 事件流里只关心这几种形状。 */
@@ -465,7 +481,7 @@ interface StreamEvent {
     details?: unknown;
   };
   toolName?: string;
-  args?: { path?: unknown; command?: unknown };
+  args?: Record<string, unknown>;
   isError?: boolean;
   /** 工具结果：pi 的 bash 把真实退出码放在 result.structuredContent.exit_code */
   result?: { isError?: boolean; structuredContent?: { exit_code?: unknown } };
@@ -490,6 +506,8 @@ function emptyStreamAcc(): StreamAcc {
     outcomes: new Map(),
     lostPath: false,
     lostCommand: false,
+    toolCalls: [],
+    lostToolCall: false,
     pathsTruncated: false,
     commandsTruncated: false,
     errors: 0,
@@ -500,6 +518,7 @@ function emptyStreamAcc(): StreamAcc {
     seenSteers: [],
     pendingSeen: [],
     pendingWrites: new Map(),
+    pendingTools: new Map(),
   };
 }
 
@@ -663,6 +682,7 @@ function takeToolEvent(event: StreamEvent, acc: StreamAcc): void {
     if (callId === undefined) {
       if (path !== undefined) acc.lostPath = true;
       if (command !== undefined) acc.lostCommand = true;
+      if (isToolReceiptTool(name)) acc.lostToolCall = true;
     }
     if (callId !== undefined && (path !== undefined || command !== undefined)) {
       acc.pendingWrites.set(callId, {
@@ -670,11 +690,32 @@ function takeToolEvent(event: StreamEvent, acc: StreamAcc): void {
         ...(command !== undefined ? { command } : {}),
       });
     }
+    // 工具调用收据（黑板类）：第三维——调用有语义，但不是路径也不是命令。
+    if (isToolReceiptTool(name) && callId !== undefined) {
+      acc.pendingTools.set(callId, { name, args: toolCallArgsOf(event.args) });
+    }
   } else if (event.type === "tool_execution_end") {
     const outcome = toolOutcomeOf(event);
     if (outcome.outcome === "failed") acc.errors++;
     const callId = typeof event.toolCallId === "string" ? event.toolCallId : undefined;
     if (callId === undefined) return;
+    // 工具调用收据（黑板类）：**已知跑通**才产收据——失败/未知都不产
+    // （失败＝什么都没写/读到；未知＝结局不可知 ⇒ 那一维证据不全，另置 lost 位）。
+    const pendingTool = acc.pendingTools.get(callId);
+    if (pendingTool !== undefined) {
+      acc.pendingTools.delete(callId);
+      const receipt = toolReceiptOf(pendingTool.name, outcome.outcome, pendingTool.args);
+      if (receipt !== undefined) {
+        // 上限与命令维同一口径：先记再淘汰（留最近 N 条），撞顶丢证据 ⇒ 置位。
+        acc.toolCalls.push(receipt);
+        if (acc.toolCalls.length > MAX_TOOL_CALLS) {
+          acc.toolCalls.shift();
+          acc.lostToolCall = true;
+        }
+      } else if (outcome.outcome === "unknown") {
+        acc.lostToolCall = true;
+      }
+    }
     const pending = acc.pendingWrites.get(callId);
     if (pending === undefined) return;
     acc.pendingWrites.delete(callId);
@@ -922,10 +963,13 @@ function finishAcc(acc: StreamAcc): ParsedChildStream {
   // 只置真的悬着的那一维——一条悬空的 bash 不该把路径那一维也标成不可信。
   let danglingPath = false;
   let danglingCommand = false;
+  let danglingToolCall = false;
   for (const pending of acc.pendingWrites.values()) {
     if (pending.path !== undefined) danglingPath = true;
     if (pending.command !== undefined) danglingCommand = true;
   }
+  // 工具调用（黑板类）：有 start 没 end ⇒ 结局不可知 ⇒ 那一维证据不全。
+  if (acc.pendingTools.size > 0) danglingToolCall = true;
   // 结局账：按 commands 的顺序取（两本账对齐）；失败的另投影成 failedCommands——
   // 旧记录只有那个字段，保留它，历史判词与失败证据都不丢。
   const outcomes = acc.commands
@@ -948,6 +992,7 @@ function finishAcc(acc: StreamAcc): ParsedChildStream {
       commands: acc.commands,
       ...(failedCommands.length > 0 ? { failedCommands } : {}),
       ...(outcomes.length > 0 ? { commandOutcomes: outcomes } : {}),
+      ...(acc.toolCalls.length > 0 ? { toolCalls: acc.toolCalls } : {}),
       errors: acc.errors,
       textChars: acc.text.length,
       ...(acc.malformed > 0 ? { malformed: acc.malformed } : {}),
@@ -957,6 +1002,7 @@ function finishAcc(acc: StreamAcc): ParsedChildStream {
       ...(acc.commandsTruncated || danglingCommand || acc.lostCommand
         ? { commandsTruncated: true as const }
         : {}),
+      ...(acc.lostToolCall || danglingToolCall ? { toolCallsTruncated: true as const } : {}),
     },
     declaredTools: acc.declaredTools,
     steerEvidence: evidenceOf(acc),

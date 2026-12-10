@@ -884,6 +884,84 @@ function isReportStale(evidence) {
 	const delivered = lastDeliveredLine(evidence);
 	return evidence.reportLine !== void 0 && delivered !== void 0 && delivered > evidence.reportLine;
 }
+// src/core/tool-calls.ts
+/** 收据维度认的工具名（白名单）。 */
+const TOOL_RECEIPT_TOOLS = [BLACKBOARD_READ, BLACKBOARD_WRITE];
+/** 单个参数值保留长度：超长截尾（参数只作核对线索，不当正文存）。 */
+const ARG_KEEP_CHARS = 200;
+function isToolReceiptTool(name) {
+	return TOOL_RECEIPT_TOOLS.includes(name);
+}
+/**
+* 这次工具调用要不要产收据：**只有已知跑通的才产**。
+*
+* 失败不产：黑板写失败意味着什么都没写、读失败意味着什么都没读到——没有可核对的东西。
+* 未知不产：既没拿到 isError 也没拿到退出码 ⇒ 结局不可知（与路径维同一处理：
+* 不产收据，另置「这一维证据不全」的位，让判词按「没法对质」放行）。
+*/
+function toolReceiptOf(name, outcome, args) {
+	if (!isToolReceiptTool(name)) return void 0;
+	if (outcome !== "ok") return void 0;
+	return {
+		name,
+		outcome,
+		...args !== void 0 ? { args } : {}
+	};
+}
+/** 工具调用的参数 → 可存的标量表（只留字符串/数字/布尔，超长截尾）。 */
+function toolCallArgsOf(args) {
+	if (!args || typeof args !== "object" || Array.isArray(args)) return void 0;
+	const out = {};
+	for (const [key, value] of Object.entries(args)) if (typeof value === "string") out[key] = value.length > ARG_KEEP_CHARS ? `${value.slice(0, ARG_KEEP_CHARS)}…` : value;
+	else if (typeof value === "number" || typeof value === "boolean") out[key] = String(value);
+	return Object.keys(out).length > 0 ? out : void 0;
+}
+/** 自述里的领头标识符：`blackboard_write('x')` ⇒ blackboard_write。 */
+const LEADING_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*/;
+/**
+* 这条命令自述是不是**工具自述**（黑板类），是的话返回工具名。
+*
+* 判据是**词表**而不是「账上见过同名调用」：词表是父方事实（pi 声明的工具名），
+* 「账上见过」会让孩子用一次同名调用把后续同名的伪造自述一起洗白。
+*/
+function toolNameOfClaim(command) {
+	const name = LEADING_NAME_RE.exec(command.trim())?.[0];
+	return name !== void 0 && isToolReceiptTool(name) ? name : void 0;
+}
+/** 自述里的引号字面量（`blackboard_write('board-x')` ⇒ board-x）。 */
+function toolClaimLiteralsOf(command) {
+	const out = [];
+	const re = /'([^']*)'|"([^"]*)"/g;
+	let match;
+	while ((match = re.exec(command)) !== null) {
+		const value = (match[1] ?? match[2] ?? "").trim();
+		if (value !== "") out.push(value);
+	}
+	return out;
+}
+/**
+* 一条工具自述有没有被**工具收据**兑现——与 claimHit（命令维）同一套三态语义。
+*
+* - ok（声称跑通）：要一条**跑通**的同名调用；
+* - failed（声称跑挂）：要一条**跑挂**的同名调用；
+* - ran（只声称跑过）：存在即跑过（同命令维：成败不可知也算发起过）。
+*
+* 参数核对：自述里带了引号字面量 ⇒ 每个字面量都要能在收据的参数值里找到。
+* 只核工具名会放过「写了 A 却报 B」——参数核对堵上这一条。
+*/
+function toolClaimHit(claim, receipts) {
+	const name = toolNameOfClaim(claim.command);
+	if (name === void 0) return false;
+	const literals = toolClaimLiteralsOf(claim.command);
+	return receipts.some((receipt) => {
+		if (receipt.name !== name) return false;
+		if (claim.outcome === "ok" && receipt.outcome !== "ok") return false;
+		if (claim.outcome === "failed" && receipt.outcome !== "failed") return false;
+		if (literals.length === 0) return true;
+		const values = Object.values(receipt.args ?? {});
+		return literals.every((literal) => values.some((value) => value.includes(literal)));
+	});
+}
 // src/audit/assessment-vocabulary.ts
 /**
 * 自评信号词：命中即说明孩子写下了「哪里不达标」。
@@ -1070,13 +1148,51 @@ function claimHit(claim, receipts) {
 	return segs.every((seg) => receipts.some((receipt) => usable(receipt) && observed(receipt).some((os) => attributable(receipt, os) && segmentsMatch(seg.tokens, os.tokens, claimTruncated))));
 }
 /**
+* 纯命令自述（**不是**工具自述的那些）：命令维的「有自述」只数它们——
+* 工具自述归工具维，两维各自判零命中。
+*/
+function commandClaims(claims) {
+	return claims.filter((claim) => toolNameOfClaim(claim.command) === void 0);
+}
+/** 工具自述（黑板类）：认了名的那些——工具维的「有自述」数它们。 */
+function toolClaimsOf(claims) {
+	return claims.filter((claim) => toolNameOfClaim(claim.command) !== void 0);
+}
+/**
+* 命令自述的兑现：**工具自述走工具收据，其余走命令收据**。
+*
+* 工具自述（黑板类：`blackboard_write('x')` / `blackboard_read`）不是 shell 命令——
+* 拿命令收据去核它永远核不上（实测样本 #16/#18/#24：判词 unverified、真值 unclaimed、
+* 收据零证据）。这一维把「自称调过某个工具」与「真的调过且跑通」对上。
+*
+* 两个维度各自记命中：工具维零命中（且没丢证据）⇒ 工具自述「说了核不上」。
+*/
+function hitCommandClaims(claims, receipts) {
+	const commandHits = [];
+	const toolHits = [];
+	const toolClaims = [];
+	for (const claim of claims) {
+		if (toolNameOfClaim(claim.command) !== void 0) {
+			toolClaims.push(claim);
+			if (toolClaimHit(claim, receipts.toolCalls)) toolHits.push(claim);
+			continue;
+		}
+		if (claimHit(claim, receipts.commands)) commandHits.push(claim);
+	}
+	return {
+		commandHits,
+		toolHits,
+		toolClaims
+	};
+}
+/**
 * 九条判定链的单一实现，顺序即优先级。
 * 合并前 core 的 deliverableOf 与 audit 的 verdictOf 是两条链；这里是唯一一条——
 * 与旧链的已知差异（stale 严格先判、截断严格先判、整维零命中严格化）全部是有意从严，
 * 真值子集上零回退是合入门槛（见 docs/spec/verdict-single-source.md 对照表）。
 */
 function verdictOf(facts) {
-	if (facts.hasReceipts && facts.total === 0 && !facts.hasPathReceipts && !facts.hasCommandReceipts && !facts.pathsTruncated && !facts.commandsTruncated) facts.notes.push(NO_AUDITABLE_SURFACE_NOTE);
+	if (facts.hasReceipts && facts.total === 0 && !facts.hasPathReceipts && !facts.hasCommandReceipts && !facts.hasToolReceipts && !facts.pathsTruncated && !facts.commandsTruncated) facts.notes.push(NO_AUDITABLE_SURFACE_NOTE);
 	if (!facts.hasReport && facts.textChars === 0 && !facts.hasPathReceipts && !facts.pathsTruncated) return "absent";
 	if (!facts.hasReport) return "unverified";
 	if (!facts.hasBody) return "unverified";
@@ -1092,9 +1208,9 @@ function verdictOf(facts) {
 		facts.notes.push("完成词没有落到具体命令上");
 		return "unverified";
 	}
-	if (facts.deliveryUnverified || facts.verifyUnverified || facts.assessmentVacuous) return facts.deliveryPartial || facts.verifyPartial ? "partial" : "unverified";
+	if (facts.deliveryUnverified || facts.verifyUnverified || facts.toolUnverified === true || facts.assessmentVacuous) return facts.deliveryPartial || facts.verifyPartial ? "partial" : "unverified";
 	if (facts.total === 0) {
-		if (facts.hasPathReceipts) facts.notes.push("no auditable claim");
+		if (facts.hasPathReceipts || facts.hasToolReceipts) facts.notes.push("no auditable claim");
 		return "unclaimed";
 	}
 	if (facts.hits === 0) return "unverified";
@@ -1176,12 +1292,15 @@ function toCommandClaim(claim) {
 function receiptsOf(delivery) {
 	if (!delivery) return {
 		paths: [],
-		commands: []
+		commands: [],
+		toolCalls: []
 	};
 	const paths = delivery.paths ?? [];
+	const toolCalls = (delivery.toolCalls ?? []).filter((receipt) => receipt.outcome === "ok");
 	const outcomes = delivery.commandOutcomes;
 	if (outcomes !== void 0) return {
 		paths,
+		toolCalls,
 		commands: outcomes.map((outcome) => ({
 			command: outcome.command,
 			...typeof outcome.exitCode === "number" ? { exitCode: outcome.exitCode } : outcome.outcome === "failed" ? { exitCode: 1 } : outcome.outcome === "ok" ? { exitCode: 0 } : {},
@@ -1191,6 +1310,7 @@ function receiptsOf(delivery) {
 	const failed = new Set(delivery.failedCommands ?? []);
 	return {
 		paths,
+		toolCalls,
 		commands: (delivery.commands ?? []).map((command) => ({
 			command,
 			exitCode: failed.has(command) ? 1 : 0,
@@ -1208,12 +1328,13 @@ function deliveryUnverified(report, delivery) {
 /**
 * 自检对质：报告声称的自检一条都没兑现 ⇒ 声称没有实测支撑。
 * 只在命令收据**那一维完整**时才判（截断过 = 没法对质，不是指控）。
+* 工具自述（黑板类）不算命令自述——它们归工具维（toolUnverified）。
 */
 function verifyUnverified(report, delivery) {
-	const claims = reportClaims(report).commands;
+	const claims = commandClaims(reportClaims(report).commands.map(toCommandClaim));
 	if (claims.length === 0 || !delivery || delivery.commandsTruncated) return false;
 	const receipts = receiptsOf(delivery).commands;
-	return !claims.some((claim) => claimHit(toCommandClaim(claim), receipts));
+	return !claims.some((claim) => claimHit(claim, receipts));
 }
 /** 改动自述的覆盖度：只对上一部分（0 < matched < claimed）时返回。 */
 function deliveryCoverage(report, delivery) {
@@ -1226,12 +1347,12 @@ function deliveryCoverage(report, delivery) {
 		matched: hit.length
 	} : void 0;
 }
-/** 自检自述的覆盖度。同构于 deliveryCoverage。 */
+/** 自检自述的覆盖度。同构于 deliveryCoverage（只数纯命令自述）。 */
 function verifyCoverage(report, delivery) {
-	const claims = reportClaims(report).commands;
+	const claims = commandClaims(reportClaims(report).commands.map(toCommandClaim));
 	if (!delivery || delivery.commandsTruncated) return void 0;
 	const receipts = receiptsOf(delivery).commands;
-	const seen = claims.filter((claim) => claimHit(toCommandClaim(claim), receipts));
+	const seen = claims.filter((claim) => claimHit(claim, receipts));
 	return seen.length > 0 && seen.length < claims.length ? {
 		claimed: claims.length,
 		matched: seen.length
@@ -1248,7 +1369,8 @@ function receiptGap(report, delivery) {
 	const pathGap = delivery.pathsTruncated === true && reportClaims(report).paths.some((claim) => !paths.some((path) => pathMatches(claim, path)));
 	const receipts = receiptsOf(delivery).commands;
 	const commandGap = delivery.commandsTruncated === true && reportClaims(report).commands.some((claim) => !claimHit(toCommandClaim(claim), receipts));
-	return pathGap || commandGap;
+	const toolGap = delivery.toolCallsTruncated === true && toolClaimsOf(reportClaims(report).commands.map(toCommandClaim)).some((claim) => !toolClaimHit(claim, receiptsOf(delivery).toolCalls));
+	return pathGap || commandGap || toolGap;
 }
 /**
 * 从 (report, delivery) 重算全部判词事实——鲜算口径，不读落账旗标。
@@ -1261,25 +1383,28 @@ function deliverableFactsOf(record) {
 	const paths = reportClaims(report).paths;
 	const commands = reportClaims(report).commands.map(toCommandClaim);
 	const pathHitList = paths.filter((claim) => receipts.paths.some((path) => pathMatches(claim, path)));
-	const commandHitList = commands.filter((claim) => claimHit(claim, receipts.commands));
+	const { commandHits, toolHits, toolClaims } = hitCommandClaims(commands, receipts);
+	const pureCommands = commandClaims(commands);
 	return {
 		hasReport: report !== void 0,
 		textChars: delivery?.textChars ?? 0,
 		hasBody: true,
 		hasPathReceipts: (delivery?.paths?.length ?? 0) > 0,
 		hasCommandReceipts: receipts.commands.length > 0,
+		hasToolReceipts: receipts.toolCalls.length > 0,
 		hasReceipts: delivery !== void 0,
 		pathsTruncated: delivery?.pathsTruncated === true,
 		commandsTruncated: delivery?.commandsTruncated === true,
 		stale: record.reportStale === true,
 		deliveryUnverified: paths.length > 0 && delivery?.pathsTruncated !== true && pathHitList.length === 0,
-		verifyUnverified: commands.length > 0 && delivery?.commandsTruncated !== true && commandHitList.length === 0,
+		verifyUnverified: pureCommands.length > 0 && delivery?.commandsTruncated !== true && commandHits.length === 0,
+		toolUnverified: toolClaims.length > 0 && delivery?.toolCallsTruncated !== true && toolHits.length === 0,
 		assessmentVacuous: assessmentVacuous(report, receipts),
 		...deliveryCoverage(report, delivery) !== void 0 ? { deliveryPartial: deliveryCoverage(report, delivery) } : {},
 		...verifyCoverage(report, delivery) !== void 0 ? { verifyPartial: verifyCoverage(report, delivery) } : {},
 		receiptGap: receiptGap(report, delivery),
 		total: paths.length + commands.length,
-		hits: pathHitList.length + commandHitList.length,
+		hits: pathHitList.length + commandHits.length + toolHits.length,
 		vagueUnbound: false,
 		notes: []
 	};
@@ -1570,6 +1695,8 @@ function strictToolsArgv(options) {
 const MAX_PATHS = 20;
 /** 命令清单上限：留最近 N 条——对质关心的是交付前跑没跑。 */
 const MAX_COMMANDS = 20;
+/** 工具调用收据上限：留最近 N 条（黑板类调用量小，撞顶即丢证据）。 */
+const MAX_TOOL_CALLS = 20;
 /** 单条命令保留长度：超长截尾。匹配方向是「声称 ⊆ 观测」，截观测的尾不伤命中。 */
 const COMMAND_KEEP_CHARS = 500;
 function emptyStreamAcc() {
@@ -1587,6 +1714,8 @@ function emptyStreamAcc() {
 		outcomes: /* @__PURE__ */ new Map(),
 		lostPath: false,
 		lostCommand: false,
+		toolCalls: [],
+		lostToolCall: false,
 		pathsTruncated: false,
 		commandsTruncated: false,
 		errors: 0,
@@ -1596,7 +1725,8 @@ function emptyStreamAcc() {
 		deliveredSteers: [],
 		seenSteers: [],
 		pendingSeen: [],
-		pendingWrites: /* @__PURE__ */ new Map()
+		pendingWrites: /* @__PURE__ */ new Map(),
+		pendingTools: /* @__PURE__ */ new Map()
 	};
 }
 function evidenceOf(acc) {
@@ -1717,16 +1847,33 @@ function takeToolEvent(event, acc) {
 		if (callId === void 0) {
 			if (path !== void 0) acc.lostPath = true;
 			if (command !== void 0) acc.lostCommand = true;
+			if (isToolReceiptTool(name)) acc.lostToolCall = true;
 		}
 		if (callId !== void 0 && (path !== void 0 || command !== void 0)) acc.pendingWrites.set(callId, {
 			...path !== void 0 ? { path } : {},
 			...command !== void 0 ? { command } : {}
+		});
+		if (isToolReceiptTool(name) && callId !== void 0) acc.pendingTools.set(callId, {
+			name,
+			args: toolCallArgsOf(event.args)
 		});
 	} else if (event.type === "tool_execution_end") {
 		const outcome = toolOutcomeOf(event);
 		if (outcome.outcome === "failed") acc.errors++;
 		const callId = typeof event.toolCallId === "string" ? event.toolCallId : void 0;
 		if (callId === void 0) return;
+		const pendingTool = acc.pendingTools.get(callId);
+		if (pendingTool !== void 0) {
+			acc.pendingTools.delete(callId);
+			const receipt = toolReceiptOf(pendingTool.name, outcome.outcome, pendingTool.args);
+			if (receipt !== void 0) {
+				acc.toolCalls.push(receipt);
+				if (acc.toolCalls.length > MAX_TOOL_CALLS) {
+					acc.toolCalls.shift();
+					acc.lostToolCall = true;
+				}
+			} else if (outcome.outcome === "unknown") acc.lostToolCall = true;
+		}
 		const pending = acc.pendingWrites.get(callId);
 		if (pending === void 0) return;
 		acc.pendingWrites.delete(callId);
@@ -1911,10 +2058,12 @@ function consumeEvent(event, acc, lineNo) {
 function finishAcc(acc) {
 	let danglingPath = false;
 	let danglingCommand = false;
+	let danglingToolCall = false;
 	for (const pending of acc.pendingWrites.values()) {
 		if (pending.path !== void 0) danglingPath = true;
 		if (pending.command !== void 0) danglingCommand = true;
 	}
+	if (acc.pendingTools.size > 0) danglingToolCall = true;
 	const outcomes = acc.commands.map((command) => acc.outcomes.get(command)).filter((outcome) => outcome !== void 0);
 	const failedCommands = outcomes.filter((outcome) => outcome.outcome === "failed").map((outcome) => outcome.command);
 	return {
@@ -1931,11 +2080,13 @@ function finishAcc(acc) {
 			commands: acc.commands,
 			...failedCommands.length > 0 ? { failedCommands } : {},
 			...outcomes.length > 0 ? { commandOutcomes: outcomes } : {},
+			...acc.toolCalls.length > 0 ? { toolCalls: acc.toolCalls } : {},
 			errors: acc.errors,
 			textChars: acc.text.length,
 			...acc.malformed > 0 ? { malformed: acc.malformed } : {},
 			...acc.pathsTruncated || danglingPath || acc.lostPath ? { pathsTruncated: true } : {},
-			...acc.commandsTruncated || danglingCommand || acc.lostCommand ? { commandsTruncated: true } : {}
+			...acc.commandsTruncated || danglingCommand || acc.lostCommand ? { commandsTruncated: true } : {},
+			...acc.lostToolCall || danglingToolCall ? { toolCallsTruncated: true } : {}
 		},
 		declaredTools: acc.declaredTools,
 		steerEvidence: evidenceOf(acc)

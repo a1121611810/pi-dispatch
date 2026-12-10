@@ -27,6 +27,8 @@ export interface NormalizedPi {
   /** 上游（core 的 delivery 窗口）已经截断过：判词层要当证据不全处理。 */
   pathsTruncated: boolean;
   commandsTruncated: boolean;
+  /** 上游工具调用维（黑板类）已经丢过证据。 */
+  toolCallsTruncated: boolean;
 }
 
 export function normalizePi(lines: Iterable<string>): NormalizedPi {
@@ -53,6 +55,17 @@ export function normalizePi(lines: Iterable<string>): NormalizedPi {
       ...(typeof exitCode === "number" ? { exitCode } : {}),
     });
   }
+  // 工具调用（黑板类）：第三维收据。pi 的流已经判过结局（在线只记跑通的），
+  // 这里照抄成事件——离线 collectReceipts 用同一份 toolReceiptOf 判定，
+  // 两边口径同序同语义。
+  for (const call of parsed.delivery.toolCalls ?? []) {
+    events.push({
+      kind: "tool",
+      name: call.name as "blackboard_read" | "blackboard_write",
+      input: call.args !== undefined ? { args: call.args } : {},
+      toolOutcome: call.outcome,
+    });
+  }
 
   const text = parsed.text.trim();
   if (text !== "") events.push({ kind: "message", role: "assistant", text });
@@ -74,5 +87,6 @@ export function normalizePi(lines: Iterable<string>): NormalizedPi {
       parsed.delivery.pathsTruncated === true ||
       (parsed.delivery as { lostPath?: boolean }).lostPath === true,
     commandsTruncated: parsed.delivery.commandsTruncated === true,
+    toolCallsTruncated: parsed.delivery.toolCallsTruncated === true,
   };
 }
