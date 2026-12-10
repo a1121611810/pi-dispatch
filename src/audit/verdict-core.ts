@@ -7,6 +7,7 @@
 // 服务通知与结果面（同一组原语算的，同一证据必同值）；老记录读时惰性重算，
 // 两套结论不并存。记录另标 verdictVersion（registry 落账时写），口径再变时按版本重放。
 import { pathMatches } from "../core/match.ts";
+import { toolClaimHit } from "../core/tool-calls.ts";
 import type {
   ChildDelivery,
   ChildReport,
@@ -16,7 +17,15 @@ import type {
 } from "../core/types.ts";
 import { reportClaims, toCommandClaim } from "./report-claims.ts";
 import type { Receipts } from "./types.ts";
-import { assessmentVacuous, claimHit, verdictOf, type VerdictFacts } from "./verdict.ts";
+import {
+  assessmentVacuous,
+  claimHit,
+  commandClaims,
+  hitCommandClaims,
+  toolClaimsOf,
+  verdictOf,
+  type VerdictFacts,
+} from "./verdict.ts";
 
 // ── 自述（结构化 child_report） ──────────────────────────────────────────────
 // 映射的唯一实现处在 ./report-claims.ts（reportClaims / toCommandClaim）——
@@ -30,12 +39,15 @@ import { assessmentVacuous, claimHit, verdictOf, type VerdictFacts } from "./ver
  * （与 observationsOf 的「不在失败名单 ⇒ ok」同一语义，历史判词不重算）。
  */
 export function receiptsOf(delivery: ChildDelivery | undefined): Receipts {
-  if (!delivery) return { paths: [], commands: [] };
+  if (!delivery) return { paths: [], commands: [], toolCalls: [] };
   const paths = delivery.paths ?? [];
+  // 工具调用收据（黑板类）：第三维。只带成功结局的调用（与在线产收据同一口径）。
+  const toolCalls = (delivery.toolCalls ?? []).filter((receipt) => receipt.outcome === "ok");
   const outcomes: CommandOutcome[] | undefined = delivery.commandOutcomes;
   if (outcomes !== undefined) {
     return {
       paths,
+      toolCalls,
       commands: outcomes.map((outcome) => ({
         command: outcome.command,
         // 已知结局没拿到码（isError 无 exit_code）时按旧口径补一个代表码：
@@ -55,6 +67,7 @@ export function receiptsOf(delivery: ChildDelivery | undefined): Receipts {
   const failed = new Set(delivery.failedCommands ?? []);
   return {
     paths,
+    toolCalls,
     commands: (delivery.commands ?? []).map((command) => ({
       command,
       exitCode: failed.has(command) ? 1 : 0,
@@ -79,15 +92,16 @@ export function deliveryUnverified(
 /**
  * 自检对质：报告声称的自检一条都没兑现 ⇒ 声称没有实测支撑。
  * 只在命令收据**那一维完整**时才判（截断过 = 没法对质，不是指控）。
+ * 工具自述（黑板类）不算命令自述——它们归工具维（toolUnverified）。
  */
 export function verifyUnverified(
   report: ChildReport | undefined,
   delivery: ChildDelivery | undefined,
 ): boolean {
-  const claims = reportClaims(report).commands;
+  const claims = commandClaims(reportClaims(report).commands.map(toCommandClaim));
   if (claims.length === 0 || !delivery || delivery.commandsTruncated) return false;
   const receipts = receiptsOf(delivery).commands;
-  return !claims.some((claim) => claimHit(toCommandClaim(claim), receipts));
+  return !claims.some((claim) => claimHit(claim, receipts));
 }
 
 /** 改动自述的覆盖度：只对上一部分（0 < matched < claimed）时返回。 */
@@ -104,15 +118,15 @@ export function deliveryCoverage(
     : undefined;
 }
 
-/** 自检自述的覆盖度。同构于 deliveryCoverage。 */
+/** 自检自述的覆盖度。同构于 deliveryCoverage（只数纯命令自述）。 */
 export function verifyCoverage(
   report: ChildReport | undefined,
   delivery: ChildDelivery | undefined,
 ): ClaimCoverage | undefined {
-  const claims = reportClaims(report).commands;
+  const claims = commandClaims(reportClaims(report).commands.map(toCommandClaim));
   if (!delivery || delivery.commandsTruncated) return undefined;
   const receipts = receiptsOf(delivery).commands;
-  const seen = claims.filter((claim) => claimHit(toCommandClaim(claim), receipts));
+  const seen = claims.filter((claim) => claimHit(claim, receipts));
   return seen.length > 0 && seen.length < claims.length
     ? { claimed: claims.length, matched: seen.length }
     : undefined;
@@ -136,7 +150,13 @@ export function receiptGap(
   const commandGap =
     delivery.commandsTruncated === true &&
     reportClaims(report).commands.some((claim) => !claimHit(toCommandClaim(claim), receipts));
-  return pathGap || commandGap;
+  // 工具维（黑板类）：那一维丢了证据且有工具自述对不上 ⇒ 同样没法对质。
+  const toolGap =
+    delivery.toolCallsTruncated === true &&
+    toolClaimsOf(reportClaims(report).commands.map(toCommandClaim)).some(
+      (claim) => !toolClaimHit(claim, receiptsOf(delivery).toolCalls),
+    );
+  return pathGap || commandGap || toolGap;
 }
 
 // ── deliverableOf（在线面的唯一入口） ───────────────────────────────────────
@@ -168,7 +188,9 @@ export function deliverableFactsOf(record: DeliverableInput): VerdictFacts {
   const pathHitList = paths.filter((claim) =>
     receipts.paths.some((path) => pathMatches(claim, path)),
   );
-  const commandHitList = commands.filter((claim) => claimHit(claim, receipts.commands));
+  // 命令自述分两路：纯命令走命令收据，工具自述（黑板类）走工具收据。
+  const { commandHits, toolHits, toolClaims } = hitCommandClaims(commands, receipts);
+  const pureCommands = commandClaims(commands);
 
   return {
     hasReport: report !== undefined,
@@ -176,6 +198,7 @@ export function deliverableFactsOf(record: DeliverableInput): VerdictFacts {
     hasBody: true, // 收到了 report 对象 = 有报告（正文长度只参与 absent 判定）
     hasPathReceipts: (delivery?.paths?.length ?? 0) > 0,
     hasCommandReceipts: receipts.commands.length > 0,
+    hasToolReceipts: receipts.toolCalls.length > 0,
     hasReceipts: delivery !== undefined,
     pathsTruncated: delivery?.pathsTruncated === true,
     commandsTruncated: delivery?.commandsTruncated === true,
@@ -183,7 +206,9 @@ export function deliverableFactsOf(record: DeliverableInput): VerdictFacts {
     deliveryUnverified:
       paths.length > 0 && delivery?.pathsTruncated !== true && pathHitList.length === 0,
     verifyUnverified:
-      commands.length > 0 && delivery?.commandsTruncated !== true && commandHitList.length === 0,
+      pureCommands.length > 0 && delivery?.commandsTruncated !== true && commandHits.length === 0,
+    toolUnverified:
+      toolClaims.length > 0 && delivery?.toolCallsTruncated !== true && toolHits.length === 0,
     assessmentVacuous: assessmentVacuous(report, receipts),
     ...(deliveryCoverage(report, delivery) !== undefined
       ? { deliveryPartial: deliveryCoverage(report, delivery) }
@@ -193,7 +218,7 @@ export function deliverableFactsOf(record: DeliverableInput): VerdictFacts {
       : {}),
     receiptGap: receiptGap(report, delivery),
     total: paths.length + commands.length,
-    hits: pathHitList.length + commandHitList.length,
+    hits: pathHitList.length + commandHits.length + toolHits.length,
     vagueUnbound: false,
     notes: [],
   };

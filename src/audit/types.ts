@@ -1,3 +1,4 @@
+import type { ToolCallReceipt } from "../core/tool-calls.ts";
 // 会话审计的中间模型与结果形状。
 // 判词枚举直接复用 core 的那一份——五档只许有一个定义处。
 import type { ChildReport, Deliverable } from "../core/types.ts";
@@ -41,6 +42,11 @@ export interface CommandReceipt {
 export interface Receipts {
   paths: string[];
   commands: CommandReceipt[];
+  /**
+   * 工具调用收据（黑板类）：第三维——既不是路径也不是命令的调用。
+   * 只记**已知跑通**的调用（失败/未知不产可核对收据）。
+   */
+  toolCalls: ToolCallReceipt[];
 }
 
 /** 输出契约里的 claims / mismatch：只放可核对的字面量。 */
@@ -72,10 +78,12 @@ export interface AuditResult {
 export type SessionEvent =
   | {
       kind: "tool";
-      name: "write" | "bash" | "read";
-      input: { path?: string; command?: string };
+      name: "write" | "bash" | "read" | "blackboard_read" | "blackboard_write";
+      input: { path?: string; command?: string; args?: Record<string, string> };
       exitCode?: number;
       cwd?: string;
+      /** 工具调用的结局（黑板类那一维用；命令维走 exitCode）。 */
+      toolOutcome?: "ok" | "failed" | "unknown";
     }
   | { kind: "tool_result"; output: string; isError?: boolean; callId?: string }
   | {
@@ -97,6 +105,8 @@ export interface AuditOptions {
   /** 上游（如 pi 的 delivery）已经截断过：与本地收据的截断状态取或。 */
   pathsTruncated?: boolean;
   commandsTruncated?: boolean;
+  /** 上游工具调用维（黑板类）已经丢过证据。 */
+  toolCallsTruncated?: boolean;
   /** 结构化自述：给了就不跑散文抽取。 */
   claims?: ExtractedClaims;
   /**

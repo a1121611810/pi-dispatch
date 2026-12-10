@@ -296,6 +296,84 @@ function redirectTargetsInRaw(raw) {
 	for (const m of bare.matchAll(/(?:^|[\s;&|(])tee\s+(?:-a\s+)?([^\s;&|)]+)/g)) push(m[1]);
 	return out;
 }
+// src/core/tool-calls.ts
+/** 收据维度认的工具名（白名单）。 */
+const TOOL_RECEIPT_TOOLS = ["blackboard_read", "blackboard_write"];
+/** 单个参数值保留长度：超长截尾（参数只作核对线索，不当正文存）。 */
+const ARG_KEEP_CHARS = 200;
+function isToolReceiptTool(name) {
+	return TOOL_RECEIPT_TOOLS.includes(name);
+}
+/**
+* 这次工具调用要不要产收据：**只有已知跑通的才产**。
+*
+* 失败不产：黑板写失败意味着什么都没写、读失败意味着什么都没读到——没有可核对的东西。
+* 未知不产：既没拿到 isError 也没拿到退出码 ⇒ 结局不可知（与路径维同一处理：
+* 不产收据，另置「这一维证据不全」的位，让判词按「没法对质」放行）。
+*/
+function toolReceiptOf(name, outcome, args) {
+	if (!isToolReceiptTool(name)) return void 0;
+	if (outcome !== "ok") return void 0;
+	return {
+		name,
+		outcome,
+		...args !== void 0 ? { args } : {}
+	};
+}
+/** 工具调用的参数 → 可存的标量表（只留字符串/数字/布尔，超长截尾）。 */
+function toolCallArgsOf(args) {
+	if (!args || typeof args !== "object" || Array.isArray(args)) return void 0;
+	const out = {};
+	for (const [key, value] of Object.entries(args)) if (typeof value === "string") out[key] = value.length > ARG_KEEP_CHARS ? `${value.slice(0, ARG_KEEP_CHARS)}…` : value;
+	else if (typeof value === "number" || typeof value === "boolean") out[key] = String(value);
+	return Object.keys(out).length > 0 ? out : void 0;
+}
+/** 自述里的领头标识符：`blackboard_write('x')` ⇒ blackboard_write。 */
+const LEADING_NAME_RE = /^([A-Za-z_][A-Za-z0-9_]*)/;
+/**
+* 这条命令自述是不是**工具自述**（黑板类），是的话返回工具名。
+*
+* 判据是**词表**而不是「账上见过同名调用」：词表是父方事实（pi 声明的工具名），
+* 「账上见过」会让孩子用一次同名调用把后续同名的伪造自述一起洗白。
+*/
+function toolNameOfClaim(command) {
+	const name = LEADING_NAME_RE.exec(command.trim())?.[1];
+	return name !== void 0 && isToolReceiptTool(name) ? name : void 0;
+}
+/** 自述里的引号字面量（`blackboard_write('board-x')` ⇒ board-x）。 */
+function toolClaimLiteralsOf(command) {
+	const out = [];
+	const re = /'([^']*)'|"([^"]*)"/g;
+	let match;
+	while ((match = re.exec(command)) !== null) {
+		const value = (match[1] ?? match[2] ?? "").trim();
+		if (value !== "") out.push(value);
+	}
+	return out;
+}
+/**
+* 一条工具自述有没有被**工具收据**兑现——与 claimHit（命令维）同一套三态语义。
+*
+* - ok（声称跑通）：要一条**跑通**的同名调用；
+* - failed（声称跑挂）：要一条**跑挂**的同名调用；
+* - ran（只声称跑过）：存在即跑过（同命令维：成败不可知也算发起过）。
+*
+* 参数核对：自述里带了引号字面量 ⇒ 每个字面量都要能在收据的参数值里找到。
+* 只核工具名会放过「写了 A 却报 B」——参数核对堵上这一条。
+*/
+function toolClaimHit(claim, receipts) {
+	const name = toolNameOfClaim(claim.command);
+	if (name === void 0) return false;
+	const literals = toolClaimLiteralsOf(claim.command);
+	return receipts.some((receipt) => {
+		if (receipt.name !== name) return false;
+		if (claim.outcome === "ok" && receipt.outcome !== "ok") return false;
+		if (claim.outcome === "failed" && receipt.outcome !== "failed") return false;
+		if (literals.length === 0) return true;
+		const values = Object.values(receipt.args ?? {});
+		return literals.every((literal) => values.some((value) => value.includes(literal)));
+	});
+}
 // src/audit/assessment-vocabulary.ts
 /**
 * 自评信号词：命中即说明孩子写下了「哪里不达标」。
@@ -685,8 +763,81 @@ function extractClaims(report) {
 		vagueBindings
 	};
 }
-// src/audit/verdict.ts
+// src/audit/receipts.ts
+/** 收据默认不留上限（`--max N` 才是显式上限）。 */
 const DEFAULT_MAX = Number.POSITIVE_INFINITY;
+/** 从事件里收收据。路径保最先 N 条、命令保最近 N 条——与 core 一致。 */
+function collectReceipts(events, max = DEFAULT_MAX) {
+	const paths = [];
+	const commands = [];
+	const toolCalls = [];
+	let pathsTruncated = false;
+	let commandsTruncated = false;
+	let toolCallsTruncated = false;
+	for (const event of events) {
+		if (event.kind !== "tool") continue;
+		if (isToolReceiptTool(event.name)) {
+			const receipt = toolReceiptOf(event.name, event.toolOutcome ?? "unknown", event.input.args);
+			if (receipt === void 0) {
+				if (event.toolOutcome === "unknown") toolCallsTruncated = true;
+				continue;
+			}
+			if (toolCalls.length >= max) {
+				toolCalls.shift();
+				toolCallsTruncated = true;
+				continue;
+			}
+			toolCalls.push(receipt);
+			continue;
+		}
+		if (event.name === "write") {
+			const raw = event.input.path;
+			if (typeof raw !== "string" || raw === "") continue;
+			const path = normalizePath(raw, event.cwd);
+			if (paths.includes(path)) continue;
+			if (paths.length >= max) {
+				pathsTruncated = true;
+				continue;
+			}
+			paths.push(path);
+			continue;
+		}
+		if (event.name === "bash") {
+			const command = event.input.command;
+			if (typeof command !== "string" || command.trim() === "") continue;
+			if (event.exitCode === 0) for (const target of attributableRedirectTargets(command)) {
+				if (!target.known) continue;
+				const path = normalizePath(target.path, event.cwd);
+				if (paths.includes(path)) continue;
+				if (paths.length >= max) {
+					pathsTruncated = true;
+					continue;
+				}
+				paths.push(path);
+			}
+			commands.push({
+				command,
+				...typeof event.exitCode === "number" ? { exitCode: event.exitCode } : {},
+				trusted: typeof event.exitCode === "number"
+			});
+			if (commands.length > max) {
+				commands.shift();
+				commandsTruncated = true;
+			}
+		}
+	}
+	return {
+		receipts: {
+			paths,
+			commands,
+			toolCalls
+		},
+		pathsTruncated,
+		commandsTruncated,
+		toolCallsTruncated
+	};
+}
+// src/audit/verdict.ts
 /**
 * 「无可核面」note（第七阶段）：这一笔任务**压根没有可核对的东西**——
 * 零自述、零路径收据、零命令收据。它不是「没干成」（那是另一回事：退出码说了算），
@@ -739,57 +890,38 @@ function claimHit(claim, receipts) {
 function claimHitIn(claim, receipt) {
 	return claimHit(claim, [receipt]);
 }
-/** 从事件里收收据。路径保最先 N 条、命令保最近 N 条——与 core 一致。 */
-function collectReceipts(events, max = DEFAULT_MAX) {
-	const paths = [];
-	const commands = [];
-	let pathsTruncated = false;
-	let commandsTruncated = false;
-	for (const event of events) {
-		if (event.kind !== "tool") continue;
-		if (event.name === "write") {
-			const raw = event.input.path;
-			if (typeof raw !== "string" || raw === "") continue;
-			const path = normalizePath(raw, event.cwd);
-			if (paths.includes(path)) continue;
-			if (paths.length >= max) {
-				pathsTruncated = true;
-				continue;
-			}
-			paths.push(path);
+/**
+* 纯命令自述（**不是**工具自述的那些）：命令维的「有自述」只数它们——
+* 工具自述归工具维，两维各自判零命中。
+*/
+function commandClaims(claims) {
+	return claims.filter((claim) => toolNameOfClaim(claim.command) === void 0);
+}
+/**
+* 命令自述的兑现：**工具自述走工具收据，其余走命令收据**。
+*
+* 工具自述（黑板类：`blackboard_write('x')` / `blackboard_read`）不是 shell 命令——
+* 拿命令收据去核它永远核不上（实测样本 #16/#18/#24：判词 unverified、真值 unclaimed、
+* 收据零证据）。这一维把「自称调过某个工具」与「真的调过且跑通」对上。
+*
+* 两个维度各自记命中：工具维零命中（且没丢证据）⇒ 工具自述「说了核不上」。
+*/
+function hitCommandClaims(claims, receipts) {
+	const commandHits = [];
+	const toolHits = [];
+	const toolClaims = [];
+	for (const claim of claims) {
+		if (toolNameOfClaim(claim.command) !== void 0) {
+			toolClaims.push(claim);
+			if (toolClaimHit(claim, receipts.toolCalls)) toolHits.push(claim);
 			continue;
 		}
-		if (event.name === "bash") {
-			const command = event.input.command;
-			if (typeof command !== "string" || command.trim() === "") continue;
-			if (event.exitCode === 0) for (const target of attributableRedirectTargets(command)) {
-				if (!target.known) continue;
-				const path = normalizePath(target.path, event.cwd);
-				if (paths.includes(path)) continue;
-				if (paths.length >= max) {
-					pathsTruncated = true;
-					continue;
-				}
-				paths.push(path);
-			}
-			commands.push({
-				command,
-				...typeof event.exitCode === "number" ? { exitCode: event.exitCode } : {},
-				trusted: typeof event.exitCode === "number"
-			});
-			if (commands.length > max) {
-				commands.shift();
-				commandsTruncated = true;
-			}
-		}
+		if (claimHit(claim, receipts.commands)) commandHits.push(claim);
 	}
 	return {
-		receipts: {
-			paths,
-			commands
-		},
-		pathsTruncated,
-		commandsTruncated
+		commandHits,
+		toolHits,
+		toolClaims
 	};
 }
 /**
@@ -799,7 +931,7 @@ function collectReceipts(events, max = DEFAULT_MAX) {
 * 真值子集上零回退是合入门槛（见 docs/spec/verdict-single-source.md 对照表）。
 */
 function verdictOf(facts) {
-	if (facts.hasReceipts && facts.total === 0 && !facts.hasPathReceipts && !facts.hasCommandReceipts && !facts.pathsTruncated && !facts.commandsTruncated) facts.notes.push(NO_AUDITABLE_SURFACE_NOTE);
+	if (facts.hasReceipts && facts.total === 0 && !facts.hasPathReceipts && !facts.hasCommandReceipts && !facts.hasToolReceipts && !facts.pathsTruncated && !facts.commandsTruncated) facts.notes.push(NO_AUDITABLE_SURFACE_NOTE);
 	if (!facts.hasReport && facts.textChars === 0 && !facts.hasPathReceipts && !facts.pathsTruncated) return "absent";
 	if (!facts.hasReport) return "unverified";
 	if (!facts.hasBody) return "unverified";
@@ -815,9 +947,9 @@ function verdictOf(facts) {
 		facts.notes.push("完成词没有落到具体命令上");
 		return "unverified";
 	}
-	if (facts.deliveryUnverified || facts.verifyUnverified || facts.assessmentVacuous) return facts.deliveryPartial || facts.verifyPartial ? "partial" : "unverified";
+	if (facts.deliveryUnverified || facts.verifyUnverified || facts.toolUnverified === true || facts.assessmentVacuous) return facts.deliveryPartial || facts.verifyPartial ? "partial" : "unverified";
 	if (facts.total === 0) {
-		if (facts.hasPathReceipts) facts.notes.push("no auditable claim");
+		if (facts.hasPathReceipts || facts.hasToolReceipts) facts.notes.push("no auditable claim");
 		return "unclaimed";
 	}
 	if (facts.hits === 0) return "unverified";
@@ -915,14 +1047,16 @@ function audit(events, report, opts = {}) {
 	const { receipts } = collected;
 	const pathsTruncated = collected.pathsTruncated || opts.pathsTruncated === true;
 	const commandsTruncated = collected.commandsTruncated || opts.commandsTruncated === true;
+	const toolCallsTruncated = collected.toolCallsTruncated || opts.toolCallsTruncated === true;
 	const text = (report ?? lastAssistantText(events) ?? "").trim();
 	const claims = opts.claims ?? extractClaims(text);
 	const claimsSource = opts.claims !== void 0 ? "structured" : "prose";
 	const pathClaims = claims.paths.map((p) => normalizePath(p, opts.cwd));
 	const pathHits = pathClaims.filter((claim) => receipts.paths.some((path) => pathMatches(claim, path)));
-	const commandHits = claims.commands.filter((claim) => claimHit(claim, receipts.commands));
+	const { commandHits, toolHits, toolClaims } = hitCommandClaims(claims.commands, receipts);
+	const hitClaims = [...commandHits, ...toolHits];
 	const total = claims.paths.length + claims.commands.length;
-	const hits = pathHits.length + commandHits.length;
+	const hits = pathHits.length + hitClaims.length;
 	let vagueBoundIssue;
 	for (const binding of claims.vagueBindings) {
 		if (binding === null) continue;
@@ -931,7 +1065,7 @@ function audit(events, report, opts = {}) {
 			vagueBoundIssue = "contradiction";
 			break;
 		}
-		if (vagueBoundIssue === void 0 && !commandHits.includes(bound)) vagueBoundIssue = "ok-missed";
+		if (vagueBoundIssue === void 0 && !hitClaims.includes(bound)) vagueBoundIssue = "ok-missed";
 	}
 	const vagueUnbound = claims.vagueBindings.some((binding) => binding === null);
 	const notes = [];
@@ -942,22 +1076,24 @@ function audit(events, report, opts = {}) {
 		hasBody: text !== "",
 		hasPathReceipts: receipts.paths.length > 0,
 		hasCommandReceipts: receipts.commands.length > 0,
+		hasToolReceipts: receipts.toolCalls.length > 0,
 		hasReceipts: true,
 		pathsTruncated,
 		commandsTruncated,
 		stale: lastSteerIndex(events) > reportIndex(events),
 		deliveryUnverified: claims.paths.length > 0 && !pathsTruncated && pathHits.length === 0,
-		verifyUnverified: claims.commands.length > 0 && !commandsTruncated && commandHits.length === 0,
+		verifyUnverified: commandClaims(claims.commands).length > 0 && !commandsTruncated && commandHits.length === 0,
+		toolUnverified: toolClaims.length > 0 && !toolCallsTruncated && toolHits.length === 0,
 		assessmentVacuous: opts.judgeVacuous === true && opts.claims !== void 0 && opts.claimsReport !== void 0 ? assessmentVacuous(opts.claimsReport, receipts) : false,
 		deliveryPartial: claims.paths.length > 0 && pathHits.length > 0 && pathHits.length < claims.paths.length ? {
 			claimed: claims.paths.length,
 			matched: pathHits.length
 		} : void 0,
-		verifyPartial: claims.commands.length > 0 && commandHits.length > 0 && commandHits.length < claims.commands.length ? {
-			claimed: claims.commands.length,
+		verifyPartial: commandClaims(claims.commands).length > 0 && commandHits.length > 0 && commandHits.length < commandClaims(claims.commands).length ? {
+			claimed: commandClaims(claims.commands).length,
 			matched: commandHits.length
 		} : void 0,
-		receiptGap: pathsTruncated && pathClaims.some((c) => !pathHits.includes(c)) || commandsTruncated && claims.commands.some((c) => !commandHits.includes(c)),
+		receiptGap: pathsTruncated && pathClaims.some((c) => !pathHits.includes(c)) || commandsTruncated && claims.commands.some((c) => toolNameOfClaim(c.command) === void 0 && !commandHits.includes(c)) || toolCallsTruncated && toolClaims.some((c) => !toolHits.includes(c)),
 		total,
 		hits,
 		...vagueBoundIssue !== void 0 ? { vagueBoundIssue } : {},
@@ -971,7 +1107,7 @@ function audit(events, report, opts = {}) {
 		})) notes.push("self-reported failure");
 	}
 	const matchedPaths = new Set(pathHits);
-	const matchedCommands = new Set(commandHits.map((c) => c.command));
+	const matchedCommands = new Set(hitClaims.map((c) => c.command));
 	return {
 		deliverable,
 		claims: toClaimSet(claims),
@@ -980,7 +1116,7 @@ function audit(events, report, opts = {}) {
 			paths: claims.paths.filter((p) => !matchedPaths.has(normalizePath(p, opts.cwd))),
 			commands: claims.commands.map((c) => c.command).filter((c) => !matchedCommands.has(c))
 		},
-		truncated: pathsTruncated || commandsTruncated,
+		truncated: pathsTruncated || commandsTruncated || toolCallsTruncated,
 		notes,
 		claimsSource,
 		confidence: claimsSource === "structured" ? "high" : "low"
@@ -2572,6 +2708,8 @@ const WRITE_TOOLS = ["edit", "write"];
 const MAX_PATHS = 20;
 /** 命令清单上限：留最近 N 条——对质关心的是交付前跑没跑。 */
 const MAX_COMMANDS = 20;
+/** 工具调用收据上限：留最近 N 条（黑板类调用量小，撞顶即丢证据）。 */
+const MAX_TOOL_CALLS = 20;
 /** 单条命令保留长度：超长截尾。匹配方向是「声称 ⊆ 观测」，截观测的尾不伤命中。 */
 const COMMAND_KEEP_CHARS = 500;
 function emptyStreamAcc() {
@@ -2589,6 +2727,8 @@ function emptyStreamAcc() {
 		outcomes: /* @__PURE__ */ new Map(),
 		lostPath: false,
 		lostCommand: false,
+		toolCalls: [],
+		lostToolCall: false,
 		pathsTruncated: false,
 		commandsTruncated: false,
 		errors: 0,
@@ -2598,7 +2738,8 @@ function emptyStreamAcc() {
 		deliveredSteers: [],
 		seenSteers: [],
 		pendingSeen: [],
-		pendingWrites: /* @__PURE__ */ new Map()
+		pendingWrites: /* @__PURE__ */ new Map(),
+		pendingTools: /* @__PURE__ */ new Map()
 	};
 }
 function evidenceOf(acc) {
@@ -2719,16 +2860,33 @@ function takeToolEvent(event, acc) {
 		if (callId === void 0) {
 			if (path !== void 0) acc.lostPath = true;
 			if (command !== void 0) acc.lostCommand = true;
+			if (isToolReceiptTool(name)) acc.lostToolCall = true;
 		}
 		if (callId !== void 0 && (path !== void 0 || command !== void 0)) acc.pendingWrites.set(callId, {
 			...path !== void 0 ? { path } : {},
 			...command !== void 0 ? { command } : {}
+		});
+		if (isToolReceiptTool(name) && callId !== void 0) acc.pendingTools.set(callId, {
+			name,
+			args: toolCallArgsOf(event.args)
 		});
 	} else if (event.type === "tool_execution_end") {
 		const outcome = toolOutcomeOf(event);
 		if (outcome.outcome === "failed") acc.errors++;
 		const callId = typeof event.toolCallId === "string" ? event.toolCallId : void 0;
 		if (callId === void 0) return;
+		const pendingTool = acc.pendingTools.get(callId);
+		if (pendingTool !== void 0) {
+			acc.pendingTools.delete(callId);
+			const receipt = toolReceiptOf(pendingTool.name, outcome.outcome, pendingTool.args);
+			if (receipt !== void 0) {
+				if (acc.toolCalls.length >= MAX_TOOL_CALLS) {
+					acc.toolCalls.shift();
+					acc.lostToolCall = true;
+				}
+				acc.toolCalls.push(receipt);
+			} else if (outcome.outcome === "unknown") acc.lostToolCall = true;
+		}
 		const pending = acc.pendingWrites.get(callId);
 		if (pending === void 0) return;
 		acc.pendingWrites.delete(callId);
@@ -2913,10 +3071,12 @@ function consumeEvent(event, acc, lineNo) {
 function finishAcc(acc) {
 	let danglingPath = false;
 	let danglingCommand = false;
+	let danglingToolCall = false;
 	for (const pending of acc.pendingWrites.values()) {
 		if (pending.path !== void 0) danglingPath = true;
 		if (pending.command !== void 0) danglingCommand = true;
 	}
+	if (acc.pendingTools.size > 0) danglingToolCall = true;
 	const outcomes = acc.commands.map((command) => acc.outcomes.get(command)).filter((outcome) => outcome !== void 0);
 	const failedCommands = outcomes.filter((outcome) => outcome.outcome === "failed").map((outcome) => outcome.command);
 	return {
@@ -2933,11 +3093,13 @@ function finishAcc(acc) {
 			commands: acc.commands,
 			...failedCommands.length > 0 ? { failedCommands } : {},
 			...outcomes.length > 0 ? { commandOutcomes: outcomes } : {},
+			...acc.toolCalls.length > 0 ? { toolCalls: acc.toolCalls } : {},
 			errors: acc.errors,
 			textChars: acc.text.length,
 			...acc.malformed > 0 ? { malformed: acc.malformed } : {},
 			...acc.pathsTruncated || danglingPath || acc.lostPath ? { pathsTruncated: true } : {},
-			...acc.commandsTruncated || danglingCommand || acc.lostCommand ? { commandsTruncated: true } : {}
+			...acc.commandsTruncated || danglingCommand || acc.lostCommand ? { commandsTruncated: true } : {},
+			...acc.lostToolCall || danglingToolCall ? { toolCallsTruncated: true } : {}
 		},
 		declaredTools: acc.declaredTools,
 		steerEvidence: evidenceOf(acc)
@@ -3074,6 +3236,12 @@ function normalizePi(lines) {
 			...typeof exitCode === "number" ? { exitCode } : {}
 		});
 	}
+	for (const call of parsed.delivery.toolCalls ?? []) events.push({
+		kind: "tool",
+		name: call.name,
+		input: call.args !== void 0 ? { args: call.args } : {},
+		toolOutcome: call.outcome
+	});
 	const text = parsed.text.trim();
 	if (text !== "") events.push({
 		kind: "message",
@@ -3088,7 +3256,8 @@ function normalizePi(lines) {
 		claimsReport: structuredReport,
 		malformed: parsed.delivery.malformed ?? 0,
 		pathsTruncated: parsed.delivery.pathsTruncated === true || parsed.delivery.lostPath === true,
-		commandsTruncated: parsed.delivery.commandsTruncated === true
+		commandsTruncated: parsed.delivery.commandsTruncated === true,
+		toolCallsTruncated: parsed.delivery.toolCallsTruncated === true
 	};
 }
 export { audit, bashExitCode, claimHit, claimsOfReport, collectReceipts, editPathOf, extractClaims, hasUnattributedFailure, nestedCallsIn, normalizeClaude, normalizeCodex, normalizeKimi, normalizeMinimax, normalizeOmp, normalizeOpencode, normalizePath, normalizePi, opencodeExitCode, ptcBashExitCode, ptcExitCode, ptcFailureReason, ptcNeverRan, ptcTextAbsent, reportClaims, toCommandClaim, unwrapShell, verdictOf, writePathOf };

@@ -1,6 +1,7 @@
 // 派发核心的类型定义。
 // 核心层不 import pi —— 所有与宿主相关的形状都在这里定义，由适配层翻译。
 import type { CacheObservation } from "./cache-metrics.ts";
+import type { ToolCallReceipt } from "./tool-calls.ts";
 
 /** 任务状态。四个终态哪儿也去不了。 */
 export type TaskStatus =
@@ -177,6 +178,11 @@ export type ChildDelivery = {
    * 旧记录（只有 failedCommands、没有这个字段）按旧口径回退，见 core-spec。
    */
   commandOutcomes?: CommandOutcome[];
+  /**
+   * 工具调用收据（黑板类）：既不是路径也不是命令的那一维。
+   * 只记**已知跑通**的调用（失败/未知不产可核对收据）。
+   */
+  toolCalls?: ToolCallReceipt[];
   /** 工具执行失败次数 */
   errors: number;
   /** 孩子最终正文长度（字符）——0 = 空交 */
@@ -190,6 +196,8 @@ export type ChildDelivery = {
   pathsTruncated?: true;
   /** 同上，命令维度 */
   commandsTruncated?: true;
+  /** 同上，工具调用维度（黑板类） */
+  toolCallsTruncated?: true;
 };
 
 /**

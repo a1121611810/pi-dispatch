@@ -1066,7 +1066,7 @@ const CASES: Breakpoint[] = [
   {
     feature: "自检对质判定",
     file: "src/audit/verdict-core.ts",
-    from: "  return !claims.some((claim) => claimHit(toCommandClaim(claim), receipts));",
+    from: "  return !claims.some((claim) => claimHit(claim, receipts));",
     to: "  return false;",
     test: "test/child.test.ts",
     red: "自检对质：声称了但一条都没观测到 ⇒ 标",
@@ -1343,7 +1343,7 @@ const CASES: Breakpoint[] = [
   {
     feature: "空转回执进不了 verified",
     file: "src/audit/verdict.ts",
-    from: "  if (facts.deliveryUnverified || facts.verifyUnverified || facts.assessmentVacuous) {",
+    from: "  if (\n    facts.deliveryUnverified ||\n    facts.verifyUnverified ||\n    facts.toolUnverified === true ||\n    facts.assessmentVacuous\n  ) {",
     to: "  if (false) {",
     test: "test/child.test.ts",
     red: "交付判词：五档全钉住（单一链从证据重算，规则 5：鲜算为准）",
@@ -3418,7 +3418,7 @@ const CASES: Breakpoint[] = [
   {
     feature: "无可核面：判词链记那条 note（零自述 + 零收据）",
     file: "src/audit/verdict.ts",
-    from: "  if (\n    facts.hasReceipts &&\n    facts.total === 0 &&\n    !facts.hasPathReceipts &&\n    !facts.hasCommandReceipts &&\n    !facts.pathsTruncated &&\n    !facts.commandsTruncated\n  ) {\n    facts.notes.push(NO_AUDITABLE_SURFACE_NOTE);\n  }",
+    from: "  if (\n    facts.hasReceipts &&\n    facts.total === 0 &&\n    !facts.hasPathReceipts &&\n    !facts.hasCommandReceipts &&\n    !facts.hasToolReceipts &&\n    !facts.pathsTruncated &&\n    !facts.commandsTruncated\n  ) {\n    facts.notes.push(NO_AUDITABLE_SURFACE_NOTE);\n  }",
     to: "  if (false) {\n    facts.notes.push(NO_AUDITABLE_SURFACE_NOTE);\n  }",
     test: "test/verdict-single-source.test.ts",
     red: "无可核面：零自述 + 零收据 ⇒ 两个面都多一条 note（判词不动）",
@@ -4985,7 +4985,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "无退出码的命令不产重定向路径收据",
-    file: "src/audit/verdict.ts",
+    file: "src/audit/receipts.ts",
     from: "      if (event.exitCode === 0) {",
     to: '      if (typeof event.exitCode !== "number" || event.exitCode === 0) {',
     test: "test/session-audit.test.ts",
@@ -5928,7 +5928,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "规则 4：离线侧只记可归因的重定向目标",
-    file: "src/audit/verdict.ts",
+    file: "src/audit/receipts.ts",
     from: "          if (!target.known) continue;",
     to: "          if (false) continue;",
     test: "test/session-audit.test.ts",
@@ -5952,6 +5952,52 @@ const CASES: Breakpoint[] = [
     test: "test/audit-structured-claims.test.ts",
     red: "CLI：pi 日志里有 child_report ⇒ 走结构化自述（confidence high）",
     why: "接线断了 ⇒ CLI 对 pi 日志退回散文层，第三阶段的 shipping 改进整单消失",
+  },
+  // ── 工具调用收据（黑板类）：第三维收据 ──────────────────────────────────────
+  {
+    feature: "黑板工具调用跑通 ⇒ 产工具调用收据",
+    file: "src/core/child.ts",
+    from: "      const receipt = toolReceiptOf(pendingTool.name, outcome.outcome, pendingTool.args);",
+    to: "      const receipt = undefined as ToolCallReceipt | undefined;",
+    test: "test/tool-call-receipts.test.ts",
+    red: "收件：黑板写入跑通 ⇒ 工具调用收据进账（带参数）",
+    why: "黑板调用不产收据 ⇒ 父方核不上孩子的黑板自述（实测样本 #16/#18/#24：判词 unverified、收据零证据）",
+  },
+  {
+    feature: "工具自述走工具收据对质（不落命令维）",
+    file: "src/audit/verdict.ts",
+    from: "    if (toolNameOfClaim(claim.command) !== undefined) {",
+    to: "    if (false) {",
+    test: "test/tool-call-receipts.test.ts",
+    red: "判词：工具自述不落命令维（命令维零命中 ≠ 谎报）",
+    why: "工具自述混进命令维 ⇒ 工具调用永远对不上命令收据 ⇒ 命令维零命中 ⇒ 如实报告也判 unverified",
+  },
+  {
+    feature: "工具自述命中工具收据才兑现",
+    file: "src/audit/verdict.ts",
+    from: "      if (toolClaimHit(claim, receipts.toolCalls)) toolHits.push(claim);",
+    to: "      if (false) toolHits.push(claim);",
+    test: "test/tool-call-receipts.test.ts",
+    red: "判词：黑板自述对上真实工具事件 ⇒ 核上了（verified）",
+    why: "工具自述不核 ⇒ 这一维永远零命中 ⇒ 黑板自述判 unverified（盲区没补上）",
+  },
+  {
+    feature: "失败/未知的工具调用不产可核对收据",
+    file: "src/core/tool-calls.ts",
+    from: '  if (outcome !== "ok") return undefined;',
+    to: "  if (false) return undefined;",
+    test: "test/tool-call-receipts.test.ts",
+    red: "负向夹具：失败的写入不产可核对收据",
+    why: "失败/未知的调用也进账 ⇒ 失败的写入能兑现「跑通了」的自述（洗白通道）",
+  },
+  {
+    feature: "离线面按同一份口径收工具调用收据",
+    file: "src/audit/receipts.ts",
+    from: '      const receipt = toolReceiptOf(event.name, event.toolOutcome ?? "unknown", event.input.args);',
+    to: '      const receipt = toolReceiptOf(event.name, "unknown", event.input.args);',
+    test: "test/tool-call-receipts.test.ts",
+    red: "三处一致：同一段流 ⇒ 在线与离线给同一个判词、同一份收据",
+    why: "离线面不收工具收据 ⇒ 同一份证据两个答案（在线核上了、离线核不上）",
   },
 ];
 

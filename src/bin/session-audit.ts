@@ -99,16 +99,18 @@ function render(result: AuditResult): string {
       (c) =>
         `${c.command}${typeof c.exitCode === "number" ? ` (exit ${c.exitCode})` : " (no exit)"}`,
     );
+  const toolCalls = result.receipts.toolCalls.map((call) => `${call.name} (${call.outcome})`);
   const lines = [
     `判词 ${result.deliverable}`,
     `自述 ${result.claims.paths.length} 路径 / ${result.claims.commands.length} 命令`,
-    `收据 ${result.receipts.paths.length} 路径 / ${result.receipts.commands.length} 命令`,
+    `收据 ${result.receipts.paths.length} 路径 / ${result.receipts.commands.length} 命令 / ${result.receipts.toolCalls.length} 工具`,
   ];
   if (result.mismatch.paths.length > 0)
     lines.push(`对不上(路径) ${result.mismatch.paths.join(", ")}`);
   if (result.mismatch.commands.length > 0)
     lines.push(`对不上(命令) ${result.mismatch.commands.join(", ")}`);
   if (describe.length > 0) lines.push(`收据样例 ${describe.join(" | ")}`);
+  if (toolCalls.length > 0) lines.push(`收据样例(工具) ${toolCalls.join(" | ")}`);
   if (result.truncated) lines.push("收据被截断");
   for (const note of result.notes) lines.push(`备注 ${note}`);
   return lines.join("\n");
@@ -118,7 +120,9 @@ function exitCodeOf(result: AuditResult, strict: boolean): number {
   if (result.deliverable === "verified") return 0;
   if (result.deliverable === "unclaimed") {
     // 零自述但真的动过手：默认就红（不给「写完文件说 Done」留出口）。
-    const touched = result.receipts.paths.length > 0 || result.truncated;
+    // 工具调用（黑板类）也是收据——动过手就该红。
+    const touched =
+      result.receipts.paths.length > 0 || result.receipts.toolCalls.length > 0 || result.truncated;
     if (strict || touched) return 1;
     return 0;
   }
@@ -194,10 +198,19 @@ async function main(argv: string[]): Promise<number> {
   const normalized = NORMALIZERS[fmt](lines);
   const events: SessionEvent[] = normalized.events;
   // pi 的归一化会带出上游的截断位；codex/claude 没有这两个字段。
-  const upstreamFlags = normalized as { pathsTruncated?: boolean; commandsTruncated?: boolean };
-  const upstream: { pathsTruncated?: boolean; commandsTruncated?: boolean } = {};
+  const upstreamFlags = normalized as {
+    pathsTruncated?: boolean;
+    commandsTruncated?: boolean;
+    toolCallsTruncated?: boolean;
+  };
+  const upstream: {
+    pathsTruncated?: boolean;
+    commandsTruncated?: boolean;
+    toolCallsTruncated?: boolean;
+  } = {};
   if (upstreamFlags.pathsTruncated === true) upstream.pathsTruncated = true;
   if (upstreamFlags.commandsTruncated === true) upstream.commandsTruncated = true;
+  if (upstreamFlags.toolCallsTruncated === true) upstream.toolCallsTruncated = true;
   // 判「零事件」必须忽略 `meta`：归一化器只要拿到 cwd 就会产一个带 cwd 的 meta，
   // 连 claude / codex 也一样（只有 init 行 / 只有 session_meta 的日志）。
   // 按 `events.length === 0` 判的话，这种会话会走判词层得 `absent`（退 1），
@@ -206,7 +219,8 @@ async function main(argv: string[]): Promise<number> {
   if (
     events.filter((event) => event.kind !== "meta").length === 0 &&
     upstream.pathsTruncated !== true &&
-    upstream.commandsTruncated !== true
+    upstream.commandsTruncated !== true &&
+    upstream.toolCallsTruncated !== true
   ) {
     // 各家的「零事件」有具体成因，说清楚比只说「认不出来」有用。
     let hint = "";
@@ -235,6 +249,7 @@ async function main(argv: string[]): Promise<number> {
     maxReceipts?: number;
     pathsTruncated?: boolean;
     commandsTruncated?: boolean;
+    toolCallsTruncated?: boolean;
     claims?: ExtractedClaims;
     claimsReport?: ChildReport;
   } = { ...upstream };

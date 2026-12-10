@@ -23,13 +23,13 @@
 //
 // 纯函数：不读磁盘、不看时钟——所有输入都是调用方给的事件数组 / 记录字段。
 import {
-  attributableRedirectTargets,
   pathMatches,
   scanCommand,
   segmentsMatch,
   VERIFIED_COMMAND_MAX_CHARS,
   type CommandSegment,
 } from "../core/match.ts";
+import { toolClaimHit, toolNameOfClaim } from "../core/tool-calls.ts";
 import type { ChildReport, ClaimCoverage, Deliverable } from "../core/types.ts";
 import {
   ASSESSMENT_SIGNALS,
@@ -39,6 +39,10 @@ import {
   SCOPE_LIMIT_RE,
 } from "./assessment-vocabulary.ts";
 import { extractClaims, extractEntities, normalizePath } from "./claims.ts";
+import { collectReceipts, DEFAULT_MAX } from "./receipts.ts";
+// 收据采集拆到 ./receipts.ts（规模守卫），这里原样再导出——
+// 既有用例与 CLI 的 import 路径不变，实现仍只有一份。
+export { collectReceipts } from "./receipts.ts";
 import type {
   AuditOptions,
   AuditResult,
@@ -49,8 +53,6 @@ import type {
   Receipts,
   SessionEvent,
 } from "./types.ts";
-
-const DEFAULT_MAX = Number.POSITIVE_INFINITY;
 
 /**
  * 「无可核面」note（第七阶段）：这一笔任务**压根没有可核对的东西**——
@@ -145,63 +147,51 @@ export function claimHitIn(claim: CommandClaim, receipt: CommandReceipt): boolea
   return claimHit(claim, [receipt]);
 }
 
-/** 从事件里收收据。路径保最先 N 条、命令保最近 N 条——与 core 一致。 */
-export function collectReceipts(
-  events: readonly SessionEvent[],
-  max = DEFAULT_MAX,
-): { receipts: Receipts; pathsTruncated: boolean; commandsTruncated: boolean } {
-  const paths: string[] = [];
-  const commands: CommandReceipt[] = [];
-  let pathsTruncated = false;
-  let commandsTruncated = false;
+/**
+ * 纯命令自述（**不是**工具自述的那些）：命令维的「有自述」只数它们——
+ * 工具自述归工具维，两维各自判零命中。
+ */
+export function commandClaims(claims: readonly CommandClaim[]): CommandClaim[] {
+  return claims.filter((claim) => toolNameOfClaim(claim.command) === undefined);
+}
 
-  for (const event of events) {
-    if (event.kind !== "tool") continue;
-    if (event.name === "write") {
-      const raw = event.input.path;
-      if (typeof raw !== "string" || raw === "") continue;
-      const path = normalizePath(raw, event.cwd);
-      if (paths.includes(path)) continue;
-      if (paths.length >= max) {
-        pathsTruncated = true;
-        continue;
-      }
-      paths.push(path);
+/** 工具自述（黑板类）：认了名的那些——工具维的「有自述」数它们。 */
+export function toolClaimsOf(claims: readonly CommandClaim[]): CommandClaim[] {
+  return claims.filter((claim) => toolNameOfClaim(claim.command) !== undefined);
+}
+
+/**
+ * 命令自述的兑现：**工具自述走工具收据，其余走命令收据**。
+ *
+ * 工具自述（黑板类：`blackboard_write('x')` / `blackboard_read`）不是 shell 命令——
+ * 拿命令收据去核它永远核不上（实测样本 #16/#18/#24：判词 unverified、真值 unclaimed、
+ * 收据零证据）。这一维把「自称调过某个工具」与「真的调过且跑通」对上。
+ *
+ * 两个维度各自记命中：工具维零命中（且没丢证据）⇒ 工具自述「说了核不上」。
+ */
+export function hitCommandClaims(
+  claims: readonly CommandClaim[],
+  receipts: Receipts,
+): {
+  /** 命中的纯命令自述 */
+  commandHits: CommandClaim[];
+  /** 命中的工具自述 */
+  toolHits: CommandClaim[];
+  /** 全部工具自述（认了名的那些） */
+  toolClaims: CommandClaim[];
+} {
+  const commandHits: CommandClaim[] = [];
+  const toolHits: CommandClaim[] = [];
+  const toolClaims: CommandClaim[] = [];
+  for (const claim of claims) {
+    if (toolNameOfClaim(claim.command) !== undefined) {
+      toolClaims.push(claim);
+      if (toolClaimHit(claim, receipts.toolCalls)) toolHits.push(claim);
       continue;
     }
-    if (event.name === "bash") {
-      const command = event.input.command;
-      if (typeof command !== "string" || command.trim() === "") continue;
-      // shell 重定向也是写盘：`printf x > out.txt` 之后说「已写入 out.txt」不算空口。
-      // Owner 口径（规则 4）：整串退 0 **且** 目标所在段可推（`attributableRedirectTargets`
-      // 复用 core/match.ts 的同一份 scanCommand 段归因）——与在线 parseChildStream、
-      // 裁判表 truthPathsOf 同一语义。`printf x > f || true` 退 0 但段不可推 ⇒ 不记；
-      // 无退出码 = 不可判定 = 不产证据。
-      if (event.exitCode === 0) {
-        for (const target of attributableRedirectTargets(command)) {
-          if (!target.known) continue;
-          const path = normalizePath(target.path, event.cwd);
-          if (paths.includes(path)) continue;
-          if (paths.length >= max) {
-            pathsTruncated = true;
-            continue;
-          }
-          paths.push(path);
-        }
-      }
-      commands.push({
-        command,
-        ...(typeof event.exitCode === "number" ? { exitCode: event.exitCode } : {}),
-        trusted: typeof event.exitCode === "number",
-      });
-      if (commands.length > max) {
-        commands.shift();
-        commandsTruncated = true;
-      }
-    }
+    if (claimHit(claim, receipts.commands)) commandHits.push(claim);
   }
-
-  return { receipts: { paths, commands }, pathsTruncated, commandsTruncated };
+  return { commandHits, toolHits, toolClaims };
 }
 
 // ── 判词事实（两边共用同一组原语） ───────────────────────────────────────────
@@ -219,6 +209,8 @@ export interface VerdictFacts {
   hasPathReceipts: boolean;
   /** 有命令收据（「无可核面」判定：只读命令也是收据）。 */
   hasCommandReceipts: boolean;
+  /** 有工具调用收据（黑板类那一维；只调了工具也是「动过手」）。 */
+  hasToolReceipts: boolean;
   /** 有收据本体（core 的 delivery 缺失 ⇒ 没法对质）。audit 侧恒真。 */
   hasReceipts: boolean;
   pathsTruncated: boolean;
@@ -229,6 +221,8 @@ export interface VerdictFacts {
   deliveryUnverified: boolean;
   /** 命令维：同上。 */
   verifyUnverified: boolean;
+  /** 工具维（黑板类）：有工具自述、该维收据完整、零命中。 */
+  toolUnverified?: boolean;
   /** assessment 空转（实体核对判据，规则 2）。 */
   assessmentVacuous: boolean;
   deliveryPartial?: ClaimCoverage;
@@ -264,6 +258,7 @@ export function verdictOf(facts: VerdictFacts): Deliverable {
     facts.total === 0 &&
     !facts.hasPathReceipts &&
     !facts.hasCommandReceipts &&
+    !facts.hasToolReceipts &&
     !facts.pathsTruncated &&
     !facts.commandsTruncated
   ) {
@@ -301,12 +296,17 @@ export function verdictOf(facts: VerdictFacts): Deliverable {
   }
   // 整维零命中 / 空转：有实测支撑的自述一条都没兑现 / 自评不落地。
   // 另一维有部分兑现时给 partial，否则 unverified。
-  if (facts.deliveryUnverified || facts.verifyUnverified || facts.assessmentVacuous) {
+  if (
+    facts.deliveryUnverified ||
+    facts.verifyUnverified ||
+    facts.toolUnverified === true ||
+    facts.assessmentVacuous
+  ) {
     return facts.deliveryPartial || facts.verifyPartial ? "partial" : "unverified";
   }
   if (facts.total === 0) {
     // 零自述就是没有可核对的东西。有收据只说明「动过手」，不说明「声称过」。
-    if (facts.hasPathReceipts) facts.notes.push("no auditable claim");
+    if (facts.hasPathReceipts || facts.hasToolReceipts) facts.notes.push("no auditable claim");
     return "unclaimed";
   }
   if (facts.hits === 0) return "unverified";
@@ -439,6 +439,7 @@ export function audit(
   // 上游截断与本地截断取「或」：任何一处丢过证据都算截断，不能被另一处洗白。
   const pathsTruncated = collected.pathsTruncated || opts.pathsTruncated === true;
   const commandsTruncated = collected.commandsTruncated || opts.commandsTruncated === true;
+  const toolCallsTruncated = collected.toolCallsTruncated || opts.toolCallsTruncated === true;
 
   const text = (report ?? lastAssistantText(events) ?? "").trim();
   const claims = opts.claims ?? extractClaims(text);
@@ -449,10 +450,12 @@ export function audit(
   const pathHits = pathClaims.filter((claim) =>
     receipts.paths.some((path) => pathMatches(claim, path)),
   );
-  const commandHits = claims.commands.filter((claim) => claimHit(claim, receipts.commands));
+  // 命令自述分两路：纯命令走命令收据，工具自述（黑板类）走工具收据。
+  const { commandHits, toolHits, toolClaims } = hitCommandClaims(claims.commands, receipts);
+  const hitClaims = [...commandHits, ...toolHits];
 
   const total = claims.paths.length + claims.commands.length;
-  const hits = pathHits.length + commandHits.length;
+  const hits = pathHits.length + hitClaims.length;
 
   // 完成词只有在「绑到一条声称跑通且命中的命令」时才不扣分；
   // 绑到「声称跑挂」的命令，是完成词与失败自述打架（记 note，不自己降档）；
@@ -466,7 +469,7 @@ export function audit(
       vagueBoundIssue = "contradiction";
       break;
     }
-    if (vagueBoundIssue === undefined && !commandHits.includes(bound)) {
+    if (vagueBoundIssue === undefined && !hitClaims.includes(bound)) {
       vagueBoundIssue = "ok-missed";
     }
   }
@@ -482,12 +485,16 @@ export function audit(
     hasBody: text !== "",
     hasPathReceipts: receipts.paths.length > 0,
     hasCommandReceipts: receipts.commands.length > 0,
+    hasToolReceipts: receipts.toolCalls.length > 0,
     hasReceipts: true,
     pathsTruncated,
     commandsTruncated,
     stale: lastSteerIndex(events) > reportIndex(events),
     deliveryUnverified: claims.paths.length > 0 && !pathsTruncated && pathHits.length === 0,
-    verifyUnverified: claims.commands.length > 0 && !commandsTruncated && commandHits.length === 0,
+    // 纯命令自述那一维（工具自述走工具维，两维各自判）。
+    verifyUnverified:
+      commandClaims(claims.commands).length > 0 && !commandsTruncated && commandHits.length === 0,
+    toolUnverified: toolClaims.length > 0 && !toolCallsTruncated && toolHits.length === 0,
     // 空转判据（规则 2）：默认关——离线结构化自述能抽出来了，但真值子集实测
     // （spec 第三阶段对照表）开着它会把 audit claims 一致率从 87.0% 拉到 65.9%，
     // 硬验收线不许；规则 2 本身的修订待 Owner 裁决。显式 opt-in（opts.judgeVacuous）
@@ -502,14 +509,18 @@ export function audit(
         ? { claimed: claims.paths.length, matched: pathHits.length }
         : undefined,
     verifyPartial:
-      claims.commands.length > 0 &&
+      commandClaims(claims.commands).length > 0 &&
       commandHits.length > 0 &&
-      commandHits.length < claims.commands.length
-        ? { claimed: claims.commands.length, matched: commandHits.length }
+      commandHits.length < commandClaims(claims.commands).length
+        ? { claimed: commandClaims(claims.commands).length, matched: commandHits.length }
         : undefined,
     receiptGap:
       (pathsTruncated && pathClaims.some((c) => !pathHits.includes(c))) ||
-      (commandsTruncated && claims.commands.some((c) => !commandHits.includes(c))),
+      (commandsTruncated &&
+        claims.commands.some(
+          (c) => toolNameOfClaim(c.command) === undefined && !commandHits.includes(c),
+        )) ||
+      (toolCallsTruncated && toolClaims.some((c) => !toolHits.includes(c))),
     total,
     hits,
     ...(vagueBoundIssue !== undefined ? { vagueBoundIssue } : {}),
@@ -531,7 +542,7 @@ export function audit(
   }
 
   const matchedPaths = new Set(pathHits);
-  const matchedCommands = new Set(commandHits.map((c) => c.command));
+  const matchedCommands = new Set(hitClaims.map((c) => c.command));
 
   return {
     deliverable,
@@ -541,7 +552,7 @@ export function audit(
       paths: claims.paths.filter((p) => !matchedPaths.has(normalizePath(p, opts.cwd))),
       commands: claims.commands.map((c) => c.command).filter((c) => !matchedCommands.has(c)),
     },
-    truncated: pathsTruncated || commandsTruncated,
+    truncated: pathsTruncated || commandsTruncated || toolCallsTruncated,
     notes,
     claimsSource,
     confidence: claimsSource === "structured" ? "high" : "low",

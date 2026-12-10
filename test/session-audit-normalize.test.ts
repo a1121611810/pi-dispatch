@@ -1114,6 +1114,7 @@ test("形状：pi 一条会话归一化后逐字段相等", () => {
     malformed: 0,
     pathsTruncated: false,
     commandsTruncated: false,
+    toolCallsTruncated: false,
   });
 });
 

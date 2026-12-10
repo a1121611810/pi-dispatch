@@ -657,6 +657,7 @@ test("形状：一次完整审计的结果逐字段相等", () => {
         { command: "pnpm lint", exitCode: 0, trusted: true },
         { command: "pnpm test", exitCode: 1, trusted: true },
       ],
+      toolCalls: [],
     },
     mismatch: { paths: [], commands: ["pnpm test"] },
     truncated: false,
