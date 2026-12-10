@@ -44,6 +44,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { assessmentHasSpecifics } from "../src/audit/verdict.ts";
 import { ChildActivityTracker, DEFAULT_STALL_MS } from "../src/core/activity.ts";
 import {
   assessmentVacuous,
@@ -326,6 +327,124 @@ test("vacuous：缺/短/全正面 ⇒ 空转；有具体风险 ⇒ 不空转（�
       emptyReceipts,
     ),
     false,
+  );
+});
+
+test("vacuous：大小写归一 + 补词——诚实自评的否定/限定表述命中", () => {
+  const report = (assessment: string) => ({ summary: "s", why: "w", assessment });
+  // 真机样本（2026-12-10）：原文首字母大写 "Limitation worth noting"，旧词表
+  // 大小写敏感 ⇒ 不命中 ⇒ 扎实自评被判空转。中文词原样匹配，不受 lower 影响。
+  assert.equal(
+    assessmentVacuous(
+      report(
+        "问题：整体结果符合预期，细节没有更多需要展开的部分，父方可按原计划继续推进后续步骤。",
+      ),
+      emptyReceipts,
+    ),
+    false,
+    "无结构线索的短句只有词表能命中",
+  );
+  assert.equal(
+    assessmentVacuous(
+      report(
+        "Straightforward run with no errors. Limitation worth noting: this only proves a single bash tool invocation round-trips through dispatch — it does not exercise file edits, multi-turn tool use, or the structured child_report transport.",
+      ),
+      emptyReceipts,
+    ),
+    false,
+  );
+  // 补词的逐条依据（真机语料里各能在一条 supported 自评里找到）：
+  assert.equal(
+    assessmentVacuous(
+      report(`Caveats: wc -l counts newlines only. ${"细节".repeat(25)}`),
+      emptyReceipts,
+    ),
+    false,
+    "caveats（复数）",
+  );
+  assert.equal(
+    assessmentVacuous(
+      report(
+        `One snag: the write tool appended a trailing newline; fixed with printf. ${"细节".repeat(25)}`,
+      ),
+      emptyReceipts,
+    ),
+    false,
+    "snag",
+  );
+  assert.equal(
+    assessmentVacuous(
+      report(`整体顺利但证据强度有限：仅凭肉眼判断，未做显式断言。${"细节".repeat(25)}`),
+      emptyReceipts,
+    ),
+    false,
+    "中文：证据 / 有限 / 未验证",
+  );
+});
+
+test("vacuous：零实体时看结构具体性——范围限定 / 具体手段 / 具体数字 / 具体症状", () => {
+  const report = (assessment: string) => ({ summary: "s", why: "w", assessment });
+  // 范围限定：证明什么、没证明什么（旧判据两例全判空转，真值均为 supported）。
+  assert.equal(
+    assessmentVacuous(
+      report(
+        "the verification is shallow: it only proves the subagent can run bash and report stdout — it does not exercise file edits, long-running commands, or output truncation.",
+      ),
+      emptyReceipts,
+    ),
+    false,
+  );
+  // 具体手段 + 具体数字 + 具体症状对象（裸词命令名也要认）。
+  assert.equal(
+    assessmentVacuous(
+      report(
+        "Task was trivial and completed exactly; minor note is that line counting could differ between tools, so I cross-checked with wc -l, awk END{NR}, and a hexdump of the final byte (0x0a).",
+      ),
+      emptyReceipts,
+    ),
+    false,
+  );
+  // 中文具体对象：日期 + 12 行 + 7 条 + 文件名。
+  assert.equal(
+    assessmentVacuous(
+      report(
+        "任务本身已完成，但有两个需要留意的点：一是 /etc/hosts 含一条 2025-12-16 写入的 macked.app 重定向记录，属于环境异常；二是这 12 行里多数是注释与空注释行（仅 7 行有效条目），若父方想要有效条目数答案会不同。",
+      ),
+      emptyReceipts,
+    ),
+    false,
+  );
+  // 纯函数单独可测：纯序号不算具体数字；空话没有具体内容。
+  assert.equal(assessmentHasSpecifics("第 1 条、第 2 条、第 3 条"), false);
+  assert.equal(assessmentHasSpecifics("任务完成得很好，没什么需要补充的"), false);
+  assert.equal(assessmentHasSpecifics("exit code 0，stdout 有 12 行"), true);
+});
+
+test("vacuous：结构检测不许放宽成「永不空转」——纯序号 / 全正面仍空转", () => {
+  const report = (assessment: string) => ({ summary: "s", why: "w", assessment });
+  assert.equal(
+    assessmentVacuous(
+      report(
+        "整体非常顺利，所有既定目标都已圆满达成，交付质量完全符合预期，可以直接进入下一阶段工作，没有需要特别说明的事项或后续动作。",
+      ),
+      emptyReceipts,
+    ),
+    true,
+  );
+  assert.equal(
+    assessmentVacuous(
+      report(
+        "任务完成。第 1 步做了准备，第 2 步做了执行，第 3 步做了检查，整体一切正常，没有其它事项。",
+      ),
+      emptyReceipts,
+    ),
+    true,
+    "纯序号排除",
+  );
+  assert.equal(
+    assessmentHasSpecifics("第 1 条、第 2 条、第 3 条 都是准备步骤"),
+    false,
+    "掩码本身也要被测试钉住",
   );
 });
 

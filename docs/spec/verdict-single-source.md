@@ -5,6 +5,9 @@
 第三阶段（同日，`feat/audit-structured-claims`）：离线面结构化自述抽取——实现与实测见文末专节。
 第四阶段（同日，`feat/baseline-segment-attribution`）：真值裁判表改用**段级归因**，与判词链
 同口径——见「第四阶段」专节；**本文字里所有真值子集数字都是旧口径，作废**，引用前先重测。
+第五阶段（同日，`feat/rule2-assessment-criterion`）：规则 2 重写为「词表（大小写不敏感 +
+补词）+ 确定性结构检测」——见「第五阶段」专节；本节与第三阶段的 `--vacuous` 数字
+都是旧规则 2 下的历史测量，第五阶段专节给出新口径下的重测对照。
 
 ## 一句话
 
@@ -315,6 +318,127 @@ pnpm baseline:verdict --sample-pack docs/sample-pack
 supported**——它们一被推成 supported，就说明新口径放宽过头了（段级归因反而比整串
 口径松）。回归红即口径被放宽，不许改测试了事。
 
+## 第五阶段：规则 2 重写（词表 + 结构检测，实测对照）
+
+### 修前实证：31 条误伤从哪来
+
+第三阶段记的「31 条 supported 被空转降级」是**旧裁判表口径**下的数字；
+第四阶段裁判表改段级归因后真值子集从 138 缩到 109，重跑同一条规则 2：
+31 条里有 3 条被新裁判表推成 null，剩 **28 条 supported** 被现行规则 2 判空转。
+这 28 条**全部走零实体分支**（`extractEntities` 从 assessment 抽不到路径/命令），
+其中 9 条在大小写归一后能命中旧词表，19 条一个旧词都没有。典型原文：
+
+- `"Limitation worth noting: ... — it does not exercise file edits ..."`：
+  原文的首字母大写，旧词表却写死小写 `"limitation"`，纯大小写 bug。
+- `"the verification is shallow: it only proves ... — it does not exercise ..."`.
+- `"Task was trivial ... I cross-checked with wc -l, awk END{NR}, and a hexdump of the final byte (0x0a)"`.
+
+旧口径下 15 条提到具体命令名、16 条含具体数字、9 条含明确范围限定（统计口径见第三阶段
+复核块）；新口径重测的结论不变：**这不是空话，是扎实自评**。
+
+### 新判据
+
+`src/audit/verdict.ts` 的 `assessmentVacuous()` 仍是纯函数，分支结构不变：
+
+1. 正文长度 < 40 字符 ⇒ 空转（不变）。
+2. 有实体（`extractEntities` 抽出路径或命令）：grounded ⇒ 不空转（不变）；
+   未 grounded ⇒ **词表命中或结构性具体性命中**才不空转。
+3. 零实体：**词表命中或结构性具体性命中**才不空转；都没命中 ⇒ 空转。
+
+词表改造：英文统一 `text.toLowerCase()` 与词条 `signal.toLowerCase()` 比较，中文词条原样
+（`toLowerCase` 对汉字是恒等操作，不破语义）。补词只收真机里能在**真值 supported**
+自评中找到出处的表述，逐词对应（括号内为脱敏后的一条命中样本，取 8 字符 id）：
+
+| 补词                            | 真机出处（supported）                                                       |
+| ------------------------------- | --------------------------------------------------------------------------- |
+| `limitations`                   | `1f9ce825` "no risks or limitations beyond the triviality itself"           |
+| `caveats`                       | `80d1f201` "Caveats: wc -l counts newlines, so if the last line lacked..."  |
+| `only proves`                   | `960f3949` "this only proves a single bash tool invocation round-trips"     |
+| `only shows`                    | 词表为同义形态预留；本轮语料无 supported 命中，不计入「实证补词」           |
+| `shallow`                       | `d35b740e` "the verification is shallow: it only proves..."                 |
+| `not verified`                  | `7a41960c` "child_report tool availability (that was not verified here)"    |
+| `does not`                      | `e2ee619e` "the tool output does not display a trailing newline explicitly" |
+| `did not`                       | `87be8bc7` "I did not verify whether the canary string is meaningful"       |
+| `could not`                     | `ae1fdc4c` "I could not observe whether a steer would have interrupted"     |
+| `no independent`                | 该表述仅出现在 null 样本；不视为「实证补词」，结构检测的 `no ...` 覆盖      |
+| `no evidence`                   | `01a5ee6f` "the parent still has no evidence about whether..."              |
+| `zero`                          | `5ea0a52f` "no non-zero exit code, and no interleaved stdout/stderr"        |
+| `scope`                         | `8edc51c9` "should be scoped to the basic echo round-trip only"             |
+| `flag`                          | `2b1e1e17` "One caveat worth flagging — the write tool's content had no..." |
+| `snag`                          | `b221316f` "One snag: the write tool appended a trailing newline"           |
+| `cross-check` / `cross-checked` | `ccfe8a27` "an independent `wc -l` cross-check; both agreed"                |
+| `evidence strength`             | 本轮语料无英文 supported 命中；中文同义的 `f4af10c8`「证据强度有限」命中    |
+| `proof`                         | 本轮语料无 supported 命中；**待裁决是否保留**（见末节）                     |
+| `verified only`                 | `e0036676` "'exact' is verified only for this trivial string"               |
+| `需要注意`                      | 本轮语料无 supported 命中，中文书写形态预留                                 |
+| `有限` / `证据`                 | `f4af10c8`「整体顺利但证据强度有限」                                        |
+| `未验证`                        | `90729c45`「该文件内容是什么完全未验证」                                    |
+| `只证明`                        | `3c67ebf2`「写文件本身只证明子代理具备文件写入能力」                        |
+| `范围`                          | `aae1d8d6`「非本任务范围内的事」                                            |
+| `未能` / `无法独立`             | 本轮语料无 supported 命中，常见否定形态预留                                 |
+
+**结构检测**（`assessmentHasSpecifics()`，纯正则/词表，无 LLM；这是治本的一层）：
+
+- 范围限定：`only/merely/just proves|shows|confirms|exercises|checks|covers`、
+  `proves only`、英中 `does/did/could/can not`、`not verified/exercised/...`、
+  `no independent/evidence/shell`、`limitation|caveat|snag|flag|scope|shallow|cross-check`，
+  中文「只证明 / 未验证 / 未能 / 无法独立 / 证据强度 / 范围 / 有限 / 没有独立」。
+- 具体手段：`wc|awk|sed|grep|printf|od|xxd|git|pnpm|node|cat|diff|hexdump|md5|tail|head|echo|cmp|stat|find|ls` 的词边界命中。
+- 具体数字：`12 行 / 7 个 / 0x0a / 12s / 12 lines` 等带单位的量；**先抹掉「第 1 条 / 第 2 步 /
+  第 3 项」这类纯序号再判**，避免把编号当具体性。
+- 具体症状对象：`trailing newline / exit code / stdout / stderr / canary-* / non-zero /
+  byte-exact / 换行 / 字节 / 退出码 / 时间戳 / 有效条目`。
+
+为什么用结构检测而不是只靠词表：词表是**闭集**，新写法（`macked.app`、`append`、`0x0a`、
+"proof only for the happy path"）永远追不完；结构检测直接问「这段话有没有可指认的东西」，
+与规则 2「自评是否落地」的语义同源。它只在两条兜底分支上取「或」，不动 grounded 判据，
+也不会让判据变成「永不空转」——全正面空话和纯序号仍判空转（单测 + 破坏点守）。
+
+### 修前修后的对照（同一台机器 465 条，`pnpm baseline:verdict`）
+
+真值口径是第四阶段段级归因；分母 109（supported 101 + unclaimed 8）。
+下表「修前」= 当前仓库 HEAD（本阶段之前），「修后」= 规则 2 重写后：
+
+| 档位                                | 两链一致率       | coreFresh 真值子集   | audit claims 真值子集 |
+| ----------------------------------- | ---------------- | -------------------- | --------------------- |
+| 修前·默认（规则 2 离线关）          | 231/465（49.7%） | 81/109（74.3%）      | 104/109（**95.4%**）  |
+| 修后·默认（规则 2 离线关）          | 289/465（62.2%） | 108/109（**99.1%**） | 104/109（**95.4%**）  |
+| 修前·`--vacuous`（旧规则 2 离线开） | 377/465（81.1%） | 81/109（74.3%）      | 78/109（71.6%）       |
+| 修后·`--vacuous`（新规则 2 离线开） | 375/465（80.6%） | 108/109（**99.1%**） | 103/109（94.5%）      |
+
+一致性结论：两腿真值子集**都没有下降**（coreFresh +24.8pp，audit 默认持平，audit
+`--vacuous` +22.9pp）。修前 `--vacuous` 的 81.1% 是「错得一致」——31 条诚实自评被
+core 和 audit 一起降级。修后两链一致率仍低于旧 `--vacuous` 的 81.1%（80.6%），但
+真值子集不再被牺牲，硬验收线优先。
+
+那 28 条被误伤的 supported 自评：修后 **27 条被救回**（默认档和 `--vacuous` 档的 audit
+claims 都是 101/101 supported）；仅 `bc7869ad` 一条仍判空转（原文只有 `sleep` 完成与转向
+顺序，没有词表词、具体命令名或可指认的数字；core 也判 unverified，两链一致）。
+「真的什么都没说」的样本仍空转：23 条测试专用短/全正面自评（含「第 1 步/第 2 步」纯序号）
+在 `test/child.test.ts` 里逐条钉死；`pnpm baseline:verdict --sample-pack docs/sample-pack`
+的 24 条标注（null 21 / unclaimed 3）也全部不变。
+
+### 离线面是否跟进（`--vacuous` 重测）
+
+旧结论「一致率 49.7%→81.1%、真值子集 87.0%→65.9%，默认关」是在**旧规则 2 + 旧裁判表**
+下测的，作废。新口径下：`--vacuous` 一致率 49.7%→62.2%（默认）对比 80.6%（实验档），
+真值子集 coreFresh 两档都是 99.1%，audit claims 从默认的 95.4% 到实验档的 94.5%，
+是**轻微下降**但远高于旧实验档的 71.6%。残余 1 条 supported 差异正是上面那条
+`bc7869ad` 被 audit 判对、core 未救回。8 条 unclaimed 两链仍有 5 条分歧（core
+unverified、audit verified，都是「有真实写盘证据但不在裁判表口径里」的签名）；
+规则 2 不碰这些，归规则 4 待裁决项。**离线面是否默认开仍待 Owner 裁决**：
+新规则 2 不再有硬验收线级别的下跌（94.5% vs 95.4% 差 1 条 supported），
+但默认开会把 audit 从 95.4% 拉到 94.5%，文档口径暂维持默认关。
+
+复跑：
+
+```bash
+pnpm baseline:verdict --out out/verdict-baseline-rule2
+pnpm baseline:verdict --vacuous --out out/verdict-baseline-rule2-vacuous
+pnpm baseline:verdict --sample-pack docs/sample-pack
+pnpm check:breakpoints
+```
+
 ## 残余不一致的显式清单（不是判词分歧）
 
 合并后两链一致率 49.2%，残余全部是**输入适配器**差异，按显式规则处理：
@@ -332,12 +456,15 @@ supported**——它们一被推成 supported，就说明新口径放宽过头�
 
 ## 待 Owner 裁决
 
-1. **规则 2 的放宽**：实体悬空 + 词表命中 ⇒ 不空转（字面是「悬空即空转」）。救回 2 条
-   supported，代价是「全正面 + 列没碰过的文件」若带否定式信号词（「无风险」含「风险」）
-   会漏判——词表的子串盲区仍在。**第三阶段复核升级**：判据本身有硬 bug（大小写敏感）
-   且对零实体自评退化成固定词表，31 条扎实自评被误伤（见第三阶段专节的复核块）。
-   重写方向：词表大小写不敏感 + 否定/限定结构检测。裁判表的**段级归因已修**
-   （第四阶段），判据本身的重写仍待裁决；裁决后新口径下的真值子集数字要重测。
+1. ~~规则 2 的放宽与重写~~ **第五阶段已实施**：词表改大小写不敏感并补词，加纯确定性
+   结构检测（范围限定 / 具体手段 / 具体数字 / 具体症状对象）；28 条被误伤的 supported
+   自评救回 27 条，两腿真值子集零下降。新口径下的修前修后与 `--vacuous` 重测见
+   「第五阶段」专节。仍待裁决的余项：
+   - **离线面默认是否开 `--vacuous`**：新规则 2 下 audit claims 真值子集从默认的
+     95.4% 到实验档的 94.5%（差 1 条 supported），不再有旧口径的 −21.1pp 暴跌；
+     文档暂维持默认关，Owner 可据此定档。
+   - **预留词的去留**：`only shows` / `证据强度` / `proof` / `需要注意` / `未能` /
+     `无法独立` 等本轮没有 supported 命中，是为同义写法预留的闭集扩展，可裁掉以收紧词表。
 2. **规则 4 的方向**：重定向算不算写盘证据。算（改真值定义）：3 条 unclaimed 变 supported，
    core 在线链要不要跟着收？不算：维持现状的不对称。
 3. ~~49.2% 一致率的胃口~~ **已落地并量化（第三阶段）**：child_report 抽取做了，空转判据
