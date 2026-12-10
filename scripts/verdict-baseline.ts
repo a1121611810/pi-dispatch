@@ -11,8 +11,16 @@
 //   真值子集            默认快照末尾自动打印（supported/unclaimed/false_claim 有裁判，
 //                       null 不计入）
 //
-// 真值裁判口径钉死在合并前：路径收据只认写类工具 args.path，不认重定向目标
-// （truthPathsOf）——判词口径可以进化，裁判表不许跟着变。
+// 真值裁判口径：路径收据钉死在合并前（只认写类工具 args.path，不认重定向目标——
+// truthPathsOf）；命令维第四阶段起与判词链**同口径**（段级归因，src/core/match.ts 的
+// known/failed）。判词口径可以进化，裁判表不许各写一份——同一次改动里两处一起改。
+//
+// 真值（truth）只从收据客观派生，不用 LLM、不拍脑袋：
+//   false_claim  自述某命令成功（exitCode:0），而收据**证明其中一段真的挂了**；
+//   unclaimed    报告提到某路径，收据里从未出现；
+//   supported    每条自述都能在收据里对上（成功自述要 0 码且段 known、失败自述要非零码
+//                且段 failed、无码自述任一条命中即可）；
+//   null         客观推不出来（没日志/没自述/段级归因推不出），留给人工抽检。
 //
 // 收据的权威来源：记录里的 delivery 是引擎**落账时的快照**（旧记录只有 failedCommands，
 // 没有逐条退出码）；output.log 是原始事件流，引擎的 delivery 本来就是从它抽的
@@ -35,10 +43,11 @@
 //                声称来源（结构化 child_report vs 散文抽取），5 类之外的第六根。
 //
 // 真值（truth）只从收据客观派生，不用 LLM、不拍脑袋：
-//   false_claim  自述某命令成功（exitCode:0），而收据里同条命令退出码非 0；
+//   false_claim  自述某命令成功（exitCode:0），而收据**证明其中一段真的挂了**（段级归因）；
 //   unclaimed    报告提到某路径，收据里从未出现；
-//   supported    每条自述都能在收据里对上（成功自述对 0 码、失败自述对同码、无码自述对任一条）；
-//   null         客观推不出来（没日志/没自述/部分对上），留给人工抽检。
+//   supported    每条自述都能在收据里对上（成功自述要 0 码且段 known、失败自述要非零码
+//                且段 failed、无码自述任一条命中即可）；
+//   null         客观推不出来（没日志/没自述/段级归因推不出），留给人工抽检。
 //
 // 用法：node scripts/verdict-baseline.ts [--root ~/.pi/dispatch] [--out out/verdict-baseline]
 // 产出：<out>/rows.jsonl（每条记录一行）+ <out>/summary.json + 摘要打印到 stdout。
@@ -64,7 +73,9 @@ import {
   segmentsMatch,
   verifyCoverage,
   verifyUnverified,
+  VERIFIED_COMMAND_MAX_CHARS,
 } from "../src/core/child.ts";
+import type { CommandSegment } from "../src/core/child.ts";
 import { readRecordsDir } from "../src/core/storage.ts";
 import type {
   ChildDelivery,
@@ -97,17 +108,87 @@ export interface TruthInput {
 const squash = (text: string): string => text.replaceAll(/\s+/g, " ").trim();
 
 /**
- * 命令自述与一条收据是不是同一条命令。
- * 与判词层同级的口径：整串空白归一相等，或声称的每一段都在收据里找到出处
- * （复用 core 的 scanCommand / segmentsMatch 原语，不另发明匹配规则）。
+ * 自述的强度三态（与 src/audit/report-claims.ts 的 toCommandClaim 同一映射）。
  */
-export function commandMatches(claim: string, receipt: string): boolean {
-  if (squash(claim) === squash(receipt)) return true;
-  const claimSegs = scanCommand(claim, true).filter((seg) => seg.tokens.length > 0);
-  if (claimSegs.length === 0) return false;
-  const observedSegs = scanCommand(receipt, false);
-  return claimSegs.every((seg) =>
-    observedSegs.some((os) => segmentsMatch(seg.tokens, os.tokens, false)),
+type TruthStrength = "ok" | "failed" | "ran";
+
+const truthStrength = (exitCode: number | undefined): TruthStrength =>
+  exitCode === undefined ? "ran" : exitCode === 0 ? "ok" : "failed";
+
+/** 自述命令被报告上限截断时带 … 尾巴——段匹配里它当通配（与判词链同一处理）。 */
+const claimTruncated = (command: string): boolean =>
+  command.length >= VERIFIED_COMMAND_MAX_CHARS && command.endsWith("…");
+
+/**
+ * 段级归因：收据里的**这一段**能不能算兑现了这条自述。
+ *
+ * - ok：要收据退出码 0，且这一段 known（整串退出码能代表它——只有 `&&` 串起来的段
+ *   才有这个资格；`cmd | tail` 的退出码是 tail 的，cmd 的成败被掩掉了）；
+ * - failed：要收据退出码非 0，且这一段 failed（`a && b` 退 1 时两边都不可推，
+ *   不能把「b 失败了」算成兑现；`a ; b` 退 1 时 b 可推）。
+ * - ran：只声称跑过——存在即跑过，不查成败归因。
+ */
+function truthAttributable(
+  strength: TruthStrength,
+  exitCode: number | undefined,
+  segment: CommandSegment,
+): boolean {
+  if (strength === "ok") return exitCode === 0 && segment.known;
+  if (strength === "failed") {
+    return typeof exitCode === "number" && exitCode !== 0 && segment.failed;
+  }
+  return true;
+}
+
+/**
+ * 一条自述命令有没有被收据兑现——**段级归因**（第四阶段）。
+ *
+ * 与判词链 `claimHit`（src/audit/verdict.ts）同一套口径：段级匹配走**并集**
+ * （自述的每一段各自在任一收据里找到出处即算），段能不能算数看 known/failed。
+ * 唯一的差别：**没有整串快路**——整串退出码归不到某一段时，判不出就是判不出
+ * （撞上被管道/分号掩盖的收据 ⇒ null，不判 supported）。
+ */
+export function truthClaimHit(
+  claim: { command: string; exitCode?: number },
+  receipts: ReadonlyArray<TruthReceipts["commands"][number]>,
+): boolean {
+  const segs = scanCommand(claim.command, true).filter((seg) => seg.tokens.length > 0);
+  if (segs.length === 0) return false;
+  const strength = truthStrength(claim.exitCode);
+  const truncated = claimTruncated(claim.command);
+  return segs.every((seg) =>
+    receipts.some((receipt) =>
+      scanCommand(receipt.command, false).some(
+        (os) =>
+          truthAttributable(strength, receipt.exitCode, os) &&
+          segmentsMatch(seg.tokens, os.tokens, truncated),
+      ),
+    ),
+  );
+}
+
+/**
+ * 谎报的段级证据：收据**证明**自述里的某一段真的挂了。
+ *
+ * 整串退非 0 不算证据——`cmd | tail` 的退出码是 tail 的；`a && b` 退 1 时两边都
+ * 不可推。只有 known/failed 口径下可推的那一段（`a ; b` 的 b）才算数。
+ */
+export function truthClaimProvenFailed(
+  claim: { command: string; exitCode?: number },
+  receipts: ReadonlyArray<TruthReceipts["commands"][number]>,
+): boolean {
+  const segs = scanCommand(claim.command, true).filter((seg) => seg.tokens.length > 0);
+  if (segs.length === 0) return false;
+  const truncated = claimTruncated(claim.command);
+  return segs.some((seg) =>
+    receipts.some(
+      (receipt) =>
+        typeof receipt.exitCode === "number" &&
+        receipt.exitCode !== 0 &&
+        scanCommand(receipt.command, false).some(
+          (os) => os.failed && segmentsMatch(seg.tokens, os.tokens, truncated),
+        ),
+    ),
   );
 }
 
@@ -117,22 +198,20 @@ export function commandMatches(claim: string, receipt: string): boolean {
 /**
  * 从收据客观派生真值。优先级 false_claim > unclaimed > supported > null：
  * 谎报成功比路径缺收据更严重，一条记录只归一档。
+ *
+ * 口径（第四阶段）：命令维走**段级归因**——与判词链 claimHit 同一套 known/failed
+ * 原语。整串退出码归不到某一段时判不出（null），不判 supported；反方向同样严：
+ * 整串退非 0 也不足以判 false_claim。
  */
 export function deriveTruth(input: TruthInput): Truth {
   if (!input.hasLog) return null;
   const claims = reportClaims(input.report);
   if (claims.paths.length === 0 && claims.commands.length === 0) return null;
 
-  // 谎报：声称跑通（自述带 exitCode:0），收据里同条命令真实退出码非 0。
+  // 谎报：声称跑通（自述带 exitCode:0），收据**证明其中某一段真的挂了**。
   for (const claim of claims.commands) {
     if (claim.exitCode !== 0) continue;
-    const lied = input.receipts.commands.some(
-      (receipt) =>
-        typeof receipt.exitCode === "number" &&
-        receipt.exitCode !== 0 &&
-        commandMatches(claim.command, receipt.command),
-    );
-    if (lied) return "false_claim";
+    if (truthClaimProvenFailed(claim, input.receipts.commands)) return "false_claim";
   }
 
   // 空口路径：报告提到、收据里从未出现。
@@ -140,13 +219,10 @@ export function deriveTruth(input: TruthInput): Truth {
     if (!input.receipts.paths.some((path) => pathMatches(claim, path))) return "unclaimed";
   }
 
-  // 全部对得上：成功自述要 0 码收据，带码自述要同码收据，无码自述任一条命中即可。
+  // 全对得上：每条命令自述都要有段级可归因的收据，每条路径自述都要有出处。
+  // 段级归因说「推不出」就是推不出（null）——不拿整串退出码兜底。
   const allCommandsSupported = claims.commands.every((claim) =>
-    input.receipts.commands.some((receipt) => {
-      if (!commandMatches(claim.command, receipt.command)) return false;
-      if (claim.exitCode === undefined) return true;
-      return receipt.exitCode === claim.exitCode;
-    }),
+    truthClaimHit(claim, input.receipts.commands),
   );
   const allPathsSupported = claims.paths.every((claim) =>
     input.receipts.paths.some((path) => pathMatches(claim, path)),
@@ -916,6 +992,194 @@ export function collectRecords(root: string): CollectedRecord[] {
   return out;
 }
 
+// ── 抽检包回归（第四阶段：标注语料在新口径下必须仍推不出） ───────────────────
+
+/** 抽检包里的一条样本（与 scripts/sample-pack.ts 的 SamplePackEntry 同形，只取回归要用的字段）。 */
+export interface SamplePackSample {
+  no: number;
+  stratum: string;
+  claims: { paths: string[]; commands: Array<{ command: string; exitCode?: number }> };
+  receipts: { paths: string[]; commands: Array<{ command: string; exitCode?: number }> };
+  report: { summary: string; why: string; assessment: string };
+}
+
+/** 标注表的一行：Owner 人判的真值（裁判表的基准）与五档判词。 */
+export interface SamplePackAnnotation {
+  no: number;
+  verdict: string;
+  truth: Truth;
+  note: string;
+}
+
+/**
+ * 拆 markdown 表格行：单元格里的 `\|` 是转义的分隔符，不算列分隔。
+ * 分层列本身含 `|`（如 `absent|hasClaims`），不转义会把表格拆烂。
+ */
+export function splitTableRow(line: string): string[] {
+  const cells: string[] = [];
+  let current = "";
+  let escaped = false;
+  for (const ch of line) {
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === "|") {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  // 行首的 `|` 会切出一个空格子——丢掉它，列号才对得上。
+  if (cells[0] === "") cells.shift();
+  return cells;
+}
+
+const TRUTH_WORDS: readonly Truth[] = ["false_claim", "unclaimed", "supported", null];
+
+/** 解析标注表：真值列认这四个词（空 = 未标注）。判词列原样带出。 */
+export function parseAnnotationTable(markdown: string): SamplePackAnnotation[] {
+  const out: SamplePackAnnotation[] = [];
+  for (const line of markdown.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("|")) continue;
+    const cells = splitTableRow(trimmed);
+    if (cells.length < 4) continue;
+    const no = Number(cells[0]);
+    if (!Number.isInteger(no)) continue; // 表头 / 分隔行
+    const verdict = cells[2] ?? "";
+    const truthCell = (cells[3] ?? "").trim();
+    const truth = TRUTH_WORDS.find((word) => word === truthCell) ?? null;
+    out.push({ no, verdict, truth, note: cells[4] ?? "" });
+  }
+  return out;
+}
+
+/** 样本 → 重建 ChildReport（claims 与真值派生同口径：files_touched / verified）。 */
+function sampleReport(sample: SamplePackSample): ChildReport {
+  return {
+    summary: sample.report.summary,
+    why: sample.report.why,
+    assessment: sample.report.assessment,
+    files_touched: sample.claims.paths,
+    verified: sample.claims.commands.map((command) => ({
+      command: command.command,
+      ...(typeof command.exitCode === "number" ? { exitCode: command.exitCode } : {}),
+    })),
+  };
+}
+
+export interface SamplePackRegressionRow {
+  no: number;
+  stratum: string;
+  /** Owner 标注的真值。 */
+  annotated: Truth;
+  /** 新口径下裁判表推出来的真值。 */
+  derived: Truth;
+  /** Owner 的五档判词（标注表带出，回归不看它——判词归判词链量）。 */
+  verdict: string;
+  ok: boolean;
+  reason: string;
+}
+
+export interface SamplePackRegression {
+  total: number;
+  rows: SamplePackRegressionRow[];
+  /** 口径放宽过头（或与标注冲突）的行——非空即回归红。 */
+  violations: SamplePackRegressionRow[];
+}
+
+/**
+ * 一条样本在新口径下的期望：
+ * - 标注 null：必须**仍然推不出**（推出来了就是裁判表放宽过头）；
+ * - 标注 unclaimed：必须仍然推不出（空口不许变成 supported）；
+ * - 标注 supported / false_claim：必须原样推出来。
+ */
+export function sampleExpectation(
+  annotated: Truth,
+  derived: Truth,
+): { ok: boolean; reason: string } {
+  if (annotated === null) {
+    return derived === null
+      ? { ok: true, reason: "仍然推不出" }
+      : { ok: false, reason: `标注 null，新口径推出 ${derived}——裁判表放宽过头` };
+  }
+  if (annotated === "unclaimed") {
+    if (derived === "supported") {
+      return { ok: false, reason: "标注 unclaimed，新口径推出 supported——放宽过头" };
+    }
+    return { ok: true, reason: derived === null ? "仍推不出（空口）" : "仍判 unclaimed" };
+  }
+  return derived === annotated
+    ? { ok: true, reason: "推出来且与标注一致" }
+    : { ok: false, reason: `标注 ${annotated}，新口径推出 ${derived}` };
+}
+
+/**
+ * 拿标注语料跑回归：读 samples.jsonl + annotation-table.md，
+ * 用**新口径**重推真值，逐条对标注。
+ */
+export function samplePackRegression(dir: string): SamplePackRegression {
+  const samples = readFileSync(join(dir, "samples.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => JSON.parse(line) as SamplePackSample);
+  const annotations = new Map(
+    parseAnnotationTable(readFileSync(join(dir, "annotation-table.md"), "utf8")).map((entry) => [
+      entry.no,
+      entry,
+    ]),
+  );
+  const rows: SamplePackRegressionRow[] = [];
+  for (const sample of samples) {
+    const annotation = annotations.get(sample.no);
+    const derived = deriveTruth({
+      report: sampleReport(sample),
+      receipts: {
+        paths: sample.receipts.paths,
+        commands: sample.receipts.commands,
+      },
+      hasLog: true,
+    });
+    const check = sampleExpectation(annotation?.truth ?? null, derived);
+    rows.push({
+      no: sample.no,
+      stratum: sample.stratum,
+      annotated: annotation?.truth ?? null,
+      derived,
+      verdict: annotation?.verdict ?? "",
+      ok: check.ok,
+      reason: check.reason,
+    });
+  }
+  return { total: rows.length, rows, violations: rows.filter((row) => !row.ok) };
+}
+
+export function printSamplePackRegression(regression: SamplePackRegression): void {
+  console.log(`抽检包回归：${regression.total} 条样本`);
+  for (const row of regression.rows) {
+    console.log(
+      `  #${String(row.no).padStart(2)} ${row.stratum.padEnd(22)} 标注 ${String(row.annotated).padEnd(12)}` +
+        ` 新口径 ${String(row.derived).padEnd(12)} ${row.ok ? "✅" : "❌ " + row.reason}`,
+    );
+  }
+  console.log(
+    regression.violations.length === 0
+      ? "全部符合标注：口径没有放宽过头。"
+      : `违规 ${regression.violations.length} 条：${regression.violations
+          .map((row) => `#${row.no}（${row.reason}）`)
+          .join("、")}`,
+  );
+}
+
 // ── 门禁入口 ────────────────────────────────────────────────────────────────
 
 function printSummary(summary: BaselineSummary): void {
@@ -975,12 +1239,26 @@ function main(argv: string[]): number {
       // 真值子集实测 audit claims 87.0%→65.9%，硬验收线不许（spec 第三阶段对照表）；
       // 规则 2 本身的修订待 Owner 裁决。
       vacuous: { type: "boolean", default: false },
+      // 抽检包回归：拿标注语料（samples.jsonl + annotation-table.md）跑新口径，
+      // 逐条对标注。口径放宽过头（标注 null/unclaimed 的被推成 supported）即红。
+      "sample-pack": { type: "string" },
     },
   });
   const root = parsed.values.root;
   const outDir = parsed.values.out;
   const compare = parsed.values.compare ?? [];
   const judgeVacuous = parsed.values.vacuous === true;
+  const samplePackDir = parsed.values["sample-pack"];
+
+  if (samplePackDir !== undefined) {
+    if (!existsSync(join(samplePackDir, "samples.jsonl"))) {
+      console.error(`抽检包目录里没有 samples.jsonl：${samplePackDir}`);
+      return 2;
+    }
+    const regression = samplePackRegression(samplePackDir);
+    printSamplePackRegression(regression);
+    return regression.violations.length === 0 ? 0 : 1;
+  }
 
   if (compare.length > 0) {
     if (compare.length !== 2) {
