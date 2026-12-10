@@ -333,7 +333,7 @@ function toolCallArgsOf(args) {
 	return Object.keys(out).length > 0 ? out : void 0;
 }
 /** 自述里的领头标识符：`blackboard_write('x')` ⇒ blackboard_write。 */
-const LEADING_NAME_RE = /^([A-Za-z_][A-Za-z0-9_]*)/;
+const LEADING_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*/;
 /**
 * 这条命令自述是不是**工具自述**（黑板类），是的话返回工具名。
 *
@@ -341,7 +341,7 @@ const LEADING_NAME_RE = /^([A-Za-z_][A-Za-z0-9_]*)/;
 * 「账上见过」会让孩子用一次同名调用把后续同名的伪造自述一起洗白。
 */
 function toolNameOfClaim(command) {
-	const name = LEADING_NAME_RE.exec(command.trim())?.[1];
+	const name = LEADING_NAME_RE.exec(command.trim())?.[0];
 	return name !== void 0 && isToolReceiptTool(name) ? name : void 0;
 }
 /** 自述里的引号字面量（`blackboard_write('board-x')` ⇒ board-x）。 */
