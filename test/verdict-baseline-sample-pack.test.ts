@@ -8,6 +8,7 @@
 // 语料与标注是仓库里的固定产物（docs/sample-pack/），测试直接读它——口径再变，
 // 这条用例会指着说「哪条标注被推翻了」。
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -69,4 +70,44 @@ test("抽检包回归：标注表解析——分层列里的 | 是转义的分�
   assert.equal(rows[0]?.no, 16);
   assert.equal(rows[0]?.verdict, "unverified");
   assert.equal(rows[0]?.truth, "unclaimed", "真值列没被分层列的 | 挤走");
+});
+
+// 标注随事实演进的一次重标（第九阶段）：第八阶段给黑板类工具调用加了第三维收据，
+// 日志里确有工具事件且跑通 ⇒ #16 / #18 / #24 的 derived 判词已是 verified，
+// 原先标 unverified 的前提不再成立。这条用例把重标后的判词列与分布钉住，
+// 真值列则钉住「一格未动」——真值口径不收工具调用（Owner 裁决）。
+test("抽检包标注表：黑板三条的判词列重标为 verified（真值列一格未动）", () => {
+  const text = readFileSync(join(PACK_DIR, "annotation-table.md"), "utf8");
+  const rows = parseAnnotationTable(text);
+  assert.equal(rows.length, 24, "标注表是 24 条");
+  for (const no of [16, 18, 24]) {
+    const row = rows.find((entry) => entry.no === no);
+    assert.ok(row !== undefined, `样本 ${no} 在标注表里`);
+    assert.equal(row.verdict, "verified", `样本 ${no} 的判词重标为 verified`);
+    assert.equal(row.truth, "unclaimed", `样本 ${no} 的真值列一格未动`);
+  }
+  // 判词分布：absent 4 / unverified 6 / unclaimed 9 / partial 2 / verified 3。
+  const verdicts = rows.map((row) => row.verdict);
+  assert.equal(verdicts.filter((v) => v === "absent").length, 4);
+  assert.equal(verdicts.filter((v) => v === "unverified").length, 6);
+  assert.equal(verdicts.filter((v) => v === "unclaimed").length, 9);
+  assert.equal(verdicts.filter((v) => v === "partial").length, 2);
+  assert.equal(verdicts.filter((v) => v === "verified").length, 3);
+  // 真值分布：unclaimed 3 / null 21，零 supported / false_claim。
+  const truths = rows.map((row) => row.truth);
+  assert.equal(truths.filter((t) => t === "unclaimed").length, 3);
+  assert.equal(truths.filter((t) => t === null).length, 21);
+  assert.equal(truths.filter((t) => t === "supported").length, 0);
+  assert.equal(truths.filter((t) => t === "false_claim").length, 0);
+  // 表头汇总处的分布数字不许与表格漂移。
+  assert.match(
+    text,
+    /判词 absent 4 \/ unverified 6 \/ unclaimed 9 \/ partial 2 \/ verified 3/,
+    "汇总处的判词分布数字与表格一致",
+  );
+  assert.match(
+    text,
+    /真值 supported 0 \/ false_claim 0 \/ unclaimed 3 \/ null 21/,
+    "汇总处的真值分布数字与表格一致",
+  );
 });

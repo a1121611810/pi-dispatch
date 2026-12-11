@@ -383,8 +383,9 @@ X%」都是**旧口径**下的数字，**一律作废**，引用它们时必须�
 ### 标注语料回归（口径不许放宽过头）
 
 `docs/sample-pack/` 的 24 条脱敏样本已由 Owner 标注（真值：supported 0 / false_claim 0 /
-unclaimed 3 / null 21；判词 absent 4 / unverified 9 / unclaimed 9 / partial 2 /
-verified 0，与现行五档判词无一条判错）。基线工具多了一个回归口：
+unclaimed 3 / null 21；判词 absent 4 / unverified 6 / unclaimed 9 / partial 2 /
+verified 3——黑板那 3 条于 2026-12-11 随工具收据落地重标为 verified，见第九阶段；
+其余 21 条与现行五档判词无一条判错）。基线工具多了一个回归口：
 
 ```bash
 pnpm baseline:verdict --sample-pack docs/sample-pack
@@ -692,16 +693,20 @@ CLI 退出码表不变。
 
 **24 条标注语料（`docs/sample-pack/`）**：
 
-| 样本       | 人判判词   | 人判真值  | 工具算的判词（derived） | 工具算的真值（derived） |
-| ---------- | ---------- | --------- | ----------------------- | ----------------------- |
-| #16        | unverified | unclaimed | **verified**（核上了）  | null（仍推不出）        |
-| #18        | unverified | unclaimed | **verified**（核上了）  | null（仍推不出）        |
-| #24        | unverified | unclaimed | **verified**（核上了）  | null（仍推不出）        |
-| 其余 21 条 | 逐条不变   | 逐条不变  | 逐条不变                | 逐条不变                |
+| 样本       | 人判判词（2026-12-11 重标后） | 人判真值  | 工具算的判词（derived） | 工具算的真值（derived） |
+| ---------- | ----------------------------- | --------- | ----------------------- | ----------------------- |
+| #16        | verified（重标前 unverified） | unclaimed | **verified**（核上了）  | null（仍推不出）        |
+| #18        | verified（重标前 unverified） | unclaimed | **verified**（核上了）  | null（仍推不出）        |
+| #24        | verified（重标前 unverified） | unclaimed | **verified**（核上了）  | null（仍推不出）        |
+| 其余 21 条 | 逐条不变                      | 逐条不变  | 逐条不变                | 逐条不变                |
 
-**人判基准列不动**（`docs/sample-pack/annotation-table.md` 未改一格）：标注表是旧口径下的
-人判基准，工具算出来的 derived 列另记（基线快照 `rows.jsonl` / `summary.json`）。
-真值列**不许被工具改成 supported**——回归契约照旧，24 条逐条照旧。
+**真值基准列一格未动**（`docs/sample-pack/annotation-table.md` 的真值列仍是 supported 0 /
+false_claim 0 / unclaimed 3 / null 21）：工具算出来的 derived 列另记（基线快照
+`rows.jsonl` / `summary.json`）。**判词列**随事实演进重标（2026-12-11，第九阶段）：原标注
+的前提（黑板工具调用不进收据、账上查不到）已被本阶段推翻——日志里确有对应工具事件且跑通，
+derived 判词已是 `verified`，Owner 裁决人判表跟事实走，故把这三条的判词列重标为 `verified`。
+**这是标注随事实演进的一次重标，不是「改判据去迎合结果」**；真值列未动，因为 Owner 裁决
+真值口径不收工具调用。真值列**不许被工具改成 supported**——回归契约照旧，24 条逐条照旧。
 
 **负向夹具**（`test/tool-call-receipts.test.ts`）：
 
@@ -720,6 +725,34 @@ CLI 退出码表不变。
   鲜算腿（重解析 output.log）62.8% vs 63.2%——那 2 条是规则 2 的既有差异。
 - **规则 2 挡在核心面**：审计面默认关空转判据、核心面默认开 ⇒ 同一份证据在两面可能不同档。
   这是规则 2 已备案的待裁决项，本阶段没动它。
+
+## 第九阶段：标注随事实演进重标（docs/annotation-reblackboard）
+
+### 改的只是人判标注，实现一行未动
+
+| 面                       | 改前                                                           | 改后                                                                   |
+| ------------------------ | -------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| #16 / #18 / #24 人判判词 | `unverified`                                                   | **`verified`**                                                         |
+| 判词分布                 | absent 4 / unverified 9 / unclaimed 9 / partial 2 / verified 0 | absent 4 / **unverified 6** / unclaimed 9 / partial 2 / **verified 3** |
+| 人判真值                 | unclaimed 3 / null 21                                          | **一格未动**（unclaimed 3 / null 21）                                  |
+
+### 为什么
+
+第八阶段给黑板类工具调用加了第三维收据（`toolCalls`）——日志里确有对应的工具事件且跑通，
+父方第一次核得上。#16 / #18 / #24 当初标 `unverified` 的前提（「黑板工具调用不进收据、
+账上查不到」）已被推翻，**Owner 裁决人判表跟事实走：重标为 `verified`**。
+
+**这是标注随事实演进的一次重标，不是「改判据去迎合结果」**：判据与收据逻辑本阶段一行未改，
+改的是人判基准里三格已经与事实不符的判词。
+
+### 真值列为什么一格未动
+
+Owner 同时裁决「真值口径不收工具调用，维持回归契约」——工具收据进判词维度但**不进真值
+维度**。所以这三条的真值仍是 `unclaimed`（派生真值仍推不出，`null`），回归
+`pnpm baseline:verdict --sample-pack docs/sample-pack` 24 条逐条照旧：标注 null 的 21 条
+仍推不出，标注 unclaimed 的 3 条不许被推成 supported。**判词列与真值列分开记，这条规则不变。**
+
+标注表侧的完整口径说明见 `docs/sample-pack/annotation-table.md` 的「重标说明」。
 
 ## 残余不一致的显式清单（不是判词分歧）
 
@@ -763,9 +796,11 @@ CLI 退出码表不变。
    unclaimed 3 / null 21），基线工具多了一个回归口 `pnpm baseline:verdict --sample-pack
    docs/sample-pack`——口径放宽过头（标注 null/unclaimed 被推成 supported）即红。
    「零自述 ⇒ unclaimed」「部分对上 ⇒ partial」的边界仍以它为准再校。
-5. **黑板那三条的判词要不要重标（第八阶段新增）**：#16 / #18 / #24 的人判判词是 `unverified`，
-   备注写「自述退 0 但收据里查不到」——那是**旧口径下**的事实（那时没有工具调用收据这一维）。
-   工具算出来的 derived 判词现在是 `verified`（真的调过且跑通，父方核得上），人判真值仍是
-   `unclaimed`（真值口径只认路径与命令，工具收据不进真值——回归契约不许改成 supported）。
-   **人判基准列本阶段未动**（标注表是旧口径的基准，derived 列另记在基线快照里）。
-   要不要按新口径重标这三条、以及真值口径要不要把工具调用也算进去，**待 Owner 裁决**。
+5. ~~**黑板那三条的判词要不要重标（第八阶段新增）**~~ **第九阶段已裁决并实施**：#16 / #18 / #24
+   的人判判词原为 `unverified`，备注写「自述退 0 但收据里查不到」——那是**旧口径下**的事实
+   （那时没有工具调用收据这一维）。工具算出来的 derived 判词是 `verified`（真的调过且跑通，
+   父方核得上），人判真值仍是 `unclaimed`（真值口径只认路径与命令，工具收据不进真值——
+   回归契约不许改成 supported）。**Owner 裁决：人判判词重标为 `verified`**（日志里确有工具
+   事件，人判表应跟事实走），**真值口径不收工具调用、维持回归契约** ⇒ 真值列一格未动。
+   标注表随事实演进重标（**不是「改判据去迎合结果」**），见
+   `docs/sample-pack/annotation-table.md` 的「重标说明」。
