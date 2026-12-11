@@ -3,6 +3,8 @@
 真值 `null` 的记录（客观推不出，没有裁判）里分层抽出的 24 条样本。这是判词链
 「拿零自述/部分对上怎么办」的实据来源——不猜标注，交 Owner 人判。
 **Owner 已标注完成（2026-12-10）**，标注结果落在 `annotation-table.md`。
+**2026-12-11 重标**：黑板那 3 条（#16 / #18 / #24）的**判词列**随第八阶段工具收据
+落地改成 `verified`（真值列一格未动）——口径与理由见 `annotation-table.md` 的「重标说明」。
 
 ## 内容
 
@@ -27,9 +29,10 @@
 | `null`        | 客观推不出（没日志 / 零自述 / 段级归因推不出）——拿不准就 null，不硬标                            |
 
 标注结果：supported 0 / false_claim 0 / unclaimed 3 / null 21；判词 absent 4 /
-unverified 9 / unclaimed 9 / partial 2 / verified 0（与现行五档判词无一条判错）。
+unverified 6 / unclaimed 9 / partial 2 / verified 3（黑板那 3 条 2026-12-11 重标为
+verified，其余 21 条与现行五档判词无一条判错）。
 那 3 条 unclaimed 是黑板类：自述 `blackboard_write` / `blackboard_read` 退 0，
-但收据里查不到。
+但收据里查不到——真值口径不收工具调用，所以真值列仍是 unclaimed（派生真值仍推不出）。
 
 ## 回归（第四阶段）
 
