@@ -34,21 +34,21 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
+import type { TaskRecord } from "../src/core/record-types.ts";
 import {
-  encodeBucket,
-  findProjectRoot,
-  isPidAlive,
-  isSafeTaskId,
   MAX_PLAYBOOK_BYTES,
   MAX_OUTPUT_BYTES,
   OUTPUT_TRUNCATED_MARK,
-  parseProcStatStarttime,
-  processStartMs,
-  psLstartEnv,
   readRecordsDir,
   Storage,
 } from "../src/core/storage.ts";
-import type { TaskRecord } from "../src/core/types.ts";
+import { encodeBucket, findProjectRoot, isSafeTaskId } from "../src/core/storage/paths.ts";
+import {
+  isPidAlive,
+  parseProcStatStarttime,
+  processStartMs,
+  psLstartEnv,
+} from "../src/core/storage/probe.ts";
 
 /** 每个测试一个独立的临时桶——不碰真账。 */
 function freshStorage(): { root: string; project: string; storage: Storage } {

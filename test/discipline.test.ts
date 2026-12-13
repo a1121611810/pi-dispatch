@@ -144,6 +144,37 @@ test("纪律检查：写不出单行破坏点的功能点命中豁免 ⇒ 免破
   assert.match(stillNeedsTest[0]?.message ?? "", /测试没长/);
 });
 
+test("纪律检查：豁免条目的 files 写成多行也认（格式化器会折行，按行扫等于没豁免）", () => {
+  // 破坏点表里那条「core 禁止 import src/playbook」的 files: [...] 是多行排的，
+  // 格式化器还会把长数组折行——按行扫正则在这种写法上永远配不上，
+  // 豁免因此一直没生效（实测：多行 → []，单行 → 五个文件）。
+  // 这里改的是**已有**条目（条数不变），这样「破坏点没长」那一条不会被条数掩盖。
+  const bpWithMultiline =
+    'const CASES = [\n  {\n    feature: "旧的一条",\n    files: [\n      "src/core/x.ts",\n      "src/core/y.ts",\n    ],\n  },\n];\n';
+  const exempt: ChangeSet = {
+    base: "HEAD",
+    files: [
+      change("src/core/x.ts", SRC_BEFORE, SRC_AFTER),
+      change("test/x.test.ts", TEST_BEFORE, TEST_AFTER),
+      change("scripts/breakpoints.ts", BP_BEFORE, bpWithMultiline),
+    ],
+  };
+  assert.deepEqual(errorsOf(exempt), [], "多行 files: 的豁免该生效");
+
+  // 豁免只覆盖它列出来的文件：换一个没列的文件，仍要判「破坏点没长」。
+  const notCovered: ChangeSet = {
+    base: "HEAD",
+    files: [
+      change("src/core/z.ts", SRC_BEFORE, SRC_AFTER),
+      change("test/x.test.ts", TEST_BEFORE, TEST_AFTER),
+      change("scripts/breakpoints.ts", BP_BEFORE, bpWithMultiline),
+    ],
+  };
+  const errors = errorsOf(notCovered);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]?.message ?? "", /破坏点表没长/);
+});
+
 /** 门禁子进程的环境：默认清掉事件载荷（CI 里 GITHUB_EVENT_PATH 是真事件）。 */
 function gateEnv(event?: unknown): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, GITHUB_EVENT_PATH: "" };

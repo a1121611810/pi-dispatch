@@ -17,7 +17,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { audit, claimsOfReport, normalizePi } from "../src/audit/index.ts";
-import type { ChildReport } from "../src/core/types.ts";
+import type { ChildReport } from "../src/core/delivery-types.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 

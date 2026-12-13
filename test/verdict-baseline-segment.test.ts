@@ -9,7 +9,7 @@ import { test } from "node:test";
 
 import { deriveTruth, truthClaimHit, truthClaimProvenFailed } from "../scripts/verdict-baseline.ts";
 import type { TruthReceipts } from "../scripts/verdict-baseline.ts";
-import type { ChildReport } from "../src/core/types.ts";
+import type { ChildReport } from "../src/core/delivery-types.ts";
 
 const report = (over: Partial<ChildReport> = {}): ChildReport => ({
   summary: "做完了",

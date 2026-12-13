@@ -1,11 +1,7 @@
-import { buildUserMessage } from "./child.ts";
-import {
-  hasC0,
-  type DispatchInput,
-  type ReadOnlyTier,
-  type TaskRejection,
-  type UsageBudget,
-} from "./types.ts";
+import type { UsageBudget } from "./budget-types.ts";
+import { hasC0 } from "./c0.ts";
+import { buildUserMessage } from "./child-contract.ts";
+import type { DispatchInput, ReadOnlyTier, TaskRejection } from "./task-types.ts";
 
 // 安检：纯函数。给输入，只回答「过」或「不过加理由」。
 // 它不碰记录、不碰座位、不碰子代理——被拒了不留任何痕迹。

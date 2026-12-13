@@ -63,28 +63,30 @@ import { audit } from "../src/audit/index.ts";
 import type { ExtractedClaims } from "../src/audit/index.ts";
 import { claimsOfReport, reportClaims } from "../src/audit/report-claims.ts";
 import {
-  assessmentVacuous,
   deliverableOf,
   deliveryCoverage,
   deliveryUnverified,
-  parseChildStream,
+  verifyCoverage,
+  verifyUnverified,
+} from "../src/audit/verdict-core.ts";
+import { assessmentVacuous } from "../src/audit/verdict.ts";
+import {
   pathMatches,
   scanCommand,
   segmentsMatch,
-  verifyCoverage,
-  verifyUnverified,
   VERIFIED_COMMAND_MAX_CHARS,
 } from "../src/core/child.ts";
 import type { CommandSegment } from "../src/core/child.ts";
-import { readRecordsDir } from "../src/core/storage.ts";
 import type {
   ChildDelivery,
   ChildReport,
   ClaimCoverage,
   CommandOutcome,
   Deliverable,
-  TaskRecord,
-} from "../src/core/types.ts";
+} from "../src/core/delivery-types.ts";
+import type { TaskRecord } from "../src/core/record-types.ts";
+import { readRecordsDir } from "../src/core/storage.ts";
+import { parseChildStream } from "../src/host/pi-protocol.ts";
 import { isDirectInvocation } from "./test.ts";
 
 // ── 真值派生 ────────────────────────────────────────────────────────────────

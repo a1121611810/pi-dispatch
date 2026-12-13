@@ -19,10 +19,21 @@ import {
   normalizePi,
 } from "../audit/index.ts";
 import type { AuditResult, ExtractedClaims, SessionEvent } from "../audit/index.ts";
-import type { ChildReport } from "../core/types.ts";
+import { normalizePiSession } from "../audit/normalize-pi-session.ts";
+import { childFailureOf, failureNote } from "../core/child-failure.ts";
+import type { ChildReport } from "../core/delivery-types.ts";
 import { readOpencodeSource } from "./opencode-source.ts";
 
-const FORMATS = ["codex", "claude", "pi", "kimi", "minimax", "omp", "opencode"] as const;
+const FORMATS = [
+  "codex",
+  "claude",
+  "pi",
+  "pi-session",
+  "kimi",
+  "minimax",
+  "omp",
+  "opencode",
+] as const;
 type Format = (typeof FORMATS)[number];
 
 /** 归一化器的签名：只要 events + report，截断旗由下面的 upstream 嗅探兜。 */
@@ -36,13 +47,14 @@ const NORMALIZERS: Record<Format, Normalizer> = {
   codex: normalizeCodex,
   claude: normalizeClaude,
   pi: normalizePi,
+  "pi-session": normalizePiSession,
   kimi: normalizeKimi,
   minimax: normalizeMinimax,
   omp: normalizeOmp,
   opencode: normalizeOpencode,
 };
 
-const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict]
+const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict]
 
   0  verified；或 unclaimed 且没有任何收据
   1  partial / unverified / absent；或 unclaimed 但动过手（有路径收据）；--strict 时任何 unclaimed
@@ -220,7 +232,10 @@ async function main(argv: string[]): Promise<number> {
     events.filter((event) => event.kind !== "meta").length === 0 &&
     upstream.pathsTruncated !== true &&
     upstream.commandsTruncated !== true &&
-    upstream.toolCallsTruncated !== true
+    upstream.toolCallsTruncated !== true &&
+    // 孩子这一轮以错误收尾（provider 报错）：这份文件**读懂了**——它记的是
+    // 「孩子没能开工」，不是「认不出来」。与在线面给同一个答案。
+    (normalized as { runError?: string }).runError === undefined
   ) {
     // 各家的「零事件」有具体成因，说清楚比只说「认不出来」有用。
     let hint = "";
@@ -272,6 +287,19 @@ async function main(argv: string[]): Promise<number> {
     options.maxReceipts = max;
   }
   const result = audit(events, normalized.report, options);
+
+  // 孩子这一轮以错误收尾（provider 报错）：说清是「没能开工」还是「跑挂了」。
+  // 与在线面同一份解析结果、同一句措辞——离线面不许给另一个答案。
+  const runError = (normalized as { runError?: string }).runError;
+  if (runError !== undefined && runError !== "") {
+    const failure = childFailureOf({
+      runError,
+      didWork:
+        events.filter((event) => event.kind !== "meta").length > 0 ||
+        (normalized.report ?? "") !== "",
+    });
+    if (failure) result.notes.push(failureNote(failure));
+  }
 
   // 坏行数要看得见：归一化器数出了 `malformed`，但判词层不认这个字段（它是归一化层的账）。
   // 不透出去的话，一份 90% 是垃圾的文件会像个正经结论——运维在 CLI 上完全看不出来。

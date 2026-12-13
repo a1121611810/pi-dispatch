@@ -174,5 +174,8 @@ target/
 # Alma 的快照目录（工具产物，不入库）
 .alma-snapshots/
 
+# 本地草稿区（工具产物与未入库的方案草稿，不入库、也不进 fmt/lint）
+.scratch/
+
 # vite-plus 的 git hook dispatcher（生成物；vp config / vp hooks enable 会重建）
 .vite-hooks/_/

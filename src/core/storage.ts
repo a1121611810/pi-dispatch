@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import {
   appendFileSync,
   closeSync,
@@ -17,7 +16,8 @@ import {
 import { join } from "node:path";
 import { createGunzip, gunzipSync, gzipSync } from "node:zlib";
 
-import { hasC0, TASK_STATUSES, type TaskRecord } from "./types.ts";
+import type { TaskRecord } from "./record-types.ts";
+import { encodeBucket, isRestorableRecord, isSafeTaskId } from "./storage/paths.ts";
 
 // 留痕：账本落在一个全局目录、按项目分桶。
 //   <rootDir>/<桶>/
@@ -26,70 +26,7 @@ import { hasC0, TASK_STATUSES, type TaskRecord } from "./types.ts";
 //     ├── tasks/<id>/output.log     ← 子代理的完整输出
 //     └── archive/<id>.json.gz + <id>.output.gz  ← 挤掉的记录搬来这里
 //
-// 桶名照抄 pi 的会话目录编码——自己发明编码的最大风险是跟 pi 的约定分叉。
-// 编号会拼进路径——落盘前先查 / \ ..，拒绝。
-
-/** 桶名编码：`--` + 根路径去首斜杠 + / \ : → - + `--`。 */
-export function encodeBucket(projectRoot: string): string {
-  return `--${projectRoot.replaceAll(/^\//g, "").replaceAll(/[\\/:\s]+/g, "-")}--`;
-}
-
-/** 项目根：向上找 .git 或 .pi（不是裸 cwd）。 */
-export function findProjectRoot(
-  start: string,
-  // 判「这一层算不算项目根」。默认真实文件系统；测试注入 false 才能测到「到顶退回」
-  // ——真实机器上 ~/.pi 一定存在，那条分支用真 existsSync 永远走不到。
-  hasMarker: (dir: string) => boolean = (dir) =>
-    existsSync(join(dir, ".git")) || existsSync(join(dir, ".pi")),
-): string {
-  let dir = start;
-  for (;;) {
-    if (hasMarker(dir)) return dir;
-    const parent = join(dir, "..");
-    if (parent === dir) return start; // 到顶了都没找到 ⇒ 退回 start
-    dir = parent;
-  }
-}
-
-/** 编号上限：UUID 是 36 字符，留一倍余量。超长的编号一律拒。 */
-const MAX_TASK_ID_CHARS = 128;
-
-/**
- * 编号会拼进路径——有 / \ .. 就拒绝。
- * 空串、`.`、`..`、C0 控制字符、超长一律拒：
- * 空编号会让 removeTrace 删掉 tasks 根目录（删光所有任务产出）。
- */
-export function isSafeTaskId(taskId: string): boolean {
-  if (typeof taskId !== "string") return false;
-  if (taskId === "" || taskId === "." || taskId === "..") return false;
-  if (taskId.length > MAX_TASK_ID_CHARS) return false;
-  if (taskId.includes("/") || taskId.includes("\\") || taskId.includes("..")) return false;
-  return !hasC0(taskId);
-}
-
-/**
- * 恢复记录的结构闸：形状不对的记录不进账。
- * 编号安全 + 状态是七个合法值之一 + 任务是字符串 + 时间戳是有限数。
- */
-export function isRestorableRecord(value: unknown): value is TaskRecord {
-  if (!value || typeof value !== "object") return false;
-  const record = value as Partial<TaskRecord>;
-  if (typeof record.id !== "string" || !isSafeTaskId(record.id)) return false;
-  if (typeof record.status !== "string") return false;
-  if (!(TASK_STATUSES as readonly string[]).includes(record.status)) return false;
-  if (typeof record.task !== "string") return false;
-  for (const field of [
-    "ownerPid",
-    "ownerStartMs",
-    "startedAt",
-    "finishedAt",
-    "exitCode",
-  ] as const) {
-    const number = record[field];
-    if (number !== undefined && !Number.isFinite(number)) return false;
-  }
-  return true;
-}
+// 桶名怎么编码、编号怎么算安全：住在 ./storage/paths.ts（纯函数，不碰盘）。
 
 /** 项目桶下的目录布局。 */
 export interface StoragePaths {
@@ -518,67 +455,5 @@ export class Storage {
       }
     }
     return purged;
-  }
-}
-
-/**
- * 主方存活判定：进程号 + 启动时刻，两个都对才算活着。
- * 光看进程号会认错人——进程号会被系统重复使用。
- */
-export function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-/**
- * 解析 `/proc/<pid>/stat` 的 starttime（第 22 字段，自系统启动的时钟嘀嗒数）。
- * 不能按空格切：第 2 字段是 `(comm)`，进程名可以含空格。从最后一个 `)` 之后切。
- */
-export function parseProcStatStarttime(stat: string): number | undefined {
-  const close = stat.lastIndexOf(")");
-  if (close < 0) return undefined;
-  // `)` 之后还有 20 个字段，starttime 是第 20 个（整体第 22）
-  const ticks = Number(
-    stat
-      .slice(close + 1)
-      .trim()
-      .split(/\s+/)[19],
-  );
-  return Number.isFinite(ticks) ? ticks : undefined;
-}
-
-/**
- * ps 子进程的环境：锁 LC_ALL=C——输出跟 locale 走，中文环境会是「三 11月/18 …」，
- * Date.parse 得 NaN，活着的会话被标失联。抽成函数是为了任何平台都钉得住这条
- * （CI 跑 Linux，走 /proc，压根不调 ps）。
- */
-export function psLstartEnv(): NodeJS.ProcessEnv {
-  return { ...process.env, LC_ALL: "C" };
-}
-
-/** 主方进程的启动时刻（毫秒）。macOS 用 ps -o lstart；Linux 用 /proc/<pid>/stat。 */
-export function processStartMs(pid: number): number | undefined {
-  try {
-    if (process.platform === "darwin") {
-      const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-        env: psLstartEnv(),
-      }).trim();
-      const t = Date.parse(out);
-      return Number.isNaN(t) ? undefined : t;
-    }
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    const startTicks = parseProcStatStarttime(stat);
-    if (startTicks === undefined) return undefined;
-    const ticksPerSec = 100;
-    const btime = Number(/btime\s+(\d+)/.exec(readFileSync("/proc/stat", "utf8"))?.[1]);
-    return btime * 1000 + (startTicks / ticksPerSec) * 1000;
-  } catch {
-    return undefined;
   }
 }

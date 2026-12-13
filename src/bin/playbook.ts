@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 
-import { findProjectRoot } from "../core/storage.ts";
+import { findProjectRoot } from "../core/storage/paths.ts";
 import { parsePlaybook } from "../playbook/format.ts";
 import {
   defaultRootDir,

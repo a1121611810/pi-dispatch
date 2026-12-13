@@ -1,8 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 
+import {
+  deliveryCoverage,
+  deliveryUnverified,
+  verifyCoverage,
+  receiptGap,
+  verifyUnverified,
+} from "../audit/verdict-core.ts";
+import { assessmentVacuous } from "../audit/verdict.ts";
 import { ChildActivityTracker, DEFAULT_STALL_MS, STALL_CHECK_INTERVAL_MS } from "./activity.ts";
 import { BlackboardStore, type BlackboardOwner, type BlackboardRead } from "./blackboard.ts";
+import type { BudgetReceipt } from "./budget-types.ts";
 import {
   BUDGET_STEER_TEXT,
   DEFAULT_HARD_GRACE_MS,
@@ -11,23 +20,18 @@ import {
   usdOf,
 } from "./budget.ts";
 import { observeCache } from "./cache-metrics.ts";
+import { extractReportFromText } from "./child-contract.ts";
+import { childDidWork, childFailureOf } from "./child-failure.ts";
 import {
-  assessmentVacuous,
-  buildPiArgv,
-  deliveryCoverage,
-  deliveryUnverified,
-  createStreamParser,
-  verifyCoverage,
-  effectiveModel,
-  extractReportFromText,
-  receiptGap,
-  spawnChild,
+  defaultChildHost,
   STDOUT_KEEP_CHARS,
-  verifyUnverified,
   type ChildHandle,
-  type SpawnChild,
+  type ChildHost,
+  type ChildLaunchRequest,
+  type ChildSpec,
 } from "./child.ts";
 import { defaultGates, parseDepth, type Gate, rejection } from "./gates.ts";
+import { effectiveModel } from "./model.ts";
 import {
   canOpenAnother,
   maxConcurrentStarts,
@@ -38,24 +42,18 @@ import {
   type MachineReader,
   type MachineSpec,
 } from "./pool.ts";
+import type { DispatchOutcome, DispatchResult, TaskRecord } from "./record-types.ts";
 import type { TaskRegistry } from "./registry.ts";
 import { isReportStale, parseSteerLines, planSteer, reconcileSteerReceipts } from "./steer.ts";
-import { Storage, isPidAlive, processStartMs } from "./storage.ts";
+import { Storage } from "./storage.ts";
+import { isSafeTaskId } from "./storage/paths.ts";
+import { isPidAlive, processStartMs } from "./storage/probe.ts";
+import type { DispatchInput, HostMode, SteerOutcome } from "./task-types.ts";
+import { isTerminal } from "./task-types.ts";
+import type { ThinkingReceipt } from "./thinking-types.ts";
 import { findThinkingModel, resolveThinkingLevel, type ThinkingModelInfo } from "./thinking.ts";
-import type {
-  BudgetReceipt,
-  ChildUsage,
-  DispatchInput,
-  DispatchOutcome,
-  DispatchResult,
-  HostMode,
-  PlaybookReceipt,
-  SteerOutcome,
-  TaskRecord,
-  ThinkingReceipt,
-  WorktreeInfo,
-} from "./types.ts";
-import { isTerminal } from "./types.ts";
+import type { ChildUsage } from "./usage-types.ts";
+import type { PlaybookReceipt, WorktreeInfo } from "./worktree-types.ts";
 import {
   branchNameFor,
   createWorktree,
@@ -82,8 +80,12 @@ export interface EngineDeps {
    * 注入不是替换：替换会让默认闸（只读档、超时、深度…）凭空消失。
    */
   extraGates?: Gate[];
-  /** 起子进程（测试注入假 spawn） */
-  spawnChild?: SpawnChild;
+  /**
+   * 宿主适配器：拼命令行、起进程、读 stdout。
+   * core 不认识 pi 的旗标与事件流——那三件都是宿主形态（默认那一份给的是空命令行，
+   * 派发会被显式拒绝）。生产由 src/index.ts 注入 pi 的那一份。
+   */
+  host?: ChildHost;
   /** 读机器（测试注入假读数） */
   machineReader?: MachineReader;
   /** 判活探测（测试注入假实现；生产缺省 ps / kill） */
@@ -104,14 +106,13 @@ export interface EngineDeps {
   allowScriptsDefault?: () => boolean;
   /** 宿主模式：长驻异步 / 一次性等终态。 */
   hostMode?: HostMode;
-  /** pi 版本（拼命令时的 --no-mcp 版本门） */
-  piVersion?: string;
   /** 会话当前模型（拼命令时的回落） */
   sessionModel?: () => string | undefined;
-  /** pi 可执行文件路径 */
-  piPath?: string;
-  /** 孩子自己的扩展文件路径（-e 装进孩子，回执工具才在） */
-  childExtensionPath?: string;
+  /**
+   * 孩子身上装了本扩展吗（装了才能转向：转向走的是扩展写的 inbox）。
+   * 装不装、怎么装是宿主的事——core 只知道装没装。
+   */
+  childHasExtension?: boolean;
   /** 时钟（测试注入假时钟） */
   now?: () => number;
   /** 跑 git（测试注入假 runner；缺省真跑 git） */
@@ -134,7 +135,7 @@ const WAKE_INTERVAL_MS = 5_000;
 
 /** 缺省配置：一个地方定全部默认值。构造器只做「表 + 显式给的覆盖」。 */
 const DEFAULT_ENGINE = {
-  spawnChild,
+  host: defaultChildHost,
   machineReader: systemMachineReader,
   terminalKeep: DEFAULT_TERMINAL_KEEP,
   archiveTtlDays: DEFAULT_ARCHIVE_TTL_DAYS,
@@ -160,6 +161,46 @@ function definedOnly<T extends object>(source: T): Partial<T> {
 // ── 确定性逻辑（模块级函数）─────────────────────────────────────────────────
 // 抽到模块级的理由：变异器只看得到模块级 defn；类私有 # 方法在变异账本里零站点。
 // 这里只做「解析 / 判定 / 组装」，编排与副作用留在类方法里（类方法只做薄封装）。
+
+/** 依赖闸的三态：起 / 等（依赖未终态） / 取消（依赖已终态但没成功）。 */
+export type DependencyGate =
+  | { kind: "start" }
+  | { kind: "wait" }
+  | { kind: "cancel"; reason: string };
+
+/**
+ * 一条排队任务现在能不能起（F1c）。
+ * 依赖未终态 ⇒ wait：跳过它，后面的独立任务照常起（队首阻塞不许挡住别人）；
+ * 依赖已终态但没 succeeded ⇒ cancel：本任务没有成功的可能（失败优先于等待，与扫描顺序无关）；
+ * 依赖 id 在账上找不到（恢复 / 被挤出）⇒ 放行，不无限等。
+ */
+export function dependencyGate(
+  dependsOn: readonly string[] | undefined,
+  get: (id: string) => TaskRecord | undefined,
+): DependencyGate {
+  if (!dependsOn || dependsOn.length === 0) return { kind: "start" };
+  let pending = false;
+  let failed: string | undefined;
+  for (const id of dependsOn) {
+    const dep = get(id);
+    if (!dep || dep.status === "succeeded") continue;
+    if (!isTerminal(dep.status)) {
+      pending = true;
+      continue;
+    }
+    failed ??= `依赖 ${id} ${dep.status}`;
+  }
+  if (failed !== undefined) return { kind: "cancel", reason: failed };
+  return pending ? { kind: "wait" } : { kind: "start" };
+}
+
+/** 依赖里哪些 id 在账上找不到（受理时拒单与恢复时记 note 共用一份口径）。 */
+export function unknownDependsOn(
+  dependsOn: readonly string[] | undefined,
+  has: (id: string) => boolean,
+): string[] {
+  return (dependsOn ?? []).filter((id) => !has(id));
+}
 
 /** 受理时钉 base：读仓库当前的 HEAD。读不到就返回失败（引擎据此退回，不留痕）。 */
 export async function pinBaseCommit(
@@ -346,7 +387,7 @@ export function boardIsActive(
 export class TaskEngine {
   readonly #registry: TaskRegistry;
   readonly #gates: Gate[];
-  readonly #spawn: SpawnChild;
+  readonly #host: ChildHost;
   readonly #machine: MachineReader;
   readonly #storage?: Storage;
   readonly #terminalKeep: number;
@@ -356,10 +397,9 @@ export class TaskEngine {
   readonly #whyEnabled: () => boolean;
   readonly #allowScriptsDefault: () => boolean;
   readonly #hostMode: HostMode;
-  readonly #piVersion?: string;
   readonly #sessionModel?: () => string | undefined;
-  readonly #piPath?: string;
-  readonly #childExtensionPath?: string;
+  /** 孩子身上装了本扩展吗（转向的前置条件）。 */
+  readonly #childHasExtension: boolean;
   readonly #now: () => number;
   readonly #git: GitRunner;
   readonly #repoRoot?: string;
@@ -403,7 +443,7 @@ export class TaskEngine {
   constructor(deps: EngineDeps) {
     this.#registry = deps.registry;
     const cfg = { ...DEFAULT_ENGINE, ...definedOnly(deps) };
-    this.#spawn = cfg.spawnChild;
+    this.#host = cfg.host;
     this.#machine = cfg.machineReader;
     this.#ownerProbes = deps.ownerProbes ?? DEFAULT_OWNER_PROBES;
     this.#storage = deps.storage;
@@ -415,10 +455,8 @@ export class TaskEngine {
     this.#allowScriptsDefault = cfg.allowScriptsDefault;
     this.#hostMode = cfg.hostMode;
     this.#thinkingCatalog = deps.thinkingCatalog;
-    this.#piVersion = deps.piVersion;
     this.#sessionModel = deps.sessionModel;
-    this.#piPath = deps.piPath;
-    this.#childExtensionPath = deps.childExtensionPath;
+    this.#childHasExtension = deps.childHasExtension === true;
     this.#now = cfg.now;
     this.#git = deps.git ?? execFileGit;
     this.#repoRoot = deps.repoRoot;
@@ -465,6 +503,9 @@ export class TaskEngine {
   /** 已交给 #runToTerminal、子进程还没起来的任务。它们也算占座，否则会超发。 */
   readonly #claimed = new Set<string>();
 
+  /** 正在取消的排队任务：异步写入在飞时不许再被扫到（否则会重复 submit）。 */
+  readonly #canceling = new Set<string>();
+
   /** 此刻还能不能再开一个（座位够 + 池子不紧） */
   #canStart(): boolean {
     // #claimed 就是「已占用」：先进 claimed，起了之后同时也在 children 里，结束时一起删。
@@ -474,26 +515,85 @@ export class TaskEngine {
   }
 
   /**
+   * 此刻还剩几个座位（F1b 的提示与 F1d 的计数都用它）。
+   * 只读：不占座、不改状态。公式 = min(座位上限, 此刻池子座位) − 已占用；
+   * 池子比占用还紧时会算出负数——那是「超卖」的实况，不夹到 0。
+   */
+  seatsFree(): number {
+    const poolSeats = seatCount(
+      poolBytes(this.#machine.readAvailable(), this.#spec.totalBytes),
+      perSeatBytes(this.#spec.totalBytes),
+    );
+    return Math.min(this.#seatCap, poolSeats) - this.#claimed.size;
+  }
+
+  /**
    * 把最早在等的排队任务起起来（叫醒 ≠ 启动——这里必须真的去起）。
    * 派发时、子代理结束时、定时器兜底时都会调它。
    */
   #startQueued(): void {
+    // 依赖已失败是账务，不该等座位：先扫一遍能取消的（F1c 的「依赖失败 ⇒ canceled」）。
+    this.#cancelBlocked();
     while (this.#canStart()) {
       // 跳过已交出去、还没转成 running 的——否则会反复看到同一条
-      const next = this.#registry
-        .list()
-        .find((r) => r.status === "queued" && !this.#claimed.has(r.id) && this.#inputs.has(r.id));
+      const next = this.#nextStartable();
       if (!next) return;
-      const input = this.#inputs.get(next.id);
-      if (!input) return;
-      this.#inputs.delete(next.id);
-      this.#claimed.add(next.id);
+      const { record, input } = next;
+      this.#inputs.delete(record.id);
+      this.#claimed.add(record.id);
       // 交出去后，等它结束再叫下一个——`#startQueued` 在这里统一重入，
       // 因为 claimed 要到 promise 落定才释放（#spawnAndPump 内部还座位时它还占着）。
-      void this.#runToTerminal(next.id, input).finally(() => {
-        this.#claimed.delete(next.id);
+      void this.#runToTerminal(record.id, input).finally(() => {
+        this.#claimed.delete(record.id);
         this.#startQueued();
       });
+    }
+  }
+
+  /**
+   * 取下一条能起的。
+   * 依赖没落定的跳过——队首被阻塞不许挡住后面的独立任务；
+   * 没有输入的（恢复来的排队记录）也跳过，不挡道。
+   */
+  #nextStartable(): { record: TaskRecord; input: DispatchInput } | undefined {
+    for (const record of this.#registry.list()) {
+      if (record.status !== "queued") continue;
+      if (this.#claimed.has(record.id) || this.#canceling.has(record.id)) continue;
+      const input = this.#inputs.get(record.id);
+      if (!input) continue;
+      if (dependencyGate(record.dependsOn, (id) => this.#registry.get(id)).kind !== "start")
+        continue;
+      return { record, input };
+    }
+    return undefined;
+  }
+
+  /** 依赖已终态但没成功的排队任务 ⇒ 取消（stopReason 写明是哪条依赖）。 */
+  #cancelBlocked(): void {
+    for (const record of this.#registry.list()) {
+      if (record.status !== "queued" || this.#canceling.has(record.id)) continue;
+      if (!this.#inputs.has(record.id)) continue;
+      const gate = dependencyGate(record.dependsOn, (id) => this.#registry.get(id));
+      if (gate.kind !== "cancel") continue;
+      this.#canceling.add(record.id);
+      void this.#cancelBlockedNow(record.id, gate.reason);
+    }
+  }
+
+  /** 取消一条被依赖挡死的排队任务：还 waiter（一次性宿主）、清 per-task 状态、接着扫。 */
+  async #cancelBlockedNow(taskId: string, reason: string): Promise<void> {
+    try {
+      const r = await this.#registry.submit({
+        kind: "cancel-queued",
+        id: taskId,
+        reason: `依赖未成功：${reason}`,
+      });
+      this.#inputs.delete(taskId);
+      if (r.changed) this.#notifyTerminal(r.record);
+    } finally {
+      this.#canceling.delete(taskId);
+      this.#forgetTask(taskId);
+      this.#startQueued(); // 被依赖的一取消，它的下游也要跟着落定
     }
   }
 
@@ -538,7 +638,7 @@ export class TaskEngine {
       text,
       existing,
       hasStorage: Boolean(this.#storage),
-      hasChildExtension: Boolean(this.#childExtensionPath),
+      hasChildExtension: this.#childHasExtension,
     });
     if (!plan.ok) return { ok: false, taskId, error: plan.error };
     const seq = plan.seq;
@@ -583,12 +683,23 @@ export class TaskEngine {
     if (typeof allowScripts !== "boolean") {
       return rejection(`allowScripts 默认值必须是 boolean：${String(allowScripts)}`);
     }
+    // 依赖声明（F1c）：形状与存在性都在受理时查一次。拒单在铸 id 前——不留记录不占座位。
+    if (rawInput.dependsOn !== undefined) {
+      const deps = rawInput.dependsOn;
+      if (!Array.isArray(deps) || deps.some((id) => typeof id !== "string" || !isSafeTaskId(id))) {
+        return rejection("dependsOn 必须是任务编号数组");
+      }
+      const unknown = unknownDependsOn(deps, (id) => this.#registry.get(id) !== undefined);
+      if (unknown.length > 0) return rejection(`dependsOn 含未知任务 id：${unknown.join(", ")}`);
+    }
     const input: DispatchInput = {
       ...rawInput,
       why: whyEnabled ? rawInput.why : undefined,
       allowScripts,
       // 预算在受理时钉死：克隆一份，排队期间调用方改参数不影响这一单。
       ...(rawInput.usageBudget ? { usageBudget: { ...rawInput.usageBudget } } : {}),
+      // 依赖也在受理时钉死（去重 + 克隆）：排队期间调用方改数组不影响这一单。
+      ...(rawInput.dependsOn ? { dependsOn: [...new Set(rawInput.dependsOn)] } : {}),
     };
     // 闸后、铸 id 前：钉死 base（受理时的 HEAD）——排队期间父仓 HEAD 前进也不漂移。
     // 钉不住就退回：闸在铸 id 前，不留记录不占座位。
@@ -640,6 +751,8 @@ export class TaskEngine {
       status: "queued",
       task: input.task,
       whySuppressed,
+      // 依赖只在非空时出现（默认关时 Object.keys 不变）
+      ...(input.dependsOn && input.dependsOn.length > 0 ? { dependsOn: input.dependsOn } : {}),
       ownerPid: this.#owner.pid,
       ownerStartMs: this.#owner.startMs,
       // 隔离的键只在开启时出现（默认关时 Object.keys 不变）
@@ -863,7 +976,8 @@ export class TaskEngine {
   }
 
   /**
-   * 起孩子：隔离时把 cwd 指到 worktree；默认关不传第三参（连键都不出现）。
+   * 起孩子：隔离时把 cwd 指到 worktree；默认关时 spec 里连 cwd 键都不出现。
+   * 命令行由宿主拼（core 只给意图），环境与工作目录是 core 自己的事。
    */
   #spawnChild(
     input: DispatchInput,
@@ -872,19 +986,20 @@ export class TaskEngine {
   ): ChildHandle {
     const argv = this.#buildArgv(input, taskId);
     const env = this.#childEnv(taskId, input);
-    if (!worktree) {
-      return this.#spawn(argv, env);
-    }
-    return this.#spawn(argv, env, { cwd: worktree.path });
+    const spec: ChildSpec = { argv, env };
+    // 隔离时把 cwd 指到 worktree；默认关时 spec 里连 cwd 键都不出现。
+    if (worktree) spec.cwd = worktree.path;
+    return this.#host.launch(spec);
   }
 
+  /** 派发意图（core 的语义）→ 宿主拼命令行。 */
   #buildArgv(input: DispatchInput, taskId: string): string[] {
     // 受理时解析好的档位（已按模型目录校验/降级）；没解析过就用调用给的原值。
     const resolved = this.#thinkingSuffixes.get(taskId);
     const thinkingLevel = this.#thinkingSuffixes.has(taskId)
       ? resolved
       : (input.thinkingLevel ?? undefined);
-    return buildPiArgv({
+    const request: ChildLaunchRequest = {
       task: input.task,
       why: input.why,
       playbook: this.#playbookTexts.get(taskId),
@@ -895,10 +1010,8 @@ export class TaskEngine {
       allowScripts: input.allowScripts,
       isolation: input.isolation,
       blackboard: input.blackboard,
-      piVersion: this.#piVersion,
-      piPath: this.#piPath,
-      childExtensionPath: this.#childExtensionPath,
-    });
+    };
+    return this.#host.buildArgv(request);
   }
 
   /**
@@ -1067,7 +1180,9 @@ export class TaskEngine {
     timer?.unref();
 
     // 停滞护栏：静默 + 无在飞工具，超过阈值收尸
-    const activity = new ChildActivityTracker(this.#now);
+    // 解析器先建：停滞护栏要问它「有几个工具调用在飞」（工具事件是宿主形态）。
+    const parser = this.#host.parser();
+    const activity = new ChildActivityTracker(this.#now, () => parser.openTools());
     const stallMs = this.#stallMs > 0 ? this.#stallMs : undefined;
     const stallGuard = stallMs
       ? setInterval(
@@ -1085,7 +1200,6 @@ export class TaskEngine {
     let outputTruncated = false;
     // 边喂 stdout 边解析：吃的是**完整流**，不受 16MB 尾巴截断影响。
     // 退出后不必再拿截断尾巴重解析一次（那会把早先的用量/报告/收据丢掉）。
-    const parser = createStreamParser();
     let lastTurns = -1;
     child.onOutput((chunk) => {
       activity.push(chunk);
@@ -1177,6 +1291,15 @@ export class TaskEngine {
     // 部分命中：一条对上不能洗白整张表，但也不到「零命中」那种硬指控
     const deliveryPartial = deliveryCoverage(report, parsed.delivery);
     const verifyPartial = verifyCoverage(report, parsed.delivery);
+    // 宿主报的错：这一轮没跑成。干过活 = runtime（跑挂了），没干 = startup（没能开工）。
+    const failure = childFailureOf({
+      runError: parsed.runError,
+      didWork: childDidWork({
+        textChars: parsed.delivery.textChars,
+        hasReport: report !== undefined,
+        delivery: parsed.delivery,
+      }),
+    });
     // 观测 worktree：孩子跑完了，留下什么看磁盘。
     // 观测失败只记 captureError，不回改终态（终态是既成事实）。
     const base = this.#registry.get(taskId)?.worktree;
@@ -1219,6 +1342,9 @@ export class TaskEngine {
       id: taskId,
       exitCode,
       detail: exitDetail(exitCode, stderrTail),
+      // 宿主报的错（provider 错误码与消息）：pi 报错时进程仍以 0 退出——
+      // 没有这一项，「孩子没跑起来」会被记成 succeeded + absent（父方分不出来）。
+      ...(failure ? { failure } : {}),
     });
     // 终态落库后才还座位（先定终态，后还座位——顺序不能反）
     this.#notifyTerminal(result.record);
@@ -1356,11 +1482,21 @@ export class TaskEngine {
       record.ownerPid !== undefined &&
       record.ownerStartMs !== undefined &&
       recordOwnerActive(record.ownerPid, record.ownerStartMs, this.#ownerProbes);
-    for (const record of storage.restoreRecords()) {
-      // 别的会话还活着 ⇒ 不装进来（看不见也停不了，装进来会假停）。
-      // 缺身份戳的老记录当无主回收：不能用 ?? 0 喂 ownerIsActive（那是「认错人」不是「无主」）。
-      if (isForeign(record)) continue;
-      await this.#registry.submit({ kind: "spawn", record }).catch(() => undefined);
+    // 别的会话还活着 ⇒ 不装进来（看不见也停不了，装进来会假停）。
+    // 缺身份戳的老记录当无主回收：不能用 ?? 0 喂 ownerIsActive（那是「认错人」不是「无主」）。
+    const restored = storage.restoreRecords().filter((record) => !isForeign(record));
+    // 恢复来的 dependsOn 可能指向已经不在账上的任务：放行并记 note（不无限等）。
+    // 结构闸只保证「数组 + 每项是安全编号」，管不了 id 还在不在。
+    const known = new Set(restored.map((record) => record.id));
+    for (const record of restored) {
+      const unknown = unknownDependsOn(record.dependsOn, (id) => known.has(id));
+      const notes =
+        unknown.length > 0
+          ? [...(record.notes ?? []), `恢复时 dependsOn 未知 id 已放行：${unknown.join(", ")}`]
+          : undefined;
+      await this.#registry
+        .submit({ kind: "spawn", record: notes ? { ...record, notes } : record })
+        .catch(() => undefined);
     }
     this.#registry.subscribe((record, prev) => {
       storage.persistRecord(record);

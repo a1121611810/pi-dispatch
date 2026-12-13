@@ -6,23 +6,31 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
 
+import { sessionReceiptsOf, turnReceiptsOf, type ToolEndFact } from "./audit/session-receipts.ts";
+import { NO_AUDITABLE_SURFACE_NOTE } from "./audit/verdict.ts";
 import { changelogTransformer } from "./changelog.ts";
 import { BLACKBOARD_READ, BLACKBOARD_WRITE, BlackboardStore } from "./core/blackboard.ts";
 import { cacheWarmingDecision } from "./core/cache-warming.ts";
-import {
-  CHILD_REPORT_SCHEMA,
-  CHILD_REPORT_TOOL_NAME,
-  NO_AUDITABLE_SURFACE_NOTE,
-  parseChildStream,
-} from "./core/child.ts";
+import { CHILD_REPORT_TOOL_NAME } from "./core/child-contract.ts";
 import { TaskEngine } from "./core/engine.ts";
 import { parseDepth } from "./core/gates.ts";
 import { NotificationCenter } from "./core/notifications.ts";
+import type { DispatchResult } from "./core/record-types.ts";
 import { TaskRegistry } from "./core/registry.ts";
 import { parseSteerLines, steerWire, type SteerTally } from "./core/steer.ts";
-import { Storage, findProjectRoot } from "./core/storage.ts";
+import { Storage } from "./core/storage.ts";
+import { findProjectRoot } from "./core/storage/paths.ts";
+import type { DispatchInput, HostMode, SteerRecord } from "./core/task-types.ts";
 import type { ThinkingModelInfo } from "./core/thinking.ts";
-import type { DispatchInput, DispatchResult, HostMode, SteerRecord } from "./core/types.ts";
+import {
+  countParallelism,
+  DEPENDS_ON_DESCRIPTION,
+  DISPATCH_TASK_DESCRIPTION,
+  seatHint,
+  type TurnDispatchFact,
+} from "./dispatch-guidance.ts";
+import { piChildHost } from "./host/pi-host.ts";
+import { CHILD_REPORT_SCHEMA, parseChildStream } from "./host/pi-protocol.ts";
 import { parsePlaybook } from "./playbook/format.ts";
 import {
   defaultRootDir,
@@ -241,6 +249,11 @@ const DISPATCH_TASK_SCHEMA = {
       description:
         "false = 这一单不注入项目经验手册（playbook）。缺省注入：playbook.md 存在且非空时，历史经验块领头进子代理的 user message。",
     },
+    dependsOn: {
+      type: "array",
+      items: { type: "string" },
+      description: DEPENDS_ON_DESCRIPTION,
+    },
     usageBudget: {
       type: "object",
       description:
@@ -323,6 +336,40 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
   });
 }
 
+// ── turn_end 收据钩子（T1 写者侧）─────────────────────────────────────────
+// 采集只做两件事：按 toolCallId 把 end 配上 start.args，攒下本回合的派发读数。
+// 三态/去重/窗口全交给 audit/session-receipts.ts 的现成函数，这里不另写规则。
+interface TurnAuditState {
+  startArgs: Map<string, Record<string, unknown>>;
+  endFacts: ToolEndFact[];
+  dispatches: TurnDispatchFact[];
+}
+
+/** 按 engine 存：registerTools 每次读 current()，不会把派发记到旧会话账上。 */
+const turnStates = new WeakMap<TaskEngine, TurnAuditState>();
+
+function argsRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/** 落一笔 dispatch:turn：收据映射 + 并发计数都复用纯模块，custom 条目不进上下文。 */
+function flushTurnReceipt(pi: ExtensionAPI, state: TurnAuditState, cwd: string): void {
+  if (state.endFacts.length === 0 && state.dispatches.length === 0) {
+    state.startArgs.clear();
+    return;
+  }
+  const receipts = turnReceiptsOf(sessionReceiptsOf(state.endFacts, { cwd }));
+  pi.appendEntry("dispatch:turn", {
+    receipts,
+    parallelism: countParallelism(state.dispatches),
+  });
+  state.startArgs.clear();
+  state.endFacts = [];
+  state.dispatches = [];
+}
+
 /** 一个会话的装配：引擎 + 通知投递 + 退订句柄。 */
 function startSession(
   pi: ExtensionAPI,
@@ -345,8 +392,12 @@ function startSession(
     registry: new TaskRegistry(),
     storage,
     hostMode: toHostMode(ctx.mode),
-    piVersion: safe(() => PI_VERSION),
-    childExtensionPath: fileURLToPath(import.meta.url),
+    // pi 的那一份宿主：拼命令行、起进程、读 stdout——core 不认识 pi。
+    host: piChildHost({
+      piVersion: safe(() => PI_VERSION),
+      childExtensionPath: fileURLToPath(import.meta.url),
+    }),
+    childHasExtension: true,
     repoRoot,
     isGitRepo: () => (repoIsGit ??= isGitRepoAt(repoRoot)),
     sessionModel: () => {
@@ -365,8 +416,33 @@ function startSession(
   const detachTui =
     ctx.mode === "tui" ? attachTuiSurface({ registry: engine.registry, ui: ctx.ui }) : undefined;
 
-  // 终态进待投递队列，turn 边界按 100 KB 分批投递
-  const offTurn = pi.on("turn_end", () => deliver(pi, notifications));
+  // 一回合的审计态：end 事件不带 args，按 toolCallId 配 start.args；本回合派发读数另存一份。
+  // 按 engine 存 WeakMap：registerTools 每次读 current() 拿当前会话的引擎，
+  // /new/resume 重注册工具后不会把新会话的派发记到旧会话的账上。
+  const turnState: TurnAuditState = { startArgs: new Map(), endFacts: [], dispatches: [] };
+  turnStates.set(engine, turnState);
+  const offToolStart = pi.on("tool_execution_start", (event) => {
+    turnState.startArgs.set(event.toolCallId, argsRecord(event.args));
+  });
+  const offToolEnd = pi.on("tool_execution_end", (event) => {
+    turnState.endFacts.push({
+      toolName: event.toolName,
+      args: turnState.startArgs.get(event.toolCallId),
+      result: event.result,
+      isError: event.isError,
+    });
+    turnState.startArgs.delete(event.toolCallId);
+  });
+
+  // 终态进待投递队列，turn 边界按 100 KB 分批投递；同一钩子里落本回合收据。
+  const offTurn = pi.on("turn_end", () => {
+    deliver(pi, notifications);
+    try {
+      flushTurnReceipt(pi, turnState, ctx.cwd);
+    } catch {
+      // 热路径：钩子里的任何异常都吞掉，不冒泡进 agent loop。
+    }
+  });
   const offShutdown = pi.on("session_shutdown", () => {
     void engine.shutdown();
   });
@@ -374,8 +450,11 @@ function startSession(
     engine,
     cleanup: () => {
       offTurn();
+      offToolStart();
+      offToolEnd();
       offShutdown();
       detachTui?.();
+      turnStates.delete(engine);
     },
   };
 }
@@ -546,7 +625,7 @@ function registerTools(pi: ExtensionAPI, current: () => TaskEngine, projectRoot:
   pi.registerTool({
     name: "dispatch_task",
     label: "派任务",
-    description: "派一个子代理出去干活。立刻返回编号（长驻宿主）或等它跑完返回结果（一次性宿主）。",
+    description: DISPATCH_TASK_DESCRIPTION,
     parameters: DISPATCH_TASK_SCHEMA as never,
     execute: async (_id, args) => {
       const a = args as {
@@ -562,6 +641,7 @@ function registerTools(pi: ExtensionAPI, current: () => TaskEngine, projectRoot:
         blackboard?: boolean;
         category?: string;
         playbook?: boolean;
+        dependsOn?: string[];
         usageBudget?: {
           maxUsd?: number;
           maxTokens?: number;
@@ -582,10 +662,30 @@ function registerTools(pi: ExtensionAPI, current: () => TaskEngine, projectRoot:
         blackboard: a.blackboard,
         category: a.category,
         playbook: a.playbook,
+        dependsOn: a.dependsOn,
         usageBudget: a.usageBudget,
       };
-      const outcome = await current().dispatch(input);
-      return textResult("text" in outcome ? excerptDeliverable(outcome) : outcome);
+      const engine = current();
+      // 记本回合派发读数（计数用）：派发「之前」的在飞数先取，座位在派发后取。
+      const state = turnStates.get(engine);
+      const othersActive = engine.registry
+        .list()
+        .filter((record) => record.status === "running" || record.status === "queued").length;
+      const outcome = await engine.dispatch(input);
+      const seatsFree = engine.seatsFree();
+      if (state !== undefined) {
+        state.dispatches.push({
+          seatsFree,
+          dependsOn: a.dependsOn,
+          isolation: a.isolation,
+          readOnly: a.readOnly,
+          othersActive,
+        });
+      }
+      const hint = seatHint(seatsFree);
+      // 一次性宿主（有 text）同步等完才返回，空座提示是噪音；长驻宿主才需要提醒并行。
+      if ("text" in outcome) return textResult(excerptDeliverable(outcome));
+      return textResult(hint === undefined ? outcome : { ...outcome, ...hint });
     },
   });
 

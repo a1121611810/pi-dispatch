@@ -10,9 +10,10 @@ import { audit, verdictOf, type CommandReceipt, type SessionEvent } from "../src
 import type { ExtractedClaims } from "../src/audit/index.ts";
 import { collectReceipts } from "../src/audit/index.ts";
 import { deliverableFactsOf, receiptsOf } from "../src/audit/verdict-core.ts";
+import { deliverableNotesOf, deliverableOf } from "../src/audit/verdict-core.ts";
 import { NO_AUDITABLE_SURFACE_NOTE } from "../src/audit/verdict.ts";
-import { deliverableNotesOf, deliverableOf, parseChildStream } from "../src/core/child.ts";
-import type { ChildDelivery, ChildReport, Deliverable } from "../src/core/types.ts";
+import type { ChildDelivery, ChildReport, Deliverable } from "../src/core/delivery-types.ts";
+import { parseChildStream } from "../src/host/pi-protocol.ts";
 
 // ── 夹具原料 ────────────────────────────────────────────────────────────────
 

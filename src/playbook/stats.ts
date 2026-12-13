@@ -4,7 +4,7 @@
 // 不产出归因判断——「为什么这组 verified 多」是人的事，这里只摆数。
 //
 // 本文件是纯函数：零 I/O、零 pi 依赖（只 import type）。
-import type { TaskRecord } from "../core/types.ts";
+import type { TaskRecord } from "../core/record-types.ts";
 
 /** 一组统计：同一（模型 × 类别 × 判词）下的全部记录。 */
 export interface StatsGroup {

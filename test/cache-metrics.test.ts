@@ -14,7 +14,8 @@ import {
   HEALTHY_REUSE,
   PARTIAL_REUSE,
 } from "../src/core/cache-metrics.ts";
-import { createStreamParser, type TurnUsage } from "../src/core/child.ts";
+import type { TurnUsage } from "../src/core/usage-types.ts";
+import { createStreamParser } from "../src/host/pi-protocol.ts";
 
 /** 一轮用量：prompt 三件套给全，promptTokens 缺省按口径（input + cacheRead + cacheWrite）算。 */
 function turnOf(patch: Partial<TurnUsage> = {}): TurnUsage {

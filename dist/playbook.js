@@ -2,7 +2,17 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-// src/core/types.ts
+// src/core/c0.ts
+/**
+* C0 控制字符（NUL 等）不许进 argv / 附加块 / 信箱 / 编号。
+* \n \t \r 放行——它们是正常的文本换行与制表。
+*/
+const C0_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
+/** 文本里有 C0 控制字符吗（\n \t \r 不算）。 */
+function hasC0(text) {
+	return C0_RE.test(text);
+}
+// src/core/task-types.ts
 /** 全部任务状态（恢复记录的结构闸用）：七个值，少一个都不许进账。 */
 const TASK_STATUSES = [
 	"queued",
@@ -13,16 +23,7 @@ const TASK_STATUSES = [
 	"canceled",
 	"lost"
 ];
-/**
-* C0 控制字符（NUL 等）不许进 argv / 附加块 / 信箱 / 编号。
-* \n \t \r 放行——它们是正常的文本换行与制表。
-*/
-const C0_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
-/** 文本里有 C0 控制字符吗（\n \t \r 不算）。 */
-function hasC0(text) {
-	return C0_RE.test(text);
-}
-// src/core/storage.ts
+// src/core/storage/paths.ts
 /** 桶名编码：`--` + 根路径去首斜杠 + / \ : → - + `--`。 */
 function encodeBucket(projectRoot) {
 	return `--${projectRoot.replaceAll(/^\//g, "").replaceAll(/[\\/:\s]+/g, "-")}--`;
@@ -72,54 +73,11 @@ function isRestorableRecord(value) {
 		const number = record[field];
 		if (number !== void 0 && !Number.isFinite(number)) return false;
 	}
+	if (record.dependsOn !== void 0) {
+		if (!Array.isArray(record.dependsOn)) return false;
+		if (!record.dependsOn.every((id) => typeof id === "string" && isSafeTaskId(id))) return false;
+	}
 	return true;
-}
-/** 单条记录的文件上限：正常记录是几 KB 的 JSON，1 MiB 已是异常。 */
-const MAX_RECORD_BYTES = 1048576;
-/**
-* 读一个 records 目录里的全部记录（纯函数，不碰 Storage 实例）。
-* 一个坏文件不许拖垮整批——跳过它继续。恢复的记录要过结构闸：
-* 编号安全、状态是七个合法值之一、任务是字符串、文件名与 id 一致。
-*/
-function readRecordsDir(recordsDir) {
-	if (!existsSync(recordsDir)) return {
-		records: [],
-		skipped: 0
-	};
-	const records = [];
-	let skipped = 0;
-	for (const file of readdirSync(recordsDir)) {
-		if (!file.endsWith(".json")) continue;
-		try {
-			const raw = readRegularFile(join(recordsDir, file), MAX_RECORD_BYTES);
-			if (raw === void 0) {
-				skipped += 1;
-				continue;
-			}
-			const record = JSON.parse(raw.toString("utf8"));
-			if (isRestorableRecord(record) && file === `${record.id}.json`) records.push(record);
-			else skipped += 1;
-		} catch {
-			skipped += 1;
-		}
-	}
-	return {
-		records,
-		skipped
-	};
-}
-/**
-* 只读普通文件；FIFO / 设备 / 符号链接 / 超大文件一律当「没有」。
-* 裸 readFileSync 读 FIFO 会永久阻塞（同 UID 的孩子能造）⇒ 启动永远不落定。
-*/
-function readRegularFile(path, maxBytes) {
-	try {
-		const info = lstatSync(path);
-		if (!info.isFile() || info.size > maxBytes) return void 0;
-		return readFileSync(path);
-	} catch {
-		return;
-	}
 }
 // src/playbook/format.ts
 const DEFAULT_CAP = {
@@ -313,6 +271,54 @@ function selectEntries(entries, cap = {}) {
 		selected,
 		dropped
 	};
+}
+// src/core/storage.ts
+/** 单条记录的文件上限：正常记录是几 KB 的 JSON，1 MiB 已是异常。 */
+const MAX_RECORD_BYTES = 1048576;
+/**
+* 读一个 records 目录里的全部记录（纯函数，不碰 Storage 实例）。
+* 一个坏文件不许拖垮整批——跳过它继续。恢复的记录要过结构闸：
+* 编号安全、状态是七个合法值之一、任务是字符串、文件名与 id 一致。
+*/
+function readRecordsDir(recordsDir) {
+	if (!existsSync(recordsDir)) return {
+		records: [],
+		skipped: 0
+	};
+	const records = [];
+	let skipped = 0;
+	for (const file of readdirSync(recordsDir)) {
+		if (!file.endsWith(".json")) continue;
+		try {
+			const raw = readRegularFile(join(recordsDir, file), MAX_RECORD_BYTES);
+			if (raw === void 0) {
+				skipped += 1;
+				continue;
+			}
+			const record = JSON.parse(raw.toString("utf8"));
+			if (isRestorableRecord(record) && file === `${record.id}.json`) records.push(record);
+			else skipped += 1;
+		} catch {
+			skipped += 1;
+		}
+	}
+	return {
+		records,
+		skipped
+	};
+}
+/**
+* 只读普通文件；FIFO / 设备 / 符号链接 / 超大文件一律当「没有」。
+* 裸 readFileSync 读 FIFO 会永久阻塞（同 UID 的孩子能造）⇒ 启动永远不落定。
+*/
+function readRegularFile(path, maxBytes) {
+	try {
+		const info = lstatSync(path);
+		if (!info.isFile() || info.size > maxBytes) return void 0;
+		return readFileSync(path);
+	} catch {
+		return;
+	}
 }
 function groupKey(group) {
 	return [

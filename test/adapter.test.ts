@@ -22,9 +22,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { NOTIFICATION_PENDING_MAX, NotificationCenter } from "../src/core/notifications.ts";
+import type { TaskRecord } from "../src/core/record-types.ts";
 import { TaskRegistry } from "../src/core/registry.ts";
-import { encodeBucket, findProjectRoot, Storage } from "../src/core/storage.ts";
-import type { TaskRecord } from "../src/core/types.ts";
+import { Storage } from "../src/core/storage.ts";
+import { encodeBucket, findProjectRoot } from "../src/core/storage/paths.ts";
 import entry, {
   anchoredRead,
   deliver,

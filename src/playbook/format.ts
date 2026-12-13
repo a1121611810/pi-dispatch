@@ -4,7 +4,7 @@
 // 条目必须挂 taskId 依据——没有依据的「经验」不许进手册。
 //
 // 本文件是纯函数：零 I/O、零 pi 依赖（只允许 import type 与 storage 的纯函数）。
-import { isSafeTaskId } from "../core/storage.ts";
+import { isSafeTaskId } from "../core/storage/paths.ts";
 
 /** 条目。统计条目由 refresh 生成（重刷覆盖）；手动条目由人写（refresh 保留）。 */
 export interface PlaybookEntry {

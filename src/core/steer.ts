@@ -1,4 +1,5 @@
-import { hasC0, type SteerRecord, type SteerState } from "./types.ts";
+import { hasC0 } from "./c0.ts";
+import type { SteerRecord, SteerState } from "./task-types.ts";
 
 /** 一条任务上所有转向的计数：送达 = 进了 transcript（delivered + seen）；其余都算未送达。 */
 export interface SteerTally {

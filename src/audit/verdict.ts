@@ -1,3 +1,4 @@
+import type { ChildReport, ClaimCoverage, Deliverable } from "../core/delivery-types.ts";
 // 判词的**唯一实现**。core（在线，dispatch_list 面）与 audit（离线，session-audit 面）
 // 都到这里取答案：同一份证据 → 同一个判词。core 侧 deliverableOf 只是本文件的适配器
 // （src/audit/verdict-core.ts），不再有第二份判词链。
@@ -30,7 +31,6 @@ import {
   type CommandSegment,
 } from "../core/match.ts";
 import { toolClaimHit, toolNameOfClaim } from "../core/tool-calls.ts";
-import type { ChildReport, ClaimCoverage, Deliverable } from "../core/types.ts";
 import {
   ASSESSMENT_SIGNALS,
   CONCRETE_NUMBER_RE,

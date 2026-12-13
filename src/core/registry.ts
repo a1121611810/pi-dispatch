@@ -1,12 +1,9 @@
-import { deliverableVerdictOf } from "./child.ts";
-import {
-  isTerminal,
-  type ClaimCoverage,
-  type SteerState,
-  type TaskRecord,
-  type TaskStatus,
-  type WorktreeInfo,
-} from "./types.ts";
+import { deliverableVerdictOf } from "../audit/verdict-core.ts";
+import { failureNote, type ChildFailure } from "./child-failure.ts";
+import type { ClaimCoverage } from "./delivery-types.ts";
+import type { TaskRecord } from "./record-types.ts";
+import { isTerminal, type SteerState, type TaskStatus } from "./task-types.ts";
+import type { WorktreeInfo } from "./worktree-types.ts";
 
 // 状态机：queued 入队即存在；终态没有出边。
 // 往终态上写的迟到消息静默丢弃——竞态下这是常事，不报错。
@@ -35,7 +32,18 @@ export type TaskCommand =
   | { kind: "transition"; id: string; to: TaskStatus }
   | { kind: "stop"; id: string; reason: string }
   | { kind: "cancel-queued"; id: string; reason: string }
-  | { kind: "resolve-exit"; id: string; exitCode: number; detail?: string; notStarted?: boolean }
+  | {
+      kind: "resolve-exit";
+      id: string;
+      exitCode: number;
+      detail?: string;
+      notStarted?: boolean;
+      /**
+       * 宿主报的错（provider 错误码与消息）。pi 报错时进程仍以 0 退出——
+       * 没有这一项，「孩子没跑起来」会被记成 succeeded + absent。
+       */
+      failure?: ChildFailure;
+    }
   | { kind: "reconcile-lost"; id: string; reason: string }
   | {
       kind: "attach-worktree";
@@ -174,17 +182,28 @@ export function applyResolveExit(
     };
   }
   if (current.status === "running") {
+    // 宿主报了错 ⇒ 这一轮没跑成：终态是 failed，哪怕进程以 0 退出
+    // （pi 的 provider 报错就是这样退的）。死因进 stopReason，note 说清是哪一种。
+    const failure = command.failure;
+    const verdict = deliverablePatch(current);
     return {
-      to: command.exitCode === 0 ? "succeeded" : "failed",
+      to: failure ? "failed" : command.exitCode === 0 ? "succeeded" : "failed",
       patch: {
         // 判词对所有终态都落账（见 deliverablePatch）：failed 也有「交付了什么」要说
-        ...deliverablePatch(current),
+        ...verdict,
         // 孩子压根没起（建 worktree 失败 / 等名额被叫停）：startedAt 要清——
         // 记录里 startedAt 有值必须恒等于「孩子真起过」。
         ...(command.notStarted ? { startedAt: undefined } : {}),
         exitCode: command.exitCode,
         // 孩子自己非零退出：死因进 stopReason——errorMessage 第一行才可读（模型和调用方最先读它）
         ...(command.exitCode !== 0 && command.detail ? { stopReason: command.detail } : {}),
+        // 宿主报的错：死因落 stopReason（provider 错误码与消息），note 说清是哪种失败
+        ...(failure
+          ? {
+              ...(current.stopReason ? {} : { stopReason: failure.message }),
+              notes: [...(verdict.notes ?? []), failureNote(failure)],
+            }
+          : {}),
       },
     };
   }

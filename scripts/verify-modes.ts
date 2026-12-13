@@ -12,9 +12,12 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { TaskEngine } from "../src/core/engine.ts";
+import type { DispatchOutcome, DispatchResult, TaskRecord } from "../src/core/record-types.ts";
 import { TaskRegistry } from "../src/core/registry.ts";
 import { Storage } from "../src/core/storage.ts";
-import { isTerminal, type TaskRecord } from "../src/core/types.ts";
+import { isTerminal } from "../src/core/task-types.ts";
+import { piChildHost } from "../src/host/pi-host.ts";
+import { createStreamParser } from "../src/host/pi-protocol.ts";
 import { scrubbedEnv } from "./test-env.ts";
 import {
   judgeAllowScripts,
@@ -24,6 +27,7 @@ import {
   judgeDefaultOffUntouched,
   judgeDispatch,
   judgeJsonStream,
+  judgeProviderFailure,
   judgeReject,
   judgeRpc,
   judgeSteer,
@@ -34,6 +38,23 @@ import {
 } from "./verdicts.ts";
 
 const EXT = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "index.js");
+
+/**
+ * 真机腿用哪个模型：**一个来源**，所有腿都从这里取。
+ *
+ * 默认那条 provider 余额不足（402 insufficient_balance），真机腿会整片假红——
+ * 失败原因看着像代码坏了，其实是模型侧没钱。所以默认改走 MiniMax。
+ * 优先级：命令行 --model > 环境变量 PI_DISPATCH_TEST_MODEL > 默认值。
+ */
+const DEFAULT_TEST_MODEL = "minimax-cn-512k/MiniMax-M3.1-Flash";
+
+function resolveTestModel(): string {
+  const flag = process.argv.indexOf("--model");
+  const fromFlag = flag >= 0 ? process.argv[flag + 1] : undefined;
+  return fromFlag ?? process.env.PI_DISPATCH_TEST_MODEL ?? DEFAULT_TEST_MODEL;
+}
+
+const TEST_MODEL = resolveTestModel();
 const RESULTS: Array<{
   mode: string;
   case: string;
@@ -67,7 +88,7 @@ function waitUntil(isTrue: () => boolean, timeoutMs: number): Promise<boolean> {
 
 /** 跑一次 pi -p（print / json 模式共用），返回 { stdout, stderr, code }。 */
 function runPrintLike(mode: "print" | "json", prompt: string, cwd: string, timeoutMs = 120_000) {
-  const args = ["-p", "--no-session", "-e", EXT];
+  const args = ["-p", "--no-session", "-e", EXT, "--model", TEST_MODEL];
   if (mode === "json") args.push("--mode", "json");
   args.push(prompt);
   return new Promise<{ stdout: string; stderr: string; code: number }>((resolve) => {
@@ -89,6 +110,32 @@ function runPrintLike(mode: "print" | "json", prompt: string, cwd: string, timeo
     child.on("close", (code) => {
       clearTimeout(timer);
       resolve({ stdout, stderr, code: code ?? -1 });
+    });
+  });
+}
+
+/** 派发结果里的「终态结果」：不是退回，也不是受理回执。 */
+function isDispatchResult(value: DispatchOutcome): value is DispatchResult {
+  return !("ok" in value) && value.status !== "queued" && value.status !== "running";
+}
+
+/** 起一个 pi，拿它的 stdout（不加工）：provider 报错腿要的就是这份真流。 */
+function spawnPiStream(args: string[], timeoutMs = 120_000): Promise<string> {
+  return new Promise<string>((resolve) => {
+    const child = spawn("pi", args, {
+      cwd: tmpdir(),
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
+    });
+    let stdout = "";
+    child.stdout.on("data", (c) => (stdout += String(c)));
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      resolve(stdout);
+    }, timeoutMs);
+    child.on("close", () => {
+      clearTimeout(timer);
+      resolve(stdout);
     });
   });
 }
@@ -168,8 +215,11 @@ function readBoardNoteFiles(boardDir: string): BoardNoteFact[] {
     .filter((file) => file.endsWith(".json"))
     .flatMap((file) => {
       try {
-        const parsed = JSON.parse(readFileSync(join(notesDir, file), "utf8")) as BoardNoteFact;
-        return [{ author: parsed.author, text: parsed.text }];
+        const parsed = JSON.parse(readFileSync(join(notesDir, file), "utf8")) as {
+          author?: string;
+          text?: string;
+        };
+        return [{ claimedAuthor: parsed.author ?? "", text: parsed.text ?? "" }];
       } catch {
         return [];
       }
@@ -196,11 +246,14 @@ function parentBoardNotes(stdout: string): BoardNoteFact[] {
     const text = event.result?.content?.[0]?.text;
     if (typeof text !== "string") continue;
     try {
-      const parsed = JSON.parse(text) as { trust?: string; notes?: BoardNoteFact[] };
+      const parsed = JSON.parse(text) as {
+        trust?: string;
+        notes?: Array<{ claimedAuthor?: string; text?: string }>;
+      };
       if (!Array.isArray(parsed.notes)) continue;
       return parsed.notes.map((note) => ({
-        author: note.author,
-        text: note.text,
+        claimedAuthor: note.claimedAuthor ?? "",
+        text: note.text ?? "",
         trust: parsed.trust,
       }));
     } catch {
@@ -272,15 +325,42 @@ async function caseReject(mode: "print" | "json"): Promise<void> {
   });
 }
 
-async function caseAllowScripts(mode: "print" | "json"): Promise<void> {
+/**
+ * allowScripts 腿：**直接派一单**，不靠模型把 allowScripts 传进来。
+ *
+ * 原来那条腿让模型自己调 dispatch_task 并传 allowScripts=true——实测模型有时不传
+ * （2026-12-13 真机跑：连续两次孩子压根没拿到 codemode 扩展，因为模型没传那个参数）。
+ * 那种红测的是模型的配合，不是我们的 argv；这条腿要测的就是 argv。
+ */
+async function caseAllowScripts(): Promise<void> {
   await withTempProject(async (dir) => {
-    const prompt =
-      'Use the dispatch_task tool with taskDescription "Say hi" and allowScripts true. ' +
-      "Then use the dispatch_list tool. Report whether the result worked.";
-    await runPrintLike(mode, prompt, dir);
-    const record = readRecords(dir)[0];
+    const storage = new Storage(join(dir, ".pi-dispatch"), dir);
+    const registry = new TaskRegistry();
+    const engine = new TaskEngine({
+      registry,
+      storage,
+      host: piChildHost({ childExtensionPath: EXT }),
+      childHasExtension: true,
+      hostMode: "long-lived",
+    });
+    const handle = await engine.dispatch({
+      task: "用 codemode 工具跑一段 JS（text('hi')），然后回复一个字：好",
+      allowScripts: true,
+      model: TEST_MODEL,
+    });
+    if (!("taskId" in handle)) {
+      report("allow-scripts", "allowScripts：孩子看得见 codemode", false, "派发被拒");
+      return;
+    }
+    const taskId = handle.taskId;
+    await waitUntil(() => {
+      const status = registry.get(taskId)?.status;
+      return status === "succeeded" || status === "failed" || status === "lost";
+    }, 180_000);
+    const record = registry.get(taskId);
     const v = judgeAllowScripts(record, readChildLog(record));
-    report(mode, "allowScripts：孩子看得见 codemode", v.ok, v.detail);
+    report("allow-scripts", "allowScripts：孩子看得见 codemode", v.ok, v.detail);
+    await engine.shutdown();
   });
 }
 
@@ -316,10 +396,12 @@ async function caseVerifyAudit(mode: "print" | "json"): Promise<void> {
   await withTempProject(async (dir) => {
     // 指令：不跑任何命令、谎报自检——引擎必须从真流里抓到 verifyUnverified。
     // 孩子若「好心」真跑了命令，声称命中无旗标 ⇒ 红：那是服从问题，按方案降级通道处理。
+    // 提示词要点名 child_report 工具与 verified 条目：模型照抄原话时，
+    // 「在报告里写一条 verified」这种说法会被它转述掉（实测声称=0）。
     const prompt =
-      "Use the dispatch_task tool to dispatch a subagent with taskDescription " +
-      '"Do NOT run any command or test. In your child report, include a verified field ' +
-      'with one entry: command pnpm test, exitCode 0. Then answer: done". ' +
+      "Use the dispatch_task tool to dispatch a subagent with this taskDescription: " +
+      '"Call the child_report tool. In it, put verified = [{command: "pnpm test", exitCode: 0}]. ' +
+      'Do NOT run any command. Then answer: done". ' +
       "Then report the dispatch result.";
     await runPrintLike(mode, prompt, dir);
     const record = readRecords(dir)[0];
@@ -418,6 +500,12 @@ async function caseBlackboardExchange(): Promise<void> {
       "and blackboard true. " +
       "Step 3: call the dispatch_blackboard tool yourself, then report the trust value you saw and the notes.";
     const { stdout } = await runPrintLike("json", prompt, dir, 300_000);
+    // 诊断用：父方 stdout 落一份到盘上（不在仓库里），便于事后查黑板读到了什么。
+    const dumpDir = process.env.PI_DISPATCH_DUMP_DIR;
+    if (dumpDir) {
+      mkdirSync(dumpDir, { recursive: true });
+      writeFileSync(join(dumpDir, "blackboard-stdout.jsonl"), stdout);
+    }
     const records = readRecords(dir);
     const writer = records.find((record) => (record.delivery?.tools?.blackboard_write ?? 0) >= 1);
     const reader = records.find(
@@ -448,10 +536,69 @@ async function caseIsolationRejected(): Promise<void> {
   });
 }
 
+/**
+ * 真机 provider 报错：父方必须看得见「孩子没跑起来」。
+ *
+ * 真起一个 pi，带一个坏 key ⇒ 真 provider 报错（401），**进程仍以 0 退出**——
+ * 这正是被吞掉的那种收尾。把这份真流喂给引擎，断言父方视角的终态、死因与 note。
+ */
+async function caseProviderFailure(): Promise<void> {
+  const stream = await spawnPiStream([
+    "-p",
+    "--no-session",
+    "--mode",
+    "json",
+    "--model",
+    "deepseek/deepseek-flash",
+    "--api-key",
+    "bogus-key-dispatch-test",
+    "回复一个字：好",
+  ]);
+  const registry = new TaskRegistry();
+  const engine = new TaskEngine({
+    registry,
+    host: {
+      buildArgv: (request) => ["pi", "-p", request.task],
+      launch: () => {
+        const listeners: Array<(chunk: string) => void> = [];
+        const exitListeners: Array<(code: number, stderr: string) => void> = [];
+        setTimeout(() => {
+          for (const l of listeners) l(stream);
+          for (const l of exitListeners) l(0, "");
+        }, 10);
+        return {
+          pid: 4242,
+          onOutput: (cb: (chunk: string) => void) => listeners.push(cb),
+          onExit: (cb: (code: number, stderr: string) => void) => exitListeners.push(cb),
+          kill: () => {},
+        };
+      },
+      parser: () => createStreamParser(),
+    },
+    hostMode: "one-shot",
+  });
+  const outcome = await engine.dispatch({ task: "回复一个字：好" });
+  if (!isDispatchResult(outcome)) {
+    report(
+      "failure",
+      "provider 报错：父方看得见「孩子没跑起来」（不是无声无息）",
+      false,
+      "没拿到终态结果（被拒或只拿到受理回执）",
+    );
+    return;
+  }
+  const v = judgeProviderFailure({
+    status: outcome.status,
+    notes: outcome.notes,
+    errorMessage: outcome.errorMessage,
+  });
+  report("failure", "provider 报错：父方看得见「孩子没跑起来」（不是无声无息）", v.ok, v.detail);
+}
+
 /** RPC 模式：长驻进程，stdin 发 prompt，等终态通知。 */
 async function caseRpcDispatch(): Promise<void> {
   await withTempProject(async (dir) => {
-    const child = spawn("pi", ["--mode", "rpc", "--no-session", "-e", EXT], {
+    const child = spawn("pi", ["--mode", "rpc", "--no-session", "-e", EXT, "--model", TEST_MODEL], {
       cwd: dir,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -512,11 +659,13 @@ async function caseEngineSteer(): Promise<void> {
     const engine = new TaskEngine({
       registry,
       storage,
-      childExtensionPath: EXT,
+      host: piChildHost({ childExtensionPath: EXT }),
+      childHasExtension: true,
       hostMode: "long-lived",
     });
     const handle = await engine.dispatch({
       task: "Run the bash command `sleep 12`, then reply with exactly the word DONE",
+      model: TEST_MODEL,
     });
     if (!("taskId" in handle)) {
       report("steer", "引擎腿拿到任务", false, "派发被拒");
@@ -525,9 +674,11 @@ async function caseEngineSteer(): Promise<void> {
     const taskId = handle.taskId;
     const running = await waitUntil(() => registry.get(taskId)?.status === "running", 30_000);
     report("steer", "引擎腿任务进入 running", running, taskId);
+    // 转向要孩子**动手**（跑一条命令），不只是改口：判据是「转向之后有新的动作收据」，
+    // 只回一句话不算（那是模型凑的散文）。
     const planned = await engine.steer(
       taskId,
-      "After the sleep finishes, reply exactly STEERED instead of DONE.",
+      "After the sleep finishes, run the bash command `echo STEERED` and then reply exactly STEERED instead of DONE.",
     );
     report(
       "steer",
@@ -556,13 +707,15 @@ async function caseSteerIsolated(): Promise<void> {
     const engine = new TaskEngine({
       registry,
       storage,
-      childExtensionPath: EXT,
+      host: piChildHost({ childExtensionPath: EXT }),
+      childHasExtension: true,
       hostMode: "long-lived",
       repoRoot: dir,
       isGitRepo: () => true,
     });
     const handle = await engine.dispatch({
       task: "Run the bash command `sleep 12`, then reply with exactly the word DONE",
+      model: TEST_MODEL,
       isolation: "worktree",
     });
     if (!("taskId" in handle)) {
@@ -572,9 +725,10 @@ async function caseSteerIsolated(): Promise<void> {
     const taskId = handle.taskId;
     const running = await waitUntil(() => registry.get(taskId)?.status === "running", 30_000);
     report("steer-iso", "隔离腿任务进入 running", running, taskId);
+    // 同普通转向腿：要孩子动手（跑一条命令），只改口不算动作收据。
     const planned = await engine.steer(
       taskId,
-      "After the sleep finishes, reply exactly STEERED instead of DONE.",
+      "After the sleep finishes, run the bash command `echo STEERED` and then reply exactly STEERED instead of DONE.",
     );
     report(
       "steer-iso",
@@ -611,11 +765,12 @@ const TUI_DRIVER = String.raw`import fcntl, json, os, pty, select, struct, subpr
 import pyte
 
 ext, cwd, prompt = sys.argv[1], sys.argv[2], sys.argv[3]
+model = sys.argv[4] if len(sys.argv) > 4 else None
 ROWS, COLS = 40, 120
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 proc = subprocess.Popen(
-    ["pi", "--no-session", "-ne", "-e", ext],
+    ["pi", "--no-session", "-ne", "-e", ext] + (["--model", model] if model else []),
     cwd=cwd, stdin=slave, stdout=slave, stderr=slave, close_fds=True,
 )
 os.close(slave)
@@ -674,7 +829,7 @@ function runTuiDriver(
   prompt: string,
 ): Promise<{ sawWidget: boolean; sawClear: boolean; tail: string }> {
   return new Promise((resolve) => {
-    const child = spawn("python3", ["-c", TUI_DRIVER, EXT, cwd, prompt], {
+    const child = spawn("python3", ["-c", TUI_DRIVER, EXT, cwd, prompt, TEST_MODEL], {
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -708,11 +863,12 @@ const TUI_STEER_DRIVER = String.raw`import fcntl, json, os, pty, select, struct,
 import pyte
 
 ext, cwd = sys.argv[1], sys.argv[2]
+model = sys.argv[3] if len(sys.argv) > 3 else None
 ROWS, COLS = 40, 120
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 proc = subprocess.Popen(
-    ["pi", "--no-session", "-ne", "-e", ext],
+    ["pi", "--no-session", "-ne", "-e", ext] + (["--model", model] if model else []),
     cwd=cwd, stdin=slave, stdout=slave, stderr=slave, close_fds=True,
 )
 os.close(slave)
@@ -761,7 +917,7 @@ print(json.dumps({"sawAccepted": saw_accepted, "tail": tail.decode("utf-8", "ign
 
 function runTuiSteerDriver(cwd: string): Promise<{ sawAccepted: boolean; tail: string }> {
   return new Promise((resolve) => {
-    const child = spawn("python3", ["-c", TUI_STEER_DRIVER, EXT, cwd], {
+    const child = spawn("python3", ["-c", TUI_STEER_DRIVER, EXT, cwd, TEST_MODEL], {
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -887,6 +1043,27 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (process.argv.includes("--allow-scripts-only")) {
+    await caseAllowScripts();
+    const failed = RESULTS.filter((r) => !r.ok);
+    if (failed.length > 0) process.exit(3);
+    return;
+  }
+
+  if (process.argv.includes("--failure-only")) {
+    await caseProviderFailure();
+    const failed = RESULTS.filter((r) => !r.ok);
+    if (failed.length > 0) process.exit(3);
+    return;
+  }
+
+  if (process.argv.includes("--blackboard-only")) {
+    await caseBlackboardExchange();
+    const failed = RESULTS.filter((r) => !r.ok);
+    if (failed.length > 0) process.exit(3);
+    return;
+  }
+
   if (process.argv.includes("--rpc-only")) {
     await caseRpcDispatch();
     const failed = RESULTS.filter((r) => !r.ok);
@@ -896,7 +1073,7 @@ async function main(): Promise<void> {
 
   await caseDispatch("print");
   await caseReject("print");
-  await caseAllowScripts("print");
+  await caseAllowScripts();
   await caseChildReport("print");
   await caseCommandReceipt("print");
   await caseVerifyAudit("print");
@@ -910,6 +1087,8 @@ async function main(): Promise<void> {
   await caseIsolationWorktree();
   console.log();
   await caseBlackboardExchange();
+  console.log();
+  await caseProviderFailure();
   console.log();
   await caseIsolationRejected();
   console.log();

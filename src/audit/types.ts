@@ -1,7 +1,7 @@
-import type { ToolCallReceipt } from "../core/tool-calls.ts";
 // 会话审计的中间模型与结果形状。
 // 判词枚举直接复用 core 的那一份——五档只许有一个定义处。
-import type { ChildReport, Deliverable } from "../core/types.ts";
+import type { ChildReport, Deliverable } from "../core/delivery-types.ts";
+import type { ToolCallReceipt } from "../core/tool-calls.ts";
 
 /**
  * 命令自述的声称强度，三态：

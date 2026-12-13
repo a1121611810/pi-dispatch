@@ -85,12 +85,18 @@ export function countBreakpointEntries(text: string): number {
   return (body.match(/^\s*feature:/gm) ?? []).length;
 }
 
-/** 新增的豁免条目覆盖了哪些文件（结构化清单里的 files: [...] 一行）。 */
+/**
+ * 新增的豁免条目覆盖了哪些文件（结构化清单里的 files: [...]）。
+ *
+ * 整段文本一起扫：**多行**写法（`files: [` 换行再列文件）也要认。
+ * 之前按行扫，多行数组被拆散后每行单独匹配、正则永远配不上闭合的 `]`，
+ * 于是那条豁免其实一直没生效——而格式化器还会把长数组折行，
+ * 所以「按行扫」等于「豁免只在文件碰巧排在一行时才生效」。
+ */
 export function uncoveredFilesFromDiff(added: string[]): string[] {
   const out: string[] = [];
-  for (const line of added) {
-    const match = line.match(/files:\s*\[([^\]]*)\]/);
-    if (!match) continue;
+  const text = added.join("\n");
+  for (const match of text.matchAll(/files:\s*\[([^\]]*)\]/g)) {
     const group = match[1] ?? "";
     for (const quoted of group.matchAll(/"([^"]+)"/g)) {
       if (quoted[1]) out.push(quoted[1]);

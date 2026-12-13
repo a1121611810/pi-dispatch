@@ -1834,7 +1834,7 @@ test("claude：缺 id 的 tool_use 不参与配对", () => {
   assert.deepEqual(result.events, []);
 });
 
-test("pi：上游截断旗要带出来（core 的 20 条窗口）", () => {
+test("pi：离线不再继承在线的窗口（25 条命令全收），截断只由离线自己的上限决定", () => {
   const lines: string[] = [];
   for (let i = 0; i < 25; i++) {
     lines.push(
@@ -1854,11 +1854,18 @@ test("pi：上游截断旗要带出来（core 的 20 条窗口）", () => {
     }),
   );
   const normalized = normalizePi(lines);
-  assert.equal(normalized.commandsTruncated, true, "25 条命令超过 core 的 20 条窗口");
-  const result = audit(normalized.events, normalized.report, {
-    commandsTruncated: normalized.commandsTruncated,
-  });
-  assert.equal(result.truncated, true, "上游截断要并进判词");
+  // 在线窗口不再烙进离线归一化：25 条命令一条不少。
+  assert.equal(normalized.commandsTruncated, false, "上游截断旗不该再出现");
+  assert.equal(
+    normalized.events.filter((event) => event.kind === "tool" && event.name === "bash").length,
+    25,
+    "25 条命令全收",
+  );
+  // 要收紧是离线自己的事：--max 20 ⇒ 命令维截断。
+  const tight = audit(normalized.events, normalized.report, { maxReceipts: 20 });
+  assert.equal(tight.truncated, true, "--max 20 ⇒ 命令维截断");
+  const loose = audit(normalized.events, normalized.report, { maxReceipts: Infinity });
+  assert.equal(loose.truncated, false, "不限 ⇒ 不截断");
 });
 
 // ── kimi：wire 1.3–1.5 ─────────────────────────────────────────────────────

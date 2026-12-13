@@ -20,8 +20,9 @@ import {
   type DivergenceFacts,
 } from "../scripts/verdict-baseline.ts";
 import type { BaselineRow, TruthReceipts } from "../scripts/verdict-baseline.ts";
-import { deliverableOf } from "../src/core/child.ts";
-import type { ChildReport, TaskRecord } from "../src/core/types.ts";
+import { deliverableOf } from "../src/audit/verdict-core.ts";
+import type { ChildReport } from "../src/core/delivery-types.ts";
+import type { TaskRecord } from "../src/core/record-types.ts";
 
 // ── 夹具原料 ────────────────────────────────────────────────────────────────
 

@@ -127,9 +127,11 @@ export const UNCOVERABLE: Uncovered[] = [
     files: [
       "src/core/child.ts",
       "src/core/engine.ts",
-      "src/core/storage.ts",
-      "src/core/types.ts",
       "src/core/gates.ts",
+      "src/core/record-types.ts",
+      "src/core/storage.ts",
+      "src/core/task-types.ts",
+      "src/core/worktree-types.ts",
     ],
   },
   {
@@ -381,7 +383,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "C0 字符类不许收窄",
-    file: "src/core/types.ts",
+    file: "src/core/c0.ts",
     from: "const C0_RE = /[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F]/;",
     to: "const C0_RE = /[\\u0000-\\u0008]/;",
     test: "test/core-logic.test.ts",
@@ -550,8 +552,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "队列只起本会话有入参的任务（别家的排队任务不卡住本会话）",
     file: "src/core/engine.ts",
-    from: '        .find((r) => r.status === "queued" && !this.#claimed.has(r.id) && this.#inputs.has(r.id));',
-    to: '        .find((r) => r.status === "queued" && !this.#claimed.has(r.id));',
+    from: "      const input = this.#inputs.get(record.id);\n      if (!input) continue;",
+    to: "      const input = this.#inputs.get(record.id);\n      if (false) continue;",
     test: "test/engine.test.ts",
     red: "引擎：别家会话的排队任务不卡住本会话的队列",
     redKeyword: "capture.argvs.length === 1",
@@ -607,8 +609,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "退出码 0 是成了",
     file: "src/core/registry.ts",
-    from: '      to: command.exitCode === 0 ? "succeeded" : "failed",',
-    to: '      to: command.exitCode === 1 ? "succeeded" : "failed",',
+    from: '      to: failure ? "failed" : command.exitCode === 0 ? "succeeded" : "failed",',
+    to: '      to: failure ? "failed" : command.exitCode === 1 ? "succeeded" : "failed",',
     test: "test/core-logic.test.ts",
     red: "状态机：queued → running → succeeded 走通",
     why: "跑成功却记成失败",
@@ -654,7 +656,7 @@ const CASES: Breakpoint[] = [
   {
     feature: "卡住要两条同时成立（有在飞工具就不算）",
     file: "src/core/activity.ts",
-    from: "    if (this.#toolOpen > 0) return false;",
+    from: "    if (this.#openTools() > 0) return false;",
     to: "    if (false) return false;",
     test: "test/child.test.ts",
     red: "卡住：有在飞的工具调用 ⇒ 不卡住（正在等慢工具）",
@@ -673,7 +675,7 @@ const CASES: Breakpoint[] = [
   // ── 收件 ────────────────────────────────────────────────────────────────
   {
     feature: "正文取最后一段",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "  acc.text = parts",
     to: "  acc.text ||= parts",
     test: "test/child.test.ts",
@@ -682,7 +684,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "报告三档优先（structuredContent 最优先）",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "  const candidate = (message.structuredContent ??",
     to: "  const candidate = (undefined ??",
     test: "test/child.test.ts",
@@ -691,7 +693,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "路径只取 args.path",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: '  if (typeof path !== "string" || !path) return undefined;',
     to: "  if (!path) return undefined;",
     test: "test/child.test.ts",
@@ -720,7 +722,7 @@ const CASES: Breakpoint[] = [
   // ── 留痕 ────────────────────────────────────────────────────────────────
   {
     feature: "桶名编码照抄 pi",
-    file: "src/core/storage.ts",
+    file: "src/core/storage/paths.ts",
     from: '  return `--${projectRoot.replaceAll(/^\\//g, "").replaceAll(/[\\\\/:\\s]+/g, "-")}--`;',
     to: '  return `--${projectRoot.replaceAll(/^\\//g, "").replaceAll(/[\\\\/:\\s]+/g, "_")}--`;',
     test: "test/storage.test.ts",
@@ -729,7 +731,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "编号里的 / \\ .. 要拒",
-    file: "src/core/storage.ts",
+    file: "src/core/storage/paths.ts",
     from: '  if (taskId.includes("/") || taskId.includes("\\\\") || taskId.includes("..")) return false;',
     to: '  if (taskId.includes("/")) return false;',
     test: "test/storage.test.ts",
@@ -793,7 +795,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "ps 输出锁 locale",
-    file: "src/core/storage.ts",
+    file: "src/core/storage/probe.ts",
     from: '  return { ...process.env, LC_ALL: "C" };',
     to: "  return process.env;",
     test: "test/storage.test.ts",
@@ -802,27 +804,110 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "不存在的 pid 判死",
-    file: "src/core/storage.ts",
+    file: "src/core/storage/probe.ts",
     from: '    return (error as NodeJS.ErrnoException).code === "EPERM";',
     to: "    return true;",
     test: "test/storage.test.ts",
     red: "进程存活：不存在的 pid 是死的",
     why: "死掉的进程被当成活着，孤儿任务永远不回收",
   },
+  {
+    feature: "活着的 pid 判活（探针搬家后的钉子）",
+    file: "src/core/storage/probe.ts",
+    from: "    process.kill(pid, 0);\n    return true;",
+    to: "    process.kill(pid, 0);\n    return false;",
+    test: "test/storage.test.ts",
+    red: "进程存活：自己的 pid 活着",
+    why: "存活判定住在 core/storage/probe.ts——把它挪回存储类或改掉，父子会话的失联判定就跟着坏",
+  },
+
+  // ── 孩子没跑起来（provider 报错） ───────────────────────────────────────
+  {
+    feature: "宿主认出 pi 的错误收尾",
+    file: "src/host/pi-protocol.ts",
+    from: '  if (message.stopReason === "error" && typeof message.errorMessage === "string") {',
+    to: "  if (false) {",
+    test: "test/child-failure.test.ts",
+    red: "在线面：孩子没跑起来 ⇒ 终态 failed + 死因 + note（判词仍是 absent）",
+    why: "pi 的 provider 报错时进程仍以 0 退出——认不出错误形态，「孩子没跑起来」就被记成 succeeded",
+  },
+  {
+    feature: "终态是 failed（不是 succeeded）",
+    file: "src/core/registry.ts",
+    from: '      to: failure ? "failed" : command.exitCode === 0 ? "succeeded" : "failed",',
+    to: '      to: command.exitCode === 0 ? "succeeded" : "failed",',
+    test: "test/child-failure.test.ts",
+    red: "在线面：孩子没跑起来 ⇒ 终态 failed + 死因 + note（判词仍是 absent）",
+    why: "退出码 0 被当成成功 ⇒ 父方看到的是「成了，但什么都没交」",
+  },
+  {
+    feature: "死因落 stopReason（provider 错误码与消息）",
+    file: "src/core/registry.ts",
+    from: "              ...(current.stopReason ? {} : { stopReason: failure.message }),",
+    to: "              ...(current.stopReason ? {} : {}),",
+    test: "test/child-failure.test.ts",
+    red: "在线面：孩子没跑起来 ⇒ 终态 failed + 死因 + note（判词仍是 absent）",
+    why: "账上只有「失败」两个字，没有失败原因——父方查不出是哪家 provider 报的什么错",
+  },
+  {
+    feature: "note 说清「孩子没能开工」",
+    file: "src/core/registry.ts",
+    from: "              notes: [...(verdict.notes ?? []), failureNote(failure)],",
+    to: "              notes: [...(verdict.notes ?? [])],",
+    test: "test/child-failure.test.ts",
+    red: "在线面：孩子没跑起来 ⇒ 终态 failed + 死因 + note（判词仍是 absent）",
+    why: "只有 failed 与 absent ⇒ 父方分不出「孩子没干活」与「孩子没能开工」",
+  },
+  {
+    feature: "区分：干了活是 runtime，没干是 startup",
+    file: "src/core/child-failure.ts",
+    from: '  return { kind: input.didWork ? "runtime" : "startup", message };',
+    to: '  return { kind: "startup", message };',
+    test: "test/child-failure.test.ts",
+    red: "区分：干了活 = runtime，没干 = startup",
+    why: "跑了一半挂掉的与根本没开跑的混成一类 ⇒ note 会冤枉孩子",
+  },
+  {
+    feature: "离线面给同一个答案（同一条 note）",
+    file: "src/bin/session-audit.ts",
+    from: "    if (failure) result.notes.push(failureNote(failure));",
+    to: "    if (failure) void failure;",
+    test: "test/child-failure.test.ts",
+    red: "离线面：同一份流给同一个答案（absent + 同一条 note）",
+    why: "在线面说「没能开工」、离线面不吱声 ⇒ 同一份日志两个答案",
+  },
 
   // ── 适配 ────────────────────────────────────────────────────────────────
   {
-    feature: "宽档开 allowScripts 也带上 codemode",
-    file: "src/core/child.ts",
-    from: '  if (options.allowScripts) argv.push("-e", "builtin:codemode");',
-    to: "  void options.allowScripts;",
+    feature: "宽档开 allowScripts：把 codemode 装进孩子",
+    file: "src/host/pi-protocol.ts",
+    from: '    argv.push("-e", "builtin:codemode");',
+    to: "    void 0;",
     test: "test/child.test.ts",
-    red: "拼命令：allowScripts 在宽档不收窄（不能把 bash/edit/write 砍掉）",
+    red: "拼命令：allowScripts 时带 -e builtin:codemode（不是「内建:」）",
     why: "子代理看不见 codemode，写了脚本也调不到",
   },
   {
+    feature: "宽档开 allowScripts：用增量语义激活 codemode",
+    file: "src/host/pi-protocol.ts",
+    from: '      argv.push("--tools", "+codemode");',
+    to: '      argv.push("--tools", "codemode");',
+    test: "test/child.test.ts",
+    red: "拼命令：allowScripts 必须激活 codemode（-e 只装进来，工具注册为 inactive）",
+    why: "增量语义变成白名单 ⇒ 孩子的默认工具被砍掉，codemode 反而看不见",
+  },
+  {
+    feature: "--tools 的增量语义有版本门",
+    file: "src/host/pi-protocol.ts",
+    from: '    if (options.readOnly !== "strict" && supportsToolModifiers(options.piVersion)) {',
+    to: "    if (false) {",
+    test: "test/child.test.ts",
+    red: "拼命令：--tools +codemode 有版本门（1.1.0 之前不认 + 语法，发了会把工具全砍掉）",
+    why: "老 pi 把 +codemode 当工具名 ⇒ 白名单里没有能用的工具 ⇒ 孩子一个工具都没有",
+  },
+  {
     feature: "只读档 + allowScripts：名单里带上 codemode",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: '    ...(options.allowScripts ? ["codemode"] : []),',
     to: "    ...([] as string[]),",
     test: "test/child.test.ts",
@@ -997,7 +1082,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "工具通道的报告也规范化",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: `  if (candidate && typeof candidate.summary === "string") {
     acc.toolReport = normalizeReport(candidate);`,
     to: `  if (candidate && typeof candidate.summary === "string") {
@@ -1047,7 +1132,7 @@ const CASES: Breakpoint[] = [
   // ── verified × commands 对质 ────────────────────────────────────────────
   {
     feature: "收据记 bash 命令",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "    const command = commandOf(name, event.args);",
     to: "    const command = undefined;",
     test: "test/child.test.ts",
@@ -1056,7 +1141,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "verified 回执规范化",
-    file: "src/core/child.ts",
+    file: "src/core/child-contract.ts",
     from: '          .filter((v) => typeof v?.command === "string")',
     to: "          .filter(() => true)",
     test: "test/child.test.ts",
@@ -1216,7 +1301,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "回执扩展要装进孩子（-e）",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: '  if (options.childExtensionPath) argv.push("-e", options.childExtensionPath);',
     to: '  if (false) argv.push("-e", options.childExtensionPath);',
     test: "test/child.test.ts",
@@ -1225,7 +1310,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "strict 档也要留回执工具",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: `    ...READ_ONLY_TOOLS,
     CHILD_REPORT_TOOL_NAME,`,
     to: `    ...READ_ONLY_TOOLS,`,
@@ -1235,7 +1320,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "正文只从 assistant 分派",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: [
       '  if (event.message.role === "assistant") {',
       "    takeAssistant(event.message, acc);",
@@ -1270,7 +1355,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "契约里的工具名不能漂",
-    file: "src/core/child.ts",
+    file: "src/core/child-contract.ts",
     from: "  `Before finishing, deliver a child report — preferably by calling the ${CHILD_REPORT_TOOL_NAME} tool",
     to: "  `Before finishing, deliver a child report — preferably by calling the child_reportX tool",
     test: "test/child.test.ts",
@@ -1279,7 +1364,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "契约反话钉不能松",
-    file: "src/core/child.ts",
+    file: "src/core/child-contract.ts",
     from: "If it is uniformly positive, the parent treats the whole report as not delivered.",
     to: "If it is positive throughout, the parent accepts it.",
     test: "test/child.test.ts",
@@ -1288,7 +1373,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "why 条件句不能丢",
-    file: "src/core/child.ts",
+    file: "src/core/child-contract.ts",
     from: "if your instructions contained a <pi-dispatch-why> block, take it as input",
     to: "if your instructions contained a <pi-dispatch-why> block, ignore it",
     test: "test/child.test.ts",
@@ -1297,7 +1382,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "schema 三段必填",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: '  required: ["summary", "why", "assessment"],',
     to: '  required: ["summary"],',
     test: "test/child.test.ts",
@@ -1306,7 +1391,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "报告散文段 2KB 截断",
-    file: "src/core/child.ts",
+    file: "src/core/child-contract.ts",
     from: "    summary: clipReportProse(parsed.summary),",
     to: "    summary: parsed.summary,",
     test: "test/child.test.ts",
@@ -1459,7 +1544,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "用量逐轮累加（不是最后一条）",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "    acc.usageTotal = addUsage(acc.usageTotal, usage);",
     to: "    acc.usageTotal = usage;",
     test: "test/child.test.ts",
@@ -1872,8 +1957,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "引擎把 worktree 当 cwd",
     file: "src/core/engine.ts",
-    from: "return this.#spawn(argv, env, { cwd: worktree.path });",
-    to: "return this.#spawn(argv, env);",
+    from: "    if (worktree) spec.cwd = worktree.path;",
+    to: "    if (false) spec.cwd = worktree.path;",
     test: "test/engine.test.ts",
     red: "引擎：isolation 的 spawn 收到 cwd=worktree 路径",
     why: "隔离开的孩子还在父方目录里干活，改动踩到父方的工作区",
@@ -1881,8 +1966,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "默认关不传 spawn 第三参",
     file: "src/core/engine.ts",
-    from: "return this.#spawn(argv, env);",
-    to: 'return this.#spawn(argv, env, { cwd: worktree?.path ?? "" });',
+    from: "    const spec: ChildSpec = { argv, env };",
+    to: '    const spec: ChildSpec = { argv, env, cwd: "" };',
     test: "test/engine.test.ts",
     red: "golden：默认关——spawn 无第三参",
     why: "默认关也硬塞一个 cwd——孩子落进一个不存在的目录",
@@ -2135,7 +2220,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "strict 白名单收编黑板工具",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "...(options.blackboard ? [BLACKBOARD_READ, BLACKBOARD_WRITE] : [])",
     to: "...([] as string[])",
     test: "test/child.test.ts",
@@ -2144,7 +2229,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "黑板写不算跑过命令",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: 'if (toolName !== "bash") return undefined;',
     to: 'if (toolName === "bash") return undefined;',
     test: "test/child.test.ts",
@@ -2493,7 +2578,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "queue_update 是 queued 证据",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: [
       '  if (event.type === "queue_update") {',
       "    takeSteerEvent(event, acc, lineNo);",
@@ -2595,7 +2680,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "回显必须有同 seq 的队列证据",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "  if (!acc.queuedSteers.some((entry) => entry.seq === seq)) return;",
     to: "  if (false) return;",
     test: "test/child.test.ts",
@@ -2840,7 +2925,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "增量用量与终局口径一致（createStreamParser）",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "    acc.usageTotal = addUsage(acc.usageTotal, usage);",
     to: "    acc.usageTotal = usage;",
     test: "test/child.test.ts",
@@ -2849,7 +2934,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "增量用量跨 chunk 的半行不丢（createStreamParser）",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: '      consumeLine(buffer.slice(0, index));\n      buffer = buffer.slice(index + 1);\n      index = buffer.indexOf("\\n");\n    }\n    if (final && buffer !== "") {',
     to: '      consumeLine(buffer.slice(0, index));\n      buffer = "";\n      index = buffer.indexOf("\\n");\n    }\n    if (final && buffer !== "") {',
     test: "test/child.test.ts",
@@ -2858,7 +2943,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "只认 assistant 的 message_end（createStreamParser）",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: [
       '  if (event.message.role === "user") {',
       "    takeSteerEvent(event, acc, lineNo);",
@@ -3158,7 +3243,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "降级后的档位进 --model 后缀（buildPiArgv）",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "    const modelArg = thinking ? `${model}:${thinking}` : model;",
     to: "    const modelArg = model;",
     test: "test/child.test.ts",
@@ -3167,7 +3252,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "没给档位时不拼后缀（buildPiArgv）",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "    const modelArg = thinking ? `${model}:${thinking}` : model;",
     to: '    const modelArg = `${model}:${thinking ?? "high"}`;',
     test: "test/child.test.ts",
@@ -3217,7 +3302,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "没给 model 时用会话模型查目录（effectiveModel）",
-    file: "src/core/child.ts",
+    file: "src/core/model.ts",
     from: "  const model = nonEmpty(options.model) ?? nonEmpty(options.sessionModel);",
     to: "  const model = nonEmpty(options.model);",
     test: "test/thinking.test.ts",
@@ -3227,7 +3312,7 @@ const CASES: Breakpoint[] = [
   // ── 成本控制：前缀稳定化（§2.3） ────────────────────────────────────────
   {
     feature: "附加块恒定（buildPiArgv）",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: '  argv.push("--append-system-prompt", CONTRACT_BLOCK);',
     to: '  argv.push("--append-system-prompt", CONTRACT_BLOCK + (options.why ?? ""));',
     test: "test/child.test.ts",
@@ -3236,7 +3321,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "why 进 user message（buildUserMessage）",
-    file: "src/core/child.ts",
+    file: "src/core/child-contract.ts",
     from: '    options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",',
     to: '    "",',
     test: "test/child.test.ts",
@@ -3245,7 +3330,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "隔离契约进 user message（buildUserMessage）",
-    file: "src/core/child.ts",
+    file: "src/core/child-contract.ts",
     from: '    options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : "",',
     to: '    "",',
     test: "test/child.test.ts",
@@ -3254,7 +3339,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "user message 顺序是 任务 → why → 隔离契约",
-    file: "src/core/child.ts",
+    file: "src/core/child-contract.ts",
     from:
       "    options.task,\n" +
       '    options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",\n' +
@@ -3269,7 +3354,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "没有 why 也没有隔离时 user message == 任务原文（buildUserMessage）",
-    file: "src/core/child.ts",
+    file: "src/core/child-contract.ts",
     from: "    options.task,",
     to: "    `${options.task}\\n`,",
     test: "test/child.test.ts",
@@ -3278,7 +3363,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "附加块逐字节冻结（CONTRACT_BLOCK）",
-    file: "src/core/child.ts",
+    file: "src/core/child-contract.ts",
     from: 'export const CONTRACT_BLOCK = [SUBAGENT_CONTEXT_BLOCK, REPORT_CONTRACT_BLOCK].join("\\n");',
     to: 'export const CONTRACT_BLOCK = [SUBAGENT_CONTEXT_BLOCK, REPORT_CONTRACT_BLOCK].join("\\n\\n");',
     test: "test/child.test.ts",
@@ -3287,7 +3372,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "user message 逐字节冻结（buildUserMessage 的分隔符）",
-    file: "src/core/child.ts",
+    file: "src/core/child-contract.ts",
     from: '    .filter(Boolean)\n    .join("\\n\\n");',
     to: '    .filter(Boolean)\n    .join("\\n");',
     test: "test/child.test.ts",
@@ -3296,7 +3381,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "理由里的 XML 实体被转义（buildUserMessage）",
-    file: "src/core/child.ts",
+    file: "src/core/child-contract.ts",
     from: '    options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",',
     to: '    options.why ? `<pi-dispatch-why>${options.why}</pi-dispatch-why>` : "",',
     test: "test/child.test.ts",
@@ -3342,7 +3427,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "tracker 累加总额也记明细",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "    acc.turns.push(turnUsageOf(usage));",
     to: "    /* 不记明细 */",
     test: "test/child.test.ts",
@@ -3480,7 +3565,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "读过不算改过（读类工具不进收据）",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "  if (!WRITE_TOOLS.includes(toolName)) return undefined;",
     to: "  if (false) return undefined;",
     test: "test/child.test.ts",
@@ -3616,7 +3701,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "失败的工具调用不算碰过（路径与命令同构）",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: '      if (outcome.outcome === "ok") recordPath(pending.path, acc);',
     to: '      if (outcome.outcome !== "unknown") recordPath(pending.path, acc);',
     test: "test/child.test.ts",
@@ -3625,7 +3710,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "没有 end 的调用不算碰过（结局未知）",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "    if (callId !== undefined && (path !== undefined || command !== undefined)) {",
     to: "    if (path !== undefined) recordPath(path, acc);\n    if (callId !== undefined && (path !== undefined || command !== undefined)) {",
     test: "test/child.test.ts",
@@ -3634,7 +3719,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "孤儿 start 置截断位（证据丢了不是没做过）",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "    if (pending.path !== undefined) danglingPath = true;",
     to: "    if (false) danglingPath = true;",
     test: "test/child.test.ts",
@@ -3688,7 +3773,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "收据只认写类工具白名单",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "  if (!WRITE_TOOLS.includes(toolName)) return undefined;",
     to: "  if (READ_ONLY_TOOLS.includes(toolName)) return undefined;",
     test: "test/child.test.ts",
@@ -3870,9 +3955,9 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "末次结局为准（跑通覆盖跑挂）",
-    file: "src/core/child.ts",
-    from: "  acc.outcomes.set(command, {",
-    to: "  if (prev !== undefined) return;\n  acc.outcomes.set(command, {",
+    file: "src/core/evidence/receipts.ts",
+    from: "      outcomes.set(command, {",
+    to: "      if (prev !== undefined) return;\n      outcomes.set(command, {",
     test: "test/child.test.ts",
     red: "自检对质：先失败后跑通，末次结局为准",
     redKeyword: "跑通后失败记录要撤掉",
@@ -3880,9 +3965,9 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "掩码过的「成功」不清失败记录",
-    file: "src/core/child.ts",
-    from: '  if (prev?.outcome === "failed" && outcome.outcome === "ok" && hasMaskingSeparator(command))\n    return;',
-    to: "  if (false) return;",
+    file: "src/core/evidence/receipts.ts",
+    from: '      if (prev?.outcome === "failed" && outcome.outcome === "ok" && hasMaskingSeparator(command))\n        return;',
+    to: "      if (false) return;",
     test: "test/child.test.ts",
     red: "自检对质：同一条掩码命令跑挂了，掩码过的「成功」洗不掉它",
     redKeyword: "掩码的成功不算数",
@@ -3890,7 +3975,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "pi 的真实退出码进命令收据",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: '  const exitCode =\n    typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 255 ? raw : undefined;',
     to: "  const exitCode = undefined;",
     test: "test/child.test.ts",
@@ -3900,7 +3985,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "报错的执行不带 0 码",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: '    return { ...(exitCode !== undefined && exitCode !== 0 ? { exitCode } : {}), outcome: "failed" };',
     to: '    return { ...(exitCode !== undefined ? { exitCode } : {}), outcome: "failed" };',
     test: "test/child.test.ts",
@@ -3910,7 +3995,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "结局未知不产路径收据",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: '      if (outcome.outcome === "ok") recordPath(pending.path, acc);',
     to: '      if (outcome.outcome !== "failed") recordPath(pending.path, acc);',
     test: "test/child.test.ts",
@@ -4065,7 +4150,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "缺 toolCallId 时记结局未知",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "      if (path !== undefined) acc.lostPath = true;",
     to: "      if (false) acc.lostPath = true;",
     test: "test/child.test.ts",
@@ -5339,7 +5424,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "child：末尾没有换行的半行也要冲刷",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: '    if (final && buffer !== "") {',
     to: '    if (false && buffer !== "") {',
     test: "test/child.test.ts",
@@ -5665,7 +5750,7 @@ const CASES: Breakpoint[] = [
   // ── playbook（「学」模块）─────────────────────────────────────────────
   {
     feature: "playbook 块领头（user message 顺序）",
-    file: "src/core/child.ts",
+    file: "src/core/child-contract.ts",
     from: '  return [\n    options.playbook\n      ? `<pi-dispatch-playbook>\\n${PLAYBOOK_BLOCK_HEADER}\\n${escapeXmlText(options.playbook)}\\n</pi-dispatch-playbook>`\n      : "",\n    options.task,',
     to: '  return [\n    options.task,\n    options.playbook\n      ? `<pi-dispatch-playbook>\\n${PLAYBOOK_BLOCK_HEADER}\\n${escapeXmlText(options.playbook)}\\n</pi-dispatch-playbook>`\n      : "",',
     test: "test/child.test.ts",
@@ -5674,7 +5759,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "playbook 块转义（不许伪造块边界）",
-    file: "src/core/child.ts",
+    file: "src/core/child-contract.ts",
     from: "      ? `<pi-dispatch-playbook>\\n${PLAYBOOK_BLOCK_HEADER}\\n${escapeXmlText(options.playbook)}\\n</pi-dispatch-playbook>`",
     to: "      ? `<pi-dispatch-playbook>\\n${PLAYBOOK_BLOCK_HEADER}\\n${options.playbook}\\n</pi-dispatch-playbook>`",
     test: "test/child.test.ts",
@@ -5829,7 +5914,9 @@ const CASES: Breakpoint[] = [
     feature: "重刷产物逐字节可复现（不写时间戳）",
     file: "src/playbook/format.ts",
     from: "    ? `<!-- 统计自 ${stats.totalRecords} 条派发记录 · ${stats.groups.length} 组 -->\\n`",
-    to: "    ? `<!-- 统计自 ${stats.totalRecords} 条派发记录 · ${stats.groups.length} 组 · ${Date.now()} -->\\n`",
+    // 变异用随机数而不是 Date.now()：两次重刷落在同一毫秒时，时间戳不变 ⇒ 变异不可观测
+    // （实测 survived：整份测试文件里别的用例先跑，跨过了毫秒边界才红）。
+    to: "    ? `<!-- 统计自 ${stats.totalRecords} 条派发记录 · ${stats.groups.length} 组 · ${Math.random()} -->\\n`",
     test: "test/playbook.test.ts",
     red: "refresh：从记录蒸出手册——统计条目落盘，二次重刷逐字节相同",
     why: "文件里塞时间戳 ⇒ 同样的记录刷两次字节不同，注入前缀漂移、缓存断",
@@ -5910,7 +5997,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "规则 4：在线侧只记可归因的重定向目标",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: "          if (target.known) recordPath(target.path, acc);",
     to: "          recordPath(target.path, acc);",
     test: "test/child.test.ts",
@@ -5919,7 +6006,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "规则 4：在线侧要求整串退 0（结局无码不产写盘收据）",
-    file: "src/core/child.ts",
+    file: "src/host/pi-protocol.ts",
     from: '      if (outcome.outcome === "ok" && outcome.exitCode === 0) {',
     to: '      if (outcome.outcome === "ok") {',
     test: "test/child.test.ts",
@@ -5956,8 +6043,8 @@ const CASES: Breakpoint[] = [
   // ── 工具调用收据（黑板类）：第三维收据 ──────────────────────────────────────
   {
     feature: "黑板工具调用跑通 ⇒ 产工具调用收据",
-    file: "src/core/child.ts",
-    from: "      const receipt = toolReceiptOf(pendingTool.name, outcome.outcome, pendingTool.args);",
+    file: "src/core/evidence/receipts.ts",
+    from: "      const receipt = toolReceiptOf(name, outcome, args);",
     to: "      const receipt = undefined as ToolCallReceipt | undefined;",
     test: "test/tool-call-receipts.test.ts",
     red: "收件：黑板写入跑通 ⇒ 工具调用收据进账（带参数）",
@@ -5993,11 +6080,221 @@ const CASES: Breakpoint[] = [
   {
     feature: "离线面按同一份口径收工具调用收据",
     file: "src/audit/receipts.ts",
-    from: '      const receipt = toolReceiptOf(event.name, event.toolOutcome ?? "unknown", event.input.args);',
-    to: '      const receipt = toolReceiptOf(event.name, "unknown", event.input.args);',
+    from: '      sink.noteToolCall(event.name, event.input.args, event.toolOutcome ?? "unknown");',
+    to: '      sink.noteToolCall(event.name, event.input.args, "unknown");',
     test: "test/tool-call-receipts.test.ts",
     red: "三处一致：同一段流 ⇒ 在线与离线给同一个判词、同一份收据",
     why: "离线面不收工具收据 ⇒ 同一份证据两个答案（在线核上了、离线核不上）",
+  },
+  {
+    feature: "运行期依赖无环（值 import 图不许成环）",
+    file: "src/core/match.ts",
+    from: "export const VERIFIED_COMMAND_MAX_CHARS = 200;",
+    to: 'export const VERIFIED_COMMAND_MAX_CHARS = 200;\nimport "./child.ts";',
+    test: "test/runtime-dag.test.ts",
+    red: "运行期依赖无环：src 的值 import 图里没有环",
+    why: "值依赖成环 ⇒ 模块加载顺序互相等，初始化时机开始看运气",
+  },
+  {
+    feature: "core 不许依赖 index / tui / playbook",
+    file: "src/core/match.ts",
+    from: "export const VERIFIED_COMMAND_MAX_CHARS = 200;",
+    to: 'export const VERIFIED_COMMAND_MAX_CHARS = 200;\nimport "../index.ts";',
+    test: "test/runtime-dag.test.ts",
+    red: "依赖方向：core 不许依赖 index / tui / playbook",
+    why: "core 回头依赖入口层 ⇒ 分层倒过来，下层被上层的形态牵着走",
+  },
+  {
+    feature: "core 里零 pi wire 关键字（下层不认识上层的形态）",
+    file: "src/core/tool-calls.ts",
+    from: 'import { BLACKBOARD_READ, BLACKBOARD_WRITE } from "./blackboard.ts";',
+    to: 'import { BLACKBOARD_READ, BLACKBOARD_WRITE } from "./blackboard.ts";\nexport const PROBE_WIRE = "structuredContent";',
+    test: "test/core-host-boundary.test.ts",
+    red: "core 里零 pi wire 关键字（下层不认识上层的形态）",
+    why: "core 里长出 pi 的 wire 细节 ⇒ 下层知道了宿主的私有协议，适配器没地方待",
+  },
+  {
+    feature: "宿主那份必须认识 wire 关键字（core 的干净不是掏空换来的）",
+    file: "src/host/pi-protocol.ts",
+    from: '  argv.push("--no-extensions", "--no-skills");',
+    to: '  argv.push("--no-extensions");',
+    test: "test/core-host-boundary.test.ts",
+    red: "宿主那份确实认识这些 wire 关键字（core 的干净不是掏空换来的）",
+    why: "把 pi 的旗标悄悄删掉 ⇒ core 看着干净了，其实是把知识掏空，不是分层",
+  },
+  {
+    feature: "core 不许 import host（分层是 host → core）",
+    file: "src/core/child.ts",
+    from: "export const STDOUT_KEEP_CHARS = 16 * 1024 * 1024;",
+    to: 'export const STDOUT_KEEP_CHARS = 16 * 1024 * 1024;\nimport { buildPiArgv } from "../host/pi-protocol.ts";',
+    test: "test/playbook.test.ts",
+    red: "独立性：core 不许出 core（只留判词那两个委托口）",
+    why: "core 回头依赖宿主层 ⇒ 分层倒过来，下层被上层的形态牵着走",
+  },
+  {
+    feature: "引擎不许直接调用 pi 的适配层函数",
+    file: "src/core/engine.ts",
+    from: "    return this.#host.buildArgv(request);",
+    to: '    return this.#host.buildArgv(request);\nimport { buildPiArgv } from "../host/pi-protocol.ts";',
+    test: "test/core-host-boundary.test.ts",
+    red: "引擎只跟宿主端口打交道（不直接碰 pi 的适配层）",
+    why: "引擎自己拼 pi 的命令行 ⇒ core 又认识了宿主的形态，端口形同虚设",
+  },
+  {
+    feature: "core 只许依赖判词那两个 audit 口",
+    file: "src/core/child.ts",
+    from: 'import { spawn } from "node:child_process";',
+    to: 'import { spawn } from "node:child_process";\nimport "../audit/receipts.ts";',
+    test: "test/core-audit-direction.test.ts",
+    red: "core 只许 import 判词那两处（audit/verdict.ts 与 verdict-core.ts）",
+    why: "core 依赖离线审计模块 ⇒ 跑的时候把跑完之后的审计倒灌进来",
+  },
+  {
+    feature: "运行期导出住在对的模块里（搬家后不能丢）",
+    file: "src/core/task-types.ts",
+    from: "export const TERMINAL_STATUSES = [",
+    to: "export const TERMINAL_STATUSES_MOVED = [",
+    test: "test/type-modules.test.ts",
+    red: "已登记的运行期导出住在对的模块里",
+    why: "运行期导出搬家后丢了 ⇒ 用到它的调用方直接崩（类型层搬错东西，编译期就红）",
+  },
+  {
+    feature: "类型模块只装类型（不许长出运行期导出）",
+    file: "src/core/delivery-types.ts",
+    from: "export type CommandOutcome = {",
+    to: "export const CommandOutcome = {",
+    test: "test/type-modules.test.ts",
+    red: "类型模块只装类型：没有别的运行期导出",
+    why: "类型模块长出运行期导出 ⇒ 「类型大口袋」重新长回来，扇入与耦合一起回来",
+  },
+  {
+    feature: "同源：在线与离线给出完全相同的收据（规则只有一份）",
+    file: "src/core/evidence/receipts.ts",
+    from: "      const at = commands.indexOf(command);",
+    to: "      const at = -1;",
+    test: "test/receipt-single-source.test.ts",
+    red: "同源：同一份证据、同一套上限 ⇒ 在线与离线给出完全相同的收据",
+    why: "重跑不去重（不移到队尾）⇒ 命令窗口与截断位跟另一份实现分叉（同一份证据两个答案）",
+  },
+  {
+    feature: "pi 离线：--max N 真的是上限（在线的窗口不再烙进离线）",
+    file: "src/audit/normalize-pi.ts",
+    from: "  const parsed = parseChildStream(raw, UNLIMITED_LIMITS);",
+    to: "  const parsed = parseChildStream(raw);",
+    test: "test/receipt-single-source.test.ts",
+    red: "pi 离线：--max N 真的是上限（在线的窗口不再烙进离线）",
+    why: "离线归一化又用回在线的窗口 ⇒ 离线 --max 只能收紧不能放宽，证据在归一化阶段就少了",
+  },
+  {
+    feature: "单一实现：在线与离线都不自带淘汰逻辑",
+    file: "src/audit/receipts.ts",
+    from: "  const sink = createReceiptSink(limits);",
+    to: "  const sink = createReceiptSink(limits);\n  sink.paths.shift();",
+    test: "test/receipt-single-source.test.ts",
+    red: "单一实现：在线与离线都不自带淘汰逻辑",
+    why: "某一侧自己动手淘汰收据 ⇒ 规则又分叉成两份（约定一致退化成各写各的）",
+  },
+  {
+    feature: "判词脱离 child.ts（child 不许再碰 audit）",
+    file: "src/core/child.ts",
+    from: 'import { spawn } from "node:child_process";',
+    to: 'import { spawn } from "node:child_process";\nexport { assessmentVacuous } from "../audit/verdict.ts";',
+    test: "test/core-audit-direction.test.ts",
+    red: "core/child.ts 不许 import 任何 ../audit/ 模块（判词已经脱离它）",
+    why: "child.ts 再导出判词 ⇒ core 里凭空多一条 → audit 的边（过河拆桥），core 与 audit 的双向依赖回到从前",
+  },
+  {
+    feature: "豁免条目的多行 files 写法也认",
+    file: "scripts/discipline.ts",
+    from: "  for (const match of text.matchAll(/files:\\s*\\[([^\\]]*)\\]/g)) {",
+    to: '  for (const match of text.matchAll(/files:\\s*\\["([^"]+)"\\]/g)) {',
+    test: "test/discipline.test.ts",
+    red: "纪律检查：豁免条目的 files 写成多行也认（格式化器会折行，按行扫等于没豁免）",
+    why: "多行 files: 的豁免不认 ⇒ 格式化器一折行，豁免就悄悄失效（写不出单行破坏点的功能点被冤枉）",
+  },
+  {
+    feature: "完整依赖图无环（类型边也算进来）",
+    file: "src/core/budget-types.ts",
+    from: "// 预算的类型（软门 / 硬门 / 回执）。叶子模块。",
+    to: '// 预算的类型（软门 / 硬门 / 回执）。叶子模块。\nimport type { TaskStatus } from "./task-types.ts";',
+    test: "test/runtime-dag.test.ts",
+    red: "完整依赖图无环：类型边也算进来（值 + 类型合并）",
+    why: "类型边也成环 ⇒ 依赖方向拧着，改一处牵一片（拆分前有 11 条这种环）",
+  },
+  // ── U1 收据模块（可信与提速平衡方案） ─────────────────────────────────
+  {
+    feature: "收据：没有 structuredContent 的退出码映射成 unknown（不写 0）",
+    file: "src/audit/session-receipts.ts",
+    from: '  if (exitCode === undefined) return { outcome: "unknown" };\n  return { outcome: exitCode === 0 ? "ok" : "failed", exitCode };',
+    to: '  if (exitCode === undefined) return { outcome: "ok", exitCode: 0 };\n  return { outcome: "ok", exitCode: 0 };',
+    test: "test/session-receipts.test.ts",
+    red: "没有 structuredContent ⇒ unknown，不写 0",
+    why: "缺码（timeout / abort）被当成成功 0：父方把没跑完的命令算兑现，假绿",
+  },
+  // ── U4 依赖排队（F1c） ──────────────────────────────────────────────────
+  {
+    feature: "依赖闸：未终态 ⇒ wait，失败终态 ⇒ cancel",
+    file: "src/core/engine.ts",
+    from: "    if (!isTerminal(dep.status)) {\n      pending = true;\n      continue;\n    }\n    failed ??= `依赖 ${id} ${dep.status}`;",
+    to: "    if (!isTerminal(dep.status)) {\n      continue;\n    }\n    failed ??= `依赖 ${id} ${dep.status}`;",
+    test: "test/depends-on.test.ts",
+    red: "dependsOn：B 在 A 结束前保持 queued，A 成功后自动起",
+    why: "依赖未落定不再 wait：B 在 A 结束前就起，依赖排队语义失效",
+  },
+  {
+    feature: "队首被依赖挡住时跳过它，后面的独立任务照常起",
+    file: "src/core/engine.ts",
+    from: '      if (dependencyGate(record.dependsOn, (id) => this.#registry.get(id)).kind !== "start")\n        continue;',
+    to: "      if (false)\n        continue;",
+    test: "test/depends-on.test.ts",
+    red: "dependsOn：队首被阻塞时后面的独立任务先起",
+    why: "依赖闸不挡队首：被依赖阻塞的任务也被起起来，C 抢在 B 前先起的语义丢失",
+  },
+  // ── U5 写者接线（F1 / T1） ──────────────────────────────────────────────
+  {
+    feature: "并发判据：空座单派且无依赖才算 soloWhileIdle",
+    file: "src/dispatch-guidance.ts",
+    from: "    (only.seatsFree ?? 0) >= 2 &&",
+    to: "    false &&",
+    test: "test/parallelism-metric.test.ts",
+    red: "countParallelism：空座单派无依赖 = soloWhileIdle 1；多派 = 0",
+    why: "空座单派不再标 soloWhileIdle：无声串行检测失效，提速收益看不见",
+  },
+  {
+    feature: "并发判据：并行写没隔离又没只读才算 riskyParallel",
+    file: "src/dispatch-guidance.ts",
+    from: '    facts.some((fact) => fact.isolation !== "worktree" && fact.readOnly !== "strict")',
+    to: "    false",
+    test: "test/parallelism-metric.test.ts",
+    red: "countParallelism：并行写无隔离 = riskyParallel 1，seatsFreeMin 取最小",
+    why: "并行写无隔离不再标风险：危险并发不被计数，交叉回归风险看不见",
+  },
+  {
+    feature: "座位紧张时不给并行提示（seatHint 的半阈值）",
+    file: "src/dispatch-guidance.ts",
+    from: "  if (!Number.isFinite(seatsFree) || seatsFree < 2) return undefined;",
+    to: "  if (false) return undefined;",
+    test: "test/parallelism-metric.test.ts",
+    red: "座位紧张：不提示；提示值始终反映 engine.seatsFree()",
+    why: "座位只有 1 个也提示多派 ⇒ 提示误导父方超发，与引擎座位池冲突",
+  },
+  {
+    feature: "CLI pi-session 格式走 normalize-pi-session 入口",
+    file: "src/bin/session-audit.ts",
+    from: '  "pi-session": normalizePiSession,',
+    to: '  "pi-session": normalizePi,',
+    test: "test/parallelism-metric.test.ts",
+    red: "CLI：`--format pi-session` 走 normalize-pi-session 入口，能读出并发读数",
+    why: "pi-session 退回 normalizePi ⇒ 认不出 dispatch:turn 收据与并发读数，CLI 离线面失守",
+  },
+  {
+    feature: "turn_end 落 dispatch:turn 收据（不写别的 customType）",
+    file: "src/index.ts",
+    from: '  pi.appendEntry("dispatch:turn", {',
+    to: '  pi.appendEntry("custom:turn", {',
+    test: "test/parallelism-metric.test.ts",
+    red: "turn_end 写 dispatch:turn：收据三态正确、unknown 不写 0",
+    why: "turn_end 写成别的 customType ⇒ 离线 pi-session 归一化读不到收据与并发读数",
   },
 ];
 

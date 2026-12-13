@@ -705,9 +705,13 @@ test("抽取：末段没有扩展名的不算路径", () => {
 });
 
 test("判词：截断了但全命中 ⇒ verified（不能因为截断就降档）", () => {
-  const result = audit([bash("pnpm test", 0), bash("pnpm test", 0)], "`pnpm test` 跑通了。", {
-    maxReceipts: 1,
-  });
+  // 命令窗口按**去重后**的命令算（重跑移到队尾）——所以要三条才撞得出截断：
+  // "pnpm test" 重跑一次被去重并移到队尾，窗口里剩两条，maxReceipts=1 ⇒ 截断。
+  const result = audit(
+    [bash("pnpm test", 0), bash("pnpm lint", 0), bash("pnpm test", 0)],
+    "`pnpm test` 跑通了。",
+    { maxReceipts: 1 },
+  );
   assert.equal(result.truncated, true);
   assert.equal(result.deliverable, "verified");
 });

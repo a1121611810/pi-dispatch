@@ -71,9 +71,11 @@ import {
 } from "../src/core/notifications.ts";
 import type { MachineReader, MachineSpec } from "../src/core/pool.ts";
 import { TaskRegistry } from "../src/core/registry.ts";
-import { Storage, processStartMs } from "../src/core/storage.ts";
+import { Storage } from "../src/core/storage.ts";
+import { processStartMs } from "../src/core/storage/probe.ts";
 import type { ThinkingModelInfo } from "../src/core/thinking.ts";
 import type { GitRunner } from "../src/core/worktree.ts";
+import { fakeChildHost } from "./helpers/child-host.ts";
 
 const GiB = 1024 * 1024 * 1024;
 const MiB = 1024 * 1024;
@@ -159,7 +161,7 @@ function freshEngine(
   const engine = new TaskEngine({
     registry,
     machineReader: opts.machineReader ?? machineReader(),
-    spawnChild: opts.spawn ?? fakeSpawn({}),
+    host: fakeChildHost(opts.spawn ?? fakeSpawn({})),
     hostMode: opts.hostMode ?? "long-lived",
     storage: opts.storage,
     stallMs: opts.stallMs,
@@ -169,7 +171,7 @@ function freshEngine(
     git: opts.git,
     repoRoot: opts.repoRoot,
     isGitRepo: opts.isGitRepo,
-    childExtensionPath: opts.childExtensionPath,
+    childHasExtension: opts.childExtensionPath !== undefined,
     sessionModel: opts.sessionModel,
     thinkingCatalog: opts.thinkingCatalog,
     now: opts.now,
@@ -1223,7 +1225,7 @@ test("引擎：不带任何可选 dep 也能构造（默认值兜底）", () => 
   const engine = new TaskEngine({
     registry,
     machineReader: machineReader(),
-    spawnChild: fakeSpawn({}),
+    host: fakeChildHost(fakeSpawn({})),
     hostMode: "one-shot",
     // 故意不注入 whyEnabled / allowScriptsDefault / storage 等
   });
@@ -1235,7 +1237,7 @@ test("引擎：缺省构造时派发不被拦", async () => {
   const engine = new TaskEngine({
     registry,
     machineReader: machineReader(),
-    spawnChild: fakeSpawn({ stdout: "x", exitCode: 0 }),
+    host: fakeChildHost(fakeSpawn({ stdout: "x", exitCode: 0 })),
     hostMode: "one-shot",
   });
   const outcome = await engine.dispatch({ task: "干活" });
@@ -1247,7 +1249,7 @@ test("引擎：缺省构造时理由开关是开的（给了理由不丢）", as
   const engine = new TaskEngine({
     registry,
     machineReader: machineReader(),
-    spawnChild: fakeSpawn({ stdout: "x", exitCode: 0 }),
+    host: fakeChildHost(fakeSpawn({ stdout: "x", exitCode: 0 })),
     hostMode: "one-shot",
   });
   const outcome = await engine.dispatch({ task: "干活", why: "因为需要" });
@@ -1259,7 +1261,7 @@ test("引擎：缺省构造时不留痕也能跑", async () => {
   const engine = new TaskEngine({
     registry,
     machineReader: machineReader(),
-    spawnChild: fakeSpawn({ stdout: "x", exitCode: 0 }),
+    host: fakeChildHost(fakeSpawn({ stdout: "x", exitCode: 0 })),
     hostMode: "one-shot",
     // storage: undefined
   });
@@ -1481,7 +1483,7 @@ test("引擎：重启恢复——owner 已死的在飞任务标 lost", async () 
   const engine = new TaskEngine({
     registry,
     machineReader: machineReader(),
-    spawnChild: fakeSpawn({}),
+    host: fakeChildHost(fakeSpawn({})),
     storage,
     hostMode: "one-shot",
   });
@@ -1495,7 +1497,7 @@ test("引擎：重启恢复——owner 活着（自己）的在飞任务不装�
   mkdirSync(join(project, ".git"), { recursive: true });
   const storage = new Storage(join(root, "dispatch"), project);
   // owner 是自己且启动时刻对得上 ⇒ 别的会话的在飞任务，不装载
-  const { processStartMs: readProcessStartMs } = await import("../src/core/storage.ts");
+  const { processStartMs: readProcessStartMs } = await import("../src/core/storage/probe.ts");
   const myStart = readProcessStartMs(process.pid);
   storage.persistRecord({
     id: "alive",
@@ -1508,7 +1510,7 @@ test("引擎：重启恢复——owner 活着（自己）的在飞任务不装�
   new TaskEngine({
     registry,
     machineReader: machineReader(),
-    spawnChild: fakeSpawn({}),
+    host: fakeChildHost(fakeSpawn({})),
     storage,
     hostMode: "one-shot",
   });
@@ -1539,7 +1541,7 @@ test("引擎：别家会话的排队任务不卡住本会话的队列", async ()
   const engine = new TaskEngine({
     registry,
     machineReader: machineReader(),
-    spawnChild: capture.spawn,
+    host: fakeChildHost(capture.spawn),
     storage,
     hostMode: "long-lived",
     ownerProbes: { alive: () => true, startMs: () => processStartMs(process.pid) },
@@ -1581,7 +1583,7 @@ test("引擎：重启恢复——pid 活但启动时刻读不到 ⇒ 不装进�
   const engine = new TaskEngine({
     registry,
     machineReader: machineReader(),
-    spawnChild: fakeSpawn({}),
+    host: fakeChildHost(fakeSpawn({})),
     storage,
     hostMode: "one-shot",
     // 读不到启动时刻 ⇒ 证不死 ⇒ 按活：别家的任务不碰
@@ -1605,7 +1607,7 @@ test("引擎：重启恢复——无主的排队记录判 lost", async () => {
   const engine = new TaskEngine({
     registry,
     machineReader: machineReader(),
-    spawnChild: fakeSpawn({}),
+    host: fakeChildHost(fakeSpawn({})),
     storage,
     hostMode: "one-shot",
   });
@@ -1623,7 +1625,7 @@ test("引擎：terminalKeep=0 是合法值（一条终态都不留）", async ()
   const engine = new TaskEngine({
     registry,
     machineReader: machineReader(),
-    spawnChild: fakeSpawn({ stdout: "x", exitCode: 0 }),
+    host: fakeChildHost(fakeSpawn({ stdout: "x", exitCode: 0 })),
     storage,
     hostMode: "long-lived",
     terminalKeep: 0, // 0 是合法值：一条终态都不留（|| 会当假值换成默认 500）
@@ -1641,7 +1643,7 @@ test("引擎：maxDepth=0 时任何派发都被拒", async () => {
   const engine = new TaskEngine({
     registry,
     machineReader: machineReader(),
-    spawnChild: fakeSpawn({ stdout: "x", exitCode: 0 }),
+    host: fakeChildHost(fakeSpawn({ stdout: "x", exitCode: 0 })),
     hostMode: "one-shot",
     maxDepth: 0, // 0 是合法值：一层都不许（|| 会当假值换成默认 3）
   });
@@ -1659,14 +1661,14 @@ test("引擎：并发派 3 个，座位够时 3 个都起（不能只起一个�
   const engine = new TaskEngine({
     registry,
     machineReader: machineReader(), // 5 座
-    spawnChild: () => {
+    host: fakeChildHost(() => {
       spawns++;
       const mine: Array<(code: number, stderr: string) => void> = [];
       setTimeout(() => {
         for (const l of mine) l(0, "");
       }, 2000);
       return { pid: spawns, onOutput: () => {}, onExit: (cb) => mine.push(cb), kill: () => {} };
-    },
+    }),
     hostMode: "long-lived",
   });
   await Promise.all([0, 1, 2].map((i) => engine.dispatch({ task: `任务${i}` })));
@@ -1690,14 +1692,14 @@ test("引擎：并发派 5 个、座位 2 个 ⇒ 恰好起 2 个（不能超发
       readSpec: () => ({ totalBytes: 24 * GiB2, cpus: 10 }),
       readAvailable: () => twoSeats,
     },
-    spawnChild: () => {
+    host: fakeChildHost(() => {
       spawns++;
       const mine: Array<(code: number, stderr: string) => void> = [];
       setTimeout(() => {
         for (const l of mine) l(0, "");
       }, 3000);
       return { pid: spawns, onOutput: () => {}, onExit: (cb) => mine.push(cb), kill: () => {} };
-    },
+    }),
     hostMode: "long-lived",
   });
   await Promise.all([0, 1, 2, 3, 4].map((i) => engine.dispatch({ task: `任务${i}` })));
@@ -1716,7 +1718,7 @@ test("引擎：运行时挤掉的记录要归档（不是只从内存删）", as
   const engine = new TaskEngine({
     registry,
     machineReader: machineReader(),
-    spawnChild: fakeSpawn({ stdout: "x", exitCode: 0 }),
+    host: fakeChildHost(fakeSpawn({ stdout: "x", exitCode: 0 })),
     storage,
     hostMode: "one-shot",
     terminalKeep: 1,
@@ -1750,7 +1752,7 @@ test("引擎：座位 0 时一次性派发要退回，不能挂住", async () =>
       readSpec: () => ({ totalBytes: 24 * GiB, cpus: 10 }),
       readAvailable: () => 1 * GiB,
     },
-    spawnChild: () => ({ pid: 1, onOutput: () => {}, onExit: () => {}, kill: () => {} }),
+    host: fakeChildHost(() => ({ pid: 1, onOutput: () => {}, onExit: () => {}, kill: () => {} })),
     hostMode: "one-shot",
   });
   const outcome = await Promise.race([
@@ -1777,14 +1779,14 @@ test("引擎：启动名额只占启动，不占整个运行期（并发上限 =
       readSpec: () => ({ totalBytes: 24 * GiB, cpus: 10 }),
       readAvailable: () => manySeats,
     },
-    spawnChild: () => {
+    host: fakeChildHost(() => {
       spawns++;
       const mine: Array<(code: number, stderr: string) => void> = [];
       setTimeout(() => {
         for (const l of mine) l(0, "");
       }, 3000); // 长跑，确保观测时都还在
       return { pid: spawns, onOutput: () => {}, onExit: (cb) => mine.push(cb), kill: () => {} };
-    },
+    }),
     hostMode: "long-lived",
   });
   await Promise.all([0, 1, 2, 3, 4, 5].map((i) => engine.dispatch({ task: `任务${i}` })));
@@ -1921,7 +1923,7 @@ test("引擎：shutdown 取消排队任务时，一次性等待者拿到的是 c
       readSpec: () => ({ totalBytes: 24 * GiB, cpus: 10 }),
       readAvailable: () => oneSeat,
     },
-    spawnChild: fakeSpawn({ stdout: "x", exitCode: 0, delayMs: 5000 }),
+    host: fakeChildHost(fakeSpawn({ stdout: "x", exitCode: 0, delayMs: 5000 })),
     hostMode: "one-shot",
   });
   // 第一个（会长时间跑）
@@ -2067,7 +2069,7 @@ test("引擎：maxDepth=1 且环境变量未设时，第一层可以派（深度
   const engine = new TaskEngine({
     registry,
     machineReader: machineReader(),
-    spawnChild: fakeSpawn({ stdout: "x", exitCode: 0 }),
+    host: fakeChildHost(fakeSpawn({ stdout: "x", exitCode: 0 })),
     hostMode: "one-shot",
     maxDepth: 1,
   });
@@ -2092,7 +2094,7 @@ test("引擎：错峰——一个结束后，排队的要立刻起（座位不�
       readSpec: () => ({ totalBytes: 24 * GiB2, cpus: 10 }),
       readAvailable: () => twoSeats,
     },
-    spawnChild: () => {
+    host: fakeChildHost(() => {
       const d = durations[spawnedAt.length] ?? 400;
       spawnedAt.push(Date.now() - t0);
       const mine: Array<(code: number, stderr: string) => void> = [];
@@ -2105,7 +2107,7 @@ test("引擎：错峰——一个结束后，排队的要立刻起（座位不�
         onExit: (cb) => mine.push(cb),
         kill: () => {},
       };
-    },
+    }),
     hostMode: "long-lived",
   });
   await Promise.all([0, 1, 2].map((i) => engine.dispatch({ task: `任务${i}` })));
@@ -2559,7 +2561,7 @@ test("引擎：boot 清扫——归档里的 worktree 也受保护", async () =>
   const engine = new TaskEngine({
     registry,
     machineReader: machineReader(),
-    spawnChild: fakeSpawn({}),
+    host: fakeChildHost(fakeSpawn({})),
     storage,
     git: runner,
     repoRoot: project,

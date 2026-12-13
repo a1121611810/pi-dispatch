@@ -20,7 +20,7 @@ import {
   type BoardNoteFact,
   type WorktreeIsolationFacts,
 } from "../scripts/verdicts.ts";
-import type { TaskRecord } from "../src/core/types.ts";
+import type { TaskRecord } from "../src/core/record-types.ts";
 
 const good: TaskRecord = {
   id: "9e7e6d16",
@@ -384,7 +384,7 @@ const reader: TaskRecord = {
   },
 };
 const notes: BoardNoteFact[] = [
-  { author: "aaaa1111", text: "board-canary-xyz", trust: "unverified" },
+  { claimedAuthor: "aaaa1111", text: "board-canary-xyz", trust: "unverified" },
 ];
 
 test("判断·黑板：同板号 + 署名 canary + trust 未核实 + 读写收据 ⇒ 绿", () => {
@@ -417,7 +417,7 @@ test("判断·黑板：板号不同 / trust 被改 / canary 缺失 / 收据为 0
     judgeBlackboardExchange(
       writer,
       reader,
-      [{ ...notes[0]!, author: "someone-else" }],
+      [{ ...notes[0]!, claimedAuthor: "someone-else" }],
       "board-canary-xyz",
     ).ok,
     false,

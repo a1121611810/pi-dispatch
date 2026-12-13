@@ -23,9 +23,9 @@ import { normalizePi } from "../src/audit/normalize-pi.ts";
 import { collectReceipts } from "../src/audit/receipts.ts";
 import { deliverableOf } from "../src/audit/verdict-core.ts";
 import { audit } from "../src/audit/verdict.ts";
-import { parseChildStream } from "../src/core/child.ts";
+import type { ChildReport } from "../src/core/delivery-types.ts";
 import { toolCallArgsOf, toolClaimHit, toolNameOfClaim } from "../src/core/tool-calls.ts";
-import type { ChildReport } from "../src/core/types.ts";
+import { parseChildStream } from "../src/host/pi-protocol.ts";
 
 /** 手搓一段 pi 事件流：黑板工具调用（start + end）。 */
 function blackboardStream(

@@ -1,4 +1,4 @@
-import type { TurnUsage } from "./child.ts";
+import type { TurnUsage } from "./usage-types.ts";
 
 // 缓存复用可观测：纯函数层。与 budget.ts / thinking.ts 同层——
 // 不 import pi、不起进程、可独立单测。

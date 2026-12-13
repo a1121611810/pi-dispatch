@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 
-import type { WorktreeInfo } from "./types.ts";
+import type { WorktreeInfo } from "./worktree-types.ts";
 
 // worktree 隔离：把子代理放进独立的 git 工作区。
 //   建：git worktree add -b <branch> <path> <baseCommit>（base 在受理时钉死，排队期间不漂移）

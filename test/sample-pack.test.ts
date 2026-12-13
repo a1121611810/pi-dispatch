@@ -5,7 +5,7 @@ import { test } from "node:test";
 
 import { annotationTable, buildSamplePack } from "../scripts/sample-pack.ts";
 import type { BaselineRow } from "../scripts/verdict-baseline.ts";
-import type { ChildReport } from "../src/core/types.ts";
+import type { ChildReport } from "../src/core/delivery-types.ts";
 
 const row = (over: Partial<BaselineRow>): BaselineRow => ({
   id: "id",

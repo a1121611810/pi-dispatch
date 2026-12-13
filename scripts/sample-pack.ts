@@ -17,8 +17,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-import { parseChildStream } from "../src/core/child.ts";
-import type { ChildReport, CommandOutcome } from "../src/core/types.ts";
+import type { ChildReport, CommandOutcome } from "../src/core/delivery-types.ts";
+import { parseChildStream } from "../src/host/pi-protocol.ts";
 import { sanitize } from "./sanitize-fixture.ts";
 import { isDirectInvocation } from "./test.ts";
 import { evaluateRecord, collectRecords } from "./verdict-baseline.ts";

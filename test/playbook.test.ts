@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import type { TaskRecord } from "../src/core/types.ts";
+import type { TaskRecord } from "../src/core/record-types.ts";
 import {
   DEFAULT_CAP,
   parsePlaybook,
@@ -348,16 +348,25 @@ test("CLI：check 撞坏格式退 1 并报行号；不认识的子命令退 2", 
 
 // ── 独立性：core 对 playbook 的全部认知 = 一个可选文本文件 ───────────────
 
-test("独立性：core 里提到 playbook 的文件只有两道缝内的已知五个", () => {
+test("独立性：core 里提到 playbook 的文件只有已知那几个（类型拆开后多几个）", () => {
   const coreDir = join(repoRoot, "src", "core");
   const hitters = readdirSync(coreDir)
     .filter((file) => file.endsWith(".ts"))
     .filter((file) => /playbook/i.test(readFileSync(join(coreDir, file), "utf8")))
     .sort();
-  assert.deepEqual(hitters, ["child.ts", "engine.ts", "gates.ts", "storage.ts", "types.ts"]);
+  assert.deepEqual(hitters, [
+    "child-contract.ts",
+    "child.ts",
+    "engine.ts",
+    "gates.ts",
+    "record-types.ts",
+    "storage.ts",
+    "task-types.ts",
+    "worktree-types.ts",
+  ]);
 });
 
-test("独立性：core 不 import src/playbook 的任何一行（删掉它 core 照样编译）", () => {
+test("独立性：core 不许出 core（只留判词那两个委托口）", () => {
   const coreDir = join(repoRoot, "src", "core");
   // 判词合并（第二阶段）后，core → audit/verdict 是**有意的**依赖：判词唯一实现
   // 在 src/audit/verdict.ts，core 侧 deliverableOf 委托给它（其余 audit 模块仍不许碰）。

@@ -44,34 +44,38 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { assessmentHasSpecifics } from "../src/audit/verdict.ts";
-import { ChildActivityTracker, DEFAULT_STALL_MS } from "../src/core/activity.ts";
 import {
-  assessmentVacuous,
-  buildUserMessage,
-  CONTRACT_BLOCK,
-  createStreamParser,
-  buildPiArgv,
   deliverableOf,
   deliveryCoverage,
   deliveryUnverified,
-  extractReportFromText,
-  parseChildStream,
-  pathMatches,
   receiptGap,
-  scanCommand,
-  spawnChild,
-  normalizeReport,
-  supportsNoMcp,
   verifyCoverage,
   verifyUnverified,
-  CHILD_REPORT_SCHEMA,
+} from "../src/audit/verdict-core.ts";
+import { assessmentHasSpecifics } from "../src/audit/verdict.ts";
+import { assessmentVacuous } from "../src/audit/verdict.ts";
+import { ChildActivityTracker, DEFAULT_STALL_MS } from "../src/core/activity.ts";
+import {
+  buildUserMessage,
+  CONTRACT_BLOCK,
+  extractReportFromText,
+  normalizeReport,
   CHILD_REPORT_TOOL_NAME,
   PLAYBOOK_BLOCK_HEADER,
   REPORT_CONTRACT_BLOCK,
   SUBAGENT_CONTEXT_BLOCK,
   WORKTREE_CONTRACT_BLOCK,
-} from "../src/core/child.ts";
+} from "../src/core/child-contract.ts";
+import { pathMatches, scanCommand, spawnChild } from "../src/core/child.ts";
+import { ONLINE_LIMITS } from "../src/core/evidence/receipts.ts";
+import {
+  buildPiArgv,
+  createStreamParser,
+  parseChildStream,
+  supportsNoMcp,
+  supportsToolModifiers,
+  CHILD_REPORT_SCHEMA,
+} from "../src/host/pi-protocol.ts";
 
 /** 真机抓的转向样本（2026-11-22，pi 1.5.2）：sleep 12 期间 steer，孩子改口 STEERED。 */
 const REAL_STEER_STREAM = readFileSync(
@@ -180,11 +184,61 @@ test("拼命令：lenient 时不收窄（不发 --tools）", () => {
 });
 
 test("拼命令：allowScripts 在宽档不收窄（不能把 bash/edit/write 砍掉）", () => {
-  const argv = buildPiArgv({ task: "t", allowScripts: true });
-  assert.ok(!argv.includes("--tools"), "宽档 + allowScripts 不该发 --tools");
-  const idx = argv.indexOf("-e");
-  assert.ok(idx >= 0, "allowScripts 要带 -e");
-  assert.equal(argv[idx + 1], "builtin:codemode");
+  const argv = buildPiArgv({ task: "t", allowScripts: true, piVersion: "1.5.2" });
+  const idx = argv.indexOf("--tools");
+  assert.ok(idx >= 0, "宽档 + allowScripts 要发 --tools（激活 codemode）");
+  assert.equal(argv[idx + 1], "+codemode", "增量语义：默认工具全保留，只加一个");
+  const extIdx = argv.indexOf("-e");
+  assert.ok(extIdx >= 0, "allowScripts 要带 -e");
+  assert.equal(argv[extIdx + 1], "builtin:codemode");
+});
+
+test("拼命令：allowScripts 必须激活 codemode（-e 只装进来，工具注册为 inactive）", () => {
+  // pi 1.5.2 实测（2026-12-13 真机）：--no-extensions -e builtin:codemode ⇒ 工具清单里
+  // 没有 codemode；再加 --tools +codemode ⇒ 有了（增量语义自 pi 1.1.0 起就有）。
+  const argv = buildPiArgv({ task: "t", allowScripts: true, piVersion: "1.5.2" });
+  const idx = argv.indexOf("--tools");
+  assert.equal(argv[idx + 1], "+codemode");
+});
+
+test("拼命令：--tools +codemode 有版本门（1.1.0 之前不认 + 语法，发了会把工具全砍掉）", () => {
+  assert.ok(
+    !buildPiArgv({ task: "t", allowScripts: true, piVersion: "1.0.0" }).includes("--tools"),
+  );
+  assert.ok(
+    !buildPiArgv({ task: "t", allowScripts: true, piVersion: "0.99.9" }).includes("--tools"),
+  );
+  assert.ok(!buildPiArgv({ task: "t", allowScripts: true }).includes("--tools"), "版本未知 ⇒ 不发");
+  assert.ok(
+    buildPiArgv({ task: "t", allowScripts: true, piVersion: "1.1.0" }).includes("--tools"),
+    "1.1.0 起要发（不发就等于 allowScripts 没生效）",
+  );
+  assert.ok(
+    buildPiArgv({ task: "t", allowScripts: true, piVersion: "1.5.2" }).includes("--tools"),
+    "1.5.2 起要发（不发就等于 allowScripts 没生效）",
+  );
+});
+
+test("版本门：--tools 的增量语义只认 1.1.0 起", () => {
+  assert.equal(supportsToolModifiers(undefined), false);
+  assert.equal(supportsToolModifiers(""), false);
+  assert.equal(supportsToolModifiers("abc"), false);
+  assert.equal(supportsToolModifiers("1.0.0"), false);
+  assert.equal(supportsToolModifiers("1.1.0"), true);
+  assert.equal(supportsToolModifiers("1.5.2"), true);
+  assert.equal(supportsToolModifiers("v1.10.0"), true);
+});
+
+test("拼命令：strict + allowScripts 只有一个 --tools（白名单里已含 codemode）", () => {
+  const argv = buildPiArgv({
+    task: "t",
+    allowScripts: true,
+    readOnly: "strict",
+    piVersion: "1.8.0",
+  });
+  const positions = argv.flatMap((v, i) => (v === "--tools" ? [i] : []));
+  assert.equal(positions.length, 1, "两个 --tools 会互相盖掉");
+  assert.equal(argv[positions[0]! + 1], "read,grep,find,ls,child_report,codemode");
 });
 
 test("拼命令：allowScripts + strict 时工具表是读集 + codemode", () => {
@@ -1033,28 +1087,36 @@ test("卡住：刚有动静 ⇒ 不卡住", () => {
 
 test("卡住：有在飞的工具调用 ⇒ 不卡住（正在等慢工具）", () => {
   let now = 0;
-  const tracker = new ChildActivityTracker(() => now);
-  tracker.push('{"type":"tool_execution_start","toolName":"bash","args":{}}\n');
+  // 在飞工具数由宿主解析器数（工具事件是宿主形态），护栏只问它要数字。
+  const parser = createStreamParser();
+  const tracker = new ChildActivityTracker(
+    () => now,
+    () => parser.openTools(),
+  );
+  parser.push('{"type":"tool_execution_start","toolName":"bash","args":{}}\n');
   assert.equal(tracker.openTools, 1);
   assert.equal(tracker.isStalled(now + DEFAULT_STALL_MS * 10, DEFAULT_STALL_MS), false);
 });
 
 test("卡住：工具调用结束后又静默 ⇒ 卡住", () => {
   let now = 0;
-  const tracker = new ChildActivityTracker(() => now);
-  tracker.push('{"type":"tool_execution_start","toolName":"bash","args":{}}\n');
-  tracker.push('{"type":"tool_execution_end","toolName":"bash","isError":false}\n');
+  const parser = createStreamParser();
+  const tracker = new ChildActivityTracker(
+    () => now,
+    () => parser.openTools(),
+  );
+  parser.push('{"type":"tool_execution_start","toolName":"bash","args":{}}\n');
+  parser.push('{"type":"tool_execution_end","toolName":"bash","isError":false}\n');
   assert.equal(tracker.openTools, 0);
   assert.equal(tracker.isStalled(now + DEFAULT_STALL_MS, DEFAULT_STALL_MS), true);
 });
 
 test("卡住：半行的事件先攒着，不误判", () => {
-  let now = 0;
-  const tracker = new ChildActivityTracker(() => now);
-  tracker.push('{"type":"tool_execution_start","toolName":"bash"');
-  assert.equal(tracker.openTools, 0, "半行还没成事件");
-  tracker.push(',"args":{}}\n');
-  assert.equal(tracker.openTools, 1, "凑齐一行才计数");
+  const parser = createStreamParser();
+  parser.push('{"type":"tool_execution_start","toolName":"bash"');
+  assert.equal(parser.openTools(), 0, "半行还没成事件");
+  parser.push(',"args":{}}\n');
+  assert.equal(parser.openTools(), 1, "凑齐一行才计数");
 });
 
 test("卡住：非工具事件不计入在飞工具（但有字节就算动静）", () => {
@@ -1303,7 +1365,11 @@ test("收件：命令清单留最近 20 条，丢过就记下截断", () => {
       `{"type":"tool_execution_end","toolCallId":"c${i}","toolName":"bash","isError":false}`,
     );
   }
-  const delivery = parseChildStream(lines.join("\n")).delivery;
+  // 显式上限：钉的是**规则**（保最近 N 条），不是在线窗口那个常量。
+  const delivery = parseChildStream(lines.join("\n"), {
+    ...ONLINE_LIMITS,
+    maxCommands: 20,
+  }).delivery;
   assert.equal(delivery.commands.length, 20, "只留最近 20 条");
   assert.equal(delivery.commands[0], "cmd1", "丢的是最旧的（交付前的验证命令在尾部）");
   assert.equal(delivery.commandsTruncated, true);
@@ -1367,7 +1433,8 @@ test("收件：命令清单上限——保最近 20 条（验证命令在尾部�
       `{"type":"tool_execution_end","toolCallId":"h${i}","toolName":"bash","isError":false}`,
     );
   }
-  const commands = parseChildStream(lines.join("\n")).delivery.commands;
+  const commands = parseChildStream(lines.join("\n"), { ...ONLINE_LIMITS, maxCommands: 20 })
+    .delivery.commands;
   assert.equal(commands.length, 20, "命令清单上限 20");
   assert.equal(commands[0], "cmd5", "最老的 5 条被挤出");
   assert.equal(commands[19], "cmd24", "最近一条保留");
@@ -2447,14 +2514,13 @@ test("卡住：多次 push 后最后一条的时间才算", () => {
 });
 
 test("卡住：一段 chunk 里有多行事件要全部处理", () => {
-  let now = 0;
-  const tracker = new ChildActivityTracker(() => now);
-  tracker.push(
+  const parser = createStreamParser();
+  parser.push(
     '{"type":"tool_execution_start","toolName":"a","args":{}}\n' +
       '{"type":"tool_execution_start","toolName":"b","args":{}}\n' +
       '{"type":"tool_execution_end","toolName":"a"}\n',
   );
-  assert.equal(tracker.openTools, 1, "2 个 start - 1 个 end = 1");
+  assert.equal(parser.openTools(), 1, "2 个 start - 1 个 end = 1");
 });
 
 test("卡住：多个 end 多于 start 时计数压到 0 不为负", () => {
@@ -2632,21 +2698,19 @@ test("spawn 失败：订阅晚于失败也要收到（补发）", async () => {
 });
 
 test("卡住：末尾半行先攒着，补齐后才处理", () => {
-  let now = 0;
-  const tracker = new ChildActivityTracker(() => now);
-  tracker.push('{"type":"tool_execution_start","toolName":"a","args":{}}\n' + "半行");
-  assert.equal(tracker.openTools, 1, "第一行（start）处理了，半行攒着");
-  tracker.push("\n" + '{"type":"tool_execution_end","toolName":"a"}\n');
+  const parser = createStreamParser();
+  parser.push('{"type":"tool_execution_start","toolName":"a","args":{}}\n' + "半行");
+  assert.equal(parser.openTools(), 1, "第一行（start）处理了，半行攒着");
+  parser.push("\n" + '{"type":"tool_execution_end","toolName":"a"}\n');
   // 半行 + "\n" 拼成一行（不是合法 JSON，忽略），end 那行处理了
-  assert.equal(tracker.openTools, 0, "end 处理了");
+  assert.equal(parser.openTools(), 0, "end 处理了");
 });
 
 test("卡住：buffer 以换行开头时，第一行是空行也要处理（index = 0）", () => {
-  let now = 0;
-  const tracker = new ChildActivityTracker(() => now);
+  const parser = createStreamParser();
   // 第一行是空行（"\n" 在 index 0）——换行后面的 start 才计数
-  tracker.push('\n{"type":"tool_execution_start","toolName":"a","args":{}}\n');
-  assert.equal(tracker.openTools, 1, "空行 + start 那行都处理了");
+  parser.push('\n{"type":"tool_execution_start","toolName":"a","args":{}}\n');
+  assert.equal(parser.openTools(), 1, "空行 + start 那行都处理了");
 });
 
 test("收件：没有 type 字段的 JSON 行不算事件，也不崩（?. 必须兜住）", () => {

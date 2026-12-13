@@ -15,10 +15,11 @@ import assert from "node:assert/strict";
 //      TypeError；「全都保留」型变异同理 ⇒ 红。正确实现滤掉 ⇒ 落回系统读数 ⇒ 绿。
 import { test } from "node:test";
 
-import type { SpawnChild } from "../src/core/child.ts";
+import type { ChildHandle, ChildHost } from "../src/core/child.ts";
 import { TaskEngine } from "../src/core/engine.ts";
 import type { MachineReader } from "../src/core/pool.ts";
 import { TaskRegistry } from "../src/core/registry.ts";
+import { createStreamParser } from "../src/host/pi-protocol.ts";
 
 /** 假的机器读数：只记账，不碰真机。 */
 function countingMachineReader(onRead: (what: "spec" | "available") => void): MachineReader {
@@ -35,8 +36,15 @@ function countingMachineReader(onRead: (what: "spec" | "available") => void): Ma
 }
 
 /** 谁调用谁炸：证明探针没有起真子进程。 */
-const noSpawn: SpawnChild = () => {
+const noSpawn = (): ChildHandle => {
   throw new Error("探针不该起子进程");
+};
+
+/** 探针用的宿主：起孩子就会炸（探针不该走到那一步）。 */
+const probeHost: ChildHost = {
+  buildArgv: () => ["pi-dispatch-test", "t"],
+  launch: noSpawn,
+  parser: () => createStreamParser(),
 };
 
 test("引擎：definedOnly 放行非 undefined 的注入（显式 undefined 才落回默认）", () => {
@@ -44,7 +52,7 @@ test("引擎：definedOnly 放行非 undefined 的注入（显式 undefined 才�
   new TaskEngine({
     registry: new TaskRegistry(),
     machineReader: countingMachineReader((what) => reads.push(what)),
-    spawnChild: noSpawn,
+    host: probeHost,
     hostMode: "one-shot",
     stallMs: undefined, // 显式 undefined：滤掉，落回默认 5 分钟（不该盖掉默认）
   });
@@ -60,7 +68,7 @@ test("引擎：definedOnly 丢掉显式 undefined（不拿 undefined 盖掉默�
     new TaskEngine({
       registry: new TaskRegistry(),
       machineReader: undefined, // 显式 undefined：滤掉 ⇒ 用系统读数；被当成值保留 ⇒ 读机器时炸
-      spawnChild: noSpawn,
+      host: probeHost,
       hostMode: "one-shot",
     });
   }, "显式 undefined 必须落回默认值，而不是把默认值盖成 undefined");

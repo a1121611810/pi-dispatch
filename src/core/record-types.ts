@@ -1,0 +1,159 @@
+// 记录与结果：把各领域的形状组装成落账的那一份。
+//
+// 它是**最上层**：import 其它领域，不被其它领域 import（装反了就成环）。
+
+import type { BudgetReceipt } from "./budget-types.ts";
+import type { CacheObservation } from "./cache-metrics.ts";
+import type {
+  ChildDelivery,
+  ChildReport,
+  ClaimCoverage,
+  Deliverable,
+  ReportChannel,
+} from "./delivery-types.ts";
+import type {
+  DispatchHandle,
+  Isolation,
+  ReadOnlyTier,
+  SteerRecord,
+  TaskRejection,
+  TaskStatus,
+} from "./task-types.ts";
+import type { ThinkingReceipt } from "./thinking-types.ts";
+import type { ChildUsage } from "./usage-types.ts";
+import type { BlackboardInfo, PlaybookReceipt, WorktreeInfo } from "./worktree-types.ts";
+
+/** 记录本体。字段随状态变迁再长。 */
+export interface TaskRecord {
+  id: string;
+  status: TaskStatus;
+  task: string;
+  /** 依赖声明（受理时钉死）。恢复时它指向的任务可能已不在账上——放行并记 note。 */
+  dependsOn?: string[];
+  ownerPid?: number;
+  /** 主方进程的启动时刻——进程号会被系统重复使用，要两个都对才算活着。 */
+  ownerStartMs?: number;
+  startedAt?: number;
+  finishedAt?: number;
+  /** 子进程的真实退出码（起不来是 -1；未启动则没有） */
+  exitCode?: number;
+  stopReason?: string;
+  /** 理由被开关丢弃的事实——记事件不记内容。 */
+  whySuppressed?: boolean;
+  report?: ChildReport;
+  reportChannel?: ReportChannel;
+  /** 孩子的真实用量（引擎从事件流逐轮累加，不依赖孩子交报告） */
+  usage?: ChildUsage;
+  /** 缓存复用观测（引擎算，不依赖孩子交报告） */
+  cache?: CacheObservation;
+  /** 孩子的真实交付轨迹（引擎抽的，不是模型自述） */
+  delivery?: ChildDelivery;
+  /** 自述的文件和收据一个都对不上——没有实测支撑 */
+  deliveryUnverified?: boolean;
+  /** 自检自述一条都没兑现：声称跑过的命令，收据里没有一条对得上（收据完整时才算） */
+  verifyUnverified?: boolean;
+  /** 收据不完整（上限／流被切／结局不可知）：那一维没法对质，判词因此不给盖章 */
+  receiptTruncated?: boolean;
+  /** assessment 空转（缺/过短/全正面）——小窗资格粗筛结果，信任只走记账规则 */
+  assessmentVacuous?: boolean;
+  /** 交付判词：退出码之外的第二条轴，定终态时算一次 */
+  deliverable?: Deliverable;
+  /**
+   * 判词链的附加事实（note）——与 deliverable 同一次算出（deliverableVerdictOf）。
+   * 只加事实、不改判词。父方靠它分清「没干成」与「没东西可核」
+   * （第七阶段：`no auditable surface`）。
+   */
+  notes?: string[];
+  /**
+   * 判词口径版本（VERDICT_VERSION，registry 落账时写）。缺省 = 1（合并前旧口径）——
+   * 读面据此识别老结论；单一源下 deliverableOf 读时重算，老记录的两套结论不并存。
+   */
+  verdictVersion?: number;
+  /** 改动自述只对上一部分（0 < matched < claimed） */
+  deliveryPartial?: ClaimCoverage;
+  /** 自检自述只对上一部分 */
+  verifyPartial?: ClaimCoverage;
+  /** 产出落盘位置 */
+  outputPath?: string;
+  /** 孩子 stdout 超尾部上限被截断 */
+  outputTruncated?: boolean;
+  /** 隔离档位（只在开了时写——默认关时记录里不出现这个键） */
+  isolation?: Isolation;
+  /** worktree 回执（只在开了隔离时写） */
+  worktree?: WorktreeInfo;
+  /** 黑板信息（只在开了黑板时写） */
+  blackboard?: BlackboardInfo;
+  /** 转向收据（只在写过转向时出现） */
+  steers?: SteerRecord[];
+  /** 工具通道报告早于最后一次送达的转向——小窗资格失效 */
+  reportStale?: true;
+  /** 预算回执（只在给了预算时出现——默认关时记录里不出现这个键） */
+  budget?: BudgetReceipt;
+  /** 预算到点（软门或硬门都算）——降级交付的旗标 */
+  budgetExhausted?: true;
+  /** 思考档位回执（只在解析过档位时出现） */
+  thinking?: ThinkingReceipt;
+  /** 生效模型：受理时钉死（含回落到会话模型后的值）。只在解析得出模型时出现。 */
+  model?: string;
+  /** 调用方标注的类别标签（只在给了时出现） */
+  category?: string;
+  /** playbook 注入回执（只在实际注入了 playbook 时出现） */
+  playbook?: PlaybookReceipt;
+}
+
+/** 跑完之后的完整结果。 */
+export interface DispatchResult {
+  status: "succeeded" | "failed" | "canceled" | "lost";
+  taskId: string;
+  text: string;
+  exitCode: number;
+  /** 孩子到底有没有被起起来（取消/拒绝时是 false） */
+  started: boolean;
+  /** finishedAt - startedAt（ms） */
+  durationMs: number;
+  usage?: ChildUsage;
+  /** 缓存复用观测（引擎算，不依赖孩子交报告） */
+  cache?: CacheObservation;
+  errorMessage?: string;
+  readOnlyTier: ReadOnlyTier;
+  outputPath: string;
+  whySuppressed?: boolean;
+  report?: ChildReport;
+  reportChannel: ReportChannel;
+  delivery?: ChildDelivery;
+  /** 自述的文件和收据一个都对不上——没有实测支撑 */
+  deliveryUnverified?: boolean;
+  /** 自检自述一条都没兑现：声称跑过的命令，收据里没有一条对得上（收据完整时才算） */
+  verifyUnverified?: boolean;
+  /** 收据不完整（上限／流被切／结局不可知）：那一维没法对质，判词因此不给盖章 */
+  receiptTruncated?: boolean;
+  /** assessment 空转（缺/过短/全正面）——小窗资格粗筛结果，信任只走记账规则 */
+  assessmentVacuous?: boolean;
+  /** 交付判词：退出码之外的第二条轴 */
+  deliverable?: Deliverable;
+  /** 判词链的附加事实（note；与 deliverable 同一次算出） */
+  notes?: string[];
+  /** 改动自述只对上一部分 */
+  deliveryPartial?: ClaimCoverage;
+  /** 自检自述只对上一部分 */
+  verifyPartial?: ClaimCoverage;
+  outputTruncated: boolean;
+  /** 隔离档位（只在开了时带出） */
+  isolation?: Isolation;
+  /** worktree 回执（只在开了隔离时带出） */
+  worktree?: WorktreeInfo;
+  /** 黑板信息（只在开了黑板时带出） */
+  blackboard?: BlackboardInfo;
+  /** 转向收据（只在写过转向时带出） */
+  steers?: SteerRecord[];
+  /** 工具通道报告早于最后一次送达的转向 */
+  reportStale?: true;
+  /** 预算回执（只在给了预算时带出） */
+  budget?: BudgetReceipt;
+  /** 预算到点（降级交付） */
+  budgetExhausted?: true;
+  /** 思考档位回执（只在解析过档位时带出） */
+  thinking?: ThinkingReceipt;
+}
+
+export type DispatchOutcome = DispatchHandle | TaskRejection | DispatchResult;

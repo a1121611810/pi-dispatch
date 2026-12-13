@@ -1,4 +1,4 @@
-import type { ThinkingReceipt } from "./types.ts";
+import type { ThinkingReceipt } from "./thinking-types.ts";
 
 // 思考档位校验：纯函数（不 import pi 运行时）。
 //

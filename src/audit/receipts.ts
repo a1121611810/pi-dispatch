@@ -7,8 +7,9 @@
 //   路径   写类工具的 args.path + 跑通的重定向目标（规则 4）
 //   命令   bash 的命令串 + 真实退出码（没码 ⇒ trusted=false）
 //   工具   黑板类调用，**只有已知跑通的**（失败/未知不产可核对收据）
+import { createReceiptSink, type ReceiptLimits } from "../core/evidence/receipts.ts";
 import { attributableRedirectTargets } from "../core/match.ts";
-import { isToolReceiptTool, toolReceiptOf, type ToolCallReceipt } from "../core/tool-calls.ts";
+import { isToolReceiptTool } from "../core/tool-calls.ts";
 import { normalizePath } from "./claims.ts";
 import type { CommandReceipt, Receipts, SessionEvent } from "./types.ts";
 
@@ -25,41 +26,28 @@ export function collectReceipts(
   commandsTruncated: boolean;
   toolCallsTruncated: boolean;
 } {
-  const paths: string[] = [];
-  const commands: CommandReceipt[] = [];
-  const toolCalls: ToolCallReceipt[] = [];
-  let pathsTruncated = false;
-  let commandsTruncated = false;
-  let toolCallsTruncated = false;
+  // 规则只有一份：core/evidence/receipts.ts 的 sink（在线也走它）。
+  // 离线的窗口由 `--max N` 决定；默认不限（证据全在手上）。
+  const limits: ReceiptLimits = {
+    maxPaths: max,
+    maxCommands: max,
+    maxToolCalls: max,
+    maxCommandChars: Number.POSITIVE_INFINITY,
+  };
+  const sink = createReceiptSink(limits);
 
   for (const event of events) {
     if (event.kind !== "tool") continue;
-    // 工具调用（黑板类）：第三维收据。**只有已知跑通**的调用才产收据——
-    // 失败/未知都不产（toolReceiptOf 是唯一实现，与在线 parseChildStream 同一份）。
+    // 工具调用（黑板类）：第三维收据。**只有已知跑通的**调用才产收据——
+    // 失败/未知不产（toolReceiptOf 是唯一实现，与在线 parseChildStream 同一份）。
     if (isToolReceiptTool(event.name)) {
-      const receipt = toolReceiptOf(event.name, event.toolOutcome ?? "unknown", event.input.args);
-      if (receipt === undefined) {
-        if (event.toolOutcome === "unknown") toolCallsTruncated = true;
-        continue;
-      }
-      // 上限与命令维同一口径：先记再淘汰（留最近 N 条），撞顶丢证据 ⇒ 置位。
-      toolCalls.push(receipt);
-      if (toolCalls.length > max) {
-        toolCalls.shift();
-        toolCallsTruncated = true;
-      }
+      sink.noteToolCall(event.name, event.input.args, event.toolOutcome ?? "unknown");
       continue;
     }
     if (event.name === "write") {
       const raw = event.input.path;
       if (typeof raw !== "string" || raw === "") continue;
-      const path = normalizePath(raw, event.cwd);
-      if (paths.includes(path)) continue;
-      if (paths.length >= max) {
-        pathsTruncated = true;
-        continue;
-      }
-      paths.push(path);
+      sink.addPath(normalizePath(raw, event.cwd));
       continue;
     }
     if (event.name === "bash") {
@@ -73,31 +61,29 @@ export function collectReceipts(
       if (event.exitCode === 0) {
         for (const target of attributableRedirectTargets(command)) {
           if (!target.known) continue;
-          const path = normalizePath(target.path, event.cwd);
-          if (paths.includes(path)) continue;
-          if (paths.length >= max) {
-            pathsTruncated = true;
-            continue;
-          }
-          paths.push(path);
+          sink.addPath(normalizePath(target.path, event.cwd));
         }
       }
-      commands.push({
-        command,
+      // 命令结局：无退出码 = 不可判定（trusted=false）；退 0 = 跑通；非 0 = 跑挂。
+      sink.noteCommand(command);
+      sink.noteOutcome(command, {
+        outcome:
+          typeof event.exitCode !== "number" ? "unknown" : event.exitCode === 0 ? "ok" : "failed",
         ...(typeof event.exitCode === "number" ? { exitCode: event.exitCode } : {}),
-        trusted: typeof event.exitCode === "number",
       });
-      if (commands.length > max) {
-        commands.shift();
-        commandsTruncated = true;
-      }
     }
   }
 
+  const commands: CommandReceipt[] = sink.outcomes.map((outcome) => ({
+    command: outcome.command,
+    ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+    trusted: outcome.outcome !== "unknown",
+  }));
+
   return {
-    receipts: { paths, commands, toolCalls },
-    pathsTruncated,
-    commandsTruncated,
-    toolCallsTruncated,
+    receipts: { paths: [...sink.paths], commands, toolCalls: [...sink.toolCalls] },
+    pathsTruncated: sink.pathsTruncated,
+    commandsTruncated: sink.commandsTruncated,
+    toolCallsTruncated: sink.toolCallsTruncated,
   };
 }

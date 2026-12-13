@@ -1,8 +1,8 @@
 // 真机验收的判断。只做判断，不做 I/O——这样每条判断都能用夹具测，也能进破坏点表。
 // 断言一律落在「任务记录」与「孩子的输出日志」上，不落在模型散文上。
 import { BLACKBOARD_READ, BLACKBOARD_WRITE, TRUST } from "../src/core/blackboard.ts";
-import { parseChildStream } from "../src/core/child.ts";
-import type { TaskRecord } from "../src/core/types.ts";
+import type { TaskRecord } from "../src/core/record-types.ts";
+import { parseChildStream } from "../src/host/pi-protocol.ts";
 
 export type Verdict = { ok: boolean; detail: string };
 
@@ -178,7 +178,11 @@ export function judgeDefaultOffUntouched(
 
 /** 父方读回的一条笔记（trust 来自读信封，不来自文件）。 */
 export interface BoardNoteFact {
-  author: string;
+  /**
+   * 署名是**自称**：读信封刻意给的是 claimedAuthor（板上写的话不可信）。
+   * 盘上笔记文件的字段叫 author，读信封把它降级成 claimedAuthor——判据只认后者。
+   */
+  claimedAuthor: string;
   text: string;
   trust?: string;
 }
@@ -196,7 +200,7 @@ export function judgeBlackboardExchange(
   if (!writerBoard) failures.push("writer 没有 boardId");
   if (!readerBoard) failures.push("reader 没有 boardId");
   if (writerBoard && readerBoard && writerBoard !== readerBoard) failures.push("两块板号不同");
-  const hit = notes.find((note) => note.text.includes(canary) && note.author === writer?.id);
+  const hit = notes.find((note) => note.text.includes(canary) && note.claimedAuthor === writer?.id);
   if (!hit) failures.push("板上没有 writer 署名的 canary 笔记");
   if (hit && hit.trust !== TRUST) failures.push(`命中笔记 trust=${hit.trust ?? "无"}`);
   if (!notes.every((note) => note.trust === TRUST)) failures.push("读信封不是 trust=unverified");
@@ -215,5 +219,28 @@ export function judgeWorktreeRejected(records: readonly TaskRecord[]): Verdict {
   return {
     ok: records.length === 0,
     detail: `隔离退回后记录数=${records.length}`,
+  };
+}
+
+/**
+ * provider 报错腿：孩子没跑起来时，父方必须看得见。
+ * 判据三件：终态是 failed（不是 succeeded）、note 说清「孩子没能开工」、死因可查。
+ */
+export function judgeProviderFailure(result: {
+  status?: string;
+  notes?: readonly string[];
+  errorMessage?: string;
+}): Verdict {
+  const failures: string[] = [];
+  if (result.status !== "failed") failures.push(`终态=${result.status ?? "无"}`);
+  if (!(result.notes ?? []).some((note) => note.startsWith("孩子没能开工：")))
+    failures.push("父方看不见「孩子没能开工」");
+  if (!(result.errorMessage ?? "").match(/^\d{3}/))
+    failures.push(`死因不可查=${result.errorMessage ?? "无"}`);
+  return {
+    ok: failures.length === 0,
+    detail: failures.length
+      ? failures.join("；")
+      : `父方看得见「孩子没跑起来」（死因=${(result.errorMessage ?? "").slice(0, 40)}）`,
   };
 }

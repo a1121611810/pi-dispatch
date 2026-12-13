@@ -1,4 +1,5 @@
-import type { ChildUsage, UsageBudget } from "./types.ts";
+import type { UsageBudget } from "./budget-types.ts";
+import type { ChildUsage } from "./usage-types.ts";
 
 // 预算：纯函数。口径、阶段判定、收尾文案都在这里，引擎只负责执行。
 //

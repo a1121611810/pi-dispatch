@@ -1,390 +1,12 @@
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import * as nodePath from "node:path";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:os";
 import { createGunzip, gunzipSync, gzipSync } from "node:zlib";
-// src/changelog.ts
-/** 标题里的版本号。pi 的面板标题是 `## @goodali/pi-dispatch [x.y.z] - date`，不能锚定行首。 */
-function versionOf(heading) {
-	const m = /(\d+)\.(\d+)\.(\d+)/.exec(heading);
-	return m ? `${m[1]}.${m[2]}.${m[3]}` : void 0;
-}
-/**
-* 语言判定。显式开关优先；否则按 env 顺序找第一个真正命名了 locale 的值；
-* POSIX/C 语系表示「没意见」，不能盖住后面的 LANG。最后才是宿主 Intl。
-* `intlLocale` 可注入：测试环境把 LC_ALL/LANG 钉成 C.UTF-8，不注入就测不到分支。
-*/
-function resolveLang(env = process.env, intlLocale) {
-	const explicit = (env.PI_DISPATCH_LANG ?? "").trim().toLowerCase();
-	if (explicit.startsWith("zh")) return "zh";
-	if (explicit.startsWith("en")) return "en";
-	for (const key of [
-		"LC_ALL",
-		"LC_MESSAGES",
-		"LANG"
-	]) {
-		const raw = (env[key] ?? "").trim().toLowerCase();
-		if (!raw || /^(?:c|posix)(?:\.utf-?8)?$/.test(raw)) continue;
-		return raw.startsWith("zh") ? "zh" : "en";
-	}
-	let locale = intlLocale;
-	if (locale === void 0) try {
-		locale = new Intl.DateTimeFormat().resolvedOptions().locale;
-	} catch {
-		locale = void 0;
-	}
-	return locale?.toLowerCase().startsWith("zh") ? "zh" : "en";
-}
-/** 中文 changelog 的版本段。三种标题形态都认：`## [x.y.z]`、`## x.y.z - date`、面板形态。 */
-function parseZhSections(text) {
-	const sections = /* @__PURE__ */ new Map();
-	let version;
-	let body = [];
-	const flush = () => {
-		if (version !== void 0) sections.set(version, body.join("\n").trim());
-	};
-	for (const line of text.split("\n")) if (line.startsWith("## ")) {
-		flush();
-		version = versionOf(line);
-		body = [];
-	} else if (version !== void 0) body.push(line);
-	flush();
-	return sections;
-}
-/**
-* 只替换自己的段。面板把所有扩展的段拼成一块，别的扩展原样；标题行保留 pi 原文，
-* 版本/日期永远和 pi 校验过的一致。中文缺版本 ⇒ 原样留英文，不抛。
-*/
-function localizeChangelogMarkdown(markdown, zhMap, ownPrefix) {
-	const lines = markdown.split("\n");
-	const out = [];
-	let i = 0;
-	while (i < lines.length) {
-		if (!lines[i].startsWith("## ")) {
-			out.push(lines[i]);
-			i++;
-			continue;
-		}
-		const start = i;
-		i++;
-		while (i < lines.length && !lines[i].startsWith("## ")) i++;
-		const title = lines[start];
-		if (title.startsWith(`## ${ownPrefix} `)) {
-			const zh = versionOf(title) !== void 0 ? zhMap.get(versionOf(title)) : void 0;
-			if (zh !== void 0 && zh !== "") {
-				out.push(title, "", zh, "");
-				continue;
-			}
-		}
-		out.push(...lines.slice(start, i));
-	}
-	return out.join("\n");
-}
-/** 产物在包根下一层，src 也是；`../` 两边都落包根。 */
-const ZH_URL = new URL("../CHANGELOG.zh-CN.md", import.meta.url);
-/**
-* 读中文 changelog 的缓存工厂。读盘失败时降级留英文，但不把空表写进缓存——
-* 文件晚一点就位或权限临时不对时，下一次调用要能重试；缓存的只是成功的结果。
-*/
-function makeZhReader(read) {
-	let cache;
-	return () => {
-		if (cache === void 0) try {
-			cache = parseZhSections(read());
-		} catch {
-			return /* @__PURE__ */ new Map();
-		}
-		return cache;
-	};
-}
-const zhSections = makeZhReader(() => readFileSync(ZH_URL, "utf8"));
-const OWN_PACKAGE_NAME = "@goodali/pi-dispatch";
-/** 传给 pi 的 transformer。旧 pi 忽略 messageTypes，所以守卫放在第一行。 */
-function changelogTransformer(markdown, ctx) {
-	if (ctx?.messageType !== "changelog") return markdown;
-	if (resolveLang() !== "zh") return markdown;
-	return localizeChangelogMarkdown(markdown, zhSections(), OWN_PACKAGE_NAME);
-}
-// src/core/blackboard.ts
-/** 孩子的读工具名。 */
-const BLACKBOARD_READ = "blackboard_read";
-/** 孩子的写工具名。 */
-const BLACKBOARD_WRITE = "blackboard_write";
-/** 信任档：恒为「未核实」——兄弟子代理的话只是线索，不是事实。 */
-const TRUST = "unverified";
-/** 单条笔记的上限（字节）。 */
-const NOTE_MAX_BYTES = 8192;
-/** owner.json 的上限（字节）——它只有 pid + 时刻 + 板号，64 KiB 绰绰有余。 */
-const OWNER_MAX_BYTES = 65536;
-/** 单次读的缺省条数。 */
-const READ_DEFAULT = 50;
-/** 板编号会拼进路径——只认 UUID 的字符集，其余一律拒绝（防路径拼接）。 */
-function isSafeBoardId(boardId) {
-	return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(boardId);
-}
-/** 原子写：先写 .tmp 再 rename——崩了最多留一个没用的 .tmp，不会留半个 JSON。 */
-function writeJsonAtomic(final, value) {
-	const tmp = `${final}.tmp`;
-	writeFileSync(tmp, JSON.stringify(value, null, 2), "utf8");
-	renameSync(tmp, final);
-}
-/**
-* 读一个笔记文件；坏文件（含形状不对、正文超 8KiB）返回 undefined——计入 errors 跳过。
-* 先 lstat：大到怎么也不止 8KiB 正文的（手写巨型文件）连读都不读。
-* 阈值按 JSON 转义的最坏情况留量（控制字符转义成 \uXXXX = 6 字节）：写侧收下的 8KiB 正文
-* 落盘可能近 48KiB——拿 32KiB 读预算当阈值，会把写侧合法写入的笔记误判成坏文件。
-* 大小只挡「装不进任何一次读」的；单条上限按解析出的正文再判。
-* lstat + 只认普通文件：兄弟能建符号链接把任意文件读进父方上下文（链接本身不是普通文件）。
-*/
-function readNoteFile(path) {
-	try {
-		const info = lstatSync(path);
-		if (!info.isFile()) return void 0;
-		if (info.size > 50176) return void 0;
-		const parsed = JSON.parse(readFileSync(path, "utf8"));
-		if (typeof parsed.noteId !== "string" || typeof parsed.author !== "string") return void 0;
-		if (typeof parsed.createdAt !== "number" || typeof parsed.text !== "string") return void 0;
-		if (Buffer.byteLength(parsed.text, "utf8") > 8192) return void 0;
-		return {
-			noteId: parsed.noteId,
-			claimedAuthor: parsed.author,
-			createdAt: parsed.createdAt,
-			text: parsed.text
-		};
-	} catch {
-		return;
-	}
-}
-/**
-* 读 owner.json；没有或坏了就 undefined（判不了活就当没这个板）。
-* lstat + 只认普通文件 + 大小上限：owner.json 由父方写，但兄弟能建符号链接顶替它——
-* 判活、关板都靠这个文件，读到链接内容不可信。读不到就当判不了活（fail-safe）。
-*/
-function readOwnerFile(path) {
-	try {
-		const info = lstatSync(path);
-		if (!info.isFile()) return void 0;
-		if (info.size > OWNER_MAX_BYTES) return void 0;
-		const parsed = JSON.parse(readFileSync(path, "utf8"));
-		if (typeof parsed.pid !== "number" || typeof parsed.startMs !== "number") return void 0;
-		return {
-			boardId: typeof parsed.boardId === "string" ? parsed.boardId : "",
-			pid: parsed.pid,
-			startMs: parsed.startMs,
-			createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : 0,
-			...typeof parsed.closedAt === "number" ? { closedAt: parsed.closedAt } : {}
-		};
-	} catch {
-		return;
-	}
-}
-/** limit：缺省 50、>100 夹到 100、0/负数/非整数拒（坏值不悄悄变小）。 */
-function normalizeLimit(limit) {
-	if (limit === void 0) return READ_DEFAULT;
-	if (typeof limit !== "number" || !Number.isInteger(limit) || limit <= 0) throw new Error(`limit 非法：${String(limit)}（要正整数，≤100）`);
-	return Math.min(limit, 100);
-}
-/** 游标之后的第一条（严格之后）。游标不在了（被清掉）⇒ 从头给。 */
-function indexAfter(notes, after) {
-	const at = notes.findIndex((note) => note.noteId === after);
-	if (at < 0) return 0;
-	return at + 1;
-}
-/**
-* 一块板。
-* root 是**板们**的根目录（<桶>/blackboards），boardId 是这一块板的编号——
-* 所以同一个 store 也能清扫 root 底下所有板（purgeExpired）。
-*/
-var BlackboardStore = class {
-	#root;
-	#boardId;
-	#now;
-	#newId;
-	constructor(o) {
-		this.#root = o.root;
-		this.#boardId = o.boardId;
-		this.#now = o.now ?? Date.now;
-		this.#newId = o.newId ?? randomUUID;
-	}
-	/** 这块板的目录：<root>/<boardId>。板编号是路径的一段，这里一处守全。 */
-	boardDir() {
-		const boardId = this.#boardId;
-		if (!isSafeBoardId(boardId)) throw new Error(`invalid board id: ${boardId}`);
-		return join(this.#root, boardId);
-	}
-	#notesDir() {
-		return join(this.boardDir(), "notes");
-	}
-	#ownerPath() {
-		return join(this.boardDir(), "owner.json");
-	}
-	/**
-	* 建板的 owner.json（原子写）。已存在就不覆盖——owner 是这块板的第一任主人，
-	* 换会话接管靠记录里的引用判活，不靠改这个文件。
-	*/
-	ensureOwner(owner) {
-		const boardId = this.#boardId;
-		const path = this.#ownerPath();
-		mkdirSync(this.boardDir(), { recursive: true });
-		mkdirSync(this.#notesDir(), { recursive: true });
-		if (existsSync(path)) return;
-		writeJsonAtomic(path, {
-			boardId,
-			pid: owner.pid,
-			startMs: owner.startMs,
-			createdAt: this.#now()
-		});
-	}
-	/** 关板：原子补 closedAt。不删任何笔记——证据留着。 */
-	close(now) {
-		const path = this.#ownerPath();
-		if (!existsSync(path)) return;
-		const owner = readOwnerFile(path);
-		if (!owner) return;
-		writeJsonAtomic(path, {
-			...owner,
-			closedAt: now
-		});
-	}
-	/** 指定那块板的 owner 信息；没有或坏了就 undefined。 */
-	ownerInfo(boardId) {
-		if (!isSafeBoardId(boardId)) return void 0;
-		return readOwnerFile(join(this.#root, boardId, "owner.json"));
-	}
-	/**
-	* 写一条留言。空白或超 8KiB 就抛——让调用方把话还回去，别静默吞掉。
-	* 文件名是 `<createdAt13位补零>-<noteId>.json`：文件名序 = 时间序。
-	*/
-	append(author, text) {
-		if (this.ownerInfo(this.#boardId)?.closedAt !== void 0) throw new Error("黑板已关闭，不能再写");
-		if (typeof text !== "string" || text.trim() === "") throw new Error("黑板笔记不能是空白");
-		if (Buffer.byteLength(text, "utf8") > 8192) throw new Error(`黑板笔记超上限（${NOTE_MAX_BYTES} 字节）`);
-		const notesDir = this.#notesDir();
-		mkdirSync(notesDir, { recursive: true });
-		const noteId = this.#newId();
-		const createdAt = this.#now();
-		const note = {
-			noteId,
-			author,
-			createdAt,
-			text
-		};
-		const name = `${String(createdAt).padStart(13, "0")}-${noteId}.json`;
-		writeJsonAtomic(join(notesDir, name), note);
-		return note;
-	}
-	/**
-	* 读板。文件名序（=时间序）；坏文件与 .tmp 计入 errors 跳过——不毒化整次读。
-	* after 是 noteId 游标（严格之后）；limit 缺省 50、>100 夹到 100、0/负数/非整数拒。
-	* 正文按文件名序累计，超 READ_BYTE_BUDGET 就截断：已读部分照给，nextAfter 接着读。
-	* trust 恒为常量——文件自报的 trust 不作数。
-	*/
-	read(o = {}) {
-		if (o.after !== void 0 && typeof o.after !== "string") throw new Error(`after 必须是字符串（游标）：${String(o.after)}`);
-		const limit = normalizeLimit(o.limit);
-		const notesDir = this.#notesDir();
-		if (!existsSync(notesDir)) return {
-			boardId: this.#boardId,
-			trust: TRUST,
-			notes: [],
-			errors: 0
-		};
-		const files = readdirSync(notesDir).sort();
-		const notes = [];
-		let errors = 0;
-		for (const file of files) {
-			const note = file.endsWith(".json") ? readNoteFile(join(notesDir, file)) : void 0;
-			if (!note) {
-				errors += 1;
-				continue;
-			}
-			notes.push(note);
-		}
-		const start = o.after === void 0 ? 0 : indexAfter(notes, o.after);
-		const window = [];
-		let bytes = 0;
-		for (let i = start; i < notes.length && window.length < limit; i++) {
-			const note = notes[i];
-			const cost = Buffer.byteLength(note.text, "utf8");
-			if (bytes + cost > 32768) break;
-			bytes += cost;
-			window.push(note);
-		}
-		const hasMore = notes.length > start + window.length;
-		return {
-			boardId: this.#boardId,
-			trust: TRUST,
-			notes: window,
-			errors,
-			...hasMore ? { nextAfter: window[window.length - 1].noteId } : {}
-		};
-	}
-	/**
-	* 清扫：活跃板整板跳过（有人在用）；owner 读不到/坏的板也跳过（判不了活 ⇒ 可能活着，
-	* 计入 skippedUnknown）；只有 owner 可读且被证死（closedAt，或 pid 双条件判死）才动。
-	* 死板按笔记 mtime 清过期；空板（无笔记残留）才删目录。
-	* stat 失败的笔记算「没清」（left 加一笔）——全失败时目录绝不因为计数归零被删。
-	*/
-	purgeExpired(o) {
-		const { ttlMs, isActive, isOwnerDead } = o;
-		const now = this.#now();
-		let notes = 0;
-		let boards = 0;
-		let skippedUnknown = 0;
-		if (!existsSync(this.#root)) return {
-			notes,
-			boards,
-			skippedUnknown
-		};
-		for (const entry of readdirSync(this.#root, { withFileTypes: true })) {
-			if (!entry.isDirectory()) continue;
-			const boardId = entry.name;
-			if (isActive(boardId)) continue;
-			const owner = readOwnerFile(join(this.#root, boardId, "owner.json"));
-			if (!owner) {
-				skippedUnknown += 1;
-				continue;
-			}
-			if (!isOwnerDead(owner)) continue;
-			const notesDir = join(this.#root, boardId, "notes");
-			let left = 0;
-			if (existsSync(notesDir)) for (const file of readdirSync(notesDir)) {
-				const path = join(notesDir, file);
-				try {
-					if (now - statSync(path).mtimeMs > ttlMs) {
-						rmSync(path);
-						notes += 1;
-						continue;
-					}
-				} catch {
-					left += 1;
-					continue;
-				}
-				left += 1;
-			}
-			if (left === 0) try {
-				rmSync(join(this.#root, boardId), {
-					recursive: true,
-					force: true
-				});
-				boards += 1;
-			} catch {}
-		}
-		return {
-			notes,
-			boards,
-			skippedUnknown
-		};
-	}
-};
-// src/core/cache-warming.ts
-/** 预热决策：depth > 0 ⇒ 停；depth === 0 ⇒ 不表态（undefined）。 */
-function cacheWarmingDecision(depth) {
-	return depth > 0 ? { action: "stop" } : void 0;
-}
 // src/core/match.ts
 /**
 * 交付核对：自述的路径和收据里的路径是不是同一个文件。
@@ -681,209 +303,278 @@ function redirectTargetsInRaw(raw) {
 	for (const m of bare.matchAll(/(?:^|[\s;&|(])tee\s+(?:-a\s+)?([^\s;&|)]+)/g)) push(m[1]);
 	return out;
 }
-// src/core/types.ts
-const TERMINAL_STATUSES = [
-	"succeeded",
-	"failed",
-	"canceled",
-	"lost"
-];
-/** 全部任务状态（恢复记录的结构闸用）：七个值，少一个都不许进账。 */
-const TASK_STATUSES = [
-	"queued",
-	"running",
-	"stopping",
-	"succeeded",
-	"failed",
-	"canceled",
-	"lost"
-];
+// src/core/blackboard.ts
+/** 孩子的读工具名。 */
+const BLACKBOARD_READ = "blackboard_read";
+/** 孩子的写工具名。 */
+const BLACKBOARD_WRITE = "blackboard_write";
+/** 信任档：恒为「未核实」——兄弟子代理的话只是线索，不是事实。 */
+const TRUST = "unverified";
+/** 单条笔记的上限（字节）。 */
+const NOTE_MAX_BYTES = 8192;
+/** owner.json 的上限（字节）——它只有 pid + 时刻 + 板号，64 KiB 绰绰有余。 */
+const OWNER_MAX_BYTES = 65536;
+/** 单次读的缺省条数。 */
+const READ_DEFAULT = 50;
+/** 板编号会拼进路径——只认 UUID 的字符集，其余一律拒绝（防路径拼接）。 */
+function isSafeBoardId(boardId) {
+	return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(boardId);
+}
+/** 原子写：先写 .tmp 再 rename——崩了最多留一个没用的 .tmp，不会留半个 JSON。 */
+function writeJsonAtomic(final, value) {
+	const tmp = `${final}.tmp`;
+	writeFileSync(tmp, JSON.stringify(value, null, 2), "utf8");
+	renameSync(tmp, final);
+}
 /**
-* C0 控制字符（NUL 等）不许进 argv / 附加块 / 信箱 / 编号。
-* \n \t \r 放行——它们是正常的文本换行与制表。
+* 读一个笔记文件；坏文件（含形状不对、正文超 8KiB）返回 undefined——计入 errors 跳过。
+* 先 lstat：大到怎么也不止 8KiB 正文的（手写巨型文件）连读都不读。
+* 阈值按 JSON 转义的最坏情况留量（控制字符转义成 \uXXXX = 6 字节）：写侧收下的 8KiB 正文
+* 落盘可能近 48KiB——拿 32KiB 读预算当阈值，会把写侧合法写入的笔记误判成坏文件。
+* 大小只挡「装不进任何一次读」的；单条上限按解析出的正文再判。
+* lstat + 只认普通文件：兄弟能建符号链接把任意文件读进父方上下文（链接本身不是普通文件）。
 */
-const C0_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
-/** 文本里有 C0 控制字符吗（\n \t \r 不算）。 */
-function hasC0(text) {
-	return C0_RE.test(text);
+function readNoteFile(path) {
+	try {
+		const info = lstatSync(path);
+		if (!info.isFile()) return void 0;
+		if (info.size > 50176) return void 0;
+		const parsed = JSON.parse(readFileSync(path, "utf8"));
+		if (typeof parsed.noteId !== "string" || typeof parsed.author !== "string") return void 0;
+		if (typeof parsed.createdAt !== "number" || typeof parsed.text !== "string") return void 0;
+		if (Buffer.byteLength(parsed.text, "utf8") > 8192) return void 0;
+		return {
+			noteId: parsed.noteId,
+			claimedAuthor: parsed.author,
+			createdAt: parsed.createdAt,
+			text: parsed.text
+		};
+	} catch {
+		return;
+	}
 }
-function isTerminal(status) {
-	return TERMINAL_STATUSES.includes(status);
-}
-// src/core/steer.ts
-/** 从逐条收据算通知/汇总用的计数。写盘 ≠ 孩子看到：只有 delivered/seen 才算送达。 */
-function tallySteers(records) {
-	let delivered = 0;
-	let seen = 0;
-	let undelivered = 0;
-	for (const record of records) if (record.state === "seen") {
-		seen += 1;
-		delivered += 1;
-	} else if (record.state === "delivered") delivered += 1;
-	else undelivered += 1;
-	return {
-		total: records.length,
-		delivered,
-		seen,
-		undelivered
-	};
-}
-/** 单条转向正文最多 4096 字符（trim 后）。 */
-const MAX_STEER_CHARS = 4096;
 /**
-* 单条转向 JSON 编码后的上限。
-* 算术：16 条 × 15 KiB ≈ 240 KiB < 信箱读上限 256 KiB（MAX_STEER_INBOX_BYTES）。
-* 按「JSON 编码后」算才准：孤立代理项被转义成 6 字节（1 个 UTF-16 单元 → 6 字节），
-* 那才会撑爆信箱；按原始 UTF-8 字节算会把 4096 个汉字（12 KiB）误拒。
+* 读 owner.json；没有或坏了就 undefined（判不了活就当没这个板）。
+* lstat + 只认普通文件 + 大小上限：owner.json 由父方写，但兄弟能建符号链接顶替它——
+* 判活、关板都靠这个文件，读到链接内容不可信。读不到就当判不了活（fail-safe）。
 */
-const MAX_STEER_JSON_BYTES = 15360;
-/** 首行标记：整行必须正好是标记——正文/前后缀伪造不算。 */
-const STEER_MARKER_RE = /^\[pi-dispatch-steer #(\d+)\]$/;
-function steerTag(seq) {
-	return `[pi-dispatch-steer #${seq}]`;
+function readOwnerFile(path) {
+	try {
+		const info = lstatSync(path);
+		if (!info.isFile()) return void 0;
+		if (info.size > OWNER_MAX_BYTES) return void 0;
+		const parsed = JSON.parse(readFileSync(path, "utf8"));
+		if (typeof parsed.pid !== "number" || typeof parsed.startMs !== "number") return void 0;
+		return {
+			boardId: typeof parsed.boardId === "string" ? parsed.boardId : "",
+			pid: parsed.pid,
+			startMs: parsed.startMs,
+			createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : 0,
+			...typeof parsed.closedAt === "number" ? { closedAt: parsed.closedAt } : {}
+		};
+	} catch {
+		return;
+	}
 }
-/** 投给孩子的 wire 文本：首行标记 + 一句「不是新任务」，正文另起一行原样。 */
-function steerWire(seq, text) {
-	return `${steerTag(seq)}\n父方在你运行期间调整了方向；这是对当前任务的补充/修正，不是新任务：\n${text}`;
+/** limit：缺省 50、>100 夹到 100、0/负数/非整数拒（坏值不悄悄变小）。 */
+function normalizeLimit(limit) {
+	if (limit === void 0) return READ_DEFAULT;
+	if (typeof limit !== "number" || !Number.isInteger(limit) || limit <= 0) throw new Error(`limit 非法：${String(limit)}（要正整数，≤100）`);
+	return Math.min(limit, 100);
 }
-/** 从一段文本的首行取 seq；不是精确标记就 undefined。 */
-function steerSeqFromText(text) {
-	const firstLine = text.split("\n", 1)[0] ?? "";
-	const match = STEER_MARKER_RE.exec(firstLine);
-	if (!match) return void 0;
-	const seq = Number(match[1]);
-	return Number.isInteger(seq) && seq > 0 ? seq : void 0;
+/** 游标之后的第一条（严格之后）。游标不在了（被清掉）⇒ 从头给。 */
+function indexAfter(notes, after) {
+	const at = notes.findIndex((note) => note.noteId === after);
+	if (at < 0) return 0;
+	return at + 1;
 }
-/** user/steering 的 content 可能是 string，也可能是 text block 数组；其余形状为空。 */
-function textOfContent(content) {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content.filter((part) => Boolean(part) && typeof part === "object" && part.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n");
-}
-/** 解析 steer.jsonl，只返回 seq > afterSeq 的有效行；按 seq 升序、同 seq 取第一条。 */
-function parseSteerLines(raw, afterSeq = 0) {
-	const bySeq = /* @__PURE__ */ new Map();
-	for (const line of raw.split("\n")) {
-		const trimmed = line.trim();
-		if (!trimmed) continue;
-		let value;
-		try {
-			value = JSON.parse(trimmed);
-		} catch {
-			continue;
-		}
-		if (!value || typeof value !== "object") continue;
-		const seq = value.seq;
-		const text = value.text;
-		const at = value.at;
-		if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= afterSeq || seq <= 0) continue;
-		if (typeof text !== "string" || text.trim() === "" || text.length > 4096) continue;
-		if (typeof at !== "number" || !Number.isFinite(at)) continue;
-		if (!bySeq.has(seq)) bySeq.set(seq, {
-			seq,
-			text,
-			at
+/**
+* 一块板。
+* root 是**板们**的根目录（<桶>/blackboards），boardId 是这一块板的编号——
+* 所以同一个 store 也能清扫 root 底下所有板（purgeExpired）。
+*/
+var BlackboardStore = class {
+	#root;
+	#boardId;
+	#now;
+	#newId;
+	constructor(o) {
+		this.#root = o.root;
+		this.#boardId = o.boardId;
+		this.#now = o.now ?? Date.now;
+		this.#newId = o.newId ?? randomUUID;
+	}
+	/** 这块板的目录：<root>/<boardId>。板编号是路径的一段，这里一处守全。 */
+	boardDir() {
+		const boardId = this.#boardId;
+		if (!isSafeBoardId(boardId)) throw new Error(`invalid board id: ${boardId}`);
+		return join(this.#root, boardId);
+	}
+	#notesDir() {
+		return join(this.boardDir(), "notes");
+	}
+	#ownerPath() {
+		return join(this.boardDir(), "owner.json");
+	}
+	/**
+	* 建板的 owner.json（原子写）。已存在就不覆盖——owner 是这块板的第一任主人，
+	* 换会话接管靠记录里的引用判活，不靠改这个文件。
+	*/
+	ensureOwner(owner) {
+		const boardId = this.#boardId;
+		const path = this.#ownerPath();
+		mkdirSync(this.boardDir(), { recursive: true });
+		mkdirSync(this.#notesDir(), { recursive: true });
+		if (existsSync(path)) return;
+		writeJsonAtomic(path, {
+			boardId,
+			pid: owner.pid,
+			startMs: owner.startMs,
+			createdAt: this.#now()
 		});
 	}
-	return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
-}
-/**
-* 运行中转向的受理规则（纯函数，变异器可见）：
-* 只 running；trim 后非空且 ≤4096；已有信箱至多 16 条；seq 接在最后一条之后。
-*/
-function planSteer(input) {
-	if (input.status !== "running") return {
-		ok: false,
-		error: `task is ${input.status}, not running`
-	};
-	if (!input.hasStorage) return {
-		ok: false,
-		error: "steering needs storage"
-	};
-	if (!input.hasChildExtension) return {
-		ok: false,
-		error: "steering needs the child extension"
-	};
-	if (typeof input.text !== "string") return {
-		ok: false,
-		error: "steer message must be a string"
-	};
-	const trimmed = input.text.trim();
-	if (!trimmed) return {
-		ok: false,
-		error: "empty steer message"
-	};
-	if (trimmed.length > 4096) return {
-		ok: false,
-		error: `steer message exceeds ${MAX_STEER_CHARS} chars`
-	};
-	if (Buffer.byteLength(JSON.stringify(trimmed), "utf8") > 15360) return {
-		ok: false,
-		error: `steer message exceeds ${MAX_STEER_JSON_BYTES} bytes after JSON encoding`
-	};
-	if (hasC0(trimmed)) return {
-		ok: false,
-		error: "steer message contains control characters"
-	};
-	if (input.existing.length >= 16) return {
-		ok: false,
-		error: `task already has 16 steers`
-	};
-	const last = input.existing[input.existing.length - 1];
-	if (last && last.seq >= Number.MAX_SAFE_INTEGER) return {
-		ok: false,
-		error: "steering sequence exhausted"
-	};
-	return {
-		ok: true,
-		seq: last ? last.seq + 1 : 1,
-		text: trimmed
-	};
-}
-/**
-* 退出时把运行中只记了 sent 的收据，按证据补成终态。
-* 优先级：seen > delivered > queued > sent→undelivered。终态不降级。
-*/
-function reconcileSteerReceipts(records, evidence, now) {
-	const seen = new Set(evidence.seen.map((item) => item.seq));
-	const delivered = new Set(evidence.delivered.map((item) => item.seq));
-	const queued = new Set(evidence.queued.map((item) => item.seq));
-	return records.map((record) => {
-		const state = record.state === "seen" || seen.has(record.seq) ? "seen" : record.state === "delivered" || delivered.has(record.seq) ? "delivered" : record.state === "queued" || queued.has(record.seq) ? "queued" : "undelivered";
-		if (state === record.state) return record;
-		if (state === "seen") return {
-			...record,
-			state,
-			deliveredAt: record.deliveredAt ?? now,
-			seenAt: now
+	/** 关板：原子补 closedAt。不删任何笔记——证据留着。 */
+	close(now) {
+		const path = this.#ownerPath();
+		if (!existsSync(path)) return;
+		const owner = readOwnerFile(path);
+		if (!owner) return;
+		writeJsonAtomic(path, {
+			...owner,
+			closedAt: now
+		});
+	}
+	/** 指定那块板的 owner 信息；没有或坏了就 undefined。 */
+	ownerInfo(boardId) {
+		if (!isSafeBoardId(boardId)) return void 0;
+		return readOwnerFile(join(this.#root, boardId, "owner.json"));
+	}
+	/**
+	* 写一条留言。空白或超 8KiB 就抛——让调用方把话还回去，别静默吞掉。
+	* 文件名是 `<createdAt13位补零>-<noteId>.json`：文件名序 = 时间序。
+	*/
+	append(author, text) {
+		if (this.ownerInfo(this.#boardId)?.closedAt !== void 0) throw new Error("黑板已关闭，不能再写");
+		if (typeof text !== "string" || text.trim() === "") throw new Error("黑板笔记不能是空白");
+		if (Buffer.byteLength(text, "utf8") > 8192) throw new Error(`黑板笔记超上限（${NOTE_MAX_BYTES} 字节）`);
+		const notesDir = this.#notesDir();
+		mkdirSync(notesDir, { recursive: true });
+		const noteId = this.#newId();
+		const createdAt = this.#now();
+		const note = {
+			noteId,
+			author,
+			createdAt,
+			text
 		};
-		if (state === "delivered") return {
-			...record,
-			state,
-			deliveredAt: now
+		const name = `${String(createdAt).padStart(13, "0")}-${noteId}.json`;
+		writeJsonAtomic(join(notesDir, name), note);
+		return note;
+	}
+	/**
+	* 读板。文件名序（=时间序）；坏文件与 .tmp 计入 errors 跳过——不毒化整次读。
+	* after 是 noteId 游标（严格之后）；limit 缺省 50、>100 夹到 100、0/负数/非整数拒。
+	* 正文按文件名序累计，超 READ_BYTE_BUDGET 就截断：已读部分照给，nextAfter 接着读。
+	* trust 恒为常量——文件自报的 trust 不作数。
+	*/
+	read(o = {}) {
+		if (o.after !== void 0 && typeof o.after !== "string") throw new Error(`after 必须是字符串（游标）：${String(o.after)}`);
+		const limit = normalizeLimit(o.limit);
+		const notesDir = this.#notesDir();
+		if (!existsSync(notesDir)) return {
+			boardId: this.#boardId,
+			trust: TRUST,
+			notes: [],
+			errors: 0
 		};
-		if (state === "queued") return {
-			...record,
-			state,
-			queuedAt: now
-		};
+		const files = readdirSync(notesDir).sort();
+		const notes = [];
+		let errors = 0;
+		for (const file of files) {
+			const note = file.endsWith(".json") ? readNoteFile(join(notesDir, file)) : void 0;
+			if (!note) {
+				errors += 1;
+				continue;
+			}
+			notes.push(note);
+		}
+		const start = o.after === void 0 ? 0 : indexAfter(notes, o.after);
+		const window = [];
+		let bytes = 0;
+		for (let i = start; i < notes.length && window.length < limit; i++) {
+			const note = notes[i];
+			const cost = Buffer.byteLength(note.text, "utf8");
+			if (bytes + cost > 32768) break;
+			bytes += cost;
+			window.push(note);
+		}
+		const hasMore = notes.length > start + window.length;
 		return {
-			...record,
-			state
+			boardId: this.#boardId,
+			trust: TRUST,
+			notes: window,
+			errors,
+			...hasMore ? { nextAfter: window[window.length - 1].noteId } : {}
 		};
-	}).sort((a, b) => a.seq - b.seq);
-}
-/** 最后一次进入孩子上下文的转向行。 */
-function lastDeliveredLine(evidence) {
-	let last;
-	for (const item of evidence.delivered) if (last === void 0 || item.line > last) last = item.line;
-	return last;
-}
-/** 报告早于最后一次送达才算 stale；没有报告行或没有送达证据都不判。 */
-function isReportStale(evidence) {
-	const delivered = lastDeliveredLine(evidence);
-	return evidence.reportLine !== void 0 && delivered !== void 0 && delivered > evidence.reportLine;
-}
+	}
+	/**
+	* 清扫：活跃板整板跳过（有人在用）；owner 读不到/坏的板也跳过（判不了活 ⇒ 可能活着，
+	* 计入 skippedUnknown）；只有 owner 可读且被证死（closedAt，或 pid 双条件判死）才动。
+	* 死板按笔记 mtime 清过期；空板（无笔记残留）才删目录。
+	* stat 失败的笔记算「没清」（left 加一笔）——全失败时目录绝不因为计数归零被删。
+	*/
+	purgeExpired(o) {
+		const { ttlMs, isActive, isOwnerDead } = o;
+		const now = this.#now();
+		let notes = 0;
+		let boards = 0;
+		let skippedUnknown = 0;
+		if (!existsSync(this.#root)) return {
+			notes,
+			boards,
+			skippedUnknown
+		};
+		for (const entry of readdirSync(this.#root, { withFileTypes: true })) {
+			if (!entry.isDirectory()) continue;
+			const boardId = entry.name;
+			if (isActive(boardId)) continue;
+			const owner = readOwnerFile(join(this.#root, boardId, "owner.json"));
+			if (!owner) {
+				skippedUnknown += 1;
+				continue;
+			}
+			if (!isOwnerDead(owner)) continue;
+			const notesDir = join(this.#root, boardId, "notes");
+			let left = 0;
+			if (existsSync(notesDir)) for (const file of readdirSync(notesDir)) {
+				const path = join(notesDir, file);
+				try {
+					if (now - statSync(path).mtimeMs > ttlMs) {
+						rmSync(path);
+						notes += 1;
+						continue;
+					}
+				} catch {
+					left += 1;
+					continue;
+				}
+				left += 1;
+			}
+			if (left === 0) try {
+				rmSync(join(this.#root, boardId), {
+					recursive: true,
+					force: true
+				});
+				boards += 1;
+			} catch {}
+		}
+		return {
+			notes,
+			boards,
+			skippedUnknown
+		};
+	}
+};
 // src/core/tool-calls.ts
 /** 收据维度认的工具名（白名单）。 */
 const TOOL_RECEIPT_TOOLS = [BLACKBOARD_READ, BLACKBOARD_WRITE];
@@ -961,6 +652,165 @@ function toolClaimHit(claim, receipts) {
 		const values = Object.values(receipt.args ?? {});
 		return literals.every((literal) => values.some((value) => value.includes(literal)));
 	});
+}
+// src/core/evidence/receipts.ts
+/**
+* 在线实时快照的窗口。
+*
+* 任务还在跑，delivery 立刻落库 ⇒ 内存与库体积有约束。
+* 三个值互相独立，各按**在线自己**的分位数定（实测 465 份真实子代理任务日志）：
+*   paths     最大 20，0/465 会话超限 ⇒ 20 够用（保最先 N 条，丢的是最新的路径）
+*   commands  最大 65 ⇒ 65（取实测最大：真实任务里不再被截断；再高只是白占内存）
+*   toolCalls 最大 2 ⇒ 20（黑板类调用量小，20 早已够用，不动）
+*/
+const ONLINE_LIMITS = {
+	maxPaths: 20,
+	maxCommands: 65,
+	maxToolCalls: 20,
+	maxCommandChars: 500
+};
+/** 单条命令按上限截尾（超长截尾，打 … 尾巴）。 */
+function clipCommand(command, maxChars) {
+	if (maxChars === Number.POSITIVE_INFINITY) return command;
+	return command.length > maxChars ? `${command.slice(0, maxChars)}…` : command;
+}
+/** 造一个收据收集口。规则只有这一份：在线与离线共用。 */
+function createReceiptSink(limits) {
+	const paths = [];
+	const commands = [];
+	/** 每条命令的结局（末次胜）：真实退出码 + 三态（与 commands 同受上限）。 */
+	const outcomes = /* @__PURE__ */ new Map();
+	const toolCalls = [];
+	let pathsTruncated = false;
+	let commandsTruncated = false;
+	let toolCallsTruncated = false;
+	return {
+		addPath(path) {
+			if (paths.includes(path)) return;
+			if (paths.length >= limits.maxPaths) {
+				pathsTruncated = true;
+				return;
+			}
+			paths.push(path);
+		},
+		noteCommand(rawCommand) {
+			const command = clipCommand(rawCommand, limits.maxCommandChars);
+			const at = commands.indexOf(command);
+			if (at >= 0) commands.splice(at, 1);
+			commands.push(command);
+			if (commands.length > limits.maxCommands) {
+				const dropped = commands.shift();
+				if (dropped !== void 0) outcomes.delete(dropped);
+				commandsTruncated = true;
+			}
+		},
+		noteOutcome(rawCommand, outcome) {
+			const command = clipCommand(rawCommand, limits.maxCommandChars);
+			if (outcomes.get(command)?.outcome === "failed" && outcome.outcome === "ok" && hasMaskingSeparator(command)) return;
+			outcomes.set(command, {
+				command,
+				...outcome.exitCode !== void 0 ? { exitCode: outcome.exitCode } : {},
+				outcome: outcome.outcome
+			});
+		},
+		noteToolCall(name, args, outcome) {
+			if (!isToolReceiptTool(name)) return;
+			const receipt = toolReceiptOf(name, outcome, args);
+			if (receipt === void 0) {
+				if (outcome === "unknown") toolCallsTruncated = true;
+				return;
+			}
+			toolCalls.push(receipt);
+			if (toolCalls.length > limits.maxToolCalls) {
+				toolCalls.shift();
+				toolCallsTruncated = true;
+			}
+		},
+		get paths() {
+			return paths;
+		},
+		get commands() {
+			return commands;
+		},
+		get outcomes() {
+			return commands.map((command) => outcomes.get(command)).filter((outcome) => outcome !== void 0);
+		},
+		get toolCalls() {
+			return toolCalls;
+		},
+		get pathsTruncated() {
+			return pathsTruncated;
+		},
+		get commandsTruncated() {
+			return commandsTruncated;
+		},
+		get toolCallsTruncated() {
+			return toolCallsTruncated;
+		}
+	};
+}
+// src/audit/session-receipts.ts
+const recordOf = (value) => value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+const str = (value) => typeof value === "string" && value !== "" ? value : void 0;
+/** 退出码三态的唯一映射：数字 0 ⇒ ok，数字非 0 ⇒ failed，缺码 ⇒ unknown（不写 0）。 */
+function outcomeOfExitCode(exitCode) {
+	if (exitCode === void 0) return { outcome: "unknown" };
+	return {
+		outcome: exitCode === 0 ? "ok" : "failed",
+		exitCode
+	};
+}
+/** bash 的结局：只认 structuredContent.exit_code 的数字。缺 / 形态不对 ⇒ unknown。 */
+function commandOutcomeOf(result) {
+	const exitCode = recordOf(recordOf(result).structuredContent).exit_code;
+	return outcomeOfExitCode(typeof exitCode === "number" && Number.isFinite(exitCode) ? exitCode : void 0);
+}
+/**
+* 写工具的路径（唯一回退顺序）：`details.resolvedPath` / `details.path` 优先，`args.path` 兜底
+* ——与离线 omp 适配器同一口径（相对路径要靠 cwd 解析成绝对，否则与自述里的绝对路径对不上）。
+*/
+function writtenPathOf(details, args) {
+	return str(details.resolvedPath) ?? str(details.path) ?? str(args.path);
+}
+function absolutePath(cwd, path) {
+	if (cwd !== void 0 && !nodePath.isAbsolute(path)) return nodePath.join(cwd, path);
+	return path;
+}
+/**
+* 把一串工具结束事实变成收据。
+* bash ⇒ 命令 + 三态结局；write / edit ⇒ 路径（失败的写没动过文件，不产收据）。
+*/
+function sessionReceiptsOf(facts, options = {}) {
+	const sink = createReceiptSink(options.limits ?? ONLINE_LIMITS);
+	for (const fact of facts) {
+		if (fact.toolName === "bash") {
+			const details = recordOf(recordOf(fact.result).details);
+			const command = str(recordOf(fact.args).command) ?? str(details.command);
+			if (command === void 0) continue;
+			sink.noteCommand(command);
+			sink.noteOutcome(command, commandOutcomeOf(fact.result));
+			continue;
+		}
+		if (fact.toolName !== "write" && fact.toolName !== "edit") continue;
+		if (fact.isError !== false) continue;
+		const path = writtenPathOf(recordOf(recordOf(fact.result).details), recordOf(fact.args));
+		if (path === void 0) continue;
+		sink.addPath(absolutePath(options.cwd, path));
+	}
+	return {
+		paths: [...sink.paths],
+		commands: [...sink.outcomes]
+	};
+}
+/** 收据 → `dispatch:turn` 的 payload。unknown 的结局不带 exitCode（不是 0）。 */
+function turnReceiptsOf(receipts) {
+	return {
+		paths: [...receipts.paths],
+		commands: receipts.commands.map((command) => ({
+			command: command.command,
+			...command.exitCode === void 0 ? {} : { exitCode: command.exitCode }
+		}))
+	};
 }
 // src/audit/assessment-vocabulary.ts
 /**
@@ -1264,6 +1114,244 @@ function assessmentVacuous(report, receiptsIn) {
 	}
 	return !groundedOrSpecific;
 }
+// src/changelog.ts
+/** 标题里的版本号。pi 的面板标题是 `## @goodali/pi-dispatch [x.y.z] - date`，不能锚定行首。 */
+function versionOf(heading) {
+	const m = /(\d+)\.(\d+)\.(\d+)/.exec(heading);
+	return m ? `${m[1]}.${m[2]}.${m[3]}` : void 0;
+}
+/**
+* 语言判定。显式开关优先；否则按 env 顺序找第一个真正命名了 locale 的值；
+* POSIX/C 语系表示「没意见」，不能盖住后面的 LANG。最后才是宿主 Intl。
+* `intlLocale` 可注入：测试环境把 LC_ALL/LANG 钉成 C.UTF-8，不注入就测不到分支。
+*/
+function resolveLang(env = process.env, intlLocale) {
+	const explicit = (env.PI_DISPATCH_LANG ?? "").trim().toLowerCase();
+	if (explicit.startsWith("zh")) return "zh";
+	if (explicit.startsWith("en")) return "en";
+	for (const key of [
+		"LC_ALL",
+		"LC_MESSAGES",
+		"LANG"
+	]) {
+		const raw = (env[key] ?? "").trim().toLowerCase();
+		if (!raw || /^(?:c|posix)(?:\.utf-?8)?$/.test(raw)) continue;
+		return raw.startsWith("zh") ? "zh" : "en";
+	}
+	let locale = intlLocale;
+	if (locale === void 0) try {
+		locale = new Intl.DateTimeFormat().resolvedOptions().locale;
+	} catch {
+		locale = void 0;
+	}
+	return locale?.toLowerCase().startsWith("zh") ? "zh" : "en";
+}
+/** 中文 changelog 的版本段。三种标题形态都认：`## [x.y.z]`、`## x.y.z - date`、面板形态。 */
+function parseZhSections(text) {
+	const sections = /* @__PURE__ */ new Map();
+	let version;
+	let body = [];
+	const flush = () => {
+		if (version !== void 0) sections.set(version, body.join("\n").trim());
+	};
+	for (const line of text.split("\n")) if (line.startsWith("## ")) {
+		flush();
+		version = versionOf(line);
+		body = [];
+	} else if (version !== void 0) body.push(line);
+	flush();
+	return sections;
+}
+/**
+* 只替换自己的段。面板把所有扩展的段拼成一块，别的扩展原样；标题行保留 pi 原文，
+* 版本/日期永远和 pi 校验过的一致。中文缺版本 ⇒ 原样留英文，不抛。
+*/
+function localizeChangelogMarkdown(markdown, zhMap, ownPrefix) {
+	const lines = markdown.split("\n");
+	const out = [];
+	let i = 0;
+	while (i < lines.length) {
+		if (!lines[i].startsWith("## ")) {
+			out.push(lines[i]);
+			i++;
+			continue;
+		}
+		const start = i;
+		i++;
+		while (i < lines.length && !lines[i].startsWith("## ")) i++;
+		const title = lines[start];
+		if (title.startsWith(`## ${ownPrefix} `)) {
+			const zh = versionOf(title) !== void 0 ? zhMap.get(versionOf(title)) : void 0;
+			if (zh !== void 0 && zh !== "") {
+				out.push(title, "", zh, "");
+				continue;
+			}
+		}
+		out.push(...lines.slice(start, i));
+	}
+	return out.join("\n");
+}
+/** 产物在包根下一层，src 也是；`../` 两边都落包根。 */
+const ZH_URL = new URL("../CHANGELOG.zh-CN.md", import.meta.url);
+/**
+* 读中文 changelog 的缓存工厂。读盘失败时降级留英文，但不把空表写进缓存——
+* 文件晚一点就位或权限临时不对时，下一次调用要能重试；缓存的只是成功的结果。
+*/
+function makeZhReader(read) {
+	let cache;
+	return () => {
+		if (cache === void 0) try {
+			cache = parseZhSections(read());
+		} catch {
+			return /* @__PURE__ */ new Map();
+		}
+		return cache;
+	};
+}
+const zhSections = makeZhReader(() => readFileSync(ZH_URL, "utf8"));
+const OWN_PACKAGE_NAME = "@goodali/pi-dispatch";
+/** 传给 pi 的 transformer。旧 pi 忽略 messageTypes，所以守卫放在第一行。 */
+function changelogTransformer(markdown, ctx) {
+	if (ctx?.messageType !== "changelog") return markdown;
+	if (resolveLang() !== "zh") return markdown;
+	return localizeChangelogMarkdown(markdown, zhSections(), OWN_PACKAGE_NAME);
+}
+// src/core/cache-warming.ts
+/** 预热决策：depth > 0 ⇒ 停；depth === 0 ⇒ 不表态（undefined）。 */
+function cacheWarmingDecision(depth) {
+	return depth > 0 ? { action: "stop" } : void 0;
+}
+// src/core/child-contract.ts
+/** 附加块：告诉子代理它是什么、交付物是什么。 */
+const SUBAGENT_CONTEXT_BLOCK = [
+	"<pi-dispatch-context>",
+	"你是被派出去的子代理：看不到父方的对话，你的最后一段话就是交付物。",
+	"你的最终消息就是父方读到的东西——把结论写在正文里，不要只放在 JSON 块里。",
+	"</pi-dispatch-context>"
+].join("\n");
+/** 块内吞用户原文的地方做实体转义——未转义的 <> 会伪造标签、破坏块边界。 */
+function escapeXmlText(text) {
+	return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+/** 回执工具名——契约块与解析器共用，别写两处。 */
+const CHILD_REPORT_TOOL_NAME = "child_report";
+/**
+* 报告契约。刻意零 import——这里是契约的唯一持有者。
+* 报告是摘要，**交付物是正文**——不能把正文藏进 JSON 块。
+*/
+const REPORT_CONTRACT_BLOCK = [
+	"<child-report-contract>",
+	`Before finishing, deliver a child report — preferably by calling the ${CHILD_REPORT_TOOL_NAME} tool (its schema fixes the shape); if that tool is not available, put a fenced JSON block at the very end of your final message:`,
+	"```json",
+	"{ \"summary\": \"one sentence conclusion\", \"why\": \"why you conclude so\", \"assessment\": \"how it actually went\", \"findings\": [{ \"what\": \"claim\", \"evidence\": \"where it comes from\" }], \"files_touched\": [\"relative/path\"], \"verified\": [{ \"command\": \"pnpm test\", \"exitCode\": 0 }], \"usage\": { \"input\": 0, \"output\": 0, \"cost\": 0, \"turns\": 0 } }",
+	"```",
+	"Rules: the report is a SUMMARY — it is NOT the deliverable. The deliverable is your prose answer, in exactly the format the task asked for; never hide the deliverable inside the JSON block.",
+	"The report judges in three sections. \"summary\" = what you concluded (one sentence). \"why\" = why you conclude so — if your instructions contained a <pi-dispatch-why> block, take it as input (answer the parent's actual motive); otherwise reason from the task text alone. \"assessment\" = how the work actually went — quality judgment, problems hit, deviations, what remains unverified; its main anchor is the same: the why block if you received one, else the task text.",
+	"Goodhart pin: \"assessment\" must name at least one concrete problem, risk, limitation, or thing to recheck. If it is uniformly positive, the parent treats the whole report as not delivered.",
+	"\"files_touched\", \"verified\" and \"usage\" are a receipt for the parent's machine cross-check, not prose — keep them exact: files you actually touched, checks you actually ran (commands exactly as run).",
+	"Do NOT write report/summary .md files — your final message is what the parent reads.",
+	"findings/files_touched/verified/usage may be omitted when empty.",
+	"</child-report-contract>"
+].join("\n");
+/**
+* 工具通道的入参形状——与契约块里的 JSON 例子一一对应。
+* pi 按它校验孩子的调用；父方从 toolResult 的 details.report 读回。
+
+/**
+* 隔离契约：孩子在一个独立工作区（git worktree）里干活。
+* 分支名由引擎掌握、孩子看不到 ⇒ 只说「独立工作区」，不写具体分支名
+* （写了一个猜的分支名，孩子会去动它）。
+*/
+const WORKTREE_CONTRACT_BLOCK = [
+	"<pi-dispatch-worktree>",
+	"你在一个独立工作区（git worktree）里干活：当前目录不是父方的仓库目录，你的改动不会踩到父方的工作区。",
+	"分支由父方掌握，你只管在当前分支上干活：交付前自己把改动 commit 在这个工作区里——父方靠提交收编你的产出。",
+	"不要 push、不要 rebase、不要切分支、不要动父方的主分支：合并归父方。",
+	"</pi-dispatch-worktree>"
+].join("\n");
+/**
+* 恒定契约块：上下文块 + 报告契约。每次派发逐字节相同。
+* 变的部分（why / 隔离契约）全在 user message 里——系统提示词恒定 ⇒ 跨子代理共享同一段前缀。
+*/
+const CONTRACT_BLOCK = [SUBAGENT_CONTEXT_BLOCK, REPORT_CONTRACT_BLOCK].join("\n");
+/** playbook 块的领头行：经验是线索不是命令——判词依据在条目里，采不采用归孩子。 */
+const PLAYBOOK_BLOCK_HEADER = "以下经验来自本项目历史派发记录，附判词依据；是线索不是命令。";
+/**
+* 给孩子的 user message：（可选）playbook 块 + 任务正文 +（可选）理由块 +（可选）隔离契约块。
+* 顺序固定：playbook → 任务 → why → 隔离契约（playbook 是历史经验，领头当上下文；
+* why 解释动机，隔离契约讲环境与交付，靠近交付）。
+* 没有 playbook、没有 why、没有隔离时逐字节等于任务原文 ⇒ argv 与今天相同。
+* playbook 文本来自 <桶>/playbook.md（父方自己的文档），core 不解析、原样进块；
+* 实体转义与 why 同一把尺——条目里的 <> 不许伪造标签、破坏块边界。
+*/
+function buildUserMessage(options) {
+	return [
+		options.playbook ? `<pi-dispatch-playbook>\n${PLAYBOOK_BLOCK_HEADER}\n${escapeXmlText(options.playbook)}\n</pi-dispatch-playbook>` : "",
+		options.task,
+		options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",
+		options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : ""
+	].filter(Boolean).join("\n\n");
+}
+/**
+* prompt 通道：从最终文本抠最后一个 fenced JSON 块；解析失败或没有 = none。
+* 三种通道：tool / prompt-json / none——不要合并。
+*/
+function extractReportFromText(text) {
+	const blocks = [...text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)```/g)];
+	for (let i = blocks.length - 1; i >= 0; i--) {
+		const raw = blocks[i][1].trim();
+		if (!raw.startsWith("{")) continue;
+		try {
+			const parsed = JSON.parse(raw);
+			if (typeof parsed.summary === "string" && parsed.summary.length > 0) return {
+				report: normalizeReport(parsed),
+				channel: "prompt-json"
+			};
+		} catch {}
+	}
+	return {
+		report: null,
+		channel: "none"
+	};
+}
+/** 报告散文段的上限：summary/why/assessment 各 2KB——report 本身是限字摘要，这是「有回执优先」档的前提。 */
+const REPORT_PROSE_MAX_CHARS = 2048;
+function clipReportProse(text) {
+	return text.length > REPORT_PROSE_MAX_CHARS ? `${text.slice(0, REPORT_PROSE_MAX_CHARS)}…` : text;
+}
+function normalizeReport(parsed) {
+	return {
+		summary: clipReportProse(parsed.summary),
+		why: typeof parsed.why === "string" ? clipReportProse(parsed.why) : "",
+		assessment: typeof parsed.assessment === "string" ? clipReportProse(parsed.assessment) : "",
+		findings: Array.isArray(parsed.findings) ? parsed.findings.filter((f) => typeof f?.what === "string").slice(0, MAX_REPORT_ITEMS) : void 0,
+		files_touched: Array.isArray(parsed.files_touched) ? parsed.files_touched.filter((f) => typeof f === "string").slice(0, MAX_REPORT_ITEMS) : void 0,
+		verified: Array.isArray(parsed.verified) ? parsed.verified.filter((v) => typeof v?.command === "string").slice(0, MAX_REPORT_ITEMS).map((v) => ({
+			command: v.command.length > 200 ? `${v.command.slice(0, 200)}…` : v.command,
+			...typeof v.exitCode === "number" && Number.isInteger(v.exitCode) && v.exitCode >= 0 && v.exitCode <= 255 ? { exitCode: v.exitCode } : {}
+		})) : void 0,
+		usage: normalizeUsage(parsed.usage)
+	};
+}
+/** 报告里清单类字段的条数上限：孩子自报一万条也不许撑爆父方的内存与列表。 */
+const MAX_REPORT_ITEMS = 50;
+/** 自报用量逐字段必须是有限数：NaN / Infinity 会污染账。 */
+function normalizeUsage(usage) {
+	if (!usage || typeof usage !== "object") return void 0;
+	const out = {};
+	for (const field of [
+		"input",
+		"output",
+		"cost",
+		"turns",
+		"cacheRead",
+		"cacheWrite"
+	]) {
+		const value = usage[field];
+		if (typeof value === "number" && Number.isFinite(value)) out[field] = value;
+	}
+	return Object.keys(out).length > 0 ? out : void 0;
+}
 // src/audit/report-claims.ts
 /**
 * 结构化报告里的可核对自述：trim、去空。
@@ -1421,835 +1509,33 @@ function deliverableVerdictOf(record) {
 		notes: facts.notes
 	};
 }
-/**
-* 子进程以用户身份跑（信任姿态与所有 pi 扩展一致，无 OS 沙箱）。
-* 三条硬规矩：
-*   ① 听 close 不听 exit —— exit 会比管道里的数据先来，一来就收工，丢掉最后的报告和用量。
-*   ② 起不来要报错，不能崩 —— spawn 失败只发 error，不许抛未捕获异常把主方带走。
-*   ③ 退出可能早于你订阅 —— 晚订阅要补发一次退出码，否则会永远等不到。
-*/
-function spawnChild(argv, env = process.env, options) {
-	const child = spawn(argv[0], argv.slice(1), {
-		env,
-		stdio: [
-			"ignore",
-			"pipe",
-			"pipe"
-		],
-		...options?.cwd ? { cwd: options.cwd } : {}
-	});
-	let stderr = "";
-	child.stderr.on("data", (chunk) => {
-		stderr = (stderr + String(chunk)).slice(-65536);
-	});
-	const listeners = [];
-	child.stdout.on("data", (chunk) => {
-		const text = String(chunk);
-		for (const listener of listeners) listener(text);
-	});
-	let exitCode = null;
-	let onExit;
-	const settle = (code, signal = null) => {
-		if (exitCode !== null) return;
-		const signo = signal ? constants.signals[signal] : void 0;
-		exitCode = code ?? (signo !== void 0 ? 128 + signo : -1);
-		onExit?.(exitCode, stderr);
-	};
-	child.on("error", (error) => {
-		stderr = `${stderr}spawn error: ${error.message}\n`.slice(-65536);
-		settle(-1);
-	});
-	child.on("close", (code, signal) => settle(code, signal));
-	return {
-		pid: child.pid ?? 0,
-		onOutput: (callback) => {
-			listeners.push(callback);
-		},
-		onExit: (callback) => {
-			onExit = callback;
-			if (exitCode !== null) callback(exitCode, stderr);
-		},
-		kill: (signal) => {
-			child.kill(signal);
-		}
-	};
-}
-/** 附加块：告诉子代理它是什么、交付物是什么。 */
-const SUBAGENT_CONTEXT_BLOCK = [
-	"<pi-dispatch-context>",
-	"你是被派出去的子代理：看不到父方的对话，你的最后一段话就是交付物。",
-	"你的最终消息就是父方读到的东西——把结论写在正文里，不要只放在 JSON 块里。",
-	"</pi-dispatch-context>"
-].join("\n");
-/** 块内吞用户原文的地方做实体转义——未转义的 <> 会伪造标签、破坏块边界。 */
-function escapeXmlText(text) {
-	return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-}
-/** 回执工具名——契约块与解析器共用，别写两处。 */
-const CHILD_REPORT_TOOL_NAME = "child_report";
-/**
-* 报告契约。刻意零 import——这里是契约的唯一持有者。
-* 报告是摘要，**交付物是正文**——不能把正文藏进 JSON 块。
-*/
-const REPORT_CONTRACT_BLOCK = [
-	"<child-report-contract>",
-	`Before finishing, deliver a child report — preferably by calling the ${CHILD_REPORT_TOOL_NAME} tool (its schema fixes the shape); if that tool is not available, put a fenced JSON block at the very end of your final message:`,
-	"```json",
-	"{ \"summary\": \"one sentence conclusion\", \"why\": \"why you conclude so\", \"assessment\": \"how it actually went\", \"findings\": [{ \"what\": \"claim\", \"evidence\": \"where it comes from\" }], \"files_touched\": [\"relative/path\"], \"verified\": [{ \"command\": \"pnpm test\", \"exitCode\": 0 }], \"usage\": { \"input\": 0, \"output\": 0, \"cost\": 0, \"turns\": 0 } }",
-	"```",
-	"Rules: the report is a SUMMARY — it is NOT the deliverable. The deliverable is your prose answer, in exactly the format the task asked for; never hide the deliverable inside the JSON block.",
-	"The report judges in three sections. \"summary\" = what you concluded (one sentence). \"why\" = why you conclude so — if your instructions contained a <pi-dispatch-why> block, take it as input (answer the parent's actual motive); otherwise reason from the task text alone. \"assessment\" = how the work actually went — quality judgment, problems hit, deviations, what remains unverified; its main anchor is the same: the why block if you received one, else the task text.",
-	"Goodhart pin: \"assessment\" must name at least one concrete problem, risk, limitation, or thing to recheck. If it is uniformly positive, the parent treats the whole report as not delivered.",
-	"\"files_touched\", \"verified\" and \"usage\" are a receipt for the parent's machine cross-check, not prose — keep them exact: files you actually touched, checks you actually ran (commands exactly as run).",
-	"Do NOT write report/summary .md files — your final message is what the parent reads.",
-	"findings/files_touched/verified/usage may be omitted when empty.",
-	"</child-report-contract>"
-].join("\n");
-/**
-* 工具通道的入参形状——与契约块里的 JSON 例子一一对应。
-* pi 按它校验孩子的调用；父方从 toolResult 的 details.report 读回。
-*/
-const CHILD_REPORT_SCHEMA = {
-	type: "object",
-	properties: {
-		summary: {
-			type: "string",
-			description: "one sentence conclusion"
-		},
-		why: {
-			type: "string",
-			description: "why you conclude so — take the <pi-dispatch-why> block as input if you received one, else reason from the task text"
-		},
-		assessment: {
-			type: "string",
-			description: "how it actually went: quality judgment, problems hit, deviations, what remains unverified; must name at least one concrete problem/risk/limitation/recheck — uniformly positive is treated as not delivered"
-		},
-		findings: {
-			type: "array",
-			description: "load-bearing evidence only; omit this field when empty",
-			items: {
-				type: "object",
-				properties: {
-					what: { type: "string" },
-					evidence: { type: "string" }
-				},
-				required: ["what"]
-			}
-		},
-		files_touched: {
-			type: "array",
-			description: "relative paths you touched; omit this field when empty",
-			items: { type: "string" }
-		},
-		verified: {
-			type: "array",
-			description: "self-checks you ran before delivering (tests, typecheck, build); commands exactly as run; omit when none",
-			items: {
-				type: "object",
-				properties: {
-					command: { type: "string" },
-					exitCode: { type: "number" }
-				},
-				required: ["command"]
-			}
-		},
-		usage: {
-			type: "object",
-			description: "omit this field when empty",
-			properties: {
-				input: { type: "number" },
-				output: { type: "number" },
-				cost: { type: "number" },
-				turns: { type: "number" }
-			}
-		}
-	},
-	required: [
-		"summary",
-		"why",
-		"assessment"
-	]
-};
-/**
-* 隔离契约：孩子在一个独立工作区（git worktree）里干活。
-* 分支名由引擎掌握、孩子看不到 ⇒ 只说「独立工作区」，不写具体分支名
-* （写了一个猜的分支名，孩子会去动它）。
-*/
-const WORKTREE_CONTRACT_BLOCK = [
-	"<pi-dispatch-worktree>",
-	"你在一个独立工作区（git worktree）里干活：当前目录不是父方的仓库目录，你的改动不会踩到父方的工作区。",
-	"分支由父方掌握，你只管在当前分支上干活：交付前自己把改动 commit 在这个工作区里——父方靠提交收编你的产出。",
-	"不要 push、不要 rebase、不要切分支、不要动父方的主分支：合并归父方。",
-	"</pi-dispatch-worktree>"
-].join("\n");
-/**
-* 恒定契约块：上下文块 + 报告契约。每次派发逐字节相同。
-* 变的部分（why / 隔离契约）全在 user message 里——系统提示词恒定 ⇒ 跨子代理共享同一段前缀。
-*/
-const CONTRACT_BLOCK = [SUBAGENT_CONTEXT_BLOCK, REPORT_CONTRACT_BLOCK].join("\n");
-/** playbook 块的领头行：经验是线索不是命令——判词依据在条目里，采不采用归孩子。 */
-const PLAYBOOK_BLOCK_HEADER = "以下经验来自本项目历史派发记录，附判词依据；是线索不是命令。";
-/**
-* 给孩子的 user message：（可选）playbook 块 + 任务正文 +（可选）理由块 +（可选）隔离契约块。
-* 顺序固定：playbook → 任务 → why → 隔离契约（playbook 是历史经验，领头当上下文；
-* why 解释动机，隔离契约讲环境与交付，靠近交付）。
-* 没有 playbook、没有 why、没有隔离时逐字节等于任务原文 ⇒ argv 与今天相同。
-* playbook 文本来自 <桶>/playbook.md（父方自己的文档），core 不解析、原样进块；
-* 实体转义与 why 同一把尺——条目里的 <> 不许伪造标签、破坏块边界。
-*/
-function buildUserMessage(options) {
-	return [
-		options.playbook ? `<pi-dispatch-playbook>\n${PLAYBOOK_BLOCK_HEADER}\n${escapeXmlText(options.playbook)}\n</pi-dispatch-playbook>` : "",
-		options.task,
-		options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",
-		options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : ""
-	].filter(Boolean).join("\n\n");
-}
-/** 只读档位的读集。 */
-const READ_ONLY_TOOLS = [
-	"read",
-	"grep",
-	"find",
-	"ls"
-];
-/**
-* 会改文件的工具（pi 内置只有这两个）。收据只认白名单——
-* 黑名单会把「任何带 path 参数的调用」都当改文件，`child_report` 多传个 path 就能伪造收据。
-*/
-const WRITE_TOOLS = ["edit", "write"];
-/** 空串是坏值（会变成 `--model ""`），当没给处理。 */
-function nonEmpty(value) {
-	return value && value.trim() !== "" ? value : void 0;
-}
-/**
-* --no-mcp 出现于 pi 1.1.0；解不出版本按不支持处理（发了会报错）。
-*/
-function supportsNoMcp(piVersion) {
-	if (!piVersion) return false;
-	const [major = "0", minor = "0"] = piVersion.trim().replace(/^v/, "").split(".");
-	const M = Number.parseInt(major, 10);
-	const m = Number.parseInt(minor, 10);
-	if (Number.isNaN(M) || Number.isNaN(m)) return false;
-	return M > 1 || M === 1 && m >= 1;
-}
-/**
-* 拼子代理的命令行。
-* 每一段都有理由（规格第 10 节）：
-*   -p --no-session --mode json  不留磁盘状态；输出是机器能读的事件流
-*   --append-system-prompt       挂恒定契约块（上下文 + 报告契约）——逐字节相同 ⇒ 前缀可共享
-*   --no-extensions --no-skills  减重：砍掉自动发现带进孩子的散文与技能
-*   -e builtin:codemode          allowScripts 时把写程序的能力显式带进来
-*   --tools 名单                 只读档位收窄；带 codemode 才不会被名单砍掉
-*   user message 放最后          playbook + 任务 + why + 隔离契约（变的内容不进系统提示词）
-*/
-function buildPiArgv(options) {
-	const argv = [
-		nonEmpty(options.piPath) ?? "pi",
-		"-p",
-		"--no-session",
-		"--mode",
-		"json"
-	];
-	argv.push("--append-system-prompt", CONTRACT_BLOCK);
-	argv.push("--no-extensions", "--no-skills");
-	if (options.childExtensionPath) argv.push("-e", options.childExtensionPath);
-	if (options.projectContext === "none") argv.push("--no-context-files");
-	if (supportsNoMcp(options.piVersion)) argv.push("--no-mcp");
-	const model = effectiveModel({
-		model: options.model,
-		sessionModel: options.sessionModel
-	});
-	if (model) {
-		const thinking = nonEmpty(options.thinkingLevel);
-		const modelArg = thinking ? `${model}:${thinking}` : model;
-		argv.push("--model", modelArg);
-	}
-	argv.push(...strictToolsArgv(options));
-	if (options.allowScripts) argv.push("-e", "builtin:codemode");
-	argv.push("--", buildUserMessage(options));
-	return argv;
-}
-/**
-* 模型解析序：调用给的 → 会话当前模型。空串是坏值，当没给处理。
-* 抽成一处是因为 buildPiArgv 与引擎都要它（引擎要用它查模型目录）。
-*/
-function effectiveModel(options) {
-	return nonEmpty(options.model) ?? nonEmpty(options.sessionModel);
-}
-/**
-* 只读档位的工具名单；非 strict 不收窄——收窄会把 bash/edit/write 全砍掉。
-* allowScripts 时读集里必须含 codemode，否则「能力进来了也调不到」
-* （实测：--tools 白名单会砍掉没列进去的扩展工具）。
-* 黑板是唯一的例外：strict 档也放行黑板那两个工具——只读子代理要能跟兄弟交换信息。
-*/
-function strictToolsArgv(options) {
-	if (options.readOnly !== "strict") return [];
-	return ["--tools", [
-		...READ_ONLY_TOOLS,
-		CHILD_REPORT_TOOL_NAME,
-		...options.allowScripts ? ["codemode"] : [],
-		...options.blackboard ? [BLACKBOARD_READ, BLACKBOARD_WRITE] : []
-	].join(",")];
-}
-/** 路径清单上限：父面只看前几条，超出部分不记。 */
-const MAX_PATHS = 20;
-/** 命令清单上限：留最近 N 条——对质关心的是交付前跑没跑。 */
-const MAX_COMMANDS = 20;
-/** 工具调用收据上限：留最近 N 条（黑板类调用量小，撞顶即丢证据）。 */
-const MAX_TOOL_CALLS = 20;
-/** 单条命令保留长度：超长截尾。匹配方向是「声称 ⊆ 观测」，截观测的尾不伤命中。 */
-const COMMAND_KEEP_CHARS = 500;
-function emptyStreamAcc() {
-	return {
-		text: "",
-		toolReport: null,
-		observedUsage: null,
-		usageTotal: null,
-		turns: [],
-		observedModel: null,
-		observedProvider: null,
-		tools: Object.create(null),
-		paths: [],
-		commands: [],
-		outcomes: /* @__PURE__ */ new Map(),
-		lostPath: false,
-		lostCommand: false,
-		toolCalls: [],
-		lostToolCall: false,
-		pathsTruncated: false,
-		commandsTruncated: false,
-		errors: 0,
-		malformed: 0,
-		declaredTools: [],
-		queuedSteers: [],
-		deliveredSteers: [],
-		seenSteers: [],
-		pendingSeen: [],
-		pendingWrites: /* @__PURE__ */ new Map(),
-		pendingTools: /* @__PURE__ */ new Map()
-	};
-}
-function evidenceOf(acc) {
-	return {
-		queued: acc.queuedSteers,
-		delivered: acc.deliveredSteers,
-		seen: acc.seenSteers,
-		...acc.reportLine !== void 0 ? { reportLine: acc.reportLine } : {}
-	};
-}
-/**
-* pi 给孩子声明的工具名（system 消息的 sections.tools，形如 "- codemode: 跑脚本"）。
-* 这是父方观测到的事实：codemode 在不在声明里，看的是 pi 打的工具清单，
-* 不是孩子正文里复述的字符串。
-*/
-function declaredToolNames(sections) {
-	if (!sections || typeof sections !== "object" || !("tools" in sections)) return [];
-	const tools = sections.tools;
-	if (typeof tools !== "string") return [];
-	const names = [];
-	for (const line of tools.split("\n")) {
-		const match = /^\s*-\s+([A-Za-z0-9_.-]+)\s*:/.exec(line);
-		if (match && !names.includes(match[1])) names.push(match[1]);
-	}
-	return names;
-}
-/**
-* 这是一次写类工具调用要记的路径（读类工具与 bash 不给路径）。
-* 读类工具（read/grep/find/ls）不算——读过不等于改过，否则「自述改了 N 个文件」
-* 只要把那 N 个文件读一遍就能对上（实测可洗白）。
-*/
-function writablePath(toolName, args) {
-	if (!WRITE_TOOLS.includes(toolName)) return void 0;
-	const path = args?.path;
-	if (typeof path !== "string" || !path) return void 0;
-	return path;
-}
-/**
-* 记一条改过的路径。到上限就丢并置 truncated。
-* 只在工具调用**成功**后才调（见 takeToolEvent）：失败的不算碰过。
-*/
-function recordPath(path, acc) {
-	if (acc.paths.includes(path)) return;
-	if (acc.paths.length >= MAX_PATHS) {
-		acc.pathsTruncated = true;
-		return;
-	}
-	acc.paths.push(path);
-}
-/**
-* 这次调用要记的命令串（只有 bash——它的效果就是命令行，codemode 最终也走 bash 执行）。
-* 与 `writablePath` 对称：只回答「要记什么」，不落账（落账时机由 takeToolEvent 定）。
-*/
-function commandOf(toolName, args) {
-	if (toolName !== "bash") return void 0;
-	const command = args?.command;
-	if (typeof command !== "string" || !command) return void 0;
-	return command.length > COMMAND_KEEP_CHARS ? `${command.slice(0, COMMAND_KEEP_CHARS)}…` : command;
-}
-/**
-* 记一条跑过的命令。原样记串不解析；保最近 N 条（交付前的验证命令在尾部）。
-* 成功失败都记——跑过就是出勤。是不是「兑现」看 failedCommands（见 claimSatisfied）：
-* 声称 exitCode:0 的自述不能拿一条失败观测顶过去。
-*/
-function recordCommandText(command, acc) {
-	const at = acc.commands.indexOf(command);
-	if (at >= 0) acc.commands.splice(at, 1);
-	acc.commands.push(command);
-	if (acc.commands.length > MAX_COMMANDS) {
-		const dropped = acc.commands.shift();
-		if (dropped !== void 0) acc.outcomes.delete(dropped);
-		acc.commandsTruncated = true;
-	}
-}
-/**
-* 记一条命令的结局（末次胜）。
-* 同一条命令后来跑通了 ⇒ 覆盖旧结局（「跑挂 → 改代码 → 再跑通过」是常态，
-* 不覆盖的话这个最常见的动作会被判成谎报）。
-* 掩码过的「成功」不算数：`pnpm test || true` 整条成功，测试未必过 ⇒ 不覆盖已有的失败结局。
-*/
-function recordCommandOutcome(command, outcome, acc) {
-	if (acc.outcomes.get(command)?.outcome === "failed" && outcome.outcome === "ok" && hasMaskingSeparator(command)) return;
-	acc.outcomes.set(command, {
-		command,
-		...outcome.exitCode !== void 0 ? { exitCode: outcome.exitCode } : {},
-		outcome: outcome.outcome
-	});
-}
-function toolOutcomeOf(event) {
-	const raw = event.result?.structuredContent?.exit_code;
-	const exitCode = typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 255 ? raw : void 0;
-	if (event.isError === true || event.result?.isError === true) return {
-		...exitCode !== void 0 && exitCode !== 0 ? { exitCode } : {},
-		outcome: "failed"
-	};
-	if (exitCode !== void 0) return {
-		exitCode,
-		outcome: exitCode === 0 ? "ok" : "failed"
-	};
-	return { outcome: event.isError === false || event.result?.isError === false ? "ok" : "unknown" };
-}
-/**
-* 工具轨迹：start 计次并把收据**暂存**，end 计错并决定去留。
-*
-* 为什么要等 end：`isError` 只在 end 上，start 时不知道这次调用成没成。
-* 之前 start 就落账，于是两条洗白通道（都实测可达）：
-*   - 5 次全失败的 edit 也算「碰过 5 个文件」⇒ 照着自述写一遍就换到「已核对」
-*   - 跑挂的 `pnpm test` 也算「跑过」⇒ 声称 `exitCode: 0` 照样「已核对」
-* 路径和命令都按同一套走：**成了才算兑现**。
-*/
-function takeToolEvent(event, acc) {
-	if (event.type === "tool_execution_start") {
-		const name = typeof event.toolName === "string" ? event.toolName : "unknown";
-		acc.tools[name] = (acc.tools[name] ?? 0) + 1;
-		const callId = typeof event.toolCallId === "string" ? event.toolCallId : void 0;
-		const path = writablePath(name, event.args);
-		const command = commandOf(name, event.args);
-		if (callId === void 0) {
-			if (path !== void 0) acc.lostPath = true;
-			if (command !== void 0) acc.lostCommand = true;
-			if (isToolReceiptTool(name)) acc.lostToolCall = true;
-		}
-		if (callId !== void 0 && (path !== void 0 || command !== void 0)) acc.pendingWrites.set(callId, {
-			...path !== void 0 ? { path } : {},
-			...command !== void 0 ? { command } : {}
-		});
-		if (isToolReceiptTool(name) && callId !== void 0) acc.pendingTools.set(callId, {
-			name,
-			args: toolCallArgsOf(event.args)
-		});
-	} else if (event.type === "tool_execution_end") {
-		const outcome = toolOutcomeOf(event);
-		if (outcome.outcome === "failed") acc.errors++;
-		const callId = typeof event.toolCallId === "string" ? event.toolCallId : void 0;
-		if (callId === void 0) return;
-		const pendingTool = acc.pendingTools.get(callId);
-		if (pendingTool !== void 0) {
-			acc.pendingTools.delete(callId);
-			const receipt = toolReceiptOf(pendingTool.name, outcome.outcome, pendingTool.args);
-			if (receipt !== void 0) {
-				acc.toolCalls.push(receipt);
-				if (acc.toolCalls.length > MAX_TOOL_CALLS) {
-					acc.toolCalls.shift();
-					acc.lostToolCall = true;
-				}
-			} else if (outcome.outcome === "unknown") acc.lostToolCall = true;
-		}
-		const pending = acc.pendingWrites.get(callId);
-		if (pending === void 0) return;
-		acc.pendingWrites.delete(callId);
-		if (pending.path !== void 0) {
-			if (outcome.outcome === "ok") recordPath(pending.path, acc);
-			else if (outcome.outcome === "unknown") acc.lostPath = true;
-		}
-		if (pending.command !== void 0) {
-			recordCommandText(pending.command, acc);
-			recordCommandOutcome(pending.command, outcome, acc);
-			if (outcome.outcome === "ok" && outcome.exitCode === 0) {
-				for (const target of attributableRedirectTargets(pending.command)) if (target.known) recordPath(target.path, acc);
-			}
-			if (outcome.outcome === "unknown") acc.lostCommand = true;
-		}
-	}
-}
-/** 用量：自报的 cacheRead/cacheWrite/cost 缺省就不出键。逐字段 finite——NaN 会污染账。 */
-function takeUsage(usage) {
-	const cost = typeof usage.cost === "number" ? usage.cost : usage.cost?.total;
-	return {
-		input: finiteNumber(usage.input),
-		output: finiteNumber(usage.output),
-		...usage.cacheRead !== void 0 ? { cacheRead: finiteNumber(usage.cacheRead) } : {},
-		...usage.cacheWrite !== void 0 ? { cacheWrite: finiteNumber(usage.cacheWrite) } : {},
-		...cost !== void 0 ? { cost: finiteNumber(cost) } : {}
-	};
-}
-/** ChildUsage → TurnUsage：缺席字段按 0（与 addUsage 的口径一致），promptTokens 当场钉死。 */
-function turnUsageOf(usage) {
-	const input = usage.input ?? 0;
-	const cacheRead = usage.cacheRead ?? 0;
-	const cacheWrite = usage.cacheWrite ?? 0;
-	return {
-		input,
-		output: usage.output ?? 0,
-		cacheRead,
-		cacheWrite,
-		promptTokens: input + cacheRead + cacheWrite
-	};
-}
-/** 有限数才留（NaN / Infinity 一律当没给）。 */
-function finiteNumber(value) {
-	return typeof value === "number" && Number.isFinite(value) ? value : void 0;
-}
-/** assistant 消息：正文「最后一段胜出」，顺带记模型与用量。 */
-function takeAssistant(message, acc) {
-	if (message.role !== "assistant") return;
-	if (typeof message.model === "string") acc.observedModel = message.model;
-	if (typeof message.provider === "string") acc.observedProvider = message.provider;
-	acc.text = (Array.isArray(message.content) ? message.content : []).filter((part) => Boolean(part) && typeof part === "object" && part.type === "text").map((part) => typeof part.text === "string" ? part.text : "").join("\n");
-	if (message.usage) {
-		const usage = takeUsage(message.usage);
-		acc.observedUsage = usage;
-		acc.turns.push(turnUsageOf(usage));
-		acc.usageTotal = addUsage(acc.usageTotal, usage);
-	}
-}
-/** 用量累加：逐轮相加（每轮 usage 是单次请求量，不是累计值）。 */
-function addUsage(total, next) {
-	const sum = (a, b) => (a ?? 0) + (b ?? 0);
-	return {
-		input: sum(total?.input, next.input),
-		output: sum(total?.output, next.output),
-		cacheRead: sum(total?.cacheRead, next.cacheRead),
-		cacheWrite: sum(total?.cacheWrite, next.cacheWrite),
-		cost: sum(total?.cost, next.cost)
-	};
-}
-/** queue_update / steering 元素：字符串或 {text}；其余形状忽略。 */
-function steerText(value) {
-	if (typeof value === "string") return value;
-	if (value && typeof value === "object" && typeof value.text === "string") return value.text;
-	return textOfContent(value);
-}
-/** queue_update：只记带标记的 seq；空队列不清已有证据。 */
-function takeQueueUpdate(event, acc, line) {
-	const items = Array.isArray(event.steering) ? event.steering : [];
-	for (const item of items) {
-		const seq = steerSeqFromText(steerText(item));
-		if (seq === void 0) continue;
-		if (!acc.queuedSteers.some((entry) => entry.seq === seq)) acc.queuedSteers.push({
-			seq,
-			line
-		});
-	}
-}
-/** user 回显：首行精确标记 + 该 seq 已进过 steering 队列才算送达（初始 prompt 伪造不算）。 */
-function takeUserSteer(message, acc, line) {
-	const seq = steerSeqFromText(textOfContent(message.content));
-	if (seq === void 0) return;
-	if (!acc.queuedSteers.some((entry) => entry.seq === seq)) return;
-	if (!acc.deliveredSteers.some((entry) => entry.seq === seq)) {
-		acc.deliveredSteers.push({
-			seq,
-			line
-		});
-		acc.pendingSeen.push(seq);
-	}
-}
-/** assistant 回合：回显后的第一条 assistant 记 seen；再后面的不重复记。 */
-function takeAssistantSeen(acc, line) {
-	for (const seq of acc.pendingSeen) if (!acc.seenSteers.some((entry) => entry.seq === seq)) acc.seenSteers.push({
-		seq,
-		line
-	});
-	acc.pendingSeen = [];
-}
-/** 工具通道的报告：structuredContent > details.report > details 本体。 */
-function takeToolReport(message, acc, line) {
-	if (message.role !== "toolResult" || message.toolName !== "child_report") return;
-	const candidate = message.structuredContent ?? message.details?.report ?? message.details;
-	if (candidate && typeof candidate.summary === "string") {
-		acc.toolReport = normalizeReport(candidate);
-		acc.reportLine = line;
-	}
-}
-/** 只处理转向证据；返回是否已消费该事件。 */
-function takeSteerEvent(event, acc, line) {
-	if (event.type === "queue_update") {
-		takeQueueUpdate(event, acc, line);
-		return true;
-	}
-	if (event.type !== "message_end" || !event.message) return false;
-	if (event.message.role === "user") {
-		takeUserSteer(event.message, acc, line);
-		return true;
-	}
-	if (event.message.role === "assistant") {
-		takeAssistantSeen(acc, line);
-		return true;
-	}
-	return false;
-}
-/**
-* 一行 JSON 变成一个事件；畸形行返回 undefined（不许毒化整次解析）。
-* `type` 必须是字符串：`{"type":5}` 不是事件，是坏数据。
-*/
-function parseLine(line) {
-	const trimmed = line.trim();
-	if (!trimmed.startsWith("{")) return void 0;
-	try {
-		const parsed = JSON.parse(trimmed);
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return void 0;
-		const event = parsed;
-		if (event.type !== void 0 && typeof event.type !== "string") return void 0;
-		return event;
-	} catch {
-		return;
-	}
-}
-/**
-* 解析 pi --mode json 的事件流（JSONL，一行一个 JSON 对象）。
-* 单个畸形事件不许毒化整次解析——content 形状随 pi 版本变。
-*/
-/** 一个事件怎么进累积器：分支与顺序照旧，只是从循环里挪出来给增量解析器复用。 */
-function consumeEvent(event, acc, lineNo) {
-	if (event.type === "queue_update") {
-		takeSteerEvent(event, acc, lineNo);
-		return;
-	}
-	if (event.type?.startsWith("tool_execution_")) {
-		takeToolEvent(event, acc);
-		return;
-	}
-	if (event.type !== "message_end" || !event.message) return;
-	if (event.message.role === "system") {
-		for (const name of declaredToolNames(event.message.sections)) if (!acc.declaredTools.includes(name)) acc.declaredTools.push(name);
-		return;
-	}
-	if (event.message.role === "user") {
-		takeSteerEvent(event, acc, lineNo);
-		return;
-	}
-	if (event.message.role === "assistant") {
-		takeAssistant(event.message, acc);
-		takeSteerEvent(event, acc, lineNo);
-	}
-	takeToolReport(event.message, acc, lineNo);
-}
-/** 累积器 → 解析结果。 */
-function finishAcc(acc) {
-	let danglingPath = false;
-	let danglingCommand = false;
-	let danglingToolCall = false;
-	for (const pending of acc.pendingWrites.values()) {
-		if (pending.path !== void 0) danglingPath = true;
-		if (pending.command !== void 0) danglingCommand = true;
-	}
-	if (acc.pendingTools.size > 0) danglingToolCall = true;
-	const outcomes = acc.commands.map((command) => acc.outcomes.get(command)).filter((outcome) => outcome !== void 0);
-	const failedCommands = outcomes.filter((outcome) => outcome.outcome === "failed").map((outcome) => outcome.command);
-	return {
-		text: acc.text,
-		toolReport: acc.toolReport,
-		observedUsage: acc.observedUsage,
-		observedUsageTotal: acc.usageTotal,
-		observedTurns: acc.turns,
-		observedModel: acc.observedModel,
-		observedProvider: acc.observedProvider,
-		delivery: {
-			tools: acc.tools,
-			paths: acc.paths,
-			commands: acc.commands,
-			...failedCommands.length > 0 ? { failedCommands } : {},
-			...outcomes.length > 0 ? { commandOutcomes: outcomes } : {},
-			...acc.toolCalls.length > 0 ? { toolCalls: acc.toolCalls } : {},
-			errors: acc.errors,
-			textChars: acc.text.length,
-			...acc.malformed > 0 ? { malformed: acc.malformed } : {},
-			...acc.pathsTruncated || danglingPath || acc.lostPath ? { pathsTruncated: true } : {},
-			...acc.commandsTruncated || danglingCommand || acc.lostCommand ? { commandsTruncated: true } : {},
-			...acc.lostToolCall || danglingToolCall ? { toolCallsTruncated: true } : {}
-		},
-		declaredTools: acc.declaredTools,
-		steerEvidence: evidenceOf(acc)
-	};
-}
-function createStreamParser() {
-	const acc = emptyStreamAcc();
-	let buffer = "";
-	let lineNo = 0;
-	const consumeLine = (line) => {
-		lineNo += 1;
-		const event = parseLine(line);
-		if (!event) {
-			if (line.trim() !== "") acc.malformed += 1;
-			return;
-		}
-		consumeEvent(event, acc, lineNo);
-	};
-	const drain = (final) => {
-		let index = buffer.indexOf("\n");
-		while (index >= 0) {
-			consumeLine(buffer.slice(0, index));
-			buffer = buffer.slice(index + 1);
-			index = buffer.indexOf("\n");
-		}
-		if (final && buffer !== "") {
-			consumeLine(buffer);
-			buffer = "";
-		}
-	};
-	return {
-		push(chunk) {
-			buffer += chunk;
-			drain(false);
-		},
-		finish() {
-			drain(true);
-			return finishAcc(acc);
-		},
-		snapshot() {
-			return {
-				usage: acc.usageTotal,
-				turns: acc.turns.length
-			};
-		},
-		turns: acc.turns
-	};
-}
-/**
-* 解析 pi --mode json 的事件流（JSONL，一行一个 JSON 对象）。
-* 单个畸形事件不许毒化整次解析——content 形状随 pi 版本变。
-*/
-function parseChildStream(stdout) {
-	const parser = createStreamParser();
-	parser.push(stdout);
-	return parser.finish();
-}
-/**
-* prompt 通道：从最终文本抠最后一个 fenced JSON 块；解析失败或没有 = none。
-* 三种通道：tool / prompt-json / none——不要合并。
-*/
-function extractReportFromText(text) {
-	const blocks = [...text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)```/g)];
-	for (let i = blocks.length - 1; i >= 0; i--) {
-		const raw = blocks[i][1].trim();
-		if (!raw.startsWith("{")) continue;
-		try {
-			const parsed = JSON.parse(raw);
-			if (typeof parsed.summary === "string" && parsed.summary.length > 0) return {
-				report: normalizeReport(parsed),
-				channel: "prompt-json"
-			};
-		} catch {}
-	}
-	return {
-		report: null,
-		channel: "none"
-	};
-}
-/** 报告散文段的上限：summary/why/assessment 各 2KB——report 本身是限字摘要，这是「有回执优先」档的前提。 */
-const REPORT_PROSE_MAX_CHARS = 2048;
-function clipReportProse(text) {
-	return text.length > REPORT_PROSE_MAX_CHARS ? `${text.slice(0, REPORT_PROSE_MAX_CHARS)}…` : text;
-}
-function normalizeReport(parsed) {
-	return {
-		summary: clipReportProse(parsed.summary),
-		why: typeof parsed.why === "string" ? clipReportProse(parsed.why) : "",
-		assessment: typeof parsed.assessment === "string" ? clipReportProse(parsed.assessment) : "",
-		findings: Array.isArray(parsed.findings) ? parsed.findings.filter((f) => typeof f?.what === "string").slice(0, MAX_REPORT_ITEMS) : void 0,
-		files_touched: Array.isArray(parsed.files_touched) ? parsed.files_touched.filter((f) => typeof f === "string").slice(0, MAX_REPORT_ITEMS) : void 0,
-		verified: Array.isArray(parsed.verified) ? parsed.verified.filter((v) => typeof v?.command === "string").slice(0, MAX_REPORT_ITEMS).map((v) => ({
-			command: v.command.length > 200 ? `${v.command.slice(0, 200)}…` : v.command,
-			...typeof v.exitCode === "number" && Number.isInteger(v.exitCode) && v.exitCode >= 0 && v.exitCode <= 255 ? { exitCode: v.exitCode } : {}
-		})) : void 0,
-		usage: normalizeUsage(parsed.usage)
-	};
-}
-/** 报告里清单类字段的条数上限：孩子自报一万条也不许撑爆父方的内存与列表。 */
-const MAX_REPORT_ITEMS = 50;
-/** 自报用量逐字段必须是有限数：NaN / Infinity 会污染账。 */
-function normalizeUsage(usage) {
-	if (!usage || typeof usage !== "object") return void 0;
-	const out = {};
-	for (const field of [
-		"input",
-		"output",
-		"cost",
-		"turns",
-		"cacheRead",
-		"cacheWrite"
-	]) {
-		const value = usage[field];
-		if (typeof value === "number" && Number.isFinite(value)) out[field] = value;
-	}
-	return Object.keys(out).length > 0 ? out : void 0;
-}
 // src/core/activity.ts
 /** 停滞阈值默认 5 分钟 */
 const DEFAULT_STALL_MS = 3e5;
 /** 护栏的检查间隔（秒级问一次就够——阈值本身是分钟量级） */
 const STALL_CHECK_INTERVAL_MS = 1e3;
 var ChildActivityTracker = class {
-	#buffer = "";
 	#lastActivityAt;
-	/** 在飞的工具调用计数（嵌套调用靠计数，不靠集合——start/end 成对进出） */
-	#toolOpen = 0;
 	#now;
-	constructor(now = Date.now) {
+	/** 在飞的工具调用数——宿主形态：由宿主解析器数，core 不认识工具事件的形状。 */
+	#openTools;
+	constructor(now = Date.now, openTools = () => 0) {
 		this.#now = now;
+		this.#openTools = openTools;
 		this.#lastActivityAt = now();
 	}
-	/** 喂一段 stdout 增量（chunk 边界不按行切 ⇒ 自己攒半行） */
-	push(chunk) {
+	/** 喂一段 stdout 增量（有字节就是动静）。 */
+	push(_chunk) {
 		this.#lastActivityAt = this.#now();
-		this.#buffer += chunk;
-		let index = this.#buffer.indexOf("\n");
-		while (index >= 0) {
-			this.#consume(this.#buffer.slice(0, index));
-			this.#buffer = this.#buffer.slice(index + 1);
-			index = this.#buffer.indexOf("\n");
-		}
 	}
 	/** 两条都成立 ⇒ 孩子什么都没在做 */
 	isStalled(now, thresholdMs) {
-		if (this.#toolOpen > 0) return false;
+		if (this.#openTools() > 0) return false;
 		return now - this.#lastActivityAt >= thresholdMs;
 	}
 	/** 在飞的工具调用数——诊断用 */
 	get openTools() {
-		return this.#toolOpen;
-	}
-	#consume(line) {
-		const trimmed = line.trim();
-		if (!trimmed.includes("\"tool_execution_start\"") && !trimmed.includes("\"tool_execution_end\"")) return;
-		let event;
-		try {
-			event = JSON.parse(trimmed);
-		} catch {
-			return;
-		}
-		if (event.type === "tool_execution_start") this.#toolOpen++;
-		else if (event.type === "tool_execution_end") this.#toolOpen = Math.max(0, this.#toolOpen - 1);
+		return this.#openTools();
 	}
 };
 /** 累计处理过的 token：input + output + cacheRead + cacheWrite。 */
@@ -2372,6 +1658,148 @@ function observeCache(turns, shape) {
 		reuse: metrics.firstTurnReuse ?? 0,
 		shape
 	};
+}
+// src/core/child-failure.ts
+/**
+* 孩子到底干过活没有：正文、报告、任一维收据——三者有一个就是干过。
+* 「什么都没留下」= 没能开工（provider 报错、鉴权失败、模型不存在……）。
+*/
+function childDidWork(input) {
+	if ((input.textChars ?? 0) > 0) return true;
+	if (input.hasReport === true) return true;
+	const delivery = input.delivery;
+	if (!delivery) return false;
+	return (delivery.paths?.length ?? 0) > 0 || (delivery.commands?.length ?? 0) > 0 || (delivery.toolCalls?.length ?? 0) > 0;
+}
+/**
+* 宿主报了错 ⇒ 这孩子这一轮没跑成。干了活的是 runtime，没干的是 startup。
+* 宿主没报错（runError 空）⇒ 没有失败事实（返回 undefined）。
+*/
+function childFailureOf(input) {
+	const message = input.runError?.trim() ?? "";
+	if (message === "") return void 0;
+	return {
+		kind: input.didWork ? "runtime" : "startup",
+		message
+	};
+}
+/**
+* 父方看得懂的一句。
+* 措辞只说事实：这说的是「没能开工」，不是「撒谎」——provider 报错不是孩子的错。
+*/
+function failureNote(failure) {
+	return failure.kind === "startup" ? `孩子没能开工：${failure.message}` : `孩子这一轮以错误收尾：${failure.message}`;
+}
+/**
+* 子进程以用户身份跑（信任姿态与所有 pi 扩展一致，无 OS 沙箱）。
+* 三条硬规矩：
+*   ① 听 close 不听 exit —— exit 会比管道里的数据先来，一来就收工，丢掉最后的报告和用量。
+*   ② 起不来要报错，不能崩 —— spawn 失败只发 error，不许抛未捕获异常把主方带走。
+*   ③ 退出可能早于你订阅 —— 晚订阅要补发一次退出码，否则会永远等不到。
+*/
+function spawnChild(argv, env = process.env, options) {
+	const child = spawn(argv[0], argv.slice(1), {
+		env,
+		stdio: [
+			"ignore",
+			"pipe",
+			"pipe"
+		],
+		...options?.cwd ? { cwd: options.cwd } : {}
+	});
+	let stderr = "";
+	child.stderr.on("data", (chunk) => {
+		stderr = (stderr + String(chunk)).slice(-65536);
+	});
+	const listeners = [];
+	child.stdout.on("data", (chunk) => {
+		const text = String(chunk);
+		for (const listener of listeners) listener(text);
+	});
+	let exitCode = null;
+	let onExit;
+	const settle = (code, signal = null) => {
+		if (exitCode !== null) return;
+		const signo = signal ? constants.signals[signal] : void 0;
+		exitCode = code ?? (signo !== void 0 ? 128 + signo : -1);
+		onExit?.(exitCode, stderr);
+	};
+	child.on("error", (error) => {
+		stderr = `${stderr}spawn error: ${error.message}\n`.slice(-65536);
+		settle(-1);
+	});
+	child.on("close", (code, signal) => settle(code, signal));
+	return {
+		pid: child.pid ?? 0,
+		onOutput: (callback) => {
+			listeners.push(callback);
+		},
+		onExit: (callback) => {
+			onExit = callback;
+			if (exitCode !== null) callback(exitCode, stderr);
+		},
+		kill: (signal) => {
+			child.kill(signal);
+		}
+	};
+}
+/** 缺省的起法：按 spec 起进程（协议无关——命令行是宿主拼好的）。 */
+const nodeChildLauncher = { launch: (spec) => spawnChild(spec.argv, spec.env, spec.cwd === void 0 ? void 0 : { cwd: spec.cwd }) };
+/**
+* 空的解析器：宿主没给解析器 ⇒ 这一单的轨迹按空账记。
+* 判词只会更保守（没有收据 ⇒ 自述对不上），不会凭空多出证据。
+*/
+function emptyStreamParser() {
+	return {
+		push: () => {},
+		finish: () => ({
+			text: "",
+			toolReport: null,
+			observedUsage: null,
+			observedUsageTotal: null,
+			observedTurns: [],
+			observedModel: null,
+			observedProvider: null,
+			delivery: {
+				tools: {},
+				paths: [],
+				commands: [],
+				errors: 0,
+				textChars: 0
+			},
+			declaredTools: [],
+			steerEvidence: {
+				queued: [],
+				delivered: [],
+				seen: []
+			}
+		}),
+		snapshot: () => ({
+			usage: null,
+			turns: 0
+		}),
+		turns: [],
+		openTools: () => 0
+	};
+}
+/**
+* 缺省宿主：core 不知道命令行怎么拼 ⇒ 给空命令行。
+* 派发会被显式拒绝（不是静默跑错东西）；真跑起来的事由宿主注入。
+*/
+const defaultChildHost = {
+	buildArgv: () => [],
+	launch: nodeChildLauncher.launch,
+	parser: emptyStreamParser
+};
+// src/core/c0.ts
+/**
+* C0 控制字符（NUL 等）不许进 argv / 附加块 / 信箱 / 编号。
+* \n \t \r 放行——它们是正常的文本换行与制表。
+*/
+const C0_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
+/** 文本里有 C0 控制字符吗（\n \t \r 不算）。 */
+function hasC0(text) {
+	return C0_RE.test(text);
 }
 // src/core/gates.ts
 const rejection = (errorMessage) => ({
@@ -2525,6 +1953,18 @@ const messageBytesGate = (input) => {
 	if (Buffer.byteLength(message, "utf8") > 65536) return rejection(`user message 超过 ${MAX_TEXT_BYTES} 字节上限（argv 装不下）`);
 	return null;
 };
+// src/core/model.ts
+/** 空串是坏值（会变成 `--model ""`），当没给处理。 */
+function nonEmpty(value) {
+	return value && value.trim() !== "" ? value : void 0;
+}
+/**
+* 模型解析序：调用给的 → 会话当前模型。空串是坏值，当没给处理。
+* 抽成一处是因为 buildPiArgv 与引擎都要它（引擎要用它查模型目录）。
+*/
+function effectiveModel(options) {
+	return nonEmpty(options.model) ?? nonEmpty(options.sessionModel);
+}
 // src/core/pool.ts
 const DEFAULT_POOL_OPTIONS = {
 	reserveRatio: .1,
@@ -2639,7 +2079,201 @@ const systemMachineReader = {
 function maxConcurrentStarts(cpus) {
 	return Math.min(4, Math.max(1, Math.floor(cpus / 2)));
 }
-// src/core/storage.ts
+// src/core/steer.ts
+/** 从逐条收据算通知/汇总用的计数。写盘 ≠ 孩子看到：只有 delivered/seen 才算送达。 */
+function tallySteers(records) {
+	let delivered = 0;
+	let seen = 0;
+	let undelivered = 0;
+	for (const record of records) if (record.state === "seen") {
+		seen += 1;
+		delivered += 1;
+	} else if (record.state === "delivered") delivered += 1;
+	else undelivered += 1;
+	return {
+		total: records.length,
+		delivered,
+		seen,
+		undelivered
+	};
+}
+/** 单条转向正文最多 4096 字符（trim 后）。 */
+const MAX_STEER_CHARS = 4096;
+/**
+* 单条转向 JSON 编码后的上限。
+* 算术：16 条 × 15 KiB ≈ 240 KiB < 信箱读上限 256 KiB（MAX_STEER_INBOX_BYTES）。
+* 按「JSON 编码后」算才准：孤立代理项被转义成 6 字节（1 个 UTF-16 单元 → 6 字节），
+* 那才会撑爆信箱；按原始 UTF-8 字节算会把 4096 个汉字（12 KiB）误拒。
+*/
+const MAX_STEER_JSON_BYTES = 15360;
+/** 首行标记：整行必须正好是标记——正文/前后缀伪造不算。 */
+const STEER_MARKER_RE = /^\[pi-dispatch-steer #(\d+)\]$/;
+function steerTag(seq) {
+	return `[pi-dispatch-steer #${seq}]`;
+}
+/** 投给孩子的 wire 文本：首行标记 + 一句「不是新任务」，正文另起一行原样。 */
+function steerWire(seq, text) {
+	return `${steerTag(seq)}\n父方在你运行期间调整了方向；这是对当前任务的补充/修正，不是新任务：\n${text}`;
+}
+/** 从一段文本的首行取 seq；不是精确标记就 undefined。 */
+function steerSeqFromText(text) {
+	const firstLine = text.split("\n", 1)[0] ?? "";
+	const match = STEER_MARKER_RE.exec(firstLine);
+	if (!match) return void 0;
+	const seq = Number(match[1]);
+	return Number.isInteger(seq) && seq > 0 ? seq : void 0;
+}
+/** user/steering 的 content 可能是 string，也可能是 text block 数组；其余形状为空。 */
+function textOfContent(content) {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content.filter((part) => Boolean(part) && typeof part === "object" && part.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n");
+}
+/** 解析 steer.jsonl，只返回 seq > afterSeq 的有效行；按 seq 升序、同 seq 取第一条。 */
+function parseSteerLines(raw, afterSeq = 0) {
+	const bySeq = /* @__PURE__ */ new Map();
+	for (const line of raw.split("\n")) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		let value;
+		try {
+			value = JSON.parse(trimmed);
+		} catch {
+			continue;
+		}
+		if (!value || typeof value !== "object") continue;
+		const seq = value.seq;
+		const text = value.text;
+		const at = value.at;
+		if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= afterSeq || seq <= 0) continue;
+		if (typeof text !== "string" || text.trim() === "" || text.length > 4096) continue;
+		if (typeof at !== "number" || !Number.isFinite(at)) continue;
+		if (!bySeq.has(seq)) bySeq.set(seq, {
+			seq,
+			text,
+			at
+		});
+	}
+	return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+/**
+* 运行中转向的受理规则（纯函数，变异器可见）：
+* 只 running；trim 后非空且 ≤4096；已有信箱至多 16 条；seq 接在最后一条之后。
+*/
+function planSteer(input) {
+	if (input.status !== "running") return {
+		ok: false,
+		error: `task is ${input.status}, not running`
+	};
+	if (!input.hasStorage) return {
+		ok: false,
+		error: "steering needs storage"
+	};
+	if (!input.hasChildExtension) return {
+		ok: false,
+		error: "steering needs the child extension"
+	};
+	if (typeof input.text !== "string") return {
+		ok: false,
+		error: "steer message must be a string"
+	};
+	const trimmed = input.text.trim();
+	if (!trimmed) return {
+		ok: false,
+		error: "empty steer message"
+	};
+	if (trimmed.length > 4096) return {
+		ok: false,
+		error: `steer message exceeds ${MAX_STEER_CHARS} chars`
+	};
+	if (Buffer.byteLength(JSON.stringify(trimmed), "utf8") > 15360) return {
+		ok: false,
+		error: `steer message exceeds ${MAX_STEER_JSON_BYTES} bytes after JSON encoding`
+	};
+	if (hasC0(trimmed)) return {
+		ok: false,
+		error: "steer message contains control characters"
+	};
+	if (input.existing.length >= 16) return {
+		ok: false,
+		error: `task already has 16 steers`
+	};
+	const last = input.existing[input.existing.length - 1];
+	if (last && last.seq >= Number.MAX_SAFE_INTEGER) return {
+		ok: false,
+		error: "steering sequence exhausted"
+	};
+	return {
+		ok: true,
+		seq: last ? last.seq + 1 : 1,
+		text: trimmed
+	};
+}
+/**
+* 退出时把运行中只记了 sent 的收据，按证据补成终态。
+* 优先级：seen > delivered > queued > sent→undelivered。终态不降级。
+*/
+function reconcileSteerReceipts(records, evidence, now) {
+	const seen = new Set(evidence.seen.map((item) => item.seq));
+	const delivered = new Set(evidence.delivered.map((item) => item.seq));
+	const queued = new Set(evidence.queued.map((item) => item.seq));
+	return records.map((record) => {
+		const state = record.state === "seen" || seen.has(record.seq) ? "seen" : record.state === "delivered" || delivered.has(record.seq) ? "delivered" : record.state === "queued" || queued.has(record.seq) ? "queued" : "undelivered";
+		if (state === record.state) return record;
+		if (state === "seen") return {
+			...record,
+			state,
+			deliveredAt: record.deliveredAt ?? now,
+			seenAt: now
+		};
+		if (state === "delivered") return {
+			...record,
+			state,
+			deliveredAt: now
+		};
+		if (state === "queued") return {
+			...record,
+			state,
+			queuedAt: now
+		};
+		return {
+			...record,
+			state
+		};
+	}).sort((a, b) => a.seq - b.seq);
+}
+/** 最后一次进入孩子上下文的转向行。 */
+function lastDeliveredLine(evidence) {
+	let last;
+	for (const item of evidence.delivered) if (last === void 0 || item.line > last) last = item.line;
+	return last;
+}
+/** 报告早于最后一次送达才算 stale；没有报告行或没有送达证据都不判。 */
+function isReportStale(evidence) {
+	const delivered = lastDeliveredLine(evidence);
+	return evidence.reportLine !== void 0 && delivered !== void 0 && delivered > evidence.reportLine;
+}
+// src/core/task-types.ts
+const TERMINAL_STATUSES = [
+	"succeeded",
+	"failed",
+	"canceled",
+	"lost"
+];
+/** 全部任务状态（恢复记录的结构闸用）：七个值，少一个都不许进账。 */
+const TASK_STATUSES = [
+	"queued",
+	"running",
+	"stopping",
+	"succeeded",
+	"failed",
+	"canceled",
+	"lost"
+];
+function isTerminal(status) {
+	return TERMINAL_STATUSES.includes(status);
+}
+// src/core/storage/paths.ts
 /** 桶名编码：`--` + 根路径去首斜杠 + / \ : → - + `--`。 */
 function encodeBucket(projectRoot) {
 	return `--${projectRoot.replaceAll(/^\//g, "").replaceAll(/[\\/:\s]+/g, "-")}--`;
@@ -2689,8 +2323,13 @@ function isRestorableRecord(value) {
 		const number = record[field];
 		if (number !== void 0 && !Number.isFinite(number)) return false;
 	}
+	if (record.dependsOn !== void 0) {
+		if (!Array.isArray(record.dependsOn)) return false;
+		if (!record.dependsOn.every((id) => typeof id === "string" && isSafeTaskId(id))) return false;
+	}
 	return true;
 }
+// src/core/storage.ts
 /** 只读文件最后一个字节，判断是否以换行结尾（不整文件读进内存）。 */
 function endsWithNewline(path) {
 	const fd = openSync(path, "r");
@@ -3059,6 +2698,7 @@ var Storage = class {
 		return purged;
 	}
 };
+// src/core/storage/probe.ts
 /**
 * 主方存活判定：进程号 + 启动时刻，两个都对才算活着。
 * 光看进程号会认错人——进程号会被系统重复使用。
@@ -3740,7 +3380,7 @@ const DEFAULT_ARCHIVE_TTL_DAYS = 30;
 const WAKE_INTERVAL_MS = 5e3;
 /** 缺省配置：一个地方定全部默认值。构造器只做「表 + 显式给的覆盖」。 */
 const DEFAULT_ENGINE = {
-	spawnChild,
+	host: defaultChildHost,
 	machineReader: systemMachineReader,
 	terminalKeep: DEFAULT_TERMINAL_KEEP,
 	archiveTtlDays: DEFAULT_ARCHIVE_TTL_DAYS,
@@ -3758,6 +3398,35 @@ const DEFAULT_ENGINE = {
 */
 function definedOnly(source) {
 	return Object.fromEntries(Object.entries(source).filter(([, value]) => value !== void 0));
+}
+/**
+* 一条排队任务现在能不能起（F1c）。
+* 依赖未终态 ⇒ wait：跳过它，后面的独立任务照常起（队首阻塞不许挡住别人）；
+* 依赖已终态但没 succeeded ⇒ cancel：本任务没有成功的可能（失败优先于等待，与扫描顺序无关）；
+* 依赖 id 在账上找不到（恢复 / 被挤出）⇒ 放行，不无限等。
+*/
+function dependencyGate(dependsOn, get) {
+	if (!dependsOn || dependsOn.length === 0) return { kind: "start" };
+	let pending = false;
+	let failed;
+	for (const id of dependsOn) {
+		const dep = get(id);
+		if (!dep || dep.status === "succeeded") continue;
+		if (!isTerminal(dep.status)) {
+			pending = true;
+			continue;
+		}
+		failed ??= `依赖 ${id} ${dep.status}`;
+	}
+	if (failed !== void 0) return {
+		kind: "cancel",
+		reason: failed
+	};
+	return pending ? { kind: "wait" } : { kind: "start" };
+}
+/** 依赖里哪些 id 在账上找不到（受理时拒单与恢复时记 note 共用一份口径）。 */
+function unknownDependsOn(dependsOn, has) {
+	return (dependsOn ?? []).filter((id) => !has(id));
 }
 /** 受理时钉 base：读仓库当前的 HEAD。读不到就返回失败（引擎据此退回，不留痕）。 */
 async function pinBaseCommit(git, repoRoot) {
@@ -3931,7 +3600,7 @@ function boardIsActive(records, store, boardId, probes = DEFAULT_OWNER_PROBES) {
 var TaskEngine = class {
 	#registry;
 	#gates;
-	#spawn;
+	#host;
 	#machine;
 	#storage;
 	#terminalKeep;
@@ -3941,10 +3610,9 @@ var TaskEngine = class {
 	#whyEnabled;
 	#allowScriptsDefault;
 	#hostMode;
-	#piVersion;
 	#sessionModel;
-	#piPath;
-	#childExtensionPath;
+	/** 孩子身上装了本扩展吗（转向的前置条件）。 */
+	#childHasExtension;
 	#now;
 	#git;
 	#repoRoot;
@@ -3990,7 +3658,7 @@ var TaskEngine = class {
 			...DEFAULT_ENGINE,
 			...definedOnly(deps)
 		};
-		this.#spawn = cfg.spawnChild;
+		this.#host = cfg.host;
 		this.#machine = cfg.machineReader;
 		this.#ownerProbes = deps.ownerProbes ?? DEFAULT_OWNER_PROBES;
 		this.#storage = deps.storage;
@@ -4002,10 +3670,8 @@ var TaskEngine = class {
 		this.#allowScriptsDefault = cfg.allowScriptsDefault;
 		this.#hostMode = cfg.hostMode;
 		this.#thinkingCatalog = deps.thinkingCatalog;
-		this.#piVersion = deps.piVersion;
 		this.#sessionModel = deps.sessionModel;
-		this.#piPath = deps.piPath;
-		this.#childExtensionPath = deps.childExtensionPath;
+		this.#childHasExtension = deps.childHasExtension === true;
 		this.#now = cfg.now;
 		this.#git = deps.git ?? execFileGit;
 		this.#repoRoot = deps.repoRoot;
@@ -4042,27 +3708,83 @@ var TaskEngine = class {
 	}
 	/** 已交给 #runToTerminal、子进程还没起来的任务。它们也算占座，否则会超发。 */
 	#claimed = /* @__PURE__ */ new Set();
+	/** 正在取消的排队任务：异步写入在飞时不许再被扫到（否则会重复 submit）。 */
+	#canceling = /* @__PURE__ */ new Set();
 	/** 此刻还能不能再开一个（座位够 + 池子不紧） */
 	#canStart() {
 		if (this.#claimed.size >= this.#seatCap) return false;
 		return canOpenAnother(this.#machine.readAvailable(), this.#claimed.size, this.#spec);
 	}
 	/**
+	* 此刻还剩几个座位（F1b 的提示与 F1d 的计数都用它）。
+	* 只读：不占座、不改状态。公式 = min(座位上限, 此刻池子座位) − 已占用；
+	* 池子比占用还紧时会算出负数——那是「超卖」的实况，不夹到 0。
+	*/
+	seatsFree() {
+		const poolSeats = seatCount(poolBytes(this.#machine.readAvailable(), this.#spec.totalBytes), perSeatBytes(this.#spec.totalBytes));
+		return Math.min(this.#seatCap, poolSeats) - this.#claimed.size;
+	}
+	/**
 	* 把最早在等的排队任务起起来（叫醒 ≠ 启动——这里必须真的去起）。
 	* 派发时、子代理结束时、定时器兜底时都会调它。
 	*/
 	#startQueued() {
+		this.#cancelBlocked();
 		while (this.#canStart()) {
-			const next = this.#registry.list().find((r) => r.status === "queued" && !this.#claimed.has(r.id) && this.#inputs.has(r.id));
+			const next = this.#nextStartable();
 			if (!next) return;
-			const input = this.#inputs.get(next.id);
-			if (!input) return;
-			this.#inputs.delete(next.id);
-			this.#claimed.add(next.id);
-			this.#runToTerminal(next.id, input).finally(() => {
-				this.#claimed.delete(next.id);
+			const { record, input } = next;
+			this.#inputs.delete(record.id);
+			this.#claimed.add(record.id);
+			this.#runToTerminal(record.id, input).finally(() => {
+				this.#claimed.delete(record.id);
 				this.#startQueued();
 			});
+		}
+	}
+	/**
+	* 取下一条能起的。
+	* 依赖没落定的跳过——队首被阻塞不许挡住后面的独立任务；
+	* 没有输入的（恢复来的排队记录）也跳过，不挡道。
+	*/
+	#nextStartable() {
+		for (const record of this.#registry.list()) {
+			if (record.status !== "queued") continue;
+			if (this.#claimed.has(record.id) || this.#canceling.has(record.id)) continue;
+			const input = this.#inputs.get(record.id);
+			if (!input) continue;
+			if (dependencyGate(record.dependsOn, (id) => this.#registry.get(id)).kind !== "start") continue;
+			return {
+				record,
+				input
+			};
+		}
+	}
+	/** 依赖已终态但没成功的排队任务 ⇒ 取消（stopReason 写明是哪条依赖）。 */
+	#cancelBlocked() {
+		for (const record of this.#registry.list()) {
+			if (record.status !== "queued" || this.#canceling.has(record.id)) continue;
+			if (!this.#inputs.has(record.id)) continue;
+			const gate = dependencyGate(record.dependsOn, (id) => this.#registry.get(id));
+			if (gate.kind !== "cancel") continue;
+			this.#canceling.add(record.id);
+			this.#cancelBlockedNow(record.id, gate.reason);
+		}
+	}
+	/** 取消一条被依赖挡死的排队任务：还 waiter（一次性宿主）、清 per-task 状态、接着扫。 */
+	async #cancelBlockedNow(taskId, reason) {
+		try {
+			const r = await this.#registry.submit({
+				kind: "cancel-queued",
+				id: taskId,
+				reason: `依赖未成功：${reason}`
+			});
+			this.#inputs.delete(taskId);
+			if (r.changed) this.#notifyTerminal(r.record);
+		} finally {
+			this.#canceling.delete(taskId);
+			this.#forgetTask(taskId);
+			this.#startQueued();
 		}
 	}
 	dispatch(input) {
@@ -4105,7 +3827,7 @@ var TaskEngine = class {
 			text,
 			existing,
 			hasStorage: Boolean(this.#storage),
-			hasChildExtension: Boolean(this.#childExtensionPath)
+			hasChildExtension: this.#childHasExtension
 		});
 		if (!plan.ok) return {
 			ok: false,
@@ -4158,11 +3880,18 @@ var TaskEngine = class {
 		const whySuppressed = !whyEnabled && rawInput.why !== void 0;
 		const allowScripts = rawInput.allowScripts ?? this.#allowScriptsDefault();
 		if (typeof allowScripts !== "boolean") return rejection(`allowScripts 默认值必须是 boolean：${String(allowScripts)}`);
+		if (rawInput.dependsOn !== void 0) {
+			const deps = rawInput.dependsOn;
+			if (!Array.isArray(deps) || deps.some((id) => typeof id !== "string" || !isSafeTaskId(id))) return rejection("dependsOn 必须是任务编号数组");
+			const unknown = unknownDependsOn(deps, (id) => this.#registry.get(id) !== void 0);
+			if (unknown.length > 0) return rejection(`dependsOn 含未知任务 id：${unknown.join(", ")}`);
+		}
 		const input = {
 			...rawInput,
 			why: whyEnabled ? rawInput.why : void 0,
 			allowScripts,
-			...rawInput.usageBudget ? { usageBudget: { ...rawInput.usageBudget } } : {}
+			...rawInput.usageBudget ? { usageBudget: { ...rawInput.usageBudget } } : {},
+			...rawInput.dependsOn ? { dependsOn: [...new Set(rawInput.dependsOn)] } : {}
 		};
 		let probe;
 		if (input.isolation === "worktree") {
@@ -4198,6 +3927,7 @@ var TaskEngine = class {
 			status: "queued",
 			task: input.task,
 			whySuppressed,
+			...input.dependsOn && input.dependsOn.length > 0 ? { dependsOn: input.dependsOn } : {},
 			ownerPid: this.#owner.pid,
 			ownerStartMs: this.#owner.startMs,
 			...probe ? {
@@ -4376,18 +4106,22 @@ var TaskEngine = class {
 		return this.#storage.worktreePath(taskId);
 	}
 	/**
-	* 起孩子：隔离时把 cwd 指到 worktree；默认关不传第三参（连键都不出现）。
+	* 起孩子：隔离时把 cwd 指到 worktree；默认关时 spec 里连 cwd 键都不出现。
+	* 命令行由宿主拼（core 只给意图），环境与工作目录是 core 自己的事。
 	*/
 	#spawnChild(input, taskId, worktree) {
-		const argv = this.#buildArgv(input, taskId);
-		const env = this.#childEnv(taskId, input);
-		if (!worktree) return this.#spawn(argv, env);
-		return this.#spawn(argv, env, { cwd: worktree.path });
+		const spec = {
+			argv: this.#buildArgv(input, taskId),
+			env: this.#childEnv(taskId, input)
+		};
+		if (worktree) spec.cwd = worktree.path;
+		return this.#host.launch(spec);
 	}
+	/** 派发意图（core 的语义）→ 宿主拼命令行。 */
 	#buildArgv(input, taskId) {
 		const resolved = this.#thinkingSuffixes.get(taskId);
 		const thinkingLevel = this.#thinkingSuffixes.has(taskId) ? resolved : input.thinkingLevel ?? void 0;
-		return buildPiArgv({
+		const request = {
 			task: input.task,
 			why: input.why,
 			playbook: this.#playbookTexts.get(taskId),
@@ -4397,11 +4131,9 @@ var TaskEngine = class {
 			projectContext: input.projectContext,
 			allowScripts: input.allowScripts,
 			isolation: input.isolation,
-			blackboard: input.blackboard,
-			piVersion: this.#piVersion,
-			piPath: this.#piPath,
-			childExtensionPath: this.#childExtensionPath
-		});
+			blackboard: input.blackboard
+		};
+		return this.#host.buildArgv(request);
 	}
 	/**
 	* 读这一单要注入的 playbook：默认开（文件存在且非空即注入），
@@ -4535,7 +4267,8 @@ var TaskEngine = class {
 			this.stop(taskId, `timeout after ${timeoutMs}ms`).catch(() => {});
 		}, timeoutMs) : void 0;
 		timer?.unref();
-		const activity = new ChildActivityTracker(this.#now);
+		const parser = this.#host.parser();
+		const activity = new ChildActivityTracker(this.#now, () => parser.openTools());
 		const stallMs = this.#stallMs > 0 ? this.#stallMs : void 0;
 		const stallGuard = stallMs ? setInterval(() => {
 			if (activity.isStalled(this.#now(), stallMs)) this.stop(taskId, `stalled: no activity for ${stallMs}ms`).catch(() => {});
@@ -4543,7 +4276,6 @@ var TaskEngine = class {
 		stallGuard?.unref();
 		let text = "";
 		let outputTruncated = false;
-		const parser = createStreamParser();
 		let lastTurns = -1;
 		child.onOutput((chunk) => {
 			activity.push(chunk);
@@ -4618,6 +4350,14 @@ var TaskEngine = class {
 		const receiptTruncated = receiptGap(report, parsed.delivery);
 		const deliveryPartial = deliveryCoverage(report, parsed.delivery);
 		const verifyPartial = verifyCoverage(report, parsed.delivery);
+		const failure = childFailureOf({
+			runError: parsed.runError,
+			didWork: childDidWork({
+				textChars: parsed.delivery.textChars,
+				hasReport: report !== void 0,
+				delivery: parsed.delivery
+			})
+		});
 		const base = this.#registry.get(taskId)?.worktree;
 		if (base) {
 			const receipt = await captureWorktreeFor(this.#git, base, this.#repoRoot);
@@ -4656,7 +4396,8 @@ var TaskEngine = class {
 			kind: "resolve-exit",
 			id: taskId,
 			exitCode,
-			detail: exitDetail(exitCode, stderrTail)
+			detail: exitDetail(exitCode, stderrTail),
+			...failure ? { failure } : {}
 		});
 		this.#notifyTerminal(result.record);
 		this.#evictAndPurge("runtime");
@@ -4759,11 +4500,17 @@ var TaskEngine = class {
 	async #restore() {
 		const storage = this.#storage;
 		const isForeign = (record) => record.ownerPid !== void 0 && record.ownerStartMs !== void 0 && recordOwnerActive(record.ownerPid, record.ownerStartMs, this.#ownerProbes);
-		for (const record of storage.restoreRecords()) {
-			if (isForeign(record)) continue;
+		const restored = storage.restoreRecords().filter((record) => !isForeign(record));
+		const known = new Set(restored.map((record) => record.id));
+		for (const record of restored) {
+			const unknown = unknownDependsOn(record.dependsOn, (id) => known.has(id));
+			const notes = unknown.length > 0 ? [...record.notes ?? [], `恢复时 dependsOn 未知 id 已放行：${unknown.join(", ")}`] : void 0;
 			await this.#registry.submit({
 				kind: "spawn",
-				record
+				record: notes ? {
+					...record,
+					notes
+				} : record
 			}).catch(() => void 0);
 		}
 		this.#registry.subscribe((record, prev) => {
@@ -5075,15 +4822,23 @@ function applyResolveExit(current, command) {
 			...command.exitCode !== 0 && command.detail && !current.stopReason ? { stopReason: command.detail } : {}
 		}
 	};
-	if (current.status === "running") return {
-		to: command.exitCode === 0 ? "succeeded" : "failed",
-		patch: {
-			...deliverablePatch(current),
-			...command.notStarted ? { startedAt: void 0 } : {},
-			exitCode: command.exitCode,
-			...command.exitCode !== 0 && command.detail ? { stopReason: command.detail } : {}
-		}
-	};
+	if (current.status === "running") {
+		const failure = command.failure;
+		const verdict = deliverablePatch(current);
+		return {
+			to: failure ? "failed" : command.exitCode === 0 ? "succeeded" : "failed",
+			patch: {
+				...verdict,
+				...command.notStarted ? { startedAt: void 0 } : {},
+				exitCode: command.exitCode,
+				...command.exitCode !== 0 && command.detail ? { stopReason: command.detail } : {},
+				...failure ? {
+					...current.stopReason ? {} : { stopReason: failure.message },
+					notes: [...verdict.notes ?? [], failureNote(failure)]
+				} : {}
+			}
+		};
+	}
 }
 /**
 * 终态淘汰的排序比较器：先按结束时刻（缺失当 0），同刻按编号字典序。
@@ -5304,6 +5059,692 @@ var TaskRegistry = class {
 		};
 	}
 };
+// src/dispatch-guidance.ts
+/** dispatch_task 的描述：正面判据 + 否定式清单 + 等待方式（方案 F1a）。 */
+const DISPATCH_TASK_DESCRIPTION = "派一个子代理出去干活。立刻返回编号（长驻宿主）或等它跑完返回结果（一次性宿主）。互不依赖的活一次多派几条、并行跑：判据是互不共享待改文件、没有先后、不需要彼此的结果。反过来，有依赖先后、要改同一个文件或同一 worktree、需要先看上一条结果再决定的，不要并行——用 dependsOn 声明依赖让引擎排队，或自己串行并写明理由。派完结束回合等终态通知下一回合到，不要轮询；写任务并行时各给 isolation:worktree（只读任务可给 readOnly:strict）。";
+/** dependsOn 参数的说明（方案 H2：未知 id 拒单，失败则下游取消）。 */
+const DEPENDS_ON_DESCRIPTION = "等这些任务成功后再起（填任务编号）。只声明真实的数据或文件依赖：未知 id 拒单；依赖失败、取消或丢失时本任务转 canceled 并写明原因。没有依赖就别填——独立任务应当并行派。";
+/** 空座提示：座位 >=2 才提醒一次，座位紧张时不打扰（方案 F1b）。 */
+function seatHint(seatsFree) {
+	if (!Number.isFinite(seatsFree) || seatsFree < 2) return void 0;
+	return {
+		seatsFree,
+		hint: "当前还有 " + seatsFree + " 个空座，互不依赖的活可以一次多派几条并行跑（有依赖的用 dependsOn 排队）。"
+	};
+}
+/**
+* H1/H3 的机器判据。坐着不动的纯函数：输入是这一回合的派发读数，输出就是写进
+* dispatch:turn 的 parallelism 四元组，不给第二套口径。
+*/
+function countParallelism(facts) {
+	const only = facts.length === 1 ? facts[0] : void 0;
+	const soloWhileIdle = only !== void 0 && (only.seatsFree ?? 0) >= 2 && (only.dependsOn?.length ?? 0) === 0 && only.othersActive === 0 ? 1 : 0;
+	const riskyParallel = facts.length >= 2 && facts.some((fact) => fact.isolation !== "worktree" && fact.readOnly !== "strict") ? 1 : 0;
+	let seatsFreeMin = Number.POSITIVE_INFINITY;
+	for (const fact of facts) seatsFreeMin = Math.min(seatsFreeMin, fact.seatsFree ?? 0);
+	return {
+		dispatches: facts.length,
+		soloWhileIdle,
+		riskyParallel,
+		seatsFreeMin: Number.isFinite(seatsFreeMin) ? seatsFreeMin : 0
+	};
+}
+// src/host/pi-protocol.ts
+/**
+* 工具通道的入参形状——与契约块里的 JSON 例子一一对应。
+* pi 按它校验孩子的调用；父方从 toolResult 的 details.report 读回。
+*/
+const CHILD_REPORT_SCHEMA = {
+	type: "object",
+	properties: {
+		summary: {
+			type: "string",
+			description: "one sentence conclusion"
+		},
+		why: {
+			type: "string",
+			description: "why you conclude so — take the <pi-dispatch-why> block as input if you received one, else reason from the task text"
+		},
+		assessment: {
+			type: "string",
+			description: "how it actually went: quality judgment, problems hit, deviations, what remains unverified; must name at least one concrete problem/risk/limitation/recheck — uniformly positive is treated as not delivered"
+		},
+		findings: {
+			type: "array",
+			description: "load-bearing evidence only; omit this field when empty",
+			items: {
+				type: "object",
+				properties: {
+					what: { type: "string" },
+					evidence: { type: "string" }
+				},
+				required: ["what"]
+			}
+		},
+		files_touched: {
+			type: "array",
+			description: "relative paths you touched; omit this field when empty",
+			items: { type: "string" }
+		},
+		verified: {
+			type: "array",
+			description: "self-checks you ran before delivering (tests, typecheck, build); commands exactly as run; omit when none",
+			items: {
+				type: "object",
+				properties: {
+					command: { type: "string" },
+					exitCode: { type: "number" }
+				},
+				required: ["command"]
+			}
+		},
+		usage: {
+			type: "object",
+			description: "omit this field when empty",
+			properties: {
+				input: { type: "number" },
+				output: { type: "number" },
+				cost: { type: "number" },
+				turns: { type: "number" }
+			}
+		}
+	},
+	required: [
+		"summary",
+		"why",
+		"assessment"
+	]
+};
+/**
+* 隔离契约：孩子在一个独立工作区（git worktree）里干活。
+* 分支名由引擎掌握、孩子看不到 ⇒ 只说「独立工作区」，不写具体分支名
+* （写了一个猜的分支名，孩子会去动它）。
+
+/** 只读档位的读集。 */
+const READ_ONLY_TOOLS = [
+	"read",
+	"grep",
+	"find",
+	"ls"
+];
+/**
+* 会改文件的工具（pi 内置只有这两个）。收据只认白名单——
+* 黑名单会把「任何带 path 参数的调用」都当改文件，`child_report` 多传个 path 就能伪造收据。
+*/
+const WRITE_TOOLS = ["edit", "write"];
+/**
+* --no-mcp 出现于 pi 1.1.0；解不出版本按不支持处理（发了会报错）。
+*/
+function supportsNoMcp(piVersion) {
+	return versionAtLeast(piVersion, 1, 1);
+}
+/**
+* --tools 的增量语义（`+name`）从 pi 1.1.0 起才有（1.1.0 之前 --tools 是纯白名单：
+* 源码里没有 `options.tools?.some(isToolModifier)` 那条分支）。
+*
+* 事实依据：pi 的 CHANGELOG「[1.1.0] - 2026-10-07 · New Features」写着
+* “Adjust default tools with `+name`/`-name`”；本机装的 pi 1.5.2 的 dist 里
+* 有 `isToolModifier` / `applyToolModifiers`，且 `--tools +codemode` 实测能把
+* codemode 激活（2026-12-13 真机跑，见 test/child.test.ts 的用例）。
+*
+* 老版本上发 `--tools +codemode` ⇒ 白名单里只有「+codemode」这个不存在的名字
+* ⇒ 孩子的工具全被砍掉（连回执工具都没了）。老版本上宁可什么都不发。
+*/
+function supportsToolModifiers(piVersion) {
+	return versionAtLeast(piVersion, 1, 1);
+}
+/** 版本号比较：解不出 major/minor ⇒ 当作不支持（发了会报错）。 */
+function versionAtLeast(piVersion, major, minor) {
+	if (!piVersion) return false;
+	const [rawMajor = "0", rawMinor = "0"] = piVersion.trim().replace(/^v/, "").split(".");
+	const M = Number.parseInt(rawMajor, 10);
+	const m = Number.parseInt(rawMinor, 10);
+	if (Number.isNaN(M) || Number.isNaN(m)) return false;
+	return M > major || M === major && m >= minor;
+}
+/**
+* 拼子代理的命令行。
+* 每一段都有理由（规格第 10 节）：
+*   -p --no-session --mode json  不留磁盘状态；输出是机器能读的事件流
+*   --append-system-prompt       挂恒定契约块（上下文 + 报告契约）——逐字节相同 ⇒ 前缀可共享
+*   --no-extensions --no-skills  减重：砍掉自动发现带进孩子的散文与技能
+*   -e builtin:codemode          allowScripts 时把写程序的能力显式带进来
+*   --tools 名单                 只读档位收窄；带 codemode 才不会被名单砍掉
+*   --tools +codemode            非 strict + allowScripts：激活 codemode（增量语义）
+*   user message 放最后          playbook + 任务 + why + 隔离契约（变的内容不进系统提示词）
+*/
+function buildPiArgv(options) {
+	const argv = [
+		nonEmpty(options.piPath) ?? "pi",
+		"-p",
+		"--no-session",
+		"--mode",
+		"json"
+	];
+	argv.push("--append-system-prompt", CONTRACT_BLOCK);
+	argv.push("--no-extensions", "--no-skills");
+	if (options.childExtensionPath) argv.push("-e", options.childExtensionPath);
+	if (options.projectContext === "none") argv.push("--no-context-files");
+	if (supportsNoMcp(options.piVersion)) argv.push("--no-mcp");
+	const model = effectiveModel({
+		model: options.model,
+		sessionModel: options.sessionModel
+	});
+	if (model) {
+		const thinking = nonEmpty(options.thinkingLevel);
+		const modelArg = thinking ? `${model}:${thinking}` : model;
+		argv.push("--model", modelArg);
+	}
+	argv.push(...strictToolsArgv(options));
+	if (options.allowScripts) {
+		argv.push("-e", "builtin:codemode");
+		if (options.readOnly !== "strict" && supportsToolModifiers(options.piVersion)) argv.push("--tools", "+codemode");
+	}
+	argv.push("--", buildUserMessage(options));
+	return argv;
+}
+/**
+* 只读档位的工具名单；非 strict 不收窄——收窄会把 bash/edit/write 全砍掉。
+* allowScripts 时读集里必须含 codemode，否则「能力进来了也调不到」
+* （实测：--tools 白名单会砍掉没列进去的扩展工具）。
+* 黑板是唯一的例外：strict 档也放行黑板那两个工具——只读子代理要能跟兄弟交换信息。
+*/
+function strictToolsArgv(options) {
+	if (options.readOnly !== "strict") return [];
+	return ["--tools", [
+		...READ_ONLY_TOOLS,
+		CHILD_REPORT_TOOL_NAME,
+		...options.allowScripts ? ["codemode"] : [],
+		...options.blackboard ? [BLACKBOARD_READ, BLACKBOARD_WRITE] : []
+	].join(",")];
+}
+function emptyStreamAcc(limits) {
+	return {
+		text: "",
+		toolReport: null,
+		observedUsage: null,
+		usageTotal: null,
+		turns: [],
+		observedModel: null,
+		observedProvider: null,
+		tools: Object.create(null),
+		sink: createReceiptSink(limits),
+		lostPath: false,
+		lostCommand: false,
+		lostToolCall: false,
+		errors: 0,
+		malformed: 0,
+		toolOpen: 0,
+		declaredTools: [],
+		queuedSteers: [],
+		deliveredSteers: [],
+		seenSteers: [],
+		pendingSeen: [],
+		pendingWrites: /* @__PURE__ */ new Map(),
+		pendingTools: /* @__PURE__ */ new Map()
+	};
+}
+function evidenceOf(acc) {
+	return {
+		queued: acc.queuedSteers,
+		delivered: acc.deliveredSteers,
+		seen: acc.seenSteers,
+		...acc.reportLine !== void 0 ? { reportLine: acc.reportLine } : {}
+	};
+}
+/**
+* pi 给孩子声明的工具名（system 消息的 sections.tools，形如 "- codemode: 跑脚本"）。
+* 这是父方观测到的事实：codemode 在不在声明里，看的是 pi 打的工具清单，
+* 不是孩子正文里复述的字符串。
+*/
+function declaredToolNames(sections) {
+	if (!sections || typeof sections !== "object" || !("tools" in sections)) return [];
+	const tools = sections.tools;
+	if (typeof tools !== "string") return [];
+	const names = [];
+	for (const line of tools.split("\n")) {
+		const match = /^\s*-\s+([A-Za-z0-9_.-]+)\s*:/.exec(line);
+		if (match && !names.includes(match[1])) names.push(match[1]);
+	}
+	return names;
+}
+/**
+* 这是一次写类工具调用要记的路径（读类工具与 bash 不给路径）。
+* 读类工具（read/grep/find/ls）不算——读过不等于改过，否则「自述改了 N 个文件」
+* 只要把那 N 个文件读一遍就能对上（实测可洗白）。
+*/
+function writablePath(toolName, args) {
+	if (!WRITE_TOOLS.includes(toolName)) return void 0;
+	const path = args?.path;
+	if (typeof path !== "string" || !path) return void 0;
+	return path;
+}
+/**
+* 记一条改过的路径。到上限就丢并置 truncated。
+* 只在工具调用**成功**后才调（见 takeToolEvent）：失败的不算碰过。
+*/
+function recordPath(path, acc) {
+	acc.sink.addPath(path);
+}
+/**
+* 这次调用要记的命令串（只有 bash——它的效果就是命令行，codemode 最终也走 bash 执行）。
+* 与 `writablePath` 对称：只回答「要记什么」，不落账（落账时机由 takeToolEvent 定）。
+*/
+function commandOf(toolName, args) {
+	if (toolName !== "bash") return void 0;
+	const command = args?.command;
+	if (typeof command !== "string" || !command) return void 0;
+	return command;
+}
+/**
+* 记一条跑过的命令。原样记串不解析；保最近 N 条（交付前的验证命令在尾部）。
+* 成功失败都记——跑过就是出勤。是不是「兑现」看 failedCommands（见 claimSatisfied）：
+* 声称 exitCode:0 的自述不能拿一条失败观测顶过去。
+*/
+function recordCommandText(command, acc) {
+	acc.sink.noteCommand(command);
+}
+/**
+* 记一条命令的结局（末次胜）。
+* 同一条命令后来跑通了 ⇒ 覆盖旧结局（「跑挂 → 改代码 → 再跑通过」是常态，
+* 不覆盖的话这个最常见的动作会被判成谎报）。
+* 掩码过的「成功」不算数：`pnpm test || true` 整条成功，测试未必过 ⇒ 不覆盖已有的失败结局。
+*/
+function recordCommandOutcome(command, outcome, acc) {
+	acc.sink.noteOutcome(command, outcome);
+}
+function toolOutcomeOf(event) {
+	const raw = event.result?.structuredContent?.exit_code;
+	const exitCode = typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 255 ? raw : void 0;
+	if (event.isError === true || event.result?.isError === true) return {
+		...exitCode !== void 0 && exitCode !== 0 ? { exitCode } : {},
+		outcome: "failed"
+	};
+	if (exitCode !== void 0) return {
+		exitCode,
+		outcome: exitCode === 0 ? "ok" : "failed"
+	};
+	return { outcome: event.isError === false || event.result?.isError === false ? "ok" : "unknown" };
+}
+/**
+* 工具轨迹：start 计次并把收据**暂存**，end 计错并决定去留。
+*
+* 为什么要等 end：`isError` 只在 end 上，start 时不知道这次调用成没成。
+* 之前 start 就落账，于是两条洗白通道（都实测可达）：
+*   - 5 次全失败的 edit 也算「碰过 5 个文件」⇒ 照着自述写一遍就换到「已核对」
+*   - 跑挂的 `pnpm test` 也算「跑过」⇒ 声称 `exitCode: 0` 照样「已核对」
+* 路径和命令都按同一套走：**成了才算兑现**。
+*/
+function takeToolEvent(event, acc) {
+	if (event.type === "tool_execution_start") {
+		acc.toolOpen += 1;
+		const name = typeof event.toolName === "string" ? event.toolName : "unknown";
+		acc.tools[name] = (acc.tools[name] ?? 0) + 1;
+		const callId = typeof event.toolCallId === "string" ? event.toolCallId : void 0;
+		const path = writablePath(name, event.args);
+		const command = commandOf(name, event.args);
+		if (callId === void 0) {
+			if (path !== void 0) acc.lostPath = true;
+			if (command !== void 0) acc.lostCommand = true;
+			if (isToolReceiptTool(name)) acc.lostToolCall = true;
+		}
+		if (callId !== void 0 && (path !== void 0 || command !== void 0)) acc.pendingWrites.set(callId, {
+			...path !== void 0 ? { path } : {},
+			...command !== void 0 ? { command } : {}
+		});
+		if (isToolReceiptTool(name) && callId !== void 0) acc.pendingTools.set(callId, {
+			name,
+			args: toolCallArgsOf(event.args)
+		});
+	} else if (event.type === "tool_execution_end") {
+		acc.toolOpen = Math.max(0, acc.toolOpen - 1);
+		const outcome = toolOutcomeOf(event);
+		if (outcome.outcome === "failed") acc.errors++;
+		const callId = typeof event.toolCallId === "string" ? event.toolCallId : void 0;
+		if (callId === void 0) return;
+		const pendingTool = acc.pendingTools.get(callId);
+		if (pendingTool !== void 0) {
+			acc.pendingTools.delete(callId);
+			const before = acc.sink.toolCallsTruncated;
+			acc.sink.noteToolCall(pendingTool.name, pendingTool.args, outcome.outcome);
+			if (!before && acc.sink.toolCallsTruncated) acc.lostToolCall = true;
+		}
+		const pending = acc.pendingWrites.get(callId);
+		if (pending === void 0) return;
+		acc.pendingWrites.delete(callId);
+		if (pending.path !== void 0) {
+			if (outcome.outcome === "ok") recordPath(pending.path, acc);
+			else if (outcome.outcome === "unknown") acc.lostPath = true;
+		}
+		if (pending.command !== void 0) {
+			recordCommandText(pending.command, acc);
+			recordCommandOutcome(pending.command, outcome, acc);
+			if (outcome.outcome === "ok" && outcome.exitCode === 0) {
+				for (const target of attributableRedirectTargets(pending.command)) if (target.known) recordPath(target.path, acc);
+			}
+			if (outcome.outcome === "unknown") acc.lostCommand = true;
+		}
+	}
+}
+/** 用量：自报的 cacheRead/cacheWrite/cost 缺省就不出键。逐字段 finite——NaN 会污染账。 */
+function takeUsage(usage) {
+	const cost = typeof usage.cost === "number" ? usage.cost : usage.cost?.total;
+	return {
+		input: finiteNumber(usage.input),
+		output: finiteNumber(usage.output),
+		...usage.cacheRead !== void 0 ? { cacheRead: finiteNumber(usage.cacheRead) } : {},
+		...usage.cacheWrite !== void 0 ? { cacheWrite: finiteNumber(usage.cacheWrite) } : {},
+		...cost !== void 0 ? { cost: finiteNumber(cost) } : {}
+	};
+}
+/** ChildUsage → TurnUsage：缺席字段按 0（与 addUsage 的口径一致），promptTokens 当场钉死。 */
+function turnUsageOf(usage) {
+	const input = usage.input ?? 0;
+	const cacheRead = usage.cacheRead ?? 0;
+	const cacheWrite = usage.cacheWrite ?? 0;
+	return {
+		input,
+		output: usage.output ?? 0,
+		cacheRead,
+		cacheWrite,
+		promptTokens: input + cacheRead + cacheWrite
+	};
+}
+/** 有限数才留（NaN / Infinity 一律当没给）。 */
+function finiteNumber(value) {
+	return typeof value === "number" && Number.isFinite(value) ? value : void 0;
+}
+/** assistant 消息：正文「最后一段胜出」，顺带记模型与用量。 */
+function takeAssistant(message, acc) {
+	if (message.role !== "assistant") return;
+	if (typeof message.model === "string") acc.observedModel = message.model;
+	if (typeof message.provider === "string") acc.observedProvider = message.provider;
+	if (message.stopReason === "error" && typeof message.errorMessage === "string") {
+		const reason = firstLine(message.errorMessage);
+		if (reason !== "") acc.runError = reason;
+	}
+	acc.text = (Array.isArray(message.content) ? message.content : []).filter((part) => Boolean(part) && typeof part === "object" && part.type === "text").map((part) => typeof part.text === "string" ? part.text : "").join("\n");
+	if (message.usage) {
+		const usage = takeUsage(message.usage);
+		acc.observedUsage = usage;
+		acc.turns.push(turnUsageOf(usage));
+		acc.usageTotal = addUsage(acc.usageTotal, usage);
+	}
+}
+/** 失败原因取第一行（provider 错误是一整行 JSON，模型与调用方先读得懂第一行）。 */
+function firstLine(text) {
+	const line = text.trim().split("\n")[0] ?? "";
+	return line.length > 200 ? `${line.slice(0, 200)}…` : line;
+}
+/** 用量累加：逐轮相加（每轮 usage 是单次请求量，不是累计值）。 */
+function addUsage(total, next) {
+	const sum = (a, b) => (a ?? 0) + (b ?? 0);
+	return {
+		input: sum(total?.input, next.input),
+		output: sum(total?.output, next.output),
+		cacheRead: sum(total?.cacheRead, next.cacheRead),
+		cacheWrite: sum(total?.cacheWrite, next.cacheWrite),
+		cost: sum(total?.cost, next.cost)
+	};
+}
+/** queue_update / steering 元素：字符串或 {text}；其余形状忽略。 */
+function steerText(value) {
+	if (typeof value === "string") return value;
+	if (value && typeof value === "object" && typeof value.text === "string") return value.text;
+	return textOfContent(value);
+}
+/** queue_update：只记带标记的 seq；空队列不清已有证据。 */
+function takeQueueUpdate(event, acc, line) {
+	const items = Array.isArray(event.steering) ? event.steering : [];
+	for (const item of items) {
+		const seq = steerSeqFromText(steerText(item));
+		if (seq === void 0) continue;
+		if (!acc.queuedSteers.some((entry) => entry.seq === seq)) acc.queuedSteers.push({
+			seq,
+			line
+		});
+	}
+}
+/** user 回显：首行精确标记 + 该 seq 已进过 steering 队列才算送达（初始 prompt 伪造不算）。 */
+function takeUserSteer(message, acc, line) {
+	const seq = steerSeqFromText(textOfContent(message.content));
+	if (seq === void 0) return;
+	if (!acc.queuedSteers.some((entry) => entry.seq === seq)) return;
+	if (!acc.deliveredSteers.some((entry) => entry.seq === seq)) {
+		acc.deliveredSteers.push({
+			seq,
+			line
+		});
+		acc.pendingSeen.push(seq);
+	}
+}
+/** assistant 回合：回显后的第一条 assistant 记 seen；再后面的不重复记。 */
+function takeAssistantSeen(acc, line) {
+	for (const seq of acc.pendingSeen) if (!acc.seenSteers.some((entry) => entry.seq === seq)) acc.seenSteers.push({
+		seq,
+		line
+	});
+	acc.pendingSeen = [];
+}
+/** 工具通道的报告：structuredContent > details.report > details 本体。 */
+function takeToolReport(message, acc, line) {
+	if (message.role !== "toolResult" || message.toolName !== "child_report") return;
+	const candidate = message.structuredContent ?? message.details?.report ?? message.details;
+	if (candidate && typeof candidate.summary === "string") {
+		acc.toolReport = normalizeReport(candidate);
+		acc.reportLine = line;
+	}
+}
+/** 只处理转向证据；返回是否已消费该事件。 */
+function takeSteerEvent(event, acc, line) {
+	if (event.type === "queue_update") {
+		takeQueueUpdate(event, acc, line);
+		return true;
+	}
+	if (event.type !== "message_end" || !event.message) return false;
+	if (event.message.role === "user") {
+		takeUserSteer(event.message, acc, line);
+		return true;
+	}
+	if (event.message.role === "assistant") {
+		takeAssistantSeen(acc, line);
+		return true;
+	}
+	return false;
+}
+/**
+* 一行 JSON 变成一个事件；畸形行返回 undefined（不许毒化整次解析）。
+* `type` 必须是字符串：`{"type":5}` 不是事件，是坏数据。
+*/
+function parseLine(line) {
+	const trimmed = line.trim();
+	if (!trimmed.startsWith("{")) return void 0;
+	try {
+		const parsed = JSON.parse(trimmed);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return void 0;
+		const event = parsed;
+		if (event.type !== void 0 && typeof event.type !== "string") return void 0;
+		return event;
+	} catch {
+		return;
+	}
+}
+/**
+* 解析 pi --mode json 的事件流（JSONL，一行一个 JSON 对象）。
+* 单个畸形事件不许毒化整次解析——content 形状随 pi 版本变。
+*/
+/** 一个事件怎么进累积器：分支与顺序照旧，只是从循环里挪出来给增量解析器复用。 */
+function consumeEvent(event, acc, lineNo) {
+	if (event.type === "queue_update") {
+		takeSteerEvent(event, acc, lineNo);
+		return;
+	}
+	if (event.type?.startsWith("tool_execution_")) {
+		takeToolEvent(event, acc);
+		return;
+	}
+	if (event.type !== "message_end" || !event.message) return;
+	if (event.message.role === "system") {
+		for (const name of declaredToolNames(event.message.sections)) if (!acc.declaredTools.includes(name)) acc.declaredTools.push(name);
+		return;
+	}
+	if (event.message.role === "user") {
+		takeSteerEvent(event, acc, lineNo);
+		return;
+	}
+	if (event.message.role === "assistant") {
+		takeAssistant(event.message, acc);
+		takeSteerEvent(event, acc, lineNo);
+	}
+	takeToolReport(event.message, acc, lineNo);
+}
+/** 累积器 → 解析结果。 */
+function finishAcc(acc) {
+	let danglingPath = false;
+	let danglingCommand = false;
+	let danglingToolCall = false;
+	for (const pending of acc.pendingWrites.values()) {
+		if (pending.path !== void 0) danglingPath = true;
+		if (pending.command !== void 0) danglingCommand = true;
+	}
+	if (acc.pendingTools.size > 0) danglingToolCall = true;
+	const outcomes = acc.sink.outcomes;
+	const failedCommands = outcomes.filter((outcome) => outcome.outcome === "failed").map((outcome) => outcome.command);
+	return {
+		text: acc.text,
+		toolReport: acc.toolReport,
+		...acc.runError !== void 0 ? { runError: acc.runError } : {},
+		observedUsage: acc.observedUsage,
+		observedUsageTotal: acc.usageTotal,
+		observedTurns: acc.turns,
+		observedModel: acc.observedModel,
+		observedProvider: acc.observedProvider,
+		delivery: {
+			tools: acc.tools,
+			paths: [...acc.sink.paths],
+			commands: [...acc.sink.commands],
+			...failedCommands.length > 0 ? { failedCommands } : {},
+			...outcomes.length > 0 ? { commandOutcomes: [...outcomes] } : {},
+			...acc.sink.toolCalls.length > 0 ? { toolCalls: [...acc.sink.toolCalls] } : {},
+			errors: acc.errors,
+			textChars: acc.text.length,
+			...acc.malformed > 0 ? { malformed: acc.malformed } : {},
+			...acc.sink.pathsTruncated || danglingPath || acc.lostPath ? { pathsTruncated: true } : {},
+			...acc.sink.commandsTruncated || danglingCommand || acc.lostCommand ? { commandsTruncated: true } : {},
+			...acc.lostToolCall || danglingToolCall || acc.sink.toolCallsTruncated ? { toolCallsTruncated: true } : {}
+		},
+		declaredTools: acc.declaredTools,
+		steerEvidence: evidenceOf(acc)
+	};
+}
+function createStreamParser(limits = ONLINE_LIMITS) {
+	const acc = emptyStreamAcc(limits);
+	let buffer = "";
+	let lineNo = 0;
+	const consumeLine = (line) => {
+		lineNo += 1;
+		const event = parseLine(line);
+		if (!event) {
+			if (line.trim() !== "") acc.malformed += 1;
+			return;
+		}
+		consumeEvent(event, acc, lineNo);
+	};
+	const drain = (final) => {
+		let index = buffer.indexOf("\n");
+		while (index >= 0) {
+			consumeLine(buffer.slice(0, index));
+			buffer = buffer.slice(index + 1);
+			index = buffer.indexOf("\n");
+		}
+		if (final && buffer !== "") {
+			consumeLine(buffer);
+			buffer = "";
+		}
+	};
+	return {
+		push(chunk) {
+			buffer += chunk;
+			drain(false);
+		},
+		finish() {
+			drain(true);
+			return finishAcc(acc);
+		},
+		snapshot() {
+			return {
+				usage: acc.usageTotal,
+				turns: acc.turns.length
+			};
+		},
+		openTools() {
+			return acc.toolOpen;
+		},
+		turns: acc.turns
+	};
+}
+/**
+* 解析 pi --mode json 的事件流（JSONL，一行一个 JSON 对象）。
+* 单个畸形事件不许毒化整次解析——content 形状随 pi 版本变。
+*/
+function parseChildStream(stdout, limits = ONLINE_LIMITS) {
+	const parser = createStreamParser(limits);
+	parser.push(stdout);
+	return parser.finish();
+}
+// src/host/pi-host.ts
+/** 已探测过的版本：路径 → 版本串（探测不到 ⇒ undefined）。 */
+const probedVersions = /* @__PURE__ */ new Map();
+/**
+* **跑起来的那份** pi 的版本。
+*
+* 为什么不用 @earendil-works/pi-coding-agent 的 VERSION：那是**本仓库装的那份**
+* （本机 1.5.2），而跑着的 pi 可能是另一个版本（本机 1.8.0）。
+* 旗标能不能发，取决于真正被 spawn 的那个二进制——问它本人。
+*/
+function piBinaryVersion(piPath = "pi") {
+	const cached = probedVersions.get(piPath);
+	if (cached !== void 0 || probedVersions.has(piPath)) return cached;
+	let version;
+	try {
+		const out = execFileSync(piPath, ["--version"], {
+			encoding: "utf8",
+			timeout: 5e3,
+			stdio: [
+				"ignore",
+				"pipe",
+				"ignore"
+			]
+		});
+		version = /\d+\.\d+\.\d+/.exec(out)?.[0];
+	} catch {
+		version = void 0;
+	}
+	probedVersions.set(piPath, version);
+	return version;
+}
+/** 造一份 pi 的宿主适配器。 */
+function piChildHost(options = {}) {
+	return {
+		buildArgv: (request) => buildPiArgv({
+			task: request.task,
+			why: request.why,
+			playbook: request.playbook,
+			model: request.model,
+			thinkingLevel: request.thinkingLevel,
+			readOnly: request.readOnly,
+			projectContext: request.projectContext,
+			allowScripts: request.allowScripts,
+			isolation: request.isolation,
+			blackboard: request.blackboard,
+			piVersion: piBinaryVersion(options.piPath) ?? options.piVersion,
+			piPath: options.piPath,
+			childExtensionPath: options.childExtensionPath
+		}),
+		launch: (spec) => spawnChild(spec.argv, spec.env, spec.cwd === void 0 ? void 0 : { cwd: spec.cwd }),
+		parser: () => createStreamParser()
+	};
+}
 // src/playbook/format.ts
 const DEFAULT_CAP = {
 	maxEntries: 20,
@@ -5949,6 +6390,11 @@ const DISPATCH_TASK_SCHEMA = {
 			type: "boolean",
 			description: "false = 这一单不注入项目经验手册（playbook）。缺省注入：playbook.md 存在且非空时，历史经验块领头进子代理的 user message。"
 		},
+		dependsOn: {
+			type: "array",
+			items: { type: "string" },
+			description: DEPENDS_ON_DESCRIPTION
+		},
 		usageBudget: {
 			type: "object",
 			description: "用量预算（软上限）。到点后给孩子一条收尾转向（降级交付），再超上限 ×2（或软门后 120 秒没交）就收掉它。maxUsd = 累计成本上限（美元）；maxTokens = 累计处理过的 token（input+output+cacheRead+cacheWrite，**含缓存命中**——那是上下文 churn 的量，不是钱）。两个都给时任一越线即到点。默认推荐 maxUsd。",
@@ -6006,6 +6452,26 @@ function piDispatchEntry(pi) {
 		registerTools(pi, current, findProjectRoot(ctx.cwd));
 	});
 }
+/** 按 engine 存：registerTools 每次读 current()，不会把派发记到旧会话账上。 */
+const turnStates = /* @__PURE__ */ new WeakMap();
+function argsRecord(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+/** 落一笔 dispatch:turn：收据映射 + 并发计数都复用纯模块，custom 条目不进上下文。 */
+function flushTurnReceipt(pi, state, cwd) {
+	if (state.endFacts.length === 0 && state.dispatches.length === 0) {
+		state.startArgs.clear();
+		return;
+	}
+	const receipts = turnReceiptsOf(sessionReceiptsOf(state.endFacts, { cwd }));
+	pi.appendEntry("dispatch:turn", {
+		receipts,
+		parallelism: countParallelism(state.dispatches)
+	});
+	state.startArgs.clear();
+	state.endFacts = [];
+	state.dispatches = [];
+}
 /** 一个会话的装配：引擎 + 通知投递 + 退订句柄。 */
 function startSession(pi, ctx) {
 	const notifications = new NotificationCenter();
@@ -6017,8 +6483,11 @@ function startSession(pi, ctx) {
 		registry: new TaskRegistry(),
 		storage,
 		hostMode: toHostMode(ctx.mode),
-		piVersion: safe(() => VERSION),
-		childExtensionPath: fileURLToPath(import.meta.url),
+		host: piChildHost({
+			piVersion: safe(() => VERSION),
+			childExtensionPath: fileURLToPath(import.meta.url)
+		}),
+		childHasExtension: true,
 		repoRoot,
 		isGitRepo: () => repoIsGit ??= isGitRepoAt(repoRoot),
 		sessionModel: () => {
@@ -6035,7 +6504,30 @@ function startSession(pi, ctx) {
 		registry: engine.registry,
 		ui: ctx.ui
 	}) : void 0;
-	const offTurn = pi.on("turn_end", () => deliver(pi, notifications));
+	const turnState = {
+		startArgs: /* @__PURE__ */ new Map(),
+		endFacts: [],
+		dispatches: []
+	};
+	turnStates.set(engine, turnState);
+	const offToolStart = pi.on("tool_execution_start", (event) => {
+		turnState.startArgs.set(event.toolCallId, argsRecord(event.args));
+	});
+	const offToolEnd = pi.on("tool_execution_end", (event) => {
+		turnState.endFacts.push({
+			toolName: event.toolName,
+			args: turnState.startArgs.get(event.toolCallId),
+			result: event.result,
+			isError: event.isError
+		});
+		turnState.startArgs.delete(event.toolCallId);
+	});
+	const offTurn = pi.on("turn_end", () => {
+		deliver(pi, notifications);
+		try {
+			flushTurnReceipt(pi, turnState, ctx.cwd);
+		} catch {}
+	});
 	const offShutdown = pi.on("session_shutdown", () => {
 		engine.shutdown();
 	});
@@ -6043,8 +6535,11 @@ function startSession(pi, ctx) {
 		engine,
 		cleanup: () => {
 			offTurn();
+			offToolStart();
+			offToolEnd();
 			offShutdown();
 			detachTui?.();
+			turnStates.delete(engine);
 		}
 	};
 }
@@ -6194,7 +6689,7 @@ function registerTools(pi, current, projectRoot) {
 	pi.registerTool({
 		name: "dispatch_task",
 		label: "派任务",
-		description: "派一个子代理出去干活。立刻返回编号（长驻宿主）或等它跑完返回结果（一次性宿主）。",
+		description: DISPATCH_TASK_DESCRIPTION,
 		parameters: DISPATCH_TASK_SCHEMA,
 		execute: async (_id, args) => {
 			const a = args;
@@ -6211,10 +6706,27 @@ function registerTools(pi, current, projectRoot) {
 				blackboard: a.blackboard,
 				category: a.category,
 				playbook: a.playbook,
+				dependsOn: a.dependsOn,
 				usageBudget: a.usageBudget
 			};
-			const outcome = await current().dispatch(input);
-			return textResult("text" in outcome ? excerptDeliverable(outcome) : outcome);
+			const engine = current();
+			const state = turnStates.get(engine);
+			const othersActive = engine.registry.list().filter((record) => record.status === "running" || record.status === "queued").length;
+			const outcome = await engine.dispatch(input);
+			const seatsFree = engine.seatsFree();
+			if (state !== void 0) state.dispatches.push({
+				seatsFree,
+				dependsOn: a.dependsOn,
+				isolation: a.isolation,
+				readOnly: a.readOnly,
+				othersActive
+			});
+			const hint = seatHint(seatsFree);
+			if ("text" in outcome) return textResult(excerptDeliverable(outcome));
+			return textResult(hint === void 0 ? outcome : {
+				...outcome,
+				...hint
+			});
 		}
 	});
 	pi.registerTool({

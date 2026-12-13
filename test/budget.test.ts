@@ -26,7 +26,7 @@ import {
   usdOf,
 } from "../src/core/budget.ts";
 import { cacheWarmingDecision } from "../src/core/cache-warming.ts";
-import type { ChildUsage } from "../src/core/types.ts";
+import type { ChildUsage } from "../src/core/usage-types.ts";
 
 /** 一笔用量：便宜、缓存占大头（本机的真实形态）。 */
 function usageOf(patch: ChildUsage = {}): ChildUsage {

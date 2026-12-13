@@ -30,7 +30,7 @@ import assert from "node:assert/strict";
 //   "off" ⇒ 等价。
 import { test } from "node:test";
 
-import { effectiveModel } from "../src/core/child.ts";
+import { effectiveModel } from "../src/core/model.ts";
 import {
   COST_ORDER,
   findThinkingModel,

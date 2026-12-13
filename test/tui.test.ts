@@ -20,8 +20,9 @@ import assert from "node:assert/strict";
 //     「thinking 键不存在」（`?.` 那条）、「只降档没到点」与「什么都没发生」两种输入。
 import { test } from "node:test";
 
+import type { TaskRecord } from "../src/core/record-types.ts";
 import { TaskRegistry } from "../src/core/registry.ts";
-import type { SteerOutcome, TaskRecord, TaskStatus } from "../src/core/types.ts";
+import type { SteerOutcome, TaskStatus } from "../src/core/task-types.ts";
 import {
   attachTuiSurface,
   isSessionRecord,

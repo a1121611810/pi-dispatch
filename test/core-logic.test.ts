@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 //   ⇒ C（Number.isInteger 对非 number / 非有限数恒 false），合取项被 C 吞掉 ⇒ 可达输入同判。
 import { test } from "node:test";
 
+import { hasC0 } from "../src/core/c0.ts";
 import {
   allowScriptsGate,
   blackboardGate,
@@ -36,6 +37,7 @@ import {
   playbookGate,
   MAX_TIMEOUT_MS,
 } from "../src/core/gates.ts";
+import type { TaskRecord } from "../src/core/record-types.ts";
 import {
   applyAttachSteer,
   applyAttachWorktree,
@@ -43,7 +45,6 @@ import {
   compareTerminal,
   TaskRegistry,
 } from "../src/core/registry.ts";
-import { hasC0, type TaskRecord } from "../src/core/types.ts";
 
 // ── 安检 ──────────────────────────────────────────────────────────────────
 

@@ -36,7 +36,7 @@ import {
   tallySteers,
   textOfContent,
 } from "../src/core/steer.ts";
-import type { SteerRecord } from "../src/core/types.ts";
+import type { SteerRecord } from "../src/core/task-types.ts";
 
 test("转向：标记只认首行，正文里的伪造不算", () => {
   assert.equal(steerSeqFromText("[pi-dispatch-steer #3]\n改方向"), 3);

@@ -1,3 +1,10 @@
+import type {
+  ChildDelivery,
+  ChildReport,
+  ClaimCoverage,
+  CommandOutcome,
+  Deliverable,
+} from "../core/delivery-types.ts";
 // core 侧的判词适配器：把 TaskRecord 的证据形状映射成 VerdictFacts，
 // 判词本身只在 src/audit/verdict.ts（唯一实现）。这里没有第二份判词链——
 // deliverableOf 只回答「这份证据在这唯一一条链上是什么结论」。
@@ -8,13 +15,6 @@
 // 两套结论不并存。记录另标 verdictVersion（registry 落账时写），口径再变时按版本重放。
 import { pathMatches } from "../core/match.ts";
 import { toolClaimHit } from "../core/tool-calls.ts";
-import type {
-  ChildDelivery,
-  ChildReport,
-  ClaimCoverage,
-  CommandOutcome,
-  Deliverable,
-} from "../core/types.ts";
 import { reportClaims, toCommandClaim } from "./report-claims.ts";
 import type { Receipts } from "./types.ts";
 import {

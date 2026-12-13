@@ -1,9 +1,10 @@
 // pi TUI 常驻面：在飞/排队状态给人看。模型面终态通知仍走 turn 边界的 sendMessage（src/index.ts deliver），不动这里。
 // 只在 ctx.mode === "tui" 时挂载；core 不 import 这里。
 
+import type { TaskRecord } from "./core/record-types.ts";
 import type { TaskRegistry } from "./core/registry.ts";
-import { processStartMs } from "./core/storage.ts";
-import type { SteerOutcome, TaskRecord, TaskStatus } from "./core/types.ts";
+import { processStartMs } from "./core/storage/probe.ts";
+import type { SteerOutcome, TaskStatus } from "./core/task-types.ts";
 
 export const TUI_WIDGET_KEY = "pi-dispatch";
 export const TUI_STATUS_KEY = "pi-dispatch";

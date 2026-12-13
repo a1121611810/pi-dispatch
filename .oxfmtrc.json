@@ -8,5 +8,5 @@
   "insertFinalNewline": true,
   "sortPackageJson": true,
   "sortImports": true,
-  "ignorePatterns": ["dist/**"]
+  "ignorePatterns": ["dist/**", ".scratch/**"]
 }

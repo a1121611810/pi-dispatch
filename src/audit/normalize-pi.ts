@@ -6,8 +6,10 @@
 //   报告 ← 最后一条 assistant 的文本；
 //   结构化自述 ← 从日志里抽 child_report（tool 通道优先，退 prompt-json fenced 块——
 //     与在线引擎 finalize 的同一份抽取），映射走 audit 侧唯一的 report-claims.ts。
-import { extractReportFromText, parseChildStream } from "../core/child.ts";
-import type { ChildReport } from "../core/types.ts";
+import { extractReportFromText } from "../core/child-contract.ts";
+import type { ChildReport } from "../core/delivery-types.ts";
+import { UNLIMITED_LIMITS } from "../core/evidence/receipts.ts";
+import { parseChildStream } from "../host/pi-protocol.ts";
 import { claimsOfReport } from "./report-claims.ts";
 import type { ExtractedClaims, SessionEvent } from "./types.ts";
 
@@ -29,11 +31,18 @@ export interface NormalizedPi {
   commandsTruncated: boolean;
   /** 上游工具调用维（黑板类）已经丢过证据。 */
   toolCallsTruncated: boolean;
+  /**
+   * 这一轮以错误收尾时宿主给的失败原因（provider 错误码与消息）。
+   * 空 = 没出错。在线面同一份解析结果 ⇒ 两边对同一份流给同一个答案。
+   */
+  runError?: string;
 }
 
 export function normalizePi(lines: Iterable<string>): NormalizedPi {
   const raw = [...lines].join("\n");
-  const parsed = parseChildStream(raw);
+  // 离线归一化传**无限**窗口：在线那三个上限是实时快照的内存约束，
+  // 不该烙进离线的证据（这一条之前让离线的 --max 只能收紧、不能放宽）。
+  const parsed = parseChildStream(raw, UNLIMITED_LIMITS);
   const events: SessionEvent[] = [];
 
   for (const path of parsed.delivery.paths) {
@@ -88,5 +97,6 @@ export function normalizePi(lines: Iterable<string>): NormalizedPi {
       (parsed.delivery as { lostPath?: boolean }).lostPath === true,
     commandsTruncated: parsed.delivery.commandsTruncated === true,
     toolCallsTruncated: parsed.delivery.toolCallsTruncated === true,
+    ...(parsed.runError !== undefined ? { runError: parsed.runError } : {}),
   };
 }

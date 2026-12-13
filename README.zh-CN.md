@@ -132,10 +132,12 @@ npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 # 判词 verified    自述 2 路径 / 1 命令   收据 2 路径 / 3 命令
 ```
 
-- `--format codex|claude|pi|kimi|minimax|omp|opencode` —— 读哪种日志；`kimi` 可以给 `wire.jsonl`，也可以直接给会话目录（自动取 `agents/main/wire.jsonl`）；`minimax` 读 `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`（自动识别 execution / ptc / flat 三种布局）；`omp` 读 `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`，也可以给同名目录；omp 成功的命令没有 `details.exitCode`，收据主要来自 `details.trace.status`；`opencode` 读 `~/.local/share/opencode/opencode.db`（v2）或 v1 的 `storage/` JSON 树，**必须同时指定会话**：`--session <id>` / `--session latest`，不知道 id 就先 `--list`；一个库里有 100+ 个会话，默认挑一条就是静默错账，所以没给会话直接退 2；
+- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode` —— 读哪种日志；`kimi` 可以给 `wire.jsonl`，也可以直接给会话目录（自动取 `agents/main/wire.jsonl`）；`minimax` 读 `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`（自动识别 execution / ptc / flat 三种布局）；`omp` 读 `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`，也可以给同名目录；omp 成功的命令没有 `details.exitCode`，收据主要来自 `details.trace.status`；`opencode` 读 `~/.local/share/opencode/opencode.db`（v2）或 v1 的 `storage/` JSON 树，**必须同时指定会话**：`--session <id>` / `--session latest`，不知道 id 就先 `--list`；一个库里有 100+ 个会话，默认挑一条就是静默错账，所以没给会话直接退 2；
 - `--cwd DIR` —— 解析自述里相对路径的基准；
 - `--max N` —— 只留最近 N 条命令、最先 N 条路径收据（默认全留）；
 - `--json` —— 完整记录；`--strict` —— 把 `unclaimed` 也当失败。
+
+`pi-session` 读 pi 自己的主会话 transcript（`~/.pi/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`）：`message` 条目给正文，本扩展每回合在 `turn_end` 追加的 `dispatch:turn` custom 条目给真正观测到的收据（`paths`、`commands`——有真实退出码才写 `exitCode`）和当回合的并发计数。回放早于这个钩子的历史会话拿不到任何收据：旧会话可以是 `unclaimed` 或 `unverified`，不会是 `verified`。
 
 退出码：`0` = `verified`，以及什么都没观测到的 `unclaimed`；`1` = 其余，包括"动过手却没给可核对自述"的
 `unclaimed`；`2` = 日志解析不了。

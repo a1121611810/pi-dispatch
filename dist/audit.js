@@ -763,42 +763,134 @@ function extractClaims(report) {
 		vagueBindings
 	};
 }
+// src/core/evidence/receipts.ts
+/**
+* 在线实时快照的窗口。
+*
+* 任务还在跑，delivery 立刻落库 ⇒ 内存与库体积有约束。
+* 三个值互相独立，各按**在线自己**的分位数定（实测 465 份真实子代理任务日志）：
+*   paths     最大 20，0/465 会话超限 ⇒ 20 够用（保最先 N 条，丢的是最新的路径）
+*   commands  最大 65 ⇒ 65（取实测最大：真实任务里不再被截断；再高只是白占内存）
+*   toolCalls 最大 2 ⇒ 20（黑板类调用量小，20 早已够用，不动）
+*/
+const ONLINE_LIMITS = {
+	maxPaths: 20,
+	maxCommands: 65,
+	maxToolCalls: 20,
+	maxCommandChars: 500
+};
+/**
+* 离线审计的窗口：证据全在手上，默认**全留**。
+*
+* 离线的 `--max N` 是显式上限（能收紧也能放宽）；默认这一份就是「不设限」。
+*/
+const UNLIMITED_LIMITS = {
+	maxPaths: Number.POSITIVE_INFINITY,
+	maxCommands: Number.POSITIVE_INFINITY,
+	maxToolCalls: Number.POSITIVE_INFINITY,
+	maxCommandChars: Number.POSITIVE_INFINITY
+};
+/** 单条命令按上限截尾（超长截尾，打 … 尾巴）。 */
+function clipCommand(command, maxChars) {
+	if (maxChars === Number.POSITIVE_INFINITY) return command;
+	return command.length > maxChars ? `${command.slice(0, maxChars)}…` : command;
+}
+/** 造一个收据收集口。规则只有这一份：在线与离线共用。 */
+function createReceiptSink(limits) {
+	const paths = [];
+	const commands = [];
+	/** 每条命令的结局（末次胜）：真实退出码 + 三态（与 commands 同受上限）。 */
+	const outcomes = /* @__PURE__ */ new Map();
+	const toolCalls = [];
+	let pathsTruncated = false;
+	let commandsTruncated = false;
+	let toolCallsTruncated = false;
+	return {
+		addPath(path) {
+			if (paths.includes(path)) return;
+			if (paths.length >= limits.maxPaths) {
+				pathsTruncated = true;
+				return;
+			}
+			paths.push(path);
+		},
+		noteCommand(rawCommand) {
+			const command = clipCommand(rawCommand, limits.maxCommandChars);
+			const at = commands.indexOf(command);
+			if (at >= 0) commands.splice(at, 1);
+			commands.push(command);
+			if (commands.length > limits.maxCommands) {
+				const dropped = commands.shift();
+				if (dropped !== void 0) outcomes.delete(dropped);
+				commandsTruncated = true;
+			}
+		},
+		noteOutcome(rawCommand, outcome) {
+			const command = clipCommand(rawCommand, limits.maxCommandChars);
+			if (outcomes.get(command)?.outcome === "failed" && outcome.outcome === "ok" && hasMaskingSeparator(command)) return;
+			outcomes.set(command, {
+				command,
+				...outcome.exitCode !== void 0 ? { exitCode: outcome.exitCode } : {},
+				outcome: outcome.outcome
+			});
+		},
+		noteToolCall(name, args, outcome) {
+			if (!isToolReceiptTool(name)) return;
+			const receipt = toolReceiptOf(name, outcome, args);
+			if (receipt === void 0) {
+				if (outcome === "unknown") toolCallsTruncated = true;
+				return;
+			}
+			toolCalls.push(receipt);
+			if (toolCalls.length > limits.maxToolCalls) {
+				toolCalls.shift();
+				toolCallsTruncated = true;
+			}
+		},
+		get paths() {
+			return paths;
+		},
+		get commands() {
+			return commands;
+		},
+		get outcomes() {
+			return commands.map((command) => outcomes.get(command)).filter((outcome) => outcome !== void 0);
+		},
+		get toolCalls() {
+			return toolCalls;
+		},
+		get pathsTruncated() {
+			return pathsTruncated;
+		},
+		get commandsTruncated() {
+			return commandsTruncated;
+		},
+		get toolCallsTruncated() {
+			return toolCallsTruncated;
+		}
+	};
+}
 // src/audit/receipts.ts
 /** 收据默认不留上限（`--max N` 才是显式上限）。 */
 const DEFAULT_MAX = Number.POSITIVE_INFINITY;
 /** 从事件里收收据。路径保最先 N 条、命令保最近 N 条——与 core 一致。 */
 function collectReceipts(events, max = DEFAULT_MAX) {
-	const paths = [];
-	const commands = [];
-	const toolCalls = [];
-	let pathsTruncated = false;
-	let commandsTruncated = false;
-	let toolCallsTruncated = false;
+	const sink = createReceiptSink({
+		maxPaths: max,
+		maxCommands: max,
+		maxToolCalls: max,
+		maxCommandChars: Number.POSITIVE_INFINITY
+	});
 	for (const event of events) {
 		if (event.kind !== "tool") continue;
 		if (isToolReceiptTool(event.name)) {
-			const receipt = toolReceiptOf(event.name, event.toolOutcome ?? "unknown", event.input.args);
-			if (receipt === void 0) {
-				if (event.toolOutcome === "unknown") toolCallsTruncated = true;
-				continue;
-			}
-			toolCalls.push(receipt);
-			if (toolCalls.length > max) {
-				toolCalls.shift();
-				toolCallsTruncated = true;
-			}
+			sink.noteToolCall(event.name, event.input.args, event.toolOutcome ?? "unknown");
 			continue;
 		}
 		if (event.name === "write") {
 			const raw = event.input.path;
 			if (typeof raw !== "string" || raw === "") continue;
-			const path = normalizePath(raw, event.cwd);
-			if (paths.includes(path)) continue;
-			if (paths.length >= max) {
-				pathsTruncated = true;
-				continue;
-			}
-			paths.push(path);
+			sink.addPath(normalizePath(raw, event.cwd));
 			continue;
 		}
 		if (event.name === "bash") {
@@ -806,34 +898,29 @@ function collectReceipts(events, max = DEFAULT_MAX) {
 			if (typeof command !== "string" || command.trim() === "") continue;
 			if (event.exitCode === 0) for (const target of attributableRedirectTargets(command)) {
 				if (!target.known) continue;
-				const path = normalizePath(target.path, event.cwd);
-				if (paths.includes(path)) continue;
-				if (paths.length >= max) {
-					pathsTruncated = true;
-					continue;
-				}
-				paths.push(path);
+				sink.addPath(normalizePath(target.path, event.cwd));
 			}
-			commands.push({
-				command,
-				...typeof event.exitCode === "number" ? { exitCode: event.exitCode } : {},
-				trusted: typeof event.exitCode === "number"
+			sink.noteCommand(command);
+			sink.noteOutcome(command, {
+				outcome: typeof event.exitCode !== "number" ? "unknown" : event.exitCode === 0 ? "ok" : "failed",
+				...typeof event.exitCode === "number" ? { exitCode: event.exitCode } : {}
 			});
-			if (commands.length > max) {
-				commands.shift();
-				commandsTruncated = true;
-			}
 		}
 	}
+	const commands = sink.outcomes.map((outcome) => ({
+		command: outcome.command,
+		...outcome.exitCode !== void 0 ? { exitCode: outcome.exitCode } : {},
+		trusted: outcome.outcome !== "unknown"
+	}));
 	return {
 		receipts: {
-			paths,
+			paths: [...sink.paths],
 			commands,
-			toolCalls
+			toolCalls: [...sink.toolCalls]
 		},
-		pathsTruncated,
-		commandsTruncated,
-		toolCallsTruncated
+		pathsTruncated: sink.pathsTruncated,
+		commandsTruncated: sink.commandsTruncated,
+		toolCallsTruncated: sink.toolCallsTruncated
 	};
 }
 // src/audit/verdict.ts
@@ -2647,24 +2734,7 @@ function normalizeOpencode(lines) {
 		nestedToolCalls
 	};
 }
-// src/core/steer.ts
-/** 首行标记：整行必须正好是标记——正文/前后缀伪造不算。 */
-const STEER_MARKER_RE = /^\[pi-dispatch-steer #(\d+)\]$/;
-/** 从一段文本的首行取 seq；不是精确标记就 undefined。 */
-function steerSeqFromText(text) {
-	const firstLine = text.split("\n", 1)[0] ?? "";
-	const match = STEER_MARKER_RE.exec(firstLine);
-	if (!match) return void 0;
-	const seq = Number(match[1]);
-	return Number.isInteger(seq) && seq > 0 ? seq : void 0;
-}
-/** user/steering 的 content 可能是 string，也可能是 text block 数组；其余形状为空。 */
-function textOfContent(content) {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content.filter((part) => Boolean(part) && typeof part === "object" && part.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n");
-}
-// src/core/child.ts
+// src/core/child-contract.ts
 /** 附加块：告诉子代理它是什么、交付物是什么。 */
 const SUBAGENT_CONTEXT_BLOCK = [
 	"<pi-dispatch-context>",
@@ -2699,19 +2769,89 @@ const REPORT_CONTRACT_BLOCK = [
 ].join("\n");
 [SUBAGENT_CONTEXT_BLOCK, REPORT_CONTRACT_BLOCK].join("\n");
 /**
+* prompt 通道：从最终文本抠最后一个 fenced JSON 块；解析失败或没有 = none。
+* 三种通道：tool / prompt-json / none——不要合并。
+*/
+function extractReportFromText(text) {
+	const blocks = [...text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)```/g)];
+	for (let i = blocks.length - 1; i >= 0; i--) {
+		const raw = blocks[i][1].trim();
+		if (!raw.startsWith("{")) continue;
+		try {
+			const parsed = JSON.parse(raw);
+			if (typeof parsed.summary === "string" && parsed.summary.length > 0) return {
+				report: normalizeReport(parsed),
+				channel: "prompt-json"
+			};
+		} catch {}
+	}
+	return {
+		report: null,
+		channel: "none"
+	};
+}
+/** 报告散文段的上限：summary/why/assessment 各 2KB——report 本身是限字摘要，这是「有回执优先」档的前提。 */
+const REPORT_PROSE_MAX_CHARS = 2048;
+function clipReportProse(text) {
+	return text.length > REPORT_PROSE_MAX_CHARS ? `${text.slice(0, REPORT_PROSE_MAX_CHARS)}…` : text;
+}
+function normalizeReport(parsed) {
+	return {
+		summary: clipReportProse(parsed.summary),
+		why: typeof parsed.why === "string" ? clipReportProse(parsed.why) : "",
+		assessment: typeof parsed.assessment === "string" ? clipReportProse(parsed.assessment) : "",
+		findings: Array.isArray(parsed.findings) ? parsed.findings.filter((f) => typeof f?.what === "string").slice(0, MAX_REPORT_ITEMS) : void 0,
+		files_touched: Array.isArray(parsed.files_touched) ? parsed.files_touched.filter((f) => typeof f === "string").slice(0, MAX_REPORT_ITEMS) : void 0,
+		verified: Array.isArray(parsed.verified) ? parsed.verified.filter((v) => typeof v?.command === "string").slice(0, MAX_REPORT_ITEMS).map((v) => ({
+			command: v.command.length > 200 ? `${v.command.slice(0, 200)}…` : v.command,
+			...typeof v.exitCode === "number" && Number.isInteger(v.exitCode) && v.exitCode >= 0 && v.exitCode <= 255 ? { exitCode: v.exitCode } : {}
+		})) : void 0,
+		usage: normalizeUsage(parsed.usage)
+	};
+}
+/** 报告里清单类字段的条数上限：孩子自报一万条也不许撑爆父方的内存与列表。 */
+const MAX_REPORT_ITEMS = 50;
+/** 自报用量逐字段必须是有限数：NaN / Infinity 会污染账。 */
+function normalizeUsage(usage) {
+	if (!usage || typeof usage !== "object") return void 0;
+	const out = {};
+	for (const field of [
+		"input",
+		"output",
+		"cost",
+		"turns",
+		"cacheRead",
+		"cacheWrite"
+	]) {
+		const value = usage[field];
+		if (typeof value === "number" && Number.isFinite(value)) out[field] = value;
+	}
+	return Object.keys(out).length > 0 ? out : void 0;
+}
+// src/core/steer.ts
+/** 首行标记：整行必须正好是标记——正文/前后缀伪造不算。 */
+const STEER_MARKER_RE = /^\[pi-dispatch-steer #(\d+)\]$/;
+/** 从一段文本的首行取 seq；不是精确标记就 undefined。 */
+function steerSeqFromText(text) {
+	const firstLine = text.split("\n", 1)[0] ?? "";
+	const match = STEER_MARKER_RE.exec(firstLine);
+	if (!match) return void 0;
+	const seq = Number(match[1]);
+	return Number.isInteger(seq) && seq > 0 ? seq : void 0;
+}
+/** user/steering 的 content 可能是 string，也可能是 text block 数组；其余形状为空。 */
+function textOfContent(content) {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content.filter((part) => Boolean(part) && typeof part === "object" && part.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n");
+}
+// src/host/pi-protocol.ts
+/**
 * 会改文件的工具（pi 内置只有这两个）。收据只认白名单——
 * 黑名单会把「任何带 path 参数的调用」都当改文件，`child_report` 多传个 path 就能伪造收据。
 */
 const WRITE_TOOLS = ["edit", "write"];
-/** 路径清单上限：父面只看前几条，超出部分不记。 */
-const MAX_PATHS = 20;
-/** 命令清单上限：留最近 N 条——对质关心的是交付前跑没跑。 */
-const MAX_COMMANDS = 20;
-/** 工具调用收据上限：留最近 N 条（黑板类调用量小，撞顶即丢证据）。 */
-const MAX_TOOL_CALLS = 20;
-/** 单条命令保留长度：超长截尾。匹配方向是「声称 ⊆ 观测」，截观测的尾不伤命中。 */
-const COMMAND_KEEP_CHARS = 500;
-function emptyStreamAcc() {
+function emptyStreamAcc(limits) {
 	return {
 		text: "",
 		toolReport: null,
@@ -2721,17 +2861,13 @@ function emptyStreamAcc() {
 		observedModel: null,
 		observedProvider: null,
 		tools: Object.create(null),
-		paths: [],
-		commands: [],
-		outcomes: /* @__PURE__ */ new Map(),
+		sink: createReceiptSink(limits),
 		lostPath: false,
 		lostCommand: false,
-		toolCalls: [],
 		lostToolCall: false,
-		pathsTruncated: false,
-		commandsTruncated: false,
 		errors: 0,
 		malformed: 0,
+		toolOpen: 0,
 		declaredTools: [],
 		queuedSteers: [],
 		deliveredSteers: [],
@@ -2781,12 +2917,7 @@ function writablePath(toolName, args) {
 * 只在工具调用**成功**后才调（见 takeToolEvent）：失败的不算碰过。
 */
 function recordPath(path, acc) {
-	if (acc.paths.includes(path)) return;
-	if (acc.paths.length >= MAX_PATHS) {
-		acc.pathsTruncated = true;
-		return;
-	}
-	acc.paths.push(path);
+	acc.sink.addPath(path);
 }
 /**
 * 这次调用要记的命令串（只有 bash——它的效果就是命令行，codemode 最终也走 bash 执行）。
@@ -2796,7 +2927,7 @@ function commandOf(toolName, args) {
 	if (toolName !== "bash") return void 0;
 	const command = args?.command;
 	if (typeof command !== "string" || !command) return void 0;
-	return command.length > COMMAND_KEEP_CHARS ? `${command.slice(0, COMMAND_KEEP_CHARS)}…` : command;
+	return command;
 }
 /**
 * 记一条跑过的命令。原样记串不解析；保最近 N 条（交付前的验证命令在尾部）。
@@ -2804,14 +2935,7 @@ function commandOf(toolName, args) {
 * 声称 exitCode:0 的自述不能拿一条失败观测顶过去。
 */
 function recordCommandText(command, acc) {
-	const at = acc.commands.indexOf(command);
-	if (at >= 0) acc.commands.splice(at, 1);
-	acc.commands.push(command);
-	if (acc.commands.length > MAX_COMMANDS) {
-		const dropped = acc.commands.shift();
-		if (dropped !== void 0) acc.outcomes.delete(dropped);
-		acc.commandsTruncated = true;
-	}
+	acc.sink.noteCommand(command);
 }
 /**
 * 记一条命令的结局（末次胜）。
@@ -2820,12 +2944,7 @@ function recordCommandText(command, acc) {
 * 掩码过的「成功」不算数：`pnpm test || true` 整条成功，测试未必过 ⇒ 不覆盖已有的失败结局。
 */
 function recordCommandOutcome(command, outcome, acc) {
-	if (acc.outcomes.get(command)?.outcome === "failed" && outcome.outcome === "ok" && hasMaskingSeparator(command)) return;
-	acc.outcomes.set(command, {
-		command,
-		...outcome.exitCode !== void 0 ? { exitCode: outcome.exitCode } : {},
-		outcome: outcome.outcome
-	});
+	acc.sink.noteOutcome(command, outcome);
 }
 function toolOutcomeOf(event) {
 	const raw = event.result?.structuredContent?.exit_code;
@@ -2851,6 +2970,7 @@ function toolOutcomeOf(event) {
 */
 function takeToolEvent(event, acc) {
 	if (event.type === "tool_execution_start") {
+		acc.toolOpen += 1;
 		const name = typeof event.toolName === "string" ? event.toolName : "unknown";
 		acc.tools[name] = (acc.tools[name] ?? 0) + 1;
 		const callId = typeof event.toolCallId === "string" ? event.toolCallId : void 0;
@@ -2870,6 +2990,7 @@ function takeToolEvent(event, acc) {
 			args: toolCallArgsOf(event.args)
 		});
 	} else if (event.type === "tool_execution_end") {
+		acc.toolOpen = Math.max(0, acc.toolOpen - 1);
 		const outcome = toolOutcomeOf(event);
 		if (outcome.outcome === "failed") acc.errors++;
 		const callId = typeof event.toolCallId === "string" ? event.toolCallId : void 0;
@@ -2877,14 +2998,9 @@ function takeToolEvent(event, acc) {
 		const pendingTool = acc.pendingTools.get(callId);
 		if (pendingTool !== void 0) {
 			acc.pendingTools.delete(callId);
-			const receipt = toolReceiptOf(pendingTool.name, outcome.outcome, pendingTool.args);
-			if (receipt !== void 0) {
-				acc.toolCalls.push(receipt);
-				if (acc.toolCalls.length > MAX_TOOL_CALLS) {
-					acc.toolCalls.shift();
-					acc.lostToolCall = true;
-				}
-			} else if (outcome.outcome === "unknown") acc.lostToolCall = true;
+			const before = acc.sink.toolCallsTruncated;
+			acc.sink.noteToolCall(pendingTool.name, pendingTool.args, outcome.outcome);
+			if (!before && acc.sink.toolCallsTruncated) acc.lostToolCall = true;
 		}
 		const pending = acc.pendingWrites.get(callId);
 		if (pending === void 0) return;
@@ -2936,6 +3052,10 @@ function takeAssistant(message, acc) {
 	if (message.role !== "assistant") return;
 	if (typeof message.model === "string") acc.observedModel = message.model;
 	if (typeof message.provider === "string") acc.observedProvider = message.provider;
+	if (message.stopReason === "error" && typeof message.errorMessage === "string") {
+		const reason = firstLine(message.errorMessage);
+		if (reason !== "") acc.runError = reason;
+	}
 	acc.text = (Array.isArray(message.content) ? message.content : []).filter((part) => Boolean(part) && typeof part === "object" && part.type === "text").map((part) => typeof part.text === "string" ? part.text : "").join("\n");
 	if (message.usage) {
 		const usage = takeUsage(message.usage);
@@ -2943,6 +3063,11 @@ function takeAssistant(message, acc) {
 		acc.turns.push(turnUsageOf(usage));
 		acc.usageTotal = addUsage(acc.usageTotal, usage);
 	}
+}
+/** 失败原因取第一行（provider 错误是一整行 JSON，模型与调用方先读得懂第一行）。 */
+function firstLine(text) {
+	const line = text.trim().split("\n")[0] ?? "";
+	return line.length > 200 ? `${line.slice(0, 200)}…` : line;
 }
 /** 用量累加：逐轮相加（每轮 usage 是单次请求量，不是累计值）。 */
 function addUsage(total, next) {
@@ -3076,11 +3201,12 @@ function finishAcc(acc) {
 		if (pending.command !== void 0) danglingCommand = true;
 	}
 	if (acc.pendingTools.size > 0) danglingToolCall = true;
-	const outcomes = acc.commands.map((command) => acc.outcomes.get(command)).filter((outcome) => outcome !== void 0);
+	const outcomes = acc.sink.outcomes;
 	const failedCommands = outcomes.filter((outcome) => outcome.outcome === "failed").map((outcome) => outcome.command);
 	return {
 		text: acc.text,
 		toolReport: acc.toolReport,
+		...acc.runError !== void 0 ? { runError: acc.runError } : {},
 		observedUsage: acc.observedUsage,
 		observedUsageTotal: acc.usageTotal,
 		observedTurns: acc.turns,
@@ -3088,24 +3214,24 @@ function finishAcc(acc) {
 		observedProvider: acc.observedProvider,
 		delivery: {
 			tools: acc.tools,
-			paths: acc.paths,
-			commands: acc.commands,
+			paths: [...acc.sink.paths],
+			commands: [...acc.sink.commands],
 			...failedCommands.length > 0 ? { failedCommands } : {},
-			...outcomes.length > 0 ? { commandOutcomes: outcomes } : {},
-			...acc.toolCalls.length > 0 ? { toolCalls: acc.toolCalls } : {},
+			...outcomes.length > 0 ? { commandOutcomes: [...outcomes] } : {},
+			...acc.sink.toolCalls.length > 0 ? { toolCalls: [...acc.sink.toolCalls] } : {},
 			errors: acc.errors,
 			textChars: acc.text.length,
 			...acc.malformed > 0 ? { malformed: acc.malformed } : {},
-			...acc.pathsTruncated || danglingPath || acc.lostPath ? { pathsTruncated: true } : {},
-			...acc.commandsTruncated || danglingCommand || acc.lostCommand ? { commandsTruncated: true } : {},
-			...acc.lostToolCall || danglingToolCall ? { toolCallsTruncated: true } : {}
+			...acc.sink.pathsTruncated || danglingPath || acc.lostPath ? { pathsTruncated: true } : {},
+			...acc.sink.commandsTruncated || danglingCommand || acc.lostCommand ? { commandsTruncated: true } : {},
+			...acc.lostToolCall || danglingToolCall || acc.sink.toolCallsTruncated ? { toolCallsTruncated: true } : {}
 		},
 		declaredTools: acc.declaredTools,
 		steerEvidence: evidenceOf(acc)
 	};
 }
-function createStreamParser() {
-	const acc = emptyStreamAcc();
+function createStreamParser(limits = ONLINE_LIMITS) {
+	const acc = emptyStreamAcc(limits);
 	let buffer = "";
 	let lineNo = 0;
 	const consumeLine = (line) => {
@@ -3144,6 +3270,9 @@ function createStreamParser() {
 				turns: acc.turns.length
 			};
 		},
+		openTools() {
+			return acc.toolOpen;
+		},
 		turns: acc.turns
 	};
 }
@@ -3151,74 +3280,14 @@ function createStreamParser() {
 * 解析 pi --mode json 的事件流（JSONL，一行一个 JSON 对象）。
 * 单个畸形事件不许毒化整次解析——content 形状随 pi 版本变。
 */
-function parseChildStream(stdout) {
-	const parser = createStreamParser();
+function parseChildStream(stdout, limits = ONLINE_LIMITS) {
+	const parser = createStreamParser(limits);
 	parser.push(stdout);
 	return parser.finish();
 }
-/**
-* prompt 通道：从最终文本抠最后一个 fenced JSON 块；解析失败或没有 = none。
-* 三种通道：tool / prompt-json / none——不要合并。
-*/
-function extractReportFromText(text) {
-	const blocks = [...text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)```/g)];
-	for (let i = blocks.length - 1; i >= 0; i--) {
-		const raw = blocks[i][1].trim();
-		if (!raw.startsWith("{")) continue;
-		try {
-			const parsed = JSON.parse(raw);
-			if (typeof parsed.summary === "string" && parsed.summary.length > 0) return {
-				report: normalizeReport(parsed),
-				channel: "prompt-json"
-			};
-		} catch {}
-	}
-	return {
-		report: null,
-		channel: "none"
-	};
-}
-/** 报告散文段的上限：summary/why/assessment 各 2KB——report 本身是限字摘要，这是「有回执优先」档的前提。 */
-const REPORT_PROSE_MAX_CHARS = 2048;
-function clipReportProse(text) {
-	return text.length > REPORT_PROSE_MAX_CHARS ? `${text.slice(0, REPORT_PROSE_MAX_CHARS)}…` : text;
-}
-function normalizeReport(parsed) {
-	return {
-		summary: clipReportProse(parsed.summary),
-		why: typeof parsed.why === "string" ? clipReportProse(parsed.why) : "",
-		assessment: typeof parsed.assessment === "string" ? clipReportProse(parsed.assessment) : "",
-		findings: Array.isArray(parsed.findings) ? parsed.findings.filter((f) => typeof f?.what === "string").slice(0, MAX_REPORT_ITEMS) : void 0,
-		files_touched: Array.isArray(parsed.files_touched) ? parsed.files_touched.filter((f) => typeof f === "string").slice(0, MAX_REPORT_ITEMS) : void 0,
-		verified: Array.isArray(parsed.verified) ? parsed.verified.filter((v) => typeof v?.command === "string").slice(0, MAX_REPORT_ITEMS).map((v) => ({
-			command: v.command.length > 200 ? `${v.command.slice(0, 200)}…` : v.command,
-			...typeof v.exitCode === "number" && Number.isInteger(v.exitCode) && v.exitCode >= 0 && v.exitCode <= 255 ? { exitCode: v.exitCode } : {}
-		})) : void 0,
-		usage: normalizeUsage(parsed.usage)
-	};
-}
-/** 报告里清单类字段的条数上限：孩子自报一万条也不许撑爆父方的内存与列表。 */
-const MAX_REPORT_ITEMS = 50;
-/** 自报用量逐字段必须是有限数：NaN / Infinity 会污染账。 */
-function normalizeUsage(usage) {
-	if (!usage || typeof usage !== "object") return void 0;
-	const out = {};
-	for (const field of [
-		"input",
-		"output",
-		"cost",
-		"turns",
-		"cacheRead",
-		"cacheWrite"
-	]) {
-		const value = usage[field];
-		if (typeof value === "number" && Number.isFinite(value)) out[field] = value;
-	}
-	return Object.keys(out).length > 0 ? out : void 0;
-}
 // src/audit/normalize-pi.ts
 function normalizePi(lines) {
-	const parsed = parseChildStream([...lines].join("\n"));
+	const parsed = parseChildStream([...lines].join("\n"), UNLIMITED_LIMITS);
 	const events = [];
 	for (const path of parsed.delivery.paths) events.push({
 		kind: "tool",
@@ -3256,7 +3325,8 @@ function normalizePi(lines) {
 		malformed: parsed.delivery.malformed ?? 0,
 		pathsTruncated: parsed.delivery.pathsTruncated === true || parsed.delivery.lostPath === true,
 		commandsTruncated: parsed.delivery.commandsTruncated === true,
-		toolCallsTruncated: parsed.delivery.toolCallsTruncated === true
+		toolCallsTruncated: parsed.delivery.toolCallsTruncated === true,
+		...parsed.runError !== void 0 ? { runError: parsed.runError } : {}
 	};
 }
 export { audit, bashExitCode, claimHit, claimsOfReport, collectReceipts, editPathOf, extractClaims, hasUnattributedFailure, nestedCallsIn, normalizeClaude, normalizeCodex, normalizeKimi, normalizeMinimax, normalizeOmp, normalizeOpencode, normalizePath, normalizePi, opencodeExitCode, ptcBashExitCode, ptcExitCode, ptcFailureReason, ptcNeverRan, ptcTextAbsent, reportClaims, toCommandClaim, unwrapShell, verdictOf, writePathOf };

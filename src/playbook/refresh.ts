@@ -8,7 +8,8 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { encodeBucket, readRecordsDir } from "../core/storage.ts";
+import { readRecordsDir } from "../core/storage.ts";
+import { encodeBucket } from "../core/storage/paths.ts";
 import {
   parsePlaybook,
   renderPlaybook,
