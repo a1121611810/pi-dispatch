@@ -848,12 +848,14 @@ test("引擎：声称与观测一致 ⇒ 结果不带 verifyUnverified", async (
       toolName: "bash",
       args: { command: "pnpm test" },
     }),
-    // 命令要成功跑完才算兑现（跑挂的不算），所以夹具必须有配对的 end
+    // 命令要成功跑完才算兑现（跑挂的不算），所以夹具必须有配对的 end；
+    // 「跑通」还得有真实退出码（没有码 = 不可判定，证明不了跑通）。
     JSON.stringify({
       type: "tool_execution_end",
       toolCallId: "ok1",
       toolName: "bash",
       isError: false,
+      result: { structuredContent: { exit_code: 0 } },
     }),
     JSON.stringify({
       type: "message_end",

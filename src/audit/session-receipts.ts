@@ -5,7 +5,9 @@
 //
 // 三态（2026-12 实测 dist/core/tools/bash.js:322）：只有正常结束才给
 // structuredContent.exit_code；timeout / abort 走 throw，没有 result。所以
-// 没有数字码 = unknown，不得写 0。isError 是布尔、不是退出码，也不许拿它兜底。
+// 没有数字码 = unknown，不得写 0。isError 是布尔、不是退出码，也不许拿它兜底
+// ——但 isError=true 是**失败的实证**：判 failed，且**不补 0 码**
+// （与 host/pi-protocol.ts 的 toolOutcomeOf 同形状：报错的执行不能带着 0 码进账）。
 //
 // end 事件本身不带 args（agent-session.js:1032 只发 toolCallId / toolName / result /
 // isError），命令与路径由调用方按 toolCallId 从 tool_execution_start 配对后一起喂进来。
@@ -28,12 +30,23 @@ export interface SessionReceipts {
   paths: string[];
   /** 与 sink 同序：命令去重、保最近 N 条；结局末次胜。三态见 outcome。 */
   commands: CommandOutcome[];
+  /** 窗口丢过证据：丢了不能被当成没做过。 */
+  pathsTruncated: boolean;
+  commandsTruncated: boolean;
+  toolCallsTruncated: boolean;
 }
 
 /** `dispatch:turn` 落盘的 payload（冻结形状）：三态留在 outcome 里，payload 只带数字码。 */
 export interface TurnReceipts {
   paths: string[];
   commands: Array<{ command: string; exitCode?: number }>;
+  /**
+   * 上游窗口丢过证据 ⇒ 标记跟着载荷走：下游读到它就知道
+   * 「这份收据不全」，不能把丢掉的证据当成没做过。
+   */
+  pathsTruncated?: boolean;
+  commandsTruncated?: boolean;
+  toolCallsTruncated?: boolean;
 }
 
 const recordOf = (value: unknown): Record<string, unknown> =>
@@ -52,12 +65,26 @@ export function outcomeOfExitCode(
   return { outcome: exitCode === 0 ? "ok" : "failed", exitCode };
 }
 
-/** bash 的结局：只认 structuredContent.exit_code 的数字。缺 / 形态不对 ⇒ unknown。 */
-function commandOutcomeOf(result: unknown): Pick<CommandOutcome, "outcome" | "exitCode"> {
-  const exitCode = recordOf(recordOf(result).structuredContent).exit_code;
-  return outcomeOfExitCode(
-    typeof exitCode === "number" && Number.isFinite(exitCode) ? exitCode : undefined,
-  );
+/**
+ * bash 的结局：isError=true ⇒ failed（**不补 0 码**）；否则只认
+ * structuredContent.exit_code 的数字，缺 / 形态不对 ⇒ unknown。
+ *
+ * 与 host/pi-protocol.ts 的 toolOutcomeOf 同形状：报错的执行不能带着 0 码进账
+ * ——否则「声称 exitCode:0」能被一次报错的执行兑现。
+ */
+function commandOutcomeOf(
+  result: unknown,
+  isError: boolean,
+): Pick<CommandOutcome, "outcome" | "exitCode"> {
+  const raw = recordOf(recordOf(result).structuredContent).exit_code;
+  const exitCode = typeof raw === "number" && Number.isFinite(raw) ? raw : undefined;
+  if (isError) {
+    return {
+      ...(exitCode !== undefined && exitCode !== 0 ? { exitCode } : {}),
+      outcome: "failed",
+    };
+  }
+  return outcomeOfExitCode(exitCode);
 }
 
 /**
@@ -98,7 +125,7 @@ export function sessionReceiptsOf(
       const command = str(recordOf(fact.args).command) ?? str(details.command);
       if (command === undefined) continue;
       sink.noteCommand(command);
-      sink.noteOutcome(command, commandOutcomeOf(fact.result));
+      sink.noteOutcome(command, commandOutcomeOf(fact.result, fact.isError === true));
       continue;
     }
     if (fact.toolName !== "write" && fact.toolName !== "edit") continue;
@@ -107,7 +134,13 @@ export function sessionReceiptsOf(
     if (path === undefined) continue;
     sink.addPath(absolutePath(options.cwd, path));
   }
-  return { paths: [...sink.paths], commands: [...sink.outcomes] };
+  return {
+    paths: [...sink.paths],
+    commands: [...sink.outcomes],
+    pathsTruncated: sink.pathsTruncated,
+    commandsTruncated: sink.commandsTruncated,
+    toolCallsTruncated: sink.toolCallsTruncated,
+  };
 }
 
 /** 收据 → `dispatch:turn` 的 payload。unknown 的结局不带 exitCode（不是 0）。 */
@@ -118,5 +151,9 @@ export function turnReceiptsOf(receipts: SessionReceipts): TurnReceipts {
       command: command.command,
       ...(command.exitCode === undefined ? {} : { exitCode: command.exitCode }),
     })),
+    // 截断位只在真丢过证据时出现：载荷形状不变，丢证据的事实看得见。
+    ...(receipts.pathsTruncated ? { pathsTruncated: true } : {}),
+    ...(receipts.commandsTruncated ? { commandsTruncated: true } : {}),
+    ...(receipts.toolCallsTruncated ? { toolCallsTruncated: true } : {}),
   };
 }

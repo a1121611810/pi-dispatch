@@ -804,7 +804,10 @@ function clipCommand(command, maxChars) {
 function createReceiptSink(limits) {
 	const paths = [];
 	const commands = [];
-	/** 每条命令的结局（末次胜）：真实退出码 + 三态（与 commands 同受上限）。 */
+	/**
+	* 每条命令的结局（末次胜）：真实退出码 + 三态（与 commands 同受上限）。
+	* 键是**原始串**——去重与掩码判据都按原文，截断只作展示。
+	*/
 	const outcomes = /* @__PURE__ */ new Map();
 	const toolCalls = [];
 	let pathsTruncated = false;
@@ -819,8 +822,7 @@ function createReceiptSink(limits) {
 			}
 			paths.push(path);
 		},
-		noteCommand(rawCommand) {
-			const command = clipCommand(rawCommand, limits.maxCommandChars);
+		noteCommand(command) {
 			const at = commands.indexOf(command);
 			if (at >= 0) commands.splice(at, 1);
 			commands.push(command);
@@ -830,11 +832,10 @@ function createReceiptSink(limits) {
 				commandsTruncated = true;
 			}
 		},
-		noteOutcome(rawCommand, outcome) {
-			const command = clipCommand(rawCommand, limits.maxCommandChars);
+		noteOutcome(command, outcome) {
 			if (outcomes.get(command)?.outcome === "failed" && outcome.outcome === "ok" && hasMaskingSeparator(command)) return;
 			outcomes.set(command, {
-				command,
+				command: clipCommand(command, limits.maxCommandChars),
 				...outcome.exitCode !== void 0 ? { exitCode: outcome.exitCode } : {},
 				outcome: outcome.outcome
 			});
@@ -856,7 +857,7 @@ function createReceiptSink(limits) {
 			return paths;
 		},
 		get commands() {
-			return commands;
+			return commands.map((command) => clipCommand(command, limits.maxCommandChars));
 		},
 		get outcomes() {
 			return commands.map((command) => outcomes.get(command)).filter((outcome) => outcome !== void 0);
@@ -3351,16 +3352,6 @@ function outcomeOfExitCode(exitCode) {
 function writtenPathOf(details, args) {
 	return str$2(details.resolvedPath) ?? str$2(details.path) ?? str$2(args.path);
 }
-/** 收据 → `dispatch:turn` 的 payload。unknown 的结局不带 exitCode（不是 0）。 */
-function turnReceiptsOf(receipts) {
-	return {
-		paths: [...receipts.paths],
-		commands: receipts.commands.map((command) => ({
-			command: command.command,
-			...command.exitCode === void 0 ? {} : { exitCode: command.exitCode }
-		}))
-	};
-}
 // src/audit/normalize-pi-session.ts
 const recordOf = (value) => value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
 const str$1 = (value) => typeof value === "string" && value !== "" ? value : void 0;
@@ -3385,9 +3376,12 @@ function textBlocks(content) {
 * 吸收一条 dispatch:turn：收据进同一个 sink（去重 / 窗口 / 末次胜沿用），并发读数累加。
 * 认不出的 payload 跳过——写者是自己人，不在这里造第二种失败。
 */
-function absorbTurn(data, sink, counts, cwd) {
+function absorbTurn(data, sink, counts, cwd, truncation) {
 	const payload = recordOf(data);
 	const receipts = recordOf(payload.receipts);
+	if (receipts.pathsTruncated === true) truncation.pathsTruncated = true;
+	if (receipts.commandsTruncated === true) truncation.commandsTruncated = true;
+	if (receipts.toolCallsTruncated === true) truncation.toolCallsTruncated = true;
 	const paths = Array.isArray(receipts.paths) ? receipts.paths : [];
 	for (const raw of paths) {
 		const path = str$1(raw);
@@ -3415,39 +3409,33 @@ function absolutePath(cwd, path) {
 	return path;
 }
 /**
-* 收据并进事件：同一条命令 / 同一个路径只留一条（一条工具执行 = 一条事件，
-* 与其它适配器同形状）；收据只负责把码补到已有事件上，没有对应轨迹的才追加。
+* 收据 → 收据型 tool 事件：审计的收据层只认事件（collectReceipts）。
+* 一条工具执行 = 一条事件（与其它适配器同形状）。
+*
+* 来源只有 dispatch:turn（absorbTurn 吸进来的）——transcript 的工具轨迹不在这里，
+* 它不产收据。
 */
-function mergeReceipts(events, receipts) {
-	for (const outcome of receipts.commands) {
-		let at = -1;
-		for (let index = events.length - 1; index >= 0; index--) {
-			const event = events[index];
-			if (event?.kind === "tool" && event.name === "bash" && event.input.command === outcome.command) {
-				at = index;
-				break;
-			}
-		}
-		if (at < 0) {
-			events.push({
-				kind: "tool",
-				name: "bash",
-				input: { command: outcome.command },
-				...outcome.exitCode === void 0 ? {} : { exitCode: outcome.exitCode }
-			});
-			continue;
-		}
-		const event = events[at];
-		if (event?.kind === "tool" && outcome.exitCode !== void 0) event.exitCode = outcome.exitCode;
-	}
-	for (const path of receipts.paths) if (!events.some((event) => event.kind === "tool" && event.name === "write" && event.input.path === path)) events.push({
+function receiptEvents(receipts, cwd) {
+	const events = [];
+	const where = cwd === void 0 ? {} : { cwd };
+	for (const outcome of receipts.commands) events.push({
+		kind: "tool",
+		name: "bash",
+		input: { command: outcome.command },
+		...outcome.exitCode === void 0 ? {} : { exitCode: outcome.exitCode },
+		...where
+	});
+	for (const path of receipts.paths) events.push({
 		kind: "tool",
 		name: "write",
-		input: { path }
+		input: { path },
+		...where
 	});
+	return events;
 }
 function normalizePiSession(lines) {
 	const events = [];
+	const trajectory = [];
 	const pending = /* @__PURE__ */ new Map();
 	const sink = createReceiptSink(UNLIMITED_LIMITS);
 	const counts = {
@@ -3455,6 +3443,11 @@ function normalizePiSession(lines) {
 		soloWhileIdle: 0,
 		riskyParallel: 0,
 		seatsFreeMin: void 0
+	};
+	const truncation = {
+		pathsTruncated: false,
+		commandsTruncated: false,
+		toolCallsTruncated: false
 	};
 	let malformed = 0;
 	let sawTurn = false;
@@ -3484,7 +3477,7 @@ function normalizePiSession(lines) {
 		if (type === "custom") {
 			if (str$1(record.customType) !== "dispatch:turn") continue;
 			sawTurn = true;
-			absorbTurn(record.data, sink, counts, cwd);
+			absorbTurn(record.data, sink, counts, cwd, truncation);
 			continue;
 		}
 		if (type !== "message") continue;
@@ -3547,7 +3540,7 @@ function normalizePiSession(lines) {
 		if (toolName === "bash") {
 			const command = str$1(args.command) ?? str$1(details.command);
 			if (command === void 0) continue;
-			events.push({
+			trajectory.push({
 				kind: "tool",
 				name: "bash",
 				input: { command },
@@ -3559,7 +3552,7 @@ function normalizePiSession(lines) {
 		if (message.isError !== false) continue;
 		const path = writtenPathOf(details, args);
 		if (path === void 0) continue;
-		events.push({
+		trajectory.push({
 			kind: "tool",
 			name: "write",
 			input: { path: absolutePath(cwd, path) },
@@ -3572,22 +3565,28 @@ function normalizePiSession(lines) {
 	});
 	const receipts = {
 		paths: [...sink.paths],
-		commands: [...sink.outcomes]
+		commands: [...sink.outcomes],
+		pathsTruncated: sink.pathsTruncated,
+		commandsTruncated: sink.commandsTruncated,
+		toolCallsTruncated: sink.toolCallsTruncated
 	};
-	mergeReceipts(events, receipts);
+	events.push(...receiptEvents(receipts, cwd));
 	const structuredReport = report === null ? null : extractReportFromText(report).report;
 	return {
 		events,
+		trajectory,
 		report,
 		claims: structuredReport === null ? null : claimsOfReport(structuredReport),
-		receipts: turnReceiptsOf(receipts),
 		parallelism: sawTurn ? {
 			dispatches: counts.dispatches,
 			soloWhileIdle: counts.soloWhileIdle,
 			riskyParallel: counts.riskyParallel,
 			seatsFreeMin: counts.seatsFreeMin ?? 0
 		} : null,
-		malformed
+		malformed,
+		pathsTruncated: truncation.pathsTruncated || sink.pathsTruncated,
+		commandsTruncated: truncation.commandsTruncated || sink.commandsTruncated,
+		toolCallsTruncated: truncation.toolCallsTruncated || sink.toolCallsTruncated
 	};
 }
 // src/core/child-failure.ts

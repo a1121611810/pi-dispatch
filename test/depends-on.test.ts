@@ -59,7 +59,12 @@ function taskChild(script: Script): ChildHandle {
 
 /** 按任务正文领脚本：argv[1] 由下面这份 buildArgv 写成任务正文。 */
 function makeEngine(
-  options: { availableBytes?: number; scripts?: Record<string, Script>; storage?: Storage } = {},
+  options: {
+    availableBytes?: number;
+    scripts?: Record<string, Script>;
+    storage?: Storage;
+    hostMode?: "long-lived" | "one-shot";
+  } = {},
 ): { registry: TaskRegistry; engine: TaskEngine } {
   const scripts = options.scripts ?? {};
   const registry = new TaskRegistry();
@@ -71,8 +76,22 @@ function makeEngine(
       (request) => ["task", request.task],
     ),
     storage: options.storage,
+    hostMode: options.hostMode,
   });
   return { registry, engine };
+}
+
+/** 一次性宿主的 waiter 会不会被叫醒：3 秒内不落定就算挂死父方。 */
+async function raceHang<T>(promise: Promise<T>, ms = 3000): Promise<T | "HANG"> {
+  let timer: NodeJS.Timeout | undefined;
+  const hang = new Promise<"HANG">((resolve) => {
+    timer = setTimeout(() => resolve("HANG"), ms);
+  });
+  try {
+    return await Promise.race([promise, hang]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 const tick = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -215,4 +234,23 @@ test("seatsFree：只读，等于 min(座位上限, 此刻池子座位) − 已�
   // 池子比上限更紧：可用 3500 MiB ⇒ 2 座 ⇒ min(5, 2) 取小的那个
   const tight = makeEngine({ availableBytes: 3500 * MiB });
   assert.equal(tight.engine.seatsFree(), 2, "上限不是唯一约束，池子紧时按池子算");
+});
+
+test("dependsOn：一次性宿主——依赖已 failed ⇒ waiter 被叫醒，3 秒内返回 canceled（不挂死父方）", async () => {
+  // 一次性宿主里 dispatch() 的 promise 就是终态 waiter：它不落定，父方就一直挂着。
+  // 依赖已 failed 的排队任务走 #cancelBlockedNow —— 那条路必须把 waiter 叫醒。
+  const { registry, engine } = makeEngine({ hostMode: "one-shot" });
+  await registry.submit({
+    kind: "spawn",
+    record: { id: "dep-failed", status: "failed", task: "dep" },
+  });
+
+  const outcome = await raceHang(engine.dispatch({ task: "B", dependsOn: ["dep-failed"] }));
+  if (outcome === "HANG")
+    return assert.fail("依赖失败的排队任务没叫醒一次性宿主的 waiter：父方被挂死");
+  assert.equal(outcome.status, "canceled", "依赖已失败 ⇒ 本任务转 canceled");
+  assert.match(outcome.errorMessage ?? "", /dep-failed/, "取消理由要点名依赖");
+  const record = registry.get(outcome.taskId);
+  assert.equal(record?.status, "canceled");
+  assert.equal(record?.startedAt, undefined, "没起来过就不许有 startedAt");
 });

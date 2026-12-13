@@ -1,14 +1,22 @@
 // pi 主会话 transcript 的归一化：message 给正文与工具轨迹，dispatch:turn 给收据与并发读数。
+//
+// 收据唯一来源 = dispatch:turn：transcript 的工具轨迹**不产收据**（历史会话没有
+// dispatch:turn ⇒ 零收据 ⇒ 判词不可能凭空 verified）。
 // 破坏点：把 session-receipts 的 outcomeOfExitCode 改成恒 0，本文件「exit 1 ⇒ 非零」与
 // test/session-receipts.test.ts 的 failed / unknown 用例一起变红。
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { audit, collectReceipts } from "../src/audit/index.ts";
 import type { SessionEvent } from "../src/audit/index.ts";
 import { normalizePiSession } from "../src/audit/normalize-pi-session.ts";
 
 type Entry = Record<string, unknown>;
+
+const repoRoot = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 
 const entry = (type: string, extra: Record<string, unknown>): Entry => ({
   type,
@@ -54,7 +62,7 @@ type ToolEvent = Extract<SessionEvent, { kind: "tool" }>;
 const toolsOf = (events: readonly SessionEvent[]): ToolEvent[] =>
   events.filter((event): event is ToolEvent => event.kind === "tool");
 
-test("transcript：轨迹进事件，收据与并发读数从 dispatch:turn 来", () => {
+test("transcript：轨迹进轨迹表，收据与并发读数从 dispatch:turn 来", () => {
   const normalized = normalizePiSession(
     lines([
       session(),
@@ -94,15 +102,27 @@ test("transcript：轨迹进事件，收据与并发读数从 dispatch:turn 来"
   assert.equal(normalized.claims, null, "没有 fenced 报告块就不自己抽自述");
   assert.equal(normalized.malformed, 0);
 
-  // 一条工具执行 = 一条事件：收据并回轨迹，不另起第二条。
+  // 轨迹（按 toolCallId 配 args）只作记录：它在轨迹表里，不在事件表里。
+  const traced = toolsOf(normalized.trajectory);
+  assert.deepEqual(
+    traced.filter((event) => event.name === "bash").map((event) => event.input.command),
+    ["pnpm test"],
+  );
+  assert.deepEqual(
+    traced.filter((event) => event.name === "write").map((event) => event.input.path),
+    ["/w/src/a.ts"],
+  );
+  assert.ok(!traced.some((event) => event.input.path === "/w/src/b.ts"), "失败的写不进轨迹");
+
+  // 事件表里的收据型 tool 事件只有 dispatch:turn 那一份。
   const bash = toolsOf(normalized.events).filter((event) => event.name === "bash");
   assert.equal(bash.length, 3);
-  const tested = bash.find((event) => event.input.command === "pnpm test");
-  assert.equal(tested?.exitCode, 0, "正文轨迹没有码，码来自 dispatch:turn");
   const built = bash.find((event) => event.input.command === "pnpm build");
   assert.equal(built?.exitCode, 1, "exit 1 必须记非零（映射改成恒 0 时这里红）");
   const typecheck = bash.find((event) => event.input.command === "pnpm typecheck");
   assert.equal(Object.hasOwn(typecheck ?? {}, "exitCode"), false, "没有码的收据仍然没有码");
+  const tested = bash.find((event) => event.input.command === "pnpm test");
+  assert.equal(tested?.exitCode, 0, "码来自 dispatch:turn");
 
   const writes = toolsOf(normalized.events).filter((event) => event.name === "write");
   assert.equal(writes.length, 1);
@@ -113,22 +133,14 @@ test("transcript：轨迹进事件，收据与并发读数从 dispatch:turn 来"
   const collected = collectReceipts(normalized.events);
   assert.deepEqual(
     collected.receipts.commands.map((command) => command.command),
-    ["pnpm test", "pnpm build", "pnpm typecheck"],
+    ["pnpm build", "pnpm typecheck", "pnpm test"],
   );
   assert.deepEqual(
     collected.receipts.commands.map((command) => command.trusted),
-    [true, true, false],
+    [true, false, true],
   );
   assert.deepEqual(collected.receipts.paths, ["/w/src/a.ts"]);
 
-  assert.deepEqual(normalized.receipts, {
-    paths: ["/w/src/a.ts"],
-    commands: [
-      { command: "pnpm build", exitCode: 1 },
-      { command: "pnpm typecheck" },
-      { command: "pnpm test", exitCode: 0 },
-    ],
-  });
   assert.deepEqual(normalized.parallelism, {
     dispatches: 3,
     soloWhileIdle: 1,
@@ -137,7 +149,7 @@ test("transcript：轨迹进事件，收据与并发读数从 dispatch:turn 来"
   });
 });
 
-test("历史会话（无 dispatch:turn）：零退出码，没有并发读数", () => {
+test("历史会话（无 dispatch:turn）：零收据，没有并发读数", () => {
   const normalized = normalizePiSession(
     lines([
       session(),
@@ -147,14 +159,91 @@ test("历史会话（无 dispatch:turn）：零退出码，没有并发读数", 
     ]),
   );
 
-  const bash = toolsOf(normalized.events).filter((event) => event.name === "bash");
-  assert.equal(bash.length, 1);
-  assert.equal(Object.hasOwn(bash[0] ?? {}, "exitCode"), false);
-  assert.deepEqual(normalized.receipts, { paths: [], commands: [] });
+  // 轨迹还在（记录），但它不产收据。
+  const traced = toolsOf(normalized.trajectory).filter((event) => event.name === "bash");
+  assert.equal(traced.length, 1);
+  assert.equal(Object.hasOwn(traced[0] ?? {}, "exitCode"), false);
   assert.equal(normalized.parallelism, null, "没记不等于没派");
 
+  // 收据唯一来源 = dispatch:turn ⇒ 这里零收据。
   const collected = collectReceipts(normalized.events);
-  assert.equal(collected.receipts.commands[0]?.trusted, false, "没有退出码就当跑通 = 假绿");
+  assert.deepEqual(collected.receipts.commands, [], "轨迹事件不产收据");
+  assert.deepEqual(collected.receipts.paths, [], "轨迹里的写盘动作不产收据");
+});
+
+test("上游丢过证据 ⇒ 截断位透出（丢了不能被当成没做过）", () => {
+  const normalized = normalizePiSession(
+    lines([
+      session(),
+      user("干活"),
+      turn(
+        {
+          paths: ["/w/src/a.ts"],
+          commands: [{ command: "pnpm test", exitCode: 0 }],
+          pathsTruncated: true,
+          commandsTruncated: true,
+        },
+        { dispatches: 1, soloWhileIdle: 0, riskyParallel: 0, seatsFreeMin: 2 },
+      ),
+    ]),
+  );
+
+  assert.equal(normalized.pathsTruncated, true);
+  assert.equal(normalized.commandsTruncated, true);
+  assert.equal(normalized.toolCallsTruncated, false);
+});
+
+test("没有截断标记时截断位为 false", () => {
+  const normalized = normalizePiSession(
+    lines([
+      session(),
+      user("干活"),
+      turn(
+        { paths: [], commands: [{ command: "pnpm test", exitCode: 0 }] },
+        { dispatches: 1, soloWhileIdle: 0, riskyParallel: 0, seatsFreeMin: 2 },
+      ),
+    ]),
+  );
+
+  assert.equal(normalized.pathsTruncated, false);
+  assert.equal(normalized.commandsTruncated, false);
+  assert.equal(normalized.toolCallsTruncated, false);
+});
+
+test("fixture：历史会话（没有 dispatch:turn）判词不可能是 verified", () => {
+  const fixtureLines = readFileSync(
+    join(repoRoot, "test/fixtures/session-audit/pi-session-no-receipts.jsonl"),
+    "utf8",
+  )
+    .split("\n")
+    .filter((line) => line.trim() !== "");
+
+  const normalized = normalizePiSession(fixtureLines);
+  const collected = collectReceipts(normalized.events);
+  assert.deepEqual(collected.receipts.commands, [], "历史会话零收据");
+  assert.deepEqual(collected.receipts.paths, []);
+
+  const audited = audit(normalized.events, normalized.report, { cwd: "/home/dev/proj" });
+  assert.notEqual(
+    audited.deliverable,
+    "verified",
+    "轨迹里的写盘动作不是收据：历史会话不许凭空 verified",
+  );
+});
+
+test("fixture：退出码缺失的命令没有码也不可信", () => {
+  const fixtureLines = readFileSync(
+    join(repoRoot, "test/fixtures/session-audit/pi-session-unknown-exit.jsonl"),
+    "utf8",
+  )
+    .split("\n")
+    .filter((line) => line.trim() !== "");
+
+  const normalized = normalizePiSession(fixtureLines);
+  const collected = collectReceipts(normalized.events);
+  const build = collected.receipts.commands.find((command) => command.command === "pnpm run build");
+  assert.equal(build?.exitCode, undefined, "缺码不许写 0");
+  assert.equal(build?.trusted, false, "没有码就不可信");
 });
 
 test("散文自述走既有抽取（归一化不另造 schema）", () => {

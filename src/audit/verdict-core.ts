@@ -48,20 +48,23 @@ export function receiptsOf(delivery: ChildDelivery | undefined): Receipts {
     return {
       paths,
       toolCalls,
-      commands: outcomes.map((outcome) => ({
-        command: outcome.command,
-        // 已知结局没拿到码（isError 无 exit_code）时按旧口径补一个代表码：
-        // 失败补 1、跑通补 0——与旧快照回退同一语义，诚实报告「跑了但挂了」的自述
-        // 不至于因为「账上没码」被判成谎报；结局未知不补（不可判定）。
-        ...(typeof outcome.exitCode === "number"
-          ? { exitCode: outcome.exitCode }
-          : outcome.outcome === "failed"
-            ? { exitCode: 1 }
-            : outcome.outcome === "ok"
-              ? { exitCode: 0 }
-              : {}),
-        trusted: outcome.outcome !== "unknown",
-      })),
+      commands: outcomes.map((outcome) => {
+        // 没拿到真实退出码时：只有「已知失败」补一个代表码（补 1，与旧快照回退同一语义——
+        // 诚实报告「跑了但挂了」不该因为账上没码被判谎报）；**跑通不补 0**——
+        // 没码就是没码，编一个 0 会把「不可判定」写成「兑现了」（types.ts：没码 ⇒ trusted=false）。
+        // 离线面（collectReceipts）对无码命令一律不产码 ⇒ 同一份证据同判词。
+        const exitCode =
+          typeof outcome.exitCode === "number"
+            ? outcome.exitCode
+            : outcome.outcome === "failed"
+              ? 1
+              : undefined;
+        return {
+          command: outcome.command,
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          trusted: exitCode !== undefined,
+        };
+      }),
     };
   }
   const failed = new Set(delivery.failedCommands ?? []);

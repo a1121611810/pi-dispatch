@@ -4,12 +4,25 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
-## [0.7.8] - 2026-12-08
+## [0.7.8] - 2026-12-13
 
 ### Added
 
 - Playbook: past dispatch records are distilled into a per-project playbook that leads the next child's user message. `dispatch_task` accepts `category` (a caller label the stats bucket by) and `playbook: false` (opts a single dispatch out); records now carry the effective `model`, the `category`, and a `playbook` receipt (hash, bytes, clipped) when an injection happened.
 - A `dispatch_playbook` tool and a `playbook` CLI (`refresh` / `read` / `prune` / `check`) distill, inspect, and re-cap the playbook. The file is strict markdown: every entry carries evidence task ids, format errors are reported with line numbers, and hand-written entries survive a refresh.
+
+### Changed
+
+- Session audit now trusts a single source of evidence: receipts come only from `dispatch:turn`. A bash or write call seen in a transcript is kept as trajectory, not as a receipt, because the transcript is where a run grades its own homework. A historical session with no `dispatch:turn` at all can now only come out unclaimed or unverified, never verified.
+- A failed execution is now evidence of failure: `isError` on a bash call means the command failed, and it no longer gets a fabricated exit code of `exitCode: 0`.
+- Receipt identity is the original command string. De-duplication and the masked-success check read the raw command, and the length cap now only shortens what is displayed, so two different commands sharing a long prefix no longer collide.
+- Dropped evidence now travels with the evidence: when the upstream window dropped paths, commands or tool calls, the `dispatch:turn` payload carries `pathsTruncated`, `commandsTruncated` and `toolCallsTruncated`, and the audit surfaces them, so evidence that was dropped is no longer read as work that never happened.
+- Seat readings now tell "not read" apart from "no seat free": a one-shot host cannot run tasks in parallel, so it reports no reading at all instead of zero, and a session's lowest seat count ignores the turns that had no reading.
+
+### Fixed
+
+- A claimed `exitCode: 0` is no longer settled by a failed or unknown execution: when the real exit code is missing, only a known failure gets a representative code of 1, while a run without a code stays undecidable and is judged untrusted.
+- A record whose `notes` is not a list of strings is no longer loaded: expanding it during restore used to throw and leave the session half-initialized at startup. The boundary now rejects it the same way `dependsOn` is rejected.
 
 ## [0.7.7] - 2026-12-07
 

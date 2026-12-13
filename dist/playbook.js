@@ -77,6 +77,10 @@ function isRestorableRecord(value) {
 		if (!Array.isArray(record.dependsOn)) return false;
 		if (!record.dependsOn.every((id) => typeof id === "string" && isSafeTaskId(id))) return false;
 	}
+	if (record.notes !== void 0) {
+		if (!Array.isArray(record.notes)) return false;
+		if (!record.notes.every((note) => typeof note === "string")) return false;
+	}
 	return true;
 }
 // src/playbook/format.ts

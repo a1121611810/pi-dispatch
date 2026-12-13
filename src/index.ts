@@ -332,7 +332,7 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
     const session = startSession(pi, ctx);
     engine = session.engine;
     cleanup = session.cleanup;
-    registerTools(pi, current, findProjectRoot(ctx.cwd));
+    registerTools(pi, current, findProjectRoot(ctx.cwd), toHostMode(ctx.mode));
   });
 }
 
@@ -621,7 +621,17 @@ export function registerSteerCommand(pi: ExtensionAPI, current: () => TaskEngine
   });
 }
 
-function registerTools(pi: ExtensionAPI, current: () => TaskEngine, projectRoot: string): void {
+/**
+ * 宿主模式只影响「座位读数」：一次性宿主（print/json）结构上不可能并行 ⇒ 没有读数
+ * （undefined，不是 0——0 是「读到了、此刻没座位」）。core/engine.ts 的 #hostMode 私有无
+ * getter ⇒ 只能适配层存一份。
+ */
+function registerTools(
+  pi: ExtensionAPI,
+  current: () => TaskEngine,
+  projectRoot: string,
+  hostMode: HostMode,
+): void {
   pi.registerTool({
     name: "dispatch_task",
     label: "派任务",
@@ -672,7 +682,8 @@ function registerTools(pi: ExtensionAPI, current: () => TaskEngine, projectRoot:
         .list()
         .filter((record) => record.status === "running" || record.status === "queued").length;
       const outcome = await engine.dispatch(input);
-      const seatsFree = engine.seatsFree();
+      // 座位读数：一次性宿主（print/json）结构上不可能并行 ⇒ 没有读数（undefined，不是 0）。
+      const seatsFree = hostMode === "one-shot" ? undefined : engine.seatsFree();
       if (state !== undefined) {
         state.dispatches.push({
           seatsFree,
@@ -682,7 +693,7 @@ function registerTools(pi: ExtensionAPI, current: () => TaskEngine, projectRoot:
           othersActive,
         });
       }
-      const hint = seatHint(seatsFree);
+      const hint = seatsFree === undefined ? undefined : seatHint(seatsFree);
       // 一次性宿主（有 text）同步等完才返回，空座提示是噪音；长驻宿主才需要提醒并行。
       if ("text" in outcome) return textResult(excerptDeliverable(outcome));
       return textResult(hint === undefined ? outcome : { ...outcome, ...hint });

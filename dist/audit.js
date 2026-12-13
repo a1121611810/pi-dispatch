@@ -799,7 +799,10 @@ function clipCommand(command, maxChars) {
 function createReceiptSink(limits) {
 	const paths = [];
 	const commands = [];
-	/** 每条命令的结局（末次胜）：真实退出码 + 三态（与 commands 同受上限）。 */
+	/**
+	* 每条命令的结局（末次胜）：真实退出码 + 三态（与 commands 同受上限）。
+	* 键是**原始串**——去重与掩码判据都按原文，截断只作展示。
+	*/
 	const outcomes = /* @__PURE__ */ new Map();
 	const toolCalls = [];
 	let pathsTruncated = false;
@@ -814,8 +817,7 @@ function createReceiptSink(limits) {
 			}
 			paths.push(path);
 		},
-		noteCommand(rawCommand) {
-			const command = clipCommand(rawCommand, limits.maxCommandChars);
+		noteCommand(command) {
 			const at = commands.indexOf(command);
 			if (at >= 0) commands.splice(at, 1);
 			commands.push(command);
@@ -825,11 +827,10 @@ function createReceiptSink(limits) {
 				commandsTruncated = true;
 			}
 		},
-		noteOutcome(rawCommand, outcome) {
-			const command = clipCommand(rawCommand, limits.maxCommandChars);
+		noteOutcome(command, outcome) {
 			if (outcomes.get(command)?.outcome === "failed" && outcome.outcome === "ok" && hasMaskingSeparator(command)) return;
 			outcomes.set(command, {
-				command,
+				command: clipCommand(command, limits.maxCommandChars),
 				...outcome.exitCode !== void 0 ? { exitCode: outcome.exitCode } : {},
 				outcome: outcome.outcome
 			});
@@ -851,7 +852,7 @@ function createReceiptSink(limits) {
 			return paths;
 		},
 		get commands() {
-			return commands;
+			return commands.map((command) => clipCommand(command, limits.maxCommandChars));
 		},
 		get outcomes() {
 			return commands.map((command) => outcomes.get(command)).filter((outcome) => outcome !== void 0);

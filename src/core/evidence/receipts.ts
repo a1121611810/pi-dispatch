@@ -11,6 +11,8 @@
 //   路径   去重；撞顶丢**新的**（保最先 N 条）
 //   命令   去重（重跑移到队尾，只留一条）；先记再淘汰（保最近 N 条）；撞顶丢**旧的**
 //   结局   末次胜；掩码过的「成功」不覆盖失败；淘汰命令时结局同步淘汰
+// 身份用**原始串**：去重键与掩码判据都按原文算，截断（单条命令上限）只作展示。
+// 截断当身份 ⇒ 两条前 500 字相同的不同命令撞键、
 //   工具   先记再淘汰（保最近 N 条）；结局不可知也置截断位
 // 撞顶都置对应的 truncated 位——「丢了证据」不能被当成「没做过」。
 import type { CommandOutcome } from "../delivery-types.ts";
@@ -67,9 +69,9 @@ export interface CommandOutcomeInput {
 export interface ReceiptSink {
   /** 记一条改过的路径。 */
   addPath(path: string): void;
-  /** 记一条跑过的命令（重跑移到队尾，撞顶丢最旧的）。 */
+  /** 记一条跑过的命令（**原始串**：重跑移到队尾，撞顶丢最旧的）。 */
   noteCommand(command: string): void;
-  /** 记一条命令的结局（末次胜；掩码过的「成功」不覆盖失败）。 */
+  /** 记一条命令的结局（**原始串**：末次胜；掩码过的「成功」不覆盖失败）。 */
   noteOutcome(command: string, outcome: CommandOutcomeInput): void;
   /** 记一次工具调用（黑板类）：只有已知跑通的才产收据。 */
   noteToolCall(
@@ -103,7 +105,10 @@ function clipCommand(command: string, maxChars: number): string {
 export function createReceiptSink(limits: ReceiptLimits): ReceiptSink {
   const paths: string[] = [];
   const commands: string[] = [];
-  /** 每条命令的结局（末次胜）：真实退出码 + 三态（与 commands 同受上限）。 */
+  /**
+   * 每条命令的结局（末次胜）：真实退出码 + 三态（与 commands 同受上限）。
+   * 键是**原始串**——去重与掩码判据都按原文，截断只作展示。
+   */
   const outcomes = new Map<string, CommandOutcome>();
   const toolCalls: ToolCallReceipt[] = [];
   let pathsTruncated = false;
@@ -119,8 +124,8 @@ export function createReceiptSink(limits: ReceiptLimits): ReceiptSink {
       }
       paths.push(path);
     },
-    noteCommand(rawCommand: string): void {
-      const command = clipCommand(rawCommand, limits.maxCommandChars);
+    noteCommand(command: string): void {
+      // 身份是原始串：截断只作展示（get commands 时才截）。
       // 同一串重跑：移到队尾（淘汰顺序按最近一次跑），旧条目只留一条。
       const at = commands.indexOf(command);
       if (at >= 0) commands.splice(at, 1);
@@ -133,15 +138,14 @@ export function createReceiptSink(limits: ReceiptLimits): ReceiptSink {
         commandsTruncated = true;
       }
     },
-    noteOutcome(rawCommand: string, outcome: CommandOutcomeInput): void {
-      const command = clipCommand(rawCommand, limits.maxCommandChars);
+    noteOutcome(command: string, outcome: CommandOutcomeInput): void {
       const prev = outcomes.get(command);
       // 掩码过的「成功」不算数：`pnpm test || true` 整条成功，测试未必过 ⇒
       // 不覆盖已有的失败结局。
       if (prev?.outcome === "failed" && outcome.outcome === "ok" && hasMaskingSeparator(command))
         return;
       outcomes.set(command, {
-        command,
+        command: clipCommand(command, limits.maxCommandChars),
         ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
         outcome: outcome.outcome,
       });
@@ -169,7 +173,8 @@ export function createReceiptSink(limits: ReceiptLimits): ReceiptSink {
       return paths;
     },
     get commands(): readonly string[] {
-      return commands;
+      // 展示层截尾：身份（去重 / 掩码判据）始终是原始串。
+      return commands.map((command) => clipCommand(command, limits.maxCommandChars));
     },
     get outcomes(): readonly CommandOutcome[] {
       return commands

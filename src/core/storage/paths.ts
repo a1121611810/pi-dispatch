@@ -75,5 +75,11 @@ export function isRestorableRecord(value: unknown): value is TaskRecord {
     if (!Array.isArray(record.dependsOn)) return false;
     if (!record.dependsOn.every((id) => typeof id === "string" && isSafeTaskId(id))) return false;
   }
+  // notes 会在恢复 unknown dependsOn 时展开（engine.#restore）；非数组/非字符串成员
+  // 会让展开抛 TypeError，而 ready 初始化无 catch ⇒ 启动即残。与 dependsOn 同口径挡在边界。
+  if (record.notes !== undefined) {
+    if (!Array.isArray(record.notes)) return false;
+    if (!record.notes.every((note) => typeof note === "string")) return false;
+  }
   return true;
 }

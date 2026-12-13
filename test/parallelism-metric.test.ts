@@ -123,6 +123,7 @@ test("countParallelism：并行写无隔离 = riskyParallel 1，seatsFreeMin 取
 function fakePi() {
   const handlers = new Map<string, Set<(...args: unknown[]) => unknown>>();
   const entries: Array<{ customType: string; data: unknown }> = [];
+  const tools = new Map<string, { execute?: (id: string, args: unknown) => Promise<unknown> }>();
   const pi = {
     on(event: string, handler: (...args: unknown[]) => unknown) {
       const set = handlers.get(event) ?? new Set();
@@ -133,13 +134,15 @@ function fakePi() {
     appendEntry(customType: string, data: unknown) {
       entries.push({ customType, data });
     },
-    registerTool() {},
+    registerTool(def: { name: string; execute?: (id: string, args: unknown) => Promise<unknown> }) {
+      tools.set(def.name, def);
+    },
     registerCommand() {},
     registerMarkdownTransformer() {},
     sendMessage() {},
     sendUserMessage() {},
   };
-  return { pi, handlers, entries };
+  return { pi, handlers, entries, tools };
 }
 
 const projectRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -220,11 +223,60 @@ test("turn_end 写 dispatch:turn：收据三态正确、unknown 不写 0", async
       dispatches: 0,
       soloWhileIdle: 0,
       riskyParallel: 0,
-      seatsFreeMin: 0,
+      // 本回合没有派发 ⇒ 没有座位读数（undefined，不是 0——0 是「读到了，没座位」）。
+      seatsFreeMin: undefined,
     });
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+// #12：一次性宿主没有座位读数（记 undefined，不是 0）。
+// 一次性宿主（print/json）结构上不可能并行 ⇒ 座位读数不存在；记一个数（哪怕是 0）
+// 会把「没座位」与「没有座位」混成一件。
+//
+// 派发用空任务正文 ⇒ 安检拒单（不起子代理，纯本地），但读数照样要记进本回合。
+async function seatReadoutOf(
+  mode: string,
+): Promise<{ dispatches: number; seatsFreeMin: number | undefined }> {
+  const home = mkdtempSync(join(tmpdir(), "pd-seat-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const { pi, handlers, entries, tools } = fakePi();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    entry(pi as any);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, {
+      mode,
+      cwd: home,
+      model: undefined,
+    });
+    const dispatchTask = tools.get("dispatch_task") as {
+      execute: (id: string, args: unknown) => Promise<unknown>;
+    };
+    await dispatchTask.execute("t1", { taskDescription: "" });
+    [...(handlers.get("turn_end") ?? [])][0]!({});
+
+    assert.equal(entries.length, 1);
+    const data = entries[0]!.data as {
+      parallelism: { dispatches: number; seatsFreeMin: number | undefined };
+    };
+    return data.parallelism;
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+test("#12：一次性宿主没有座位读数 ⇒ seatsFreeMin 是 undefined（不是 0）", async () => {
+  const oneShot = await seatReadoutOf("print");
+  assert.equal(oneShot.dispatches, 1, "派发过一次（拒单也算派发）");
+  assert.equal(oneShot.seatsFreeMin, undefined, "一次性宿主：没有读数（不是 0）");
+
+  const longLived = await seatReadoutOf("rpc");
+  assert.equal(longLived.dispatches, 1);
+  assert.equal(typeof longLived.seatsFreeMin, "number", "长驻宿主有座位可读 ⇒ 有读数");
 });

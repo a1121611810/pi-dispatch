@@ -32,7 +32,10 @@ export function seatHint(seatsFree: number): { seatsFree: number; hint: string }
 
 /** turn 内一次派发的读数——由适配层在 dispatch_task 执行时记下。 */
 export interface TurnDispatchFact {
-  /** 派发后 engine.seatsFree() 的值；一次性宿主没有提示，记 undefined。 */
+  /**
+   * 派发后 engine.seatsFree() 的值；一次性宿主（print/json）没有座位提示，记 undefined。
+   * **别用 0 顶替 undefined**：0 是「读到了、此刻没有空座」，与「没读到」不是一回事。
+   */
   seatsFree: number | undefined;
   dependsOn: readonly string[] | undefined;
   isolation: string | undefined;
@@ -46,7 +49,8 @@ export interface TurnParallelism {
   dispatches: number;
   soloWhileIdle: number;
   riskyParallel: number;
-  seatsFreeMin: number;
+  /** 本回合读到的最小空座数；**没有读数是 undefined**（不是 0——0 是「读到了，没座位」）。 */
+  seatsFreeMin: number | undefined;
 }
 
 /**
@@ -67,12 +71,18 @@ export function countParallelism(facts: readonly TurnDispatchFact[]): TurnParall
     facts.some((fact) => fact.isolation !== "worktree" && fact.readOnly !== "strict")
       ? 1
       : 0;
-  let seatsFreeMin = Number.POSITIVE_INFINITY;
-  for (const fact of facts) seatsFreeMin = Math.min(seatsFreeMin, fact.seatsFree ?? 0);
+  // 没有读数的回合不参与折叠：把 undefined 当 0 会让「没派发/一次性宿主」的回合
+  // 把整会话的空座读数拉成 0（「读到了 0 个座位」与「没读到」是两回事）。
+  let seatsFreeMin: number | undefined;
+  for (const fact of facts) {
+    if (fact.seatsFree === undefined) continue;
+    seatsFreeMin =
+      seatsFreeMin === undefined ? fact.seatsFree : Math.min(seatsFreeMin, fact.seatsFree);
+  }
   return {
     dispatches: facts.length,
     soloWhileIdle,
     riskyParallel,
-    seatsFreeMin: Number.isFinite(seatsFreeMin) ? seatsFreeMin : 0,
+    seatsFreeMin,
   };
 }

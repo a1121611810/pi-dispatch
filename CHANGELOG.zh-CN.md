@@ -5,12 +5,25 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [0.7.8] - 2026-12-08
+## [0.7.8] - 2026-12-13
 
 ### 新增
 
 - 经验手册（playbook）：历史派发记录蒸成项目级手册，领头注入下一个孩子的 user message。`dispatch_task` 新增 `category`（调用方标注，统计按它分桶）与 `playbook: false`（按单关闭）；注入发生时，记录带生效 `model`、`category` 与 `playbook` 回执（hash、字节数、是否截断）。
 - 新增 `dispatch_playbook` 工具与 `playbook` CLI（`refresh` / `read` / `prune` / `check`）：蒸馏、查看、重裁手册。文件是严格 markdown：每条目挂 taskId 依据，格式错误报行号，手写的条目在重刷后保留。
+
+### 变更
+
+- 会话审计只信一个证据来源：收据只来自 `dispatch:turn`。transcript 里看到的 bash / write 调用只作轨迹留档，不产收据——transcript 正是「自己给自己打分」的地方。一条 `dispatch:turn` 都没有的历史会话现在只可能判成未认领或不可信，永远判不成已核实。
+- 报错的执行现在算失败的实证：bash 调用上的 `isError` 表示命令失败，不再被补一个假的 `exitCode: 0`。
+- 收据的身份是命令原文：去重与「掩盖过的成功」判据都按原文算，长度上限只影响展示，于是两条前缀相同的长命令不再撞键。
+- 丢掉的证据跟着证据一起走：上游窗口丢过路径、命令或工具调用时，`dispatch:turn` 载荷带上 `pathsTruncated`、`commandsTruncated` 与 `toolCallsTruncated`，审计把它们透出来——丢掉的证据不再被读成没做过。
+- 座位读数分得清「没读到」与「没空座」：一次性宿主结构上不可能并行，因此不报读数（而不是报 0），整会话的最小空座数也忽略没有读数的那些回合。
+
+### 修复
+
+- 声称的 `exitCode: 0` 不再能被一次失败或不可知的执行兑现：真实退出码缺失时，只有已知失败补一个代表码 1；没有码的跑法仍是不可判定，判为不可信。
+- `notes` 不是字符串列表的记录不再被装进：恢复时展开它以前会抛错，让会话在启动时半残。现在它与 `dependsOn` 一样在边界上被挡掉。
 
 ## [0.7.7] - 2026-12-07
 

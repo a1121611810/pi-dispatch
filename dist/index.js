@@ -678,7 +678,10 @@ function clipCommand(command, maxChars) {
 function createReceiptSink(limits) {
 	const paths = [];
 	const commands = [];
-	/** 每条命令的结局（末次胜）：真实退出码 + 三态（与 commands 同受上限）。 */
+	/**
+	* 每条命令的结局（末次胜）：真实退出码 + 三态（与 commands 同受上限）。
+	* 键是**原始串**——去重与掩码判据都按原文，截断只作展示。
+	*/
 	const outcomes = /* @__PURE__ */ new Map();
 	const toolCalls = [];
 	let pathsTruncated = false;
@@ -693,8 +696,7 @@ function createReceiptSink(limits) {
 			}
 			paths.push(path);
 		},
-		noteCommand(rawCommand) {
-			const command = clipCommand(rawCommand, limits.maxCommandChars);
+		noteCommand(command) {
 			const at = commands.indexOf(command);
 			if (at >= 0) commands.splice(at, 1);
 			commands.push(command);
@@ -704,11 +706,10 @@ function createReceiptSink(limits) {
 				commandsTruncated = true;
 			}
 		},
-		noteOutcome(rawCommand, outcome) {
-			const command = clipCommand(rawCommand, limits.maxCommandChars);
+		noteOutcome(command, outcome) {
 			if (outcomes.get(command)?.outcome === "failed" && outcome.outcome === "ok" && hasMaskingSeparator(command)) return;
 			outcomes.set(command, {
-				command,
+				command: clipCommand(command, limits.maxCommandChars),
 				...outcome.exitCode !== void 0 ? { exitCode: outcome.exitCode } : {},
 				outcome: outcome.outcome
 			});
@@ -730,7 +731,7 @@ function createReceiptSink(limits) {
 			return paths;
 		},
 		get commands() {
-			return commands;
+			return commands.map((command) => clipCommand(command, limits.maxCommandChars));
 		},
 		get outcomes() {
 			return commands.map((command) => outcomes.get(command)).filter((outcome) => outcome !== void 0);
@@ -760,10 +761,21 @@ function outcomeOfExitCode(exitCode) {
 		exitCode
 	};
 }
-/** bash 的结局：只认 structuredContent.exit_code 的数字。缺 / 形态不对 ⇒ unknown。 */
-function commandOutcomeOf(result) {
-	const exitCode = recordOf(recordOf(result).structuredContent).exit_code;
-	return outcomeOfExitCode(typeof exitCode === "number" && Number.isFinite(exitCode) ? exitCode : void 0);
+/**
+* bash 的结局：isError=true ⇒ failed（**不补 0 码**）；否则只认
+* structuredContent.exit_code 的数字，缺 / 形态不对 ⇒ unknown。
+*
+* 与 host/pi-protocol.ts 的 toolOutcomeOf 同形状：报错的执行不能带着 0 码进账
+* ——否则「声称 exitCode:0」能被一次报错的执行兑现。
+*/
+function commandOutcomeOf(result, isError) {
+	const raw = recordOf(recordOf(result).structuredContent).exit_code;
+	const exitCode = typeof raw === "number" && Number.isFinite(raw) ? raw : void 0;
+	if (isError) return {
+		...exitCode !== void 0 && exitCode !== 0 ? { exitCode } : {},
+		outcome: "failed"
+	};
+	return outcomeOfExitCode(exitCode);
 }
 /**
 * 写工具的路径（唯一回退顺序）：`details.resolvedPath` / `details.path` 优先，`args.path` 兜底
@@ -788,7 +800,7 @@ function sessionReceiptsOf(facts, options = {}) {
 			const command = str(recordOf(fact.args).command) ?? str(details.command);
 			if (command === void 0) continue;
 			sink.noteCommand(command);
-			sink.noteOutcome(command, commandOutcomeOf(fact.result));
+			sink.noteOutcome(command, commandOutcomeOf(fact.result, fact.isError === true));
 			continue;
 		}
 		if (fact.toolName !== "write" && fact.toolName !== "edit") continue;
@@ -799,7 +811,10 @@ function sessionReceiptsOf(facts, options = {}) {
 	}
 	return {
 		paths: [...sink.paths],
-		commands: [...sink.outcomes]
+		commands: [...sink.outcomes],
+		pathsTruncated: sink.pathsTruncated,
+		commandsTruncated: sink.commandsTruncated,
+		toolCallsTruncated: sink.toolCallsTruncated
 	};
 }
 /** 收据 → `dispatch:turn` 的 payload。unknown 的结局不带 exitCode（不是 0）。 */
@@ -809,7 +824,10 @@ function turnReceiptsOf(receipts) {
 		commands: receipts.commands.map((command) => ({
 			command: command.command,
 			...command.exitCode === void 0 ? {} : { exitCode: command.exitCode }
-		}))
+		})),
+		...receipts.pathsTruncated ? { pathsTruncated: true } : {},
+		...receipts.commandsTruncated ? { commandsTruncated: true } : {},
+		...receipts.toolCallsTruncated ? { toolCallsTruncated: true } : {}
 	};
 }
 // src/audit/assessment-vocabulary.ts
@@ -1389,11 +1407,14 @@ function receiptsOf(delivery) {
 	if (outcomes !== void 0) return {
 		paths,
 		toolCalls,
-		commands: outcomes.map((outcome) => ({
-			command: outcome.command,
-			...typeof outcome.exitCode === "number" ? { exitCode: outcome.exitCode } : outcome.outcome === "failed" ? { exitCode: 1 } : outcome.outcome === "ok" ? { exitCode: 0 } : {},
-			trusted: outcome.outcome !== "unknown"
-		}))
+		commands: outcomes.map((outcome) => {
+			const exitCode = typeof outcome.exitCode === "number" ? outcome.exitCode : outcome.outcome === "failed" ? 1 : void 0;
+			return {
+				command: outcome.command,
+				...exitCode !== void 0 ? { exitCode } : {},
+				trusted: exitCode !== void 0
+			};
+		})
 	};
 	const failed = new Set(delivery.failedCommands ?? []);
 	return {
@@ -2326,6 +2347,10 @@ function isRestorableRecord(value) {
 	if (record.dependsOn !== void 0) {
 		if (!Array.isArray(record.dependsOn)) return false;
 		if (!record.dependsOn.every((id) => typeof id === "string" && isSafeTaskId(id))) return false;
+	}
+	if (record.notes !== void 0) {
+		if (!Array.isArray(record.notes)) return false;
+		if (!record.notes.every((note) => typeof note === "string")) return false;
 	}
 	return true;
 }
@@ -5080,13 +5105,16 @@ function countParallelism(facts) {
 	const only = facts.length === 1 ? facts[0] : void 0;
 	const soloWhileIdle = only !== void 0 && (only.seatsFree ?? 0) >= 2 && (only.dependsOn?.length ?? 0) === 0 && only.othersActive === 0 ? 1 : 0;
 	const riskyParallel = facts.length >= 2 && facts.some((fact) => fact.isolation !== "worktree" && fact.readOnly !== "strict") ? 1 : 0;
-	let seatsFreeMin = Number.POSITIVE_INFINITY;
-	for (const fact of facts) seatsFreeMin = Math.min(seatsFreeMin, fact.seatsFree ?? 0);
+	let seatsFreeMin;
+	for (const fact of facts) {
+		if (fact.seatsFree === void 0) continue;
+		seatsFreeMin = seatsFreeMin === void 0 ? fact.seatsFree : Math.min(seatsFreeMin, fact.seatsFree);
+	}
 	return {
 		dispatches: facts.length,
 		soloWhileIdle,
 		riskyParallel,
-		seatsFreeMin: Number.isFinite(seatsFreeMin) ? seatsFreeMin : 0
+		seatsFreeMin
 	};
 }
 // src/host/pi-protocol.ts
@@ -6449,7 +6477,7 @@ function piDispatchEntry(pi) {
 		const session = startSession(pi, ctx);
 		engine = session.engine;
 		cleanup = session.cleanup;
-		registerTools(pi, current, findProjectRoot(ctx.cwd));
+		registerTools(pi, current, findProjectRoot(ctx.cwd), toHostMode(ctx.mode));
 	});
 }
 /** 按 engine 存：registerTools 每次读 current()，不会把派发记到旧会话账上。 */
@@ -6685,7 +6713,12 @@ function registerSteerCommand(pi, current) {
 		}
 	});
 }
-function registerTools(pi, current, projectRoot) {
+/**
+* 宿主模式只影响「座位读数」：一次性宿主（print/json）结构上不可能并行 ⇒ 没有读数
+* （undefined，不是 0——0 是「读到了、此刻没座位」）。core/engine.ts 的 #hostMode 私有无
+* getter ⇒ 只能适配层存一份。
+*/
+function registerTools(pi, current, projectRoot, hostMode) {
 	pi.registerTool({
 		name: "dispatch_task",
 		label: "派任务",
@@ -6713,7 +6746,7 @@ function registerTools(pi, current, projectRoot) {
 			const state = turnStates.get(engine);
 			const othersActive = engine.registry.list().filter((record) => record.status === "running" || record.status === "queued").length;
 			const outcome = await engine.dispatch(input);
-			const seatsFree = engine.seatsFree();
+			const seatsFree = hostMode === "one-shot" ? void 0 : engine.seatsFree();
 			if (state !== void 0) state.dispatches.push({
 				seatsFree,
 				dependsOn: a.dependsOn,
@@ -6721,7 +6754,7 @@ function registerTools(pi, current, projectRoot) {
 				readOnly: a.readOnly,
 				othersActive
 			});
-			const hint = seatHint(seatsFree);
+			const hint = seatsFree === void 0 ? void 0 : seatHint(seatsFree);
 			if ("text" in outcome) return textResult(excerptDeliverable(outcome));
 			return textResult(hint === void 0 ? outcome : {
 				...outcome,

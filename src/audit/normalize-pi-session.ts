@@ -10,8 +10,12 @@
 // 结果里 14,665 条连 details 都没有），从正文抠退出码是明确不做的。所以历史会话
 // （没有 dispatch:turn）零退出码 ⇒ 判词不可能凭空 verified。
 //
-// 收据既原样返回，也以事件形式并进 events——审计的收据层只认事件（collectReceipts）；
-// 两份来源在同一个 sink 里去重，同一条命令以带码的收据为准（收据事件排在最后，末次胜）。
+// **收据的唯一来源是 dispatch:turn**（absorbTurn 吸进来的那些）。transcript 的
+// `message` 工具轨迹**不产收据**——正文里的写盘动作与「测试通过」的输出不是可核对
+// 收据，那正是这份工具要消除的自证循环（docs/spec/session-audit-requirement.md:62：
+// 历史会话只能 unclaimed / unverified，never verified）。轨迹本身按 toolCallId 配
+// args 留在 `trajectory` 里，只作记录；审计的收据层只认事件（collectReceipts），
+// 事件里的收据型 tool 事件全部来自 dispatch:turn。
 import * as nodePath from "node:path";
 
 import { extractReportFromText } from "../core/child-contract.ts";
@@ -21,13 +25,7 @@ import {
   type ReceiptSink,
 } from "../core/evidence/receipts.ts";
 import { claimsOfReport } from "./report-claims.ts";
-import {
-  outcomeOfExitCode,
-  turnReceiptsOf,
-  writtenPathOf,
-  type SessionReceipts,
-  type TurnReceipts,
-} from "./session-receipts.ts";
+import { outcomeOfExitCode, writtenPathOf, type SessionReceipts } from "./session-receipts.ts";
 import type { ExtractedClaims, SessionEvent } from "./types.ts";
 
 /** 一回合的并发读数（`dispatch:turn` 的 parallelism）。 */
@@ -40,17 +38,27 @@ export interface PiSessionParallelism {
 
 export interface NormalizedPiSession {
   events: SessionEvent[];
+  /**
+   * 工具轨迹：transcript 里的工具执行记录（bash / write）。
+   * **不产收据**——收据的唯一来源是 dispatch:turn；这里只留记录。
+   */
+  trajectory: SessionEvent[];
   report: string | null;
   /**
    * 正文里有结构化自述块（fenced json）时按同一份 report-claims 映射；
-   * 没有 ⇒ null，CLI 退回散文抽取（规则 1 的兜底档）。
+   * 没有 ⇒ null（CLI 退回散文抽取，规则 1 的兜底档）。
    */
   claims: ExtractedClaims | null;
-  /** 跨回合合并后的收据（与 events 里的工具事件同源）。 */
-  receipts: TurnReceipts;
   /** 一条 dispatch:turn 都没有的历史会话 ⇒ null（「没记」不等于「没派」）。 */
   parallelism: PiSessionParallelism | null;
   malformed: number;
+  /**
+   * 上游（dispatch:turn 载荷）丢过证据 ⇒ 透出：丢了不能被当成没做过。
+   * CLI 的 upstreamFlags 直接读这三个字段。
+   */
+  pathsTruncated: boolean;
+  commandsTruncated: boolean;
+  toolCallsTruncated: boolean;
 }
 
 const recordOf = (value: unknown): Record<string, unknown> =>
@@ -88,6 +96,13 @@ interface TurnCounts {
   seatsFreeMin: number | undefined;
 }
 
+/** 上游丢过证据的标记：丢了不能被当成没做过。 */
+interface TurnTruncation {
+  pathsTruncated: boolean;
+  commandsTruncated: boolean;
+  toolCallsTruncated: boolean;
+}
+
 /**
  * 吸收一条 dispatch:turn：收据进同一个 sink（去重 / 窗口 / 末次胜沿用），并发读数累加。
  * 认不出的 payload 跳过——写者是自己人，不在这里造第二种失败。
@@ -97,10 +112,15 @@ function absorbTurn(
   sink: ReceiptSink,
   counts: TurnCounts,
   cwd: string | undefined,
+  truncation: TurnTruncation,
 ): void {
   const payload = recordOf(data);
 
   const receipts = recordOf(payload.receipts);
+  // 上游窗口丢过证据 ⇒ 标记透出（不是「没做过」）。
+  if (receipts.pathsTruncated === true) truncation.pathsTruncated = true;
+  if (receipts.commandsTruncated === true) truncation.commandsTruncated = true;
+  if (receipts.toolCallsTruncated === true) truncation.toolCallsTruncated = true;
   const paths = Array.isArray(receipts.paths) ? receipts.paths : [];
   for (const raw of paths) {
     const path = str(raw);
@@ -143,46 +163,33 @@ interface PendingCall {
 }
 
 /**
- * 收据并进事件：同一条命令 / 同一个路径只留一条（一条工具执行 = 一条事件，
- * 与其它适配器同形状）；收据只负责把码补到已有事件上，没有对应轨迹的才追加。
+ * 收据 → 收据型 tool 事件：审计的收据层只认事件（collectReceipts）。
+ * 一条工具执行 = 一条事件（与其它适配器同形状）。
+ *
+ * 来源只有 dispatch:turn（absorbTurn 吸进来的）——transcript 的工具轨迹不在这里，
+ * 它不产收据。
  */
-function mergeReceipts(events: SessionEvent[], receipts: SessionReceipts): void {
+function receiptEvents(receipts: SessionReceipts, cwd: string | undefined): SessionEvent[] {
+  const events: SessionEvent[] = [];
+  const where = cwd === undefined ? {} : { cwd };
   for (const outcome of receipts.commands) {
-    let at = -1;
-    for (let index = events.length - 1; index >= 0; index--) {
-      const event = events[index];
-      if (
-        event?.kind === "tool" &&
-        event.name === "bash" &&
-        event.input.command === outcome.command
-      ) {
-        at = index;
-        break;
-      }
-    }
-    if (at < 0) {
-      events.push({
-        kind: "tool",
-        name: "bash",
-        input: { command: outcome.command },
-        ...(outcome.exitCode === undefined ? {} : { exitCode: outcome.exitCode }),
-      });
-      continue;
-    }
-    // 结构化的退出码比正文轨迹强：有码就覆盖（没有码不覆盖，保持「未知」）。
-    const event = events[at];
-    if (event?.kind === "tool" && outcome.exitCode !== undefined) event.exitCode = outcome.exitCode;
+    events.push({
+      kind: "tool",
+      name: "bash",
+      input: { command: outcome.command },
+      ...(outcome.exitCode === undefined ? {} : { exitCode: outcome.exitCode }),
+      ...where,
+    });
   }
   for (const path of receipts.paths) {
-    const seen = events.some(
-      (event) => event.kind === "tool" && event.name === "write" && event.input.path === path,
-    );
-    if (!seen) events.push({ kind: "tool", name: "write", input: { path } });
+    events.push({ kind: "tool", name: "write", input: { path }, ...where });
   }
+  return events;
 }
 
 export function normalizePiSession(lines: Iterable<string>): NormalizedPiSession {
   const events: SessionEvent[] = [];
+  const trajectory: SessionEvent[] = [];
   const pending = new Map<string, PendingCall[]>();
   const sink = createReceiptSink(UNLIMITED_LIMITS);
   const counts: TurnCounts = {
@@ -190,6 +197,11 @@ export function normalizePiSession(lines: Iterable<string>): NormalizedPiSession
     soloWhileIdle: 0,
     riskyParallel: 0,
     seatsFreeMin: undefined,
+  };
+  const truncation: TurnTruncation = {
+    pathsTruncated: false,
+    commandsTruncated: false,
+    toolCallsTruncated: false,
   };
   let malformed = 0;
   let sawTurn = false;
@@ -223,7 +235,7 @@ export function normalizePiSession(lines: Iterable<string>): NormalizedPiSession
     if (type === "custom") {
       if (str(record.customType) !== "dispatch:turn") continue;
       sawTurn = true;
-      absorbTurn(record.data, sink, counts, cwd);
+      absorbTurn(record.data, sink, counts, cwd, truncation);
       continue;
     }
     if (type !== "message") continue;
@@ -278,11 +290,12 @@ export function normalizePiSession(lines: Iterable<string>): NormalizedPiSession
     const details = recordOf(message.details);
     const args = call?.args ?? {};
 
+    // 轨迹：只作记录，**不产收据**（收据唯一来源 = dispatch:turn）。
     if (toolName === "bash") {
       const command = str(args.command) ?? str(details.command);
       if (command === undefined) continue;
       // 退出码不在这里：transcript 不落 structuredContent。无码 = 未知，不合成 0。
-      events.push({
+      trajectory.push({
         kind: "tool",
         name: "bash",
         input: { command },
@@ -292,11 +305,11 @@ export function normalizePiSession(lines: Iterable<string>): NormalizedPiSession
     }
 
     if (toolName !== "write" && toolName !== "edit") continue;
-    // 失败的写没动过文件：不产路径收据（与离线 omp 适配器同一口径）。
+    // 失败的写没动过文件：不记路径（与离线 omp 适配器同一口径）。
     if (message.isError !== false) continue;
     const path = writtenPathOf(details, args);
     if (path === undefined) continue;
-    events.push({
+    trajectory.push({
       kind: "tool",
       name: "write",
       input: { path: absolutePath(cwd, path) },
@@ -305,8 +318,15 @@ export function normalizePiSession(lines: Iterable<string>): NormalizedPiSession
   }
 
   if (cwd !== undefined) events.unshift({ kind: "meta", cwd });
-  const receipts: SessionReceipts = { paths: [...sink.paths], commands: [...sink.outcomes] };
-  mergeReceipts(events, receipts);
+  const receipts: SessionReceipts = {
+    paths: [...sink.paths],
+    commands: [...sink.outcomes],
+    pathsTruncated: sink.pathsTruncated,
+    commandsTruncated: sink.commandsTruncated,
+    toolCallsTruncated: sink.toolCallsTruncated,
+  };
+  // 收据并进事件：审计的收据层只认事件（collectReceipts）。
+  events.push(...receiptEvents(receipts, cwd));
 
   // 结构化自述：与子代理同一份提取与映射（fenced json → claimsOfReport）。
   // 抽不出 = null ⇒ 判词层退回散文抽取，不在这里猜。
@@ -314,9 +334,9 @@ export function normalizePiSession(lines: Iterable<string>): NormalizedPiSession
 
   return {
     events,
+    trajectory,
     report,
     claims: structuredReport === null ? null : claimsOfReport(structuredReport),
-    receipts: turnReceiptsOf(receipts),
     parallelism: sawTurn
       ? {
           dispatches: counts.dispatches,
@@ -327,5 +347,8 @@ export function normalizePiSession(lines: Iterable<string>): NormalizedPiSession
         }
       : null,
     malformed,
+    pathsTruncated: truncation.pathsTruncated || sink.pathsTruncated,
+    commandsTruncated: truncation.commandsTruncated || sink.commandsTruncated,
+    toolCallsTruncated: truncation.toolCallsTruncated || sink.toolCallsTruncated,
   };
 }

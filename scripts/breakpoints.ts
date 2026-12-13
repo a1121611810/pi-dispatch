@@ -4006,12 +4006,11 @@ const CASES: Breakpoint[] = [
   {
     feature: "结局未知不能兑现 exitCode:0 的自述",
     file: "src/audit/verdict-core.ts",
-    from: '            : outcome.outcome === "ok"\n              ? { exitCode: 0 }\n              : {}),',
-    to: '            : outcome.outcome === "ok"\n              ? { exitCode: 0 }\n              : { exitCode: 0 }),',
-    test: "test/child.test.ts",
-    red: "自检对质：「没观测到」与「观测到但结局未知」是两回事",
-    redKeyword: "结局未知不能兑现 exitCode:0",
-    why: "把「没证据」当「有证据」：一条结局未知的观测就能顶掉声称的跑通",
+    from: "          ...(exitCode !== undefined ? { exitCode } : {}),",
+    to: "          ...(exitCode !== undefined ? { exitCode } : { exitCode: 0 }),",
+    test: "test/verdict-core-exitcode-trust.test.ts",
+    red: "#8：没有退出码的收据不补 0（在线不替「跑通但没码」编造 exitCode:0）",
+    why: "把「没证据」当「有证据」：一条结局未知的观测（跑通但没码）就能顶掉声称的跑通",
   },
   {
     feature: "旧记录按旧口径判（失败证据不丢）",
@@ -6296,6 +6295,91 @@ const CASES: Breakpoint[] = [
     red: "turn_end 写 dispatch:turn：收据三态正确、unknown 不写 0",
     why: "turn_end 写成别的 customType ⇒ 离线 pi-session 归一化读不到收据与并发读数",
   },
+  {
+    feature: "#5：恢复闸验 notes（坏成员会让恢复路径抛 TypeError）",
+    file: "src/core/storage/paths.ts",
+    from: '    if (!record.notes.every((note) => typeof note === "string")) return false;',
+    to: "    if (!record.notes.every(() => true)) return false;",
+    test: "test/restore-notes-boundary.test.ts",
+    red: "notes 边界：非法 notes 形状全拒（与 dependsOn 同口径）",
+    why: "坏 notes 成员进恢复路径 ⇒ engine.#restore 展开时抛 TypeError，ready 无 catch ⇒ 启动即残",
+  },
+  {
+    feature: "#7：依赖失败的排队任务必须叫醒一次性宿主的 waiter",
+    file: "src/core/engine.ts",
+    from: "      if (r.changed) this.#notifyTerminal(r.record);",
+    to: "      if (r.changed) void r.record;",
+    test: "test/depends-on.test.ts",
+    red: "dependsOn：一次性宿主——依赖已 failed ⇒ waiter 被叫醒，3 秒内返回 canceled（不挂死父方）",
+    redKeyword: "父方被挂死",
+    why: "取消后不通知终态 ⇒ 一次性宿主的 dispatch promise 永不落定，父方挂死",
+  },
+  {
+    feature: "#11：没有座位读数不参与取最小（undefined 不是 0）",
+    file: "src/dispatch-guidance.ts",
+    from: "    if (fact.seatsFree === undefined) continue;",
+    to: "    if (fact.seatsFree === undefined) {\n      seatsFreeMin = 0;\n      continue;\n    }",
+    test: "test/dispatch-guidance-seatsfree.test.ts",
+    red: "#11：undefined 读数不参与取最小（不把整会话拉到 0）",
+    why: "把「没读到」当 0 ⇒ 一个没派发的回合把整会话的空座读数拉成 0",
+  },
+  {
+    feature: "#12：一次性宿主不记座位读数（undefined，不是 0）",
+    file: "src/index.ts",
+    from: '      const seatsFree = hostMode === "one-shot" ? undefined : engine.seatsFree();',
+    to: "      const seatsFree = engine.seatsFree();",
+    test: "test/parallelism-metric.test.ts",
+    red: "#12：一次性宿主没有座位读数 ⇒ seatsFreeMin 是 undefined（不是 0）",
+    why: "一次性宿主结构上不可能并行 ⇒ 记一个读数就是把「没座位」与「没有座位」混成一件",
+  },
+  {
+    feature: "A：transcript 的工具轨迹不产收据（收据唯一来源 = dispatch:turn）",
+    file: "src/audit/normalize-pi-session.ts",
+    from: '      trajectory.push({\n        kind: "tool",\n        name: "bash",',
+    to: '      events.push({\n        kind: "tool",\n        name: "bash",',
+    test: "test/normalize-pi-session.test.ts",
+    red: "历史会话（无 dispatch:turn）：零收据，没有并发读数",
+    why: "正文里的写盘动作与「测试通过」的输出不是可核对收据——回到自证循环",
+  },
+  {
+    feature: "A：isError=true 判 failed 且不补 0 码",
+    file: "src/audit/session-receipts.ts",
+    from: "      ...(exitCode !== undefined && exitCode !== 0 ? { exitCode } : {}),",
+    to: "      ...(exitCode !== undefined && exitCode !== 0 ? { exitCode } : { exitCode: 0 }),",
+    test: "test/session-receipts.test.ts",
+    red: "isError=true ⇒ failed，且不补 0 码",
+    why: "报错的执行带着 0 码进账 ⇒ 它能兑现「声称跑通」的自述",
+  },
+  {
+    feature: "A：收据身份用原始串（截断只作展示）",
+    file: "src/core/evidence/receipts.ts",
+    from: "    noteCommand(command: string): void {",
+    to: "    noteCommand(command: string): void {\n      command = clipCommand(command, limits.maxCommandChars);",
+    test: "test/session-receipts.test.ts",
+    red: "前 500 字相同的两条不同命令不撞键",
+    why: "截断当身份 ⇒ 两条前 500 字相同的不同命令撞键，一条的结局吃掉另一条",
+  },
+  {
+    feature: "A：截断位跟着载荷透出（丢了不能被当成没做过）",
+    file: "src/audit/session-receipts.ts",
+    from: "    ...(receipts.commandsTruncated ? { commandsTruncated: true } : {}),",
+    to: "    ...({}),",
+    test: "test/session-receipts.test.ts",
+    red: "窗口丢过证据 ⇒ 截断位透出到 payload",
+    why: "上游丢过的证据到下游变成「没做过」⇒ 那一维没法核对的事实被吞掉",
+  },
+  {
+    feature: "破坏点跑器：TAP 转义的标题（井号开头）也认得出来",
+    file: "scripts/breakpoints.ts",
+    // from 的文本在本文件的 CASES 字面量里也有一份 ⇒ 拆成两段拼（否则跑器改的是字面量自己）。
+    // 锚 isRed 那行：isGreen 那行的 to 含「$`」⇒ String.replace 会把它当「匹配前的全文」插进去。
+    from:
+      "  return new RegExp(`^not ok \\\\d+ - ${escapeRe(tapEscaped(" + 'title))}`, "m").test(tap);',
+    to: '  return new RegExp(`^not ok \\\\d+ - ${escapeRe(title)}`, "m").test(tap);',
+    test: "test/test-runner.test.ts",
+    red: "破坏点跑器：# 开头的标题也能验红（TAP 标题要照 node 的口径转义）",
+    why: "标题以井号开头时 node 的 TAP 会转义 ⇒ 跑器认不出 ⇒ 破坏点被误判成「原本不是绿的」",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */
@@ -6303,14 +6387,23 @@ function countOf(haystack: string, needle: string): number {
   return haystack.split(needle).length - 1;
 }
 
+/**
+ * node 的 TAP reporter 会转义标题里的反斜杠与井号（标题以井号开头时，TAP 行里
+ * 井号前会多一个反斜杠）。匹配前照它的口径先转一遍，否则这类标题永远认不出
+ * （会被误判成「原本不是绿的」）。
+ */
+function tapEscaped(title: string): string {
+  return title.replaceAll("\\", "\\\\").replaceAll("#", "\\#");
+}
+
 /** TAP 里是否有一条以该标题通过的用例（必须锚行首，"not ok" 里也含 "ok 1 -"）。 */
 export function isGreen(tap: string, title: string): boolean {
-  return new RegExp(`^ok \\d+ - ${escapeRe(title)}$`, "m").test(tap);
+  return new RegExp(`^ok \\d+ - ${escapeRe(tapEscaped(title))}$`, "m").test(tap);
 }
 
 /** TAP 里是否有一条以该标题失败的用例。 */
 function isRed(tap: string, title: string): boolean {
-  return new RegExp(`^not ok \\d+ - ${escapeRe(title)}`, "m").test(tap);
+  return new RegExp(`^not ok \\d+ - ${escapeRe(tapEscaped(title))}`, "m").test(tap);
 }
 
 function escapeRe(text: string): string {
@@ -6321,7 +6414,7 @@ function escapeRe(text: string): string {
 function failureBlock(tap: string, title: string): string {
   const lines = tap.split("\n");
   const start = lines.findIndex(
-    (line) => line.startsWith(`not ok `) && line.includes(`- ${title}`),
+    (line) => line.startsWith(`not ok `) && line.includes(`- ${tapEscaped(title)}`),
   );
   if (start < 0) return "";
   const end = lines.findIndex((line, index) => index > start && line.trimEnd() === "  ...");

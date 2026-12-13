@@ -291,6 +291,22 @@ test("破坏点跑器：失败块只吃到本用例结束，不吃下一条的 E
   );
 });
 
+test("破坏点跑器：# 开头的标题也能验红（TAP 标题要照 node 的口径转义）", () => {
+  // node 的 TAP reporter 把标题里的井号转义成井号前的反斜杠：标题以 # 开头时
+  // TAP 行是 `ok 1 - \#8：…`——不照它的口径转一遍，跑器就认不出（误判成「原本不是绿的」）。
+  const probe = probeFile([`test("#元测试：井号开头的那条", () => {`, `  assert.ok(true);`, `});`]);
+  const result = check({
+    feature: "元测试：井号标题",
+    file: probe.file,
+    from: "  assert.ok(true);",
+    to: "  assert.equal(1, 2);",
+    test: probe.file,
+    red: "#元测试：井号开头的那条",
+    why: "标题以 # 开头 ⇒ TAP 转义 ⇒ 跑器认不出 ⇒ 破坏点被误判成 bad-title",
+  });
+  assert.equal(result.outcome, "killed", `${result.outcome} — ${result.note}`);
+});
+
 test("破坏点跑器：抛错的变异给关键字也算 killed", () => {
   const probe = probeFile([`test("元测试：关键字那条", () => {`, `  assert.ok(true);`, `});`]);
   const result = check({

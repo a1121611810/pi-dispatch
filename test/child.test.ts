@@ -2250,7 +2250,8 @@ test("自检对质：先失败后跑通，末次结局为准", () => {
     '{"type":"tool_execution_start","toolCallId":"r1","toolName":"bash","args":{"command":"pnpm test"}}',
     '{"type":"tool_execution_end","toolCallId":"r1","toolName":"bash","isError":true}',
     '{"type":"tool_execution_start","toolCallId":"r2","toolName":"bash","args":{"command":"pnpm test"}}',
-    '{"type":"tool_execution_end","toolCallId":"r2","toolName":"bash","isError":false}',
+    // 末次跑通要有真实退出码：没有码 = 「跑通但没码」（不可判定），不能当兑现。
+    '{"type":"tool_execution_end","toolCallId":"r2","toolName":"bash","isError":false,"result":{"structuredContent":{"exit_code":0}}}',
   ].join("\n");
   const parsed = parseChildStream(stream);
   assert.equal(parsed.delivery.failedCommands, undefined, "跑通后失败记录要撤掉（空就不出这个键）");
