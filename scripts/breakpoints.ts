@@ -188,6 +188,25 @@ export const UNCOVERABLE: Uncovered[] = [
 // 可杀的语义在 budget.ts 的 `if (input.hard)`，由「预算：已经硬收过就一直是硬门」守。
 
 const CASES: Breakpoint[] = [
+  // ── TUI 默认关逐字节（返工） ──────────────────────────────────────────
+  {
+    feature: "TUI 默认关逐字节：纯 0.7.8 不加待审/暂停零计数",
+    file: "src/tui.ts",
+    from: '  const coord = review > 0 || paused > 0 ? `待审 ${review} · 暂停 ${paused} · ` : "";',
+    to: "  const coord = `待审 ${review} · 暂停 ${paused} · `;",
+    test: "test/tui.test.ts",
+    red: "tui：纯 0.7.8 路径不加待审/暂停零计数（逐字节保持原字符串）",
+    why: "默认关/纯 0.7.8 任务的状态栏被塞进待审 0 · 暂停 0，破坏 G14 逐字节基线",
+  },
+  {
+    feature: "TUI footer 默认关逐字节：不加待审/暂停零计数",
+    file: "src/tui.ts",
+    from: '  const coord = review > 0 || paused > 0 ? ` · 待审${review} · 暂停${paused}` : "";',
+    to: "  const coord = ` · 待审${review} · 暂停${paused}`;",
+    test: "test/tui.test.ts",
+    red: "tui：纯 0.7.8 路径不加待审/暂停零计数（逐字节保持原字符串）",
+    why: "默认关/纯 0.7.8 任务的状态栏被塞进待审 0 · 暂停 0，破坏 G14 逐字节基线",
+  },
   // ── 协调者 P3：并行闸 ─────────────────────────────────────────────────
   {
     feature: "P3：maxConcurrent 逻辑并发闸",

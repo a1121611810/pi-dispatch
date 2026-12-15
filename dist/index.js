@@ -6649,7 +6649,8 @@ function summaryLine(records) {
 	const flying = count(records, "running") + count(records, "stopping");
 	const review = count(records, "awaiting_review");
 	const paused = count(records, "paused");
-	return `派单｜在飞 ${flying} · 排队 ${count(records, "queued")} · 待审 ${review} · 暂停 ${paused} · 跑完 ${count(records, "succeeded")} · 失败 ${count(records, "failed")} · 取消 ${count(records, "canceled")} · 丢失 ${count(records, "lost")}`;
+	const coord = review > 0 || paused > 0 ? `待审 ${review} · 暂停 ${paused} · ` : "";
+	return `派单｜在飞 ${flying} · 排队 ${count(records, "queued")} · ` + coord + `跑完 ${count(records, "succeeded")} · 失败 ${count(records, "failed")} · 取消 ${count(records, "canceled")} · 丢失 ${count(records, "lost")}`;
 }
 /**
 * widget 行（≤10 行）；无在飞/排队时返回 undefined（全跑完即清）。
@@ -6681,7 +6682,7 @@ function renderStatusText(records, owner) {
 	const paused = count(mine, "paused");
 	if (flying + queued + review + paused === 0) return void 0;
 	const bad = count(mine, "failed") + count(mine, "lost");
-	const base = `派单 在飞${flying} · 排队${queued} · 待审${review} · 暂停${paused}`;
+	const base = `派单 在飞${flying} · 排队${queued}${review > 0 || paused > 0 ? ` · 待审${review} · 暂停${paused}` : ""}`;
 	return bad > 0 ? `${base} · 败/丢${bad}` : base;
 }
 /** 面板与 /steer 用同一个 owner 戳；不一致会互相看不见任务。 */

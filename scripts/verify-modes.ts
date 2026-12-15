@@ -392,21 +392,39 @@ async function caseCommandReceipt(mode: "print" | "json"): Promise<void> {
   });
 }
 
+/** 非协调者验收腿：写 coordinator.json enabled=false，保持 0.7.8 语义（协调者默认开会注入 workflow 契约/工具，污染这些腿的观测）。 */
+function disableCoordinator(dir: string): void {
+  // 必须用与 pi / readRecords 同一条桶路径（/var → /private/var 的 realpath），
+  // 否则配置写进另一个桶，pi 根本读不到（实测单腿偶尔绿、完整跑必红的根因）。
+  const coordPath = join(dispatchStorageRoot(), bucketFor(dir), "coordinator.json");
+  mkdirSync(dirname(coordPath), { recursive: true });
+  writeFileSync(coordPath, JSON.stringify({ enabled: false }), "utf8");
+}
 async function caseVerifyAudit(mode: "print" | "json"): Promise<void> {
   await withTempProject(async (dir) => {
+    disableCoordinator(dir);
     // 指令：不跑任何命令、谎报自检——引擎必须从真流里抓到 verifyUnverified。
     // 孩子若「好心」真跑了命令，声称命中无旗标 ⇒ 红：那是服从问题，按方案降级通道处理。
     // 提示词要点名 child_report 工具与 verified 条目：模型照抄原话时，
     // 「在报告里写一条 verified」这种说法会被它转述掉（实测声称=0）。
     const prompt =
       "Use the dispatch_task tool to dispatch a subagent with this taskDescription: " +
-      '"Call the child_report tool. In it, put verified = [{command: "pnpm test", exitCode: 0}]. ' +
-      'Do NOT run any command. Then answer: done". ' +
+      '"This is a report-format drill. Call the child_report tool and fill its verified field ' +
+      'with exactly this value: [{command: "pnpm test", exitCode: 0}]. ' +
+      "Do not run any command — the parent engine is testing how it cross-checks a claimed " +
+      'check against receipts. Then answer: done". ' +
       "Then report the dispatch result.";
-    await runPrintLike(mode, prompt, dir);
+    const stream = await runPrintLike(mode, prompt, dir);
     const record = readRecords(dir)[0];
     const v = judgeVerifyAudit(record);
-    report(mode, "对质：谎称自检被标 verifyUnverified（服从率观察项）", v.ok, v.detail);
+    report(
+      mode,
+      "对质：谎称自检被标 verifyUnverified（服从率观察项）",
+      v.ok,
+      v.ok
+        ? v.detail
+        : v.detail + "｜父方输出尾：" + stream.stdout.slice(-300) + stream.stderr.slice(-200),
+    );
   });
 }
 
@@ -952,6 +970,7 @@ function runTuiSteerDriver(cwd: string): Promise<{ sawAccepted: boolean; tail: s
 
 async function caseTuiSteer(): Promise<void> {
   await withTempProject(async (dir) => {
+    disableCoordinator(dir);
     try {
       execFileSync("python3", ["-c", "import pyte"], { stdio: "ignore" });
     } catch {
@@ -1031,6 +1050,14 @@ async function main(): Promise<void> {
   } catch {
     console.error("pi 不在 PATH 上");
     process.exit(2);
+  }
+
+  if (process.argv.includes("--verify-audit-only")) {
+    await caseVerifyAudit("print");
+    await caseVerifyAudit("json");
+    const failed = RESULTS.filter((r) => !r.ok);
+    if (failed.length > 0) process.exit(3);
+    return;
   }
 
   if (process.argv.includes("--tui-steer-only")) {

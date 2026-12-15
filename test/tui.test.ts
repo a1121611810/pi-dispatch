@@ -102,13 +102,13 @@ test("tui：在飞与排队给出汇总行和逐条行", () => {
   assert.match(lines[2]!, /#1111aaaa 在飞 读日志/);
   assert.match(lines[3]!, /#3333cccc 排队 写报告/);
   // 没有败/丢时 footer 是干净形态（不带败/丢后缀）
-  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队1 · 待审0 · 暂停0");
+  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队1");
   // 在飞 == 排队 时：和为 2（非零要显示），差为 0（漏了就当空闲清掉）
   const oneEach = [
     rec({ id: "5555eeee", status: "running", task: "一个", startedAt: 30 }),
     rec({ id: "6666ffff", status: "queued", task: "一个" }),
   ];
-  assert.equal(renderStatusText(oneEach, OWNER), "派单 在飞1 · 排队1 · 待审0 · 暂停0");
+  assert.equal(renderStatusText(oneEach, OWNER), "派单 在飞1 · 排队1");
 });
 
 test("tui：行内带预算到点与档位降级提示", () => {
@@ -221,6 +221,19 @@ test("tui：全部终态即清", () => {
   assert.equal(renderStatusText(records, OWNER), undefined);
 });
 
+test("tui：纯 0.7.8 路径不加待审/暂停零计数（逐字节保持原字符串）", () => {
+  const records = [
+    rec({ id: "1111aaaa", status: "running", task: "在飞的活" }),
+    rec({ id: "2222bbbb", status: "succeeded", task: "干完的活", startedAt: 1, finishedAt: 2 }),
+  ];
+  const lines = renderWidgetLines(records, OWNER);
+  assert.ok(lines);
+  assert.ok(!lines[0]!.includes("待审"), "汇总行不该出现待审计数");
+  assert.ok(!lines[0]!.includes("暂停"), "汇总行不该出现暂停计数");
+  assert.equal(lines[0], "派单｜在飞 1 · 排队 0 · 跑完 1 · 失败 0 · 取消 0 · 丢失 0");
+  // footer 同样不能塞零计数
+  assert.equal(renderStatusText(records, OWNER), "派单 在飞1 · 排队0");
+});
 test("tui：待审/暂停不计入清空——面板还在场且带计数", () => {
   const records = [
     rec({ id: "aaaa1111", status: "awaiting_review", task: "待审的活" }),
@@ -249,10 +262,10 @@ test("tui：footer 报败/丢合计", () => {
     rec({ id: "3333cccc", status: "failed", task: "翻", startedAt: 5, finishedAt: 8 }),
   ];
   // 1 running + 1 stopping = 在飞2；单个 failed 也要报（>0 不是 >1）
-  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队0 · 待审0 · 暂停0 · 败/丢1");
+  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队0 · 败/丢1");
   // 败与丢是相加不是相减：各有 1 个时合计 2
   records.push(rec({ id: "4444dddd", status: "lost", task: "丢", startedAt: 6, finishedAt: 9 }));
-  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队0 · 待审0 · 暂停0 · 败/丢2");
+  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队0 · 败/丢2");
 });
 
 test("tui：attach 订阅 registry——spawn 上面板，终态清面板", async () => {

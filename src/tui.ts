@@ -62,9 +62,11 @@ function summaryLine(records: readonly TaskRecord[]): string {
   const flying = count(records, "running") + count(records, "stopping");
   const review = count(records, "awaiting_review");
   const paused = count(records, "paused");
+  // 纯 0.7.8（没有待审/暂停记录）时逐字节保持原字符串；只有协调者状态真出现才加计数。
+  const coord = review > 0 || paused > 0 ? `待审 ${review} · 暂停 ${paused} · ` : "";
   return (
     `派单｜在飞 ${flying} · 排队 ${count(records, "queued")} · ` +
-    `待审 ${review} · 暂停 ${paused} · ` +
+    coord +
     `跑完 ${count(records, "succeeded")} · 失败 ${count(records, "failed")} · ` +
     `取消 ${count(records, "canceled")} · 丢失 ${count(records, "lost")}`
   );
@@ -118,7 +120,9 @@ export function renderStatusText(
   const paused = count(mine, "paused");
   if (flying + queued + review + paused === 0) return undefined;
   const bad = count(mine, "failed") + count(mine, "lost");
-  const base = `派单 在飞${flying} · 排队${queued} · 待审${review} · 暂停${paused}`;
+  // 纯 0.7.8（没有待审/暂停记录）时逐字节保持原字符串，不给所有用户塞零计数。
+  const coord = review > 0 || paused > 0 ? ` · 待审${review} · 暂停${paused}` : "";
+  const base = `派单 在飞${flying} · 排队${queued}${coord}`;
   return bad > 0 ? `${base} · 败/丢${bad}` : base;
 }
 
