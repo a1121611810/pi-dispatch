@@ -3,12 +3,15 @@
 // 依赖方向：只用 budget-types 这一个叶子，不依赖任何实现模块。
 
 import type { UsageBudget } from "./budget-types.ts";
+import type { CoordinatorSnapshot } from "./coordinator-types.ts";
 
 /** 任务状态。四个终态哪儿也去不了。 */
 export type TaskStatus =
   | "queued"
   | "running"
   | "stopping"
+  | "awaiting_review"
+  | "paused"
   | "succeeded"
   | "failed"
   | "canceled"
@@ -26,6 +29,8 @@ export const TASK_STATUSES = [
   "queued",
   "running",
   "stopping",
+  "awaiting_review",
+  "paused",
   "succeeded",
   "failed",
   "canceled",
@@ -82,6 +87,10 @@ export interface DispatchInput {
    * 未知 id 受理时拒单；依赖失败 / 取消 / lost ⇒ 本任务转 canceled 并写明 stopReason。
    */
   dependsOn?: string[];
+  /** 协调者给的验收标准清单（执行者自拆步骤，父方只给目标与 done_when）。 */
+  doneWhen?: string[];
+  /** 受理时钉死的协调者配置快照；没有 = 走 0.7.8 直接终态。 */
+  coordinator?: CoordinatorSnapshot;
 }
 
 /** 安检不过时的理由。 */

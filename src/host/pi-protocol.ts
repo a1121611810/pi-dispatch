@@ -11,6 +11,7 @@ import { BLACKBOARD_READ, BLACKBOARD_WRITE } from "../core/blackboard.ts";
 import {
   CHILD_REPORT_TOOL_NAME,
   CONTRACT_BLOCK,
+  WORKFLOW_CONTRACT_BLOCK,
   buildUserMessage,
   normalizeReport,
 } from "../core/child-contract.ts";
@@ -124,6 +125,12 @@ export interface BuildArgvOptions {
   piVersion?: string;
   /** pi 可执行文件。默认走 PATH 里的 pi。 */
   piPath?: string;
+  /** 协调者首轮：把 session 落在这个目录（省略 --no-session）。 */
+  sessionDir?: string;
+  /** 协调者续跑轮：恢复这个 session 文件（与 sessionDir 互斥）。 */
+  resumeSessionFile?: string;
+  /** 协调者模式：追加 workflow 契约块。 */
+  workflowEnabled?: boolean;
 }
 
 /**
@@ -170,8 +177,22 @@ function versionAtLeast(piVersion: string | undefined, major: number, minor: num
  *   user message 放最后          playbook + 任务 + why + 隔离契约（变的内容不进系统提示词）
  */
 export function buildPiArgv(options: BuildArgvOptions): string[] {
-  const argv = [nonEmpty(options.piPath) ?? "pi", "-p", "--no-session", "--mode", "json"];
-  argv.push("--append-system-prompt", CONTRACT_BLOCK);
+  // 默认关路径逐字节不变：-p --no-session --mode json。
+  // 协调者首轮用 --session-dir；续跑轮用 --session <file>；两者都不带 --no-session。
+  const pi = nonEmpty(options.piPath) ?? "pi";
+  const resume = nonEmpty(options.resumeSessionFile);
+  const sessionDir = nonEmpty(options.sessionDir);
+  let argv: string[];
+  if (resume) argv = [pi, "--session", resume, "-p", "--mode", "json"];
+  else if (sessionDir) argv = [pi, "-p", "--mode", "json", "--session-dir", sessionDir];
+  else argv = [pi, "-p", "--no-session", "--mode", "json"];
+  argv.push(
+    "--append-system-prompt",
+    options.workflowEnabled
+      ? `${CONTRACT_BLOCK}
+${WORKFLOW_CONTRACT_BLOCK}`
+      : CONTRACT_BLOCK,
+  );
   // 减量：砍自动发现带进孩子的宿主面散文与技能
   argv.push("--no-extensions", "--no-skills");
   // 回执工具：把本扩展自己装进孩子（显式 -e 不受 --no-extensions 影响）
@@ -256,6 +277,9 @@ interface StreamAcc {
   toolOpen: number;
   /** pi 给孩子声明的工具名（system 消息的 sections.tools） */
   declaredTools: string[];
+  /** session 头事件（协调者续跑要用）：id + cwd。 */
+  sessionId: string | undefined;
+  sessionCwd: string | undefined;
   queuedSteers: Array<{ seq: number; line: number }>;
   deliveredSteers: Array<{ seq: number; line: number }>;
   seenSteers: Array<{ seq: number; line: number }>;
@@ -308,6 +332,9 @@ interface StreamEvent {
   /** 工具调用 id：start 与 end 带同一个值，用来把「发起」和「成败」配成一对 */
   toolCallId?: string;
   steering?: unknown;
+  /** session 头事件：{type:"session",id,cwd}。 */
+  id?: string;
+  cwd?: string;
 }
 
 function emptyStreamAcc(limits: ReceiptLimits): StreamAcc {
@@ -329,6 +356,8 @@ function emptyStreamAcc(limits: ReceiptLimits): StreamAcc {
     malformed: 0,
     toolOpen: 0,
     declaredTools: [],
+    sessionId: undefined,
+    sessionCwd: undefined,
     queuedSteers: [],
     deliveredSteers: [],
     seenSteers: [],
@@ -717,6 +746,12 @@ function parseLine(line: string): StreamEvent | undefined {
  */
 /** 一个事件怎么进累积器：分支与顺序照旧，只是从循环里挪出来给增量解析器复用。 */
 function consumeEvent(event: StreamEvent, acc: StreamAcc, lineNo: number): void {
+  if (event.type === "session") {
+    // session 头事件：协调者据此认出 session id 与 cwd（用于落账与续跑校验）。
+    if (typeof event.id === "string" && event.id !== "") acc.sessionId = event.id;
+    if (typeof event.cwd === "string" && event.cwd !== "") acc.sessionCwd = event.cwd;
+    return;
+  }
   if (event.type === "queue_update") {
     takeSteerEvent(event, acc, lineNo);
     return;
@@ -794,6 +829,8 @@ function finishAcc(acc: StreamAcc): ParsedChildStream {
         : {}),
     },
     declaredTools: acc.declaredTools,
+    ...(acc.sessionId !== undefined ? { sessionId: acc.sessionId } : {}),
+    ...(acc.sessionCwd !== undefined ? { sessionCwd: acc.sessionCwd } : {}),
     steerEvidence: evidenceOf(acc),
   };
 }

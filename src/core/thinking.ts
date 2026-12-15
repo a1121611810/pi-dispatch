@@ -38,6 +38,21 @@ export function supportedThinkingLevels(model: ThinkingModelInfo): string[] {
 }
 
 /**
+ * 执行者默认档：取模型支持的**最低思考档**，但不被 off 截胡（坑 5 / C1）。
+ * deepseek-flash 的 thinkingLevelMap 是 minimal:null / off:"none" / low:"low"——
+ * supported[0] 会是 off，与「最低可用思考档」的直觉冲突。规则：
+ *   ① 先在 minimal..max（真正在思考的档）里取 cost 序最小的一档；
+ *   ② 一个思考档都没有 ⇒ 退 off（非思考模型 / 全关的模型）；
+ *   ③ 查不到模型 ⇒ 返回 undefined（调用方不校验、原样透传）。
+ */
+export function lowestThinkingLevel(model: ThinkingModelInfo | undefined): string | undefined {
+  if (!model) return undefined;
+  const supported = supportedThinkingLevels(model);
+  const thinking = supported.filter((level) => level !== "off");
+  return thinking[0] ?? supported[0] ?? undefined;
+}
+
+/**
  * 在目录里找模型：provider/id 精确命中；裸 id 唯一命中也算。
  * 命中不了（或裸 id 撞多个）⇒ undefined ⇒ 不校验、原样透传。
  */

@@ -4,6 +4,7 @@
 
 import type { BudgetReceipt } from "./budget-types.ts";
 import type { CacheObservation } from "./cache-metrics.ts";
+import type { CoordinatorSnapshot, ReviewRecord } from "./coordinator-types.ts";
 import type {
   ChildDelivery,
   ChildReport,
@@ -99,6 +100,16 @@ export interface TaskRecord {
   category?: string;
   /** playbook 注入回执（只在实际注入了 playbook 时出现） */
   playbook?: PlaybookReceipt;
+  // ── 协调者模式（只在受理快照存在时出现，默认关时 Object.keys 不变）──
+  coordinator?: CoordinatorSnapshot;
+  doneWhen?: string[];
+  /** 当前轮次：每打回 / 恢复一次 +1。 */
+  round?: number;
+  sessionId?: string;
+  /** 续跑用的 session 文件（限受管目录内）。 */
+  sessionFile?: string;
+  workflowPath?: string;
+  reviewHistory?: ReviewRecord[];
 }
 
 /** 跑完之后的完整结果。 */

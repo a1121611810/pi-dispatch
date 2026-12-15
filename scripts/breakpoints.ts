@@ -188,6 +188,61 @@ export const UNCOVERABLE: Uncovered[] = [
 // 可杀的语义在 budget.ts 的 `if (input.hard)`，由「预算：已经硬收过就一直是硬门」守。
 
 const CASES: Breakpoint[] = [
+  // ── 协调者 P0：协议与状态机底座 ─────────────────────────────────────────
+  {
+    feature: "C1：最低思考档不被 off 截胡",
+    file: "src/core/thinking.ts",
+    from: "  return thinking[0] ?? supported[0] ?? undefined;",
+    to: "  return supported[0] ?? thinking[0] ?? undefined;",
+    test: "test/coordinator.test.ts",
+    red: "C1：deepseek-flash 最低思考档落 low，不被 off 截胡",
+    why: "supported[0] 是 off ⇒ deepseek-flash 默认档错落到 off",
+  },
+  {
+    feature: "协调者 argv：默认关仍是 --no-session",
+    file: "src/host/pi-protocol.ts",
+    from: '  else argv = [pi, "-p", "--no-session", "--mode", "json"];',
+    to: '  else argv = [pi, "-p", "--mode", "json"];',
+    test: "test/coordinator.test.ts",
+    red: "argv：默认关仍是 -p --no-session --mode json（G14 基线）",
+    why: "默认关路径丢了 --no-session ⇒ 非协调者任务也落盘，0.7.8 基线破",
+  },
+  {
+    feature: "协调者 argv：续跑轮用 --session",
+    file: "src/host/pi-protocol.ts",
+    from: '  if (resume) argv = [pi, "--session", resume, "-p", "--mode", "json"];',
+    to: '  if (resume) argv = [pi, "-p", "--no-session", "--mode", "json"];',
+    test: "test/coordinator.test.ts",
+    red: "argv：续跑轮用 --session <file>，不带 --session-dir",
+    why: "续跑丢了 --session ⇒ 打回后开新 session，上下文不续",
+  },
+  {
+    feature: "session 头事件解析出 id",
+    file: "src/host/pi-protocol.ts",
+    from: '    if (typeof event.id === "string" && event.id !== "") acc.sessionId = event.id;',
+    to: '    if (false && typeof event.id === "string") acc.sessionId = event.id;',
+    test: "test/coordinator.test.ts",
+    red: "session 头事件：解析出 id 与 cwd（首轮续跑的依据）",
+    why: "session id 漏解析 ⇒ 引擎拿不到 sessionFile，续跑断链",
+  },
+  {
+    feature: "workflow：退出把 active 叶子降 paused",
+    file: "src/core/workflow.ts",
+    from: '      if (node.status !== "active" || hasActiveChild(node, nodes)) return node;',
+    to: "      if (false) return node;",
+    test: "test/coordinator.test.ts",
+    red: "workflow：重放恢复树，active 叶子退出后降 paused",
+    why: "退出不降 paused ⇒ 座位已释放但时间线还显示在飞",
+  },
+  {
+    feature: "workflow：超 64 KiB 截断并标 clipped",
+    file: "src/core/workflow.ts",
+    from: '  if (Buffer.byteLength(line, "utf8") <= maxBytes) return line;',
+    to: "  if (true) return line;",
+    test: "test/coordinator.test.ts",
+    red: "workflow：单条事件超 64 KiB 截断 note/title 并标 clipped",
+    why: "超大事件不截 ⇒ 一条日志撑爆父方上下文",
+  },
   // ── 判词基线（scripts/verdict-baseline.ts） ─────────────────────────────
   {
     feature: "基线真值：谎报成功要段级证据（收据证明某段真挂了）",

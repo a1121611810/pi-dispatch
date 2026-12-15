@@ -127,6 +127,12 @@ export interface ChildLaunchRequest {
   allowScripts?: boolean;
   isolation?: Isolation;
   blackboard?: boolean;
+  /** 协调者首轮：session 落盘目录。 */
+  sessionDir?: string;
+  /** 协调者续跑：恢复的 session 文件。 */
+  resumeSessionFile?: string;
+  /** 协调者模式：追加 workflow 契约块。 */
+  workflowEnabled?: boolean;
 }
 
 /**

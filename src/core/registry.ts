@@ -19,8 +19,11 @@ const STEER_ORDER: Readonly<Record<SteerState, number>> = {
 
 const ALLOWED_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
   queued: ["running", "canceled", "lost"],
-  running: ["stopping", "succeeded", "failed", "lost"],
-  stopping: ["succeeded", "canceled", "failed", "lost"],
+  running: ["stopping", "awaiting_review", "succeeded", "failed", "lost"],
+  stopping: ["paused", "succeeded", "canceled", "failed", "lost"],
+  // 协调者：正常退出进待审；redo 回 running（round+1 重新排队）；pass 终态。
+  awaiting_review: ["running", "succeeded", "paused", "canceled", "lost"],
+  paused: ["running", "canceled", "lost"],
   succeeded: [],
   failed: [],
   canceled: [],

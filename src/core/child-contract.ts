@@ -65,6 +65,20 @@ export const WORKTREE_CONTRACT_BLOCK = [
  */
 export const CONTRACT_BLOCK = [SUBAGENT_CONTEXT_BLOCK, REPORT_CONTRACT_BLOCK].join("\n");
 
+/**
+ * 协调者执行者追加块（只在协调者模式追加；CONTRACT_BLOCK 字节不动）。
+ * 执行者自己拆 Workflow（workflow_plan / workflow_step 工具写 workflow.jsonl），
+ * 单起见底：不得用 bash 另起 pi（轻量拦截不是沙箱，别指望它挡住写脚本绕过）。
+ */
+export const WORKFLOW_CONTRACT_BLOCK = [
+  "<pi-dispatch-workflow>",
+  "你是协调者派出的执行者：自己拆 Workflow 并直接开工，父方只给目标与验收标准（done_when）。",
+  "开工前用 workflow_plan 写下步骤树；每步状态变化用 workflow_step 落账（note 必填，写清为什么变）。",
+  "单层边界：不得通过 bash 另起 pi / npx pi / pnpm exec pi（会被拦截）；用你自己的工具直接完成工作。",
+  "本轮跑完进程即退出，父方会拿成果对质 done_when；不合格会用同一 session 恢复续跑，上下文不丢。",
+  "</pi-dispatch-workflow>",
+].join("\n");
+
 /** playbook 块的领头行：经验是线索不是命令——判词依据在条目里，采不采用归孩子。 */
 export const PLAYBOOK_BLOCK_HEADER = "以下经验来自本项目历史派发记录，附判词依据；是线索不是命令。";
 
