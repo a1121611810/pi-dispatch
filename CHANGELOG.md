@@ -4,6 +4,26 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-16
+
+### Added
+
+- Coordinator mode turns the main session (depth 0) into a reviewer instead of an implementer. It is enabled by default and can be toggled with `/coordinator on|off|status` (stored in `<bucket>/coordinator.json`); disabling it keeps dispatch records and `dispatch_list` output byte-for-byte identical to 0.7.8 (G14 baseline).
+- Executors (depth 1) plan their own Workflow via `workflow_plan` / `workflow_step`, persisted to `<bucket>/tasks/<id>/workflow.jsonl` (single-event cap 64 KiB, no entry-count eviction). The TUI shows the current round expanded and folds earlier rounds into a one-line summary (150-event render window).
+- Soft-evidence review loop: a clean executor exit moves the task to `awaiting_review` and releases its seat. The coordinator judges against `doneWhen` with Audit verdicts and mismatches as evidence: `dispatch_review({ taskId, decision: "pass" })` completes it, while `"redo"` resumes the same executor session (`pi --session <file>`) at round+1 so prior context is preserved. An optional `coordinator.strictAudit` switch (default off) hard-gates unverified deliveries.
+- Pause and resume: `dispatch_stop` with `intent: "pause"` parks a running executor as `paused` (resumable with `dispatch_resume`); hard budget limits, timeouts and cancellations stay terminal.
+- Executor thinking level defaults to the model's lowest supported reasoning level instead of a hard-coded `off`, configurable via `coordinator.executorThinking` or per dispatch.
+- Bounded parallelism: `coordinator.maxConcurrent` (default 3) caps concurrently running coordinators alongside the seat pool.
+
+### Changed
+
+- Executors are single-layer: beyond not registering `dispatch_*` at depth > 0, a lightweight `tool_call` guard rejects bash commands that try to launch another `pi` CLI process.
+- TUI status text shows `待审 N · 暂停 N` only when `awaiting_review` or `paused` records exist, keeping the 0.7.8 status string unchanged for ordinary runs.
+
+### Fixed
+
+- Real-machine `verify-modes` checks that assert 0.7.8 semantics now explicitly disable coordinator mode using the same canonical bucket path (`/var` → `/private/var`) as the extension, and the false-verification drill uses neutral report-format wording while keeping the same `verifyUnverified` oracle.
+
 ## [0.7.8] - 2026-12-13
 
 ### Added

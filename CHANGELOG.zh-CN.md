@@ -5,6 +5,26 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.8.0] - 2026-12-16
+
+### 新增
+
+- 协调者模式：主会话（depth 0）转为审阅者而非实现者。默认开启，可用 `/coordinator on|off|status` 切换（写入 `<bucket>/coordinator.json`）；关闭后派发记录与 `dispatch_list` 序列化与 0.7.8 逐字节一致（G14 冻结基线）。
+- 执行者（depth 1）通过 `workflow_plan` / `workflow_step` 自拆 Workflow，落盘到 `<bucket>/tasks/<id>/workflow.jsonl`（单条事件上限 64 KiB，不按条数硬删）；TUI 默认展开当前轮、历史轮折叠成一行摘要（渲染窗口 150 条）。
+- 软证据审核闭环：执行者正常退出进入 `awaiting_review` 并释放座位；协调者对照 `doneWhen`，把 Audit 判词与 mismatch 作为证据输入——`dispatch_review({ taskId, decision: "pass" })` 结案，`"redo"` 用 `pi --session <file>` 在原会话第 round+1 轮续跑，不丢上下文。可选 `coordinator.strictAudit`（默认关）开启非 verified 硬门禁。
+- 暂停与恢复：`dispatch_stop` 带 `intent: "pause"` 把在飞执行者停到 `paused`，可用 `dispatch_resume` 续跑；预算硬顶、超时与取消仍为终态。
+- 执行者思考等级默认取当前模型支持的最低档，不写死 `off`，可用 `coordinator.executorThinking` 或单张派发覆盖。
+- 有界并行：`coordinator.maxConcurrent`（默认 3）与座位池共同约束并发执行者数量。
+
+### 变更
+
+- 单层边界：depth > 0 不注册 `dispatch_*` 之外，新增轻量 `tool_call` 拦截，拒绝在 bash 里另起 `pi` CLI 子进程（字符串检查，非重型沙箱）。
+- TUI 状态栏仅在存在 `awaiting_review` 或 `paused` 记录时显示 `待审 N · 暂停 N`，普通运行保持 0.7.8 原字符串。
+
+### 修复
+
+- 真机 `verify-modes` 中验证 0.7.8 语义的用例改用与扩展一致的规范桶路径（`/var` → `/private/var`）显式关闭协调者；谎报自检演练改用中性的报告格式演练措辞，`verifyUnverified` 判据保持不变。
+
 ## [0.7.8] - 2026-12-13
 
 ### 新增
