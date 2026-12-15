@@ -88,6 +88,26 @@ tool calls are not interrupted. Up to 4096 characters per message, 16 messages p
 with atomic writes, compressed archives, and restore on restart. A dispatch rejected before it is
 assigned an id — by a gate, or by the one-shot capacity check — leaves no record.
 
+## Coordinator mode
+
+Coordinator mode turns the main session (depth 0) into a reviewer instead of an implementer. Enable
+it with `/coordinator on` (writes `<bucket>/coordinator.json`; `status` / `off` also available).
+It is **off for every dispatch that was already accepted** — the switch only affects new ones; a
+disabled bucket keeps the 0.7.8 wire format byte-for-byte.
+
+With it on, each dispatch is a short-lived executor (depth 1): the child writes its own Workflow to
+`<bucket>/tasks/<id>/workflow.jsonl` via `workflow_plan` / `workflow_step`, and the parent gives
+only a goal plus `doneWhen`. A clean exit moves the task to `awaiting_review` (seat released, no
+child left resident); the coordinator judges against `doneWhen` with Audit evidence:
+`dispatch_review({ taskId, decision: "pass" })` finishes it, while `redo` resumes the **same
+session** with `pi --session <file>` at round+1, so context is not lost. `dispatch_stop` with
+`intent: "pause"` moves a task to `paused` (resumable via `dispatch_resume`); budget hard limits,
+timeouts and cancel never do. Thinking level defaults to the model's lowest supported reasoning
+level (configurable with `coordinator.executorThinking` or per-task), not a hard-coded `off`.
+Executors are single-layer: a lightweight `tool_call` guard blocks bash from launching another
+`pi` (a string check, not a sandbox). Parallelism is bounded by both the seat pool and
+`coordinator.maxConcurrent` (default 3).
+
 ## Learn
 
 Dispatch is a loop with three verbs: **dispatch** work, **inspect** the records, **learn** from

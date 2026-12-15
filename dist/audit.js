@@ -2769,6 +2769,14 @@ const REPORT_CONTRACT_BLOCK = [
 	"</pi-dispatch-worktree>"
 ].join("\n");
 [SUBAGENT_CONTEXT_BLOCK, REPORT_CONTRACT_BLOCK].join("\n");
+[
+	"<pi-dispatch-workflow>",
+	"你是协调者派出的执行者：自己拆 Workflow 并直接开工，父方只给目标与验收标准（done_when）。",
+	"开工前用 workflow_plan 写下步骤树；每步状态变化用 workflow_step 落账（note 必填，写清为什么变）。",
+	"单层边界：不得通过 bash 另起 pi / npx pi / pnpm exec pi（会被拦截）；用你自己的工具直接完成工作。",
+	"本轮跑完进程即退出，父方会拿成果对质 done_when；不合格会用同一 session 恢复续跑，上下文不丢。",
+	"</pi-dispatch-workflow>"
+].join("\n");
 /**
 * prompt 通道：从最终文本抠最后一个 fenced JSON 块；解析失败或没有 = none。
 * 三种通道：tool / prompt-json / none——不要合并。
@@ -2870,6 +2878,8 @@ function emptyStreamAcc(limits) {
 		malformed: 0,
 		toolOpen: 0,
 		declaredTools: [],
+		sessionId: void 0,
+		sessionCwd: void 0,
 		queuedSteers: [],
 		deliveredSteers: [],
 		seenSteers: [],
@@ -3169,6 +3179,11 @@ function parseLine(line) {
 */
 /** 一个事件怎么进累积器：分支与顺序照旧，只是从循环里挪出来给增量解析器复用。 */
 function consumeEvent(event, acc, lineNo) {
+	if (event.type === "session") {
+		if (typeof event.id === "string" && event.id !== "") acc.sessionId = event.id;
+		if (typeof event.cwd === "string" && event.cwd !== "") acc.sessionCwd = event.cwd;
+		return;
+	}
 	if (event.type === "queue_update") {
 		takeSteerEvent(event, acc, lineNo);
 		return;
@@ -3228,6 +3243,8 @@ function finishAcc(acc) {
 			...acc.lostToolCall || danglingToolCall || acc.sink.toolCallsTruncated ? { toolCallsTruncated: true } : {}
 		},
 		declaredTools: acc.declaredTools,
+		...acc.sessionId !== void 0 ? { sessionId: acc.sessionId } : {},
+		...acc.sessionCwd !== void 0 ? { sessionCwd: acc.sessionCwd } : {},
 		steerEvidence: evidenceOf(acc)
 	};
 }

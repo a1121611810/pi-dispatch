@@ -781,6 +781,7 @@ saw_clear = False
 clear_streak = 0
 sent_prompt = False
 sent_cr = False
+sent_review = False
 tail = b""
 start = time.time()
 while time.time() - start < 150:
@@ -804,6 +805,14 @@ while time.time() - start < 150:
     text = "\n".join(screen.display)
     if "派单" in text and "在飞" in text:
         saw_widget = True
+    # 协调者模式：跑完进 awaiting_review，待审也占面板。检测到待审后自动审核通过，
+    # 让任务进终态、面板清空——这一步替代旧语义里的「孩子跑完自己清」。
+    if saw_widget and not sent_review and "待审 1" in text and "在飞 0" in text:
+        os.write(master, b"Use dispatch_review to pass the awaiting_review task (decision pass).")
+        sent_review = True
+    if sent_review and "待审" in text and "在飞 0" in text:
+        # 审核命令发出后再补一次回车提交
+        os.write(master, b"\r")
     if saw_widget:
         clear_streak = clear_streak + 1 if "派单" not in text else 0
         if clear_streak >= 3:
@@ -983,8 +992,10 @@ async function caseTuiDispatch(): Promise<void> {
       report("tui", "跑完面板即清", true, "跳过：python3 缺 pyte（pip3 install pyte）", true);
       return;
     }
+    // 协调者模式下跑完进 awaiting_review（待审也占面板，坑 2）——要测「跑完即清」
+    // 就得让模型审核通过：派发后立刻 dispatch_review(pass)，任务进终态、面板清空。
     const prompt =
-      'Use the dispatch_task tool with taskDescription "Say hi". Report the taskId it returned.';
+      'Use dispatch_task with taskDescription "Say hi". Then immediately call dispatch_review with the returned taskId and decision "pass".';
     const result = await runTuiDriver(dir, prompt);
     report(
       "tui",

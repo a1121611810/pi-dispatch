@@ -1292,6 +1292,19 @@ const WORKTREE_CONTRACT_BLOCK = [
 * 变的部分（why / 隔离契约）全在 user message 里——系统提示词恒定 ⇒ 跨子代理共享同一段前缀。
 */
 const CONTRACT_BLOCK = [SUBAGENT_CONTEXT_BLOCK, REPORT_CONTRACT_BLOCK].join("\n");
+/**
+* 协调者执行者追加块（只在协调者模式追加；CONTRACT_BLOCK 字节不动）。
+* 执行者自己拆 Workflow（workflow_plan / workflow_step 工具写 workflow.jsonl），
+* 单起见底：不得用 bash 另起 pi（轻量拦截不是沙箱，别指望它挡住写脚本绕过）。
+*/
+const WORKFLOW_CONTRACT_BLOCK = [
+	"<pi-dispatch-workflow>",
+	"你是协调者派出的执行者：自己拆 Workflow 并直接开工，父方只给目标与验收标准（done_when）。",
+	"开工前用 workflow_plan 写下步骤树；每步状态变化用 workflow_step 落账（note 必填，写清为什么变）。",
+	"单层边界：不得通过 bash 另起 pi / npx pi / pnpm exec pi（会被拦截）；用你自己的工具直接完成工作。",
+	"本轮跑完进程即退出，父方会拿成果对质 done_when；不合格会用同一 session 恢复续跑，上下文不丢。",
+	"</pi-dispatch-workflow>"
+].join("\n");
 /** playbook 块的领头行：经验是线索不是命令——判词依据在条目里，采不采用归孩子。 */
 const PLAYBOOK_BLOCK_HEADER = "以下经验来自本项目历史派发记录，附判词依据；是线索不是命令。";
 /**
@@ -1369,6 +1382,235 @@ function normalizeUsage(usage) {
 		if (typeof value === "number" && Number.isFinite(value)) out[field] = value;
 	}
 	return Object.keys(out).length > 0 ? out : void 0;
+}
+// src/core/thinking.ts
+/** 成本序：越往后越贵。xhigh ≈ max（两者预算相同）。 */
+const COST_ORDER = [
+	"off",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max"
+];
+/**
+* 这个模型支持哪些档位（pi 的 getSupportedThinkingLevels 口径）。
+*   reasoning=false ⇒ 只有 off；
+*   thinkingLevelMap[档位] === null ⇒ 不支持；
+*   xhigh / max 缺键 ⇒ 也不支持（模型压根没提这一档）。
+*/
+function supportedThinkingLevels(model) {
+	if (!model.reasoning) return ["off"];
+	return COST_ORDER.filter((level) => {
+		const mapped = model.thinkingLevelMap?.[level];
+		if (mapped === null) return false;
+		if (level === "xhigh" || level === "max") return mapped !== void 0;
+		return true;
+	});
+}
+/**
+* 执行者默认档：取模型支持的**最低思考档**，但不被 off 截胡（坑 5 / C1）。
+* deepseek-flash 的 thinkingLevelMap 是 minimal:null / off:"none" / low:"low"——
+* supported[0] 会是 off，与「最低可用思考档」的直觉冲突。规则：
+*   ① 先在 minimal..max（真正在思考的档）里取 cost 序最小的一档；
+*   ② 一个思考档都没有 ⇒ 退 off（非思考模型 / 全关的模型）；
+*   ③ 查不到模型 ⇒ 返回 undefined（调用方不校验、原样透传）。
+*/
+function lowestThinkingLevel(model) {
+	if (!model) return void 0;
+	const supported = supportedThinkingLevels(model);
+	return supported.filter((level) => level !== "off")[0] ?? supported[0] ?? void 0;
+}
+/**
+* 在目录里找模型：provider/id 精确命中；裸 id 唯一命中也算。
+* 命中不了（或裸 id 撞多个）⇒ undefined ⇒ 不校验、原样透传。
+*/
+function findThinkingModel(catalog, reference) {
+	if (!reference) return void 0;
+	const exact = catalog.find((m) => `${m.provider}/${m.id}` === reference);
+	if (exact) return exact;
+	const hits = catalog.filter((m) => m.id === reference);
+	if (hits.length === 1) return hits[0];
+	if (hits.length > 1) return void 0;
+}
+/** 档位在成本序里的下标；不在序里（认不出的档位）当最贵（不许升）。 */
+function costIndex(level) {
+	const index = COST_ORDER.indexOf(level);
+	return index < 0 ? COST_ORDER.length - 1 : index;
+}
+/**
+* 降级目标：比请求档位更便宜（或同价）里最贵的一档。
+* 规则：先试 low；low 不可用退 off；再不行取目录里最便宜的一档。
+* 例外：请求档位本身比 low 还便宜（off / minimal）时，不能「降级」反而更贵。
+*/
+function downgradeTarget(supported, requested) {
+	const requestedIndex = costIndex(requested);
+	const cheaper = supported.filter((level) => costIndex(level) <= requestedIndex);
+	if (cheaper.length === 0) return supported[0] ?? "off";
+	if (cheaper.includes("low")) return "low";
+	if (cheaper.includes("off")) return "off";
+	return cheaper[0];
+}
+/**
+* 解析思考档位。
+* 请求档位没给 ⇒ 不拼后缀（沿用会话默认），不擅自替父方降档。
+* 模型不在目录里 ⇒ 原样透传（modelKnown: false）。
+*/
+function resolveThinkingLevel(args) {
+	const requested = args.requested?.trim() || void 0;
+	if (!requested) return {
+		adjusted: false,
+		modelKnown: args.model !== void 0,
+		reason: "没给档位 ⇒ 沿用会话默认"
+	};
+	const model = args.model;
+	if (!model) return {
+		requested,
+		effective: requested,
+		adjusted: false,
+		modelKnown: false,
+		reason: "模型不在目录里 ⇒ 未校验，原样发"
+	};
+	if (!model.reasoning) return {
+		requested,
+		effective: "off",
+		adjusted: requested !== "off",
+		modelKnown: true,
+		reason: "该模型不支持思考 ⇒ off"
+	};
+	const supported = supportedThinkingLevels(model);
+	if (supported.includes(requested)) return {
+		requested,
+		effective: requested,
+		adjusted: false,
+		modelKnown: true,
+		reason: "模型支持该档"
+	};
+	if (!COST_ORDER.includes(requested)) {
+		const effective = downgradeTarget(supported, requested);
+		return {
+			requested,
+			effective,
+			adjusted: effective !== requested,
+			modelKnown: true,
+			reason: `认不出的档位 ${requested} ⇒ 降到 ${effective}`
+		};
+	}
+	if (model.thinkingLevelMap?.[requested] === null) {
+		const effective = downgradeTarget(supported, requested);
+		return {
+			requested,
+			effective,
+			adjusted: effective !== requested,
+			modelKnown: true,
+			reason: `该模型没有 ${requested} 档（thinkingLevelMap=null）⇒ 降到 ${effective}`
+		};
+	}
+	const nearest = nearestLevel(supported, requested);
+	return {
+		requested,
+		effective: nearest,
+		adjusted: nearest !== requested,
+		modelKnown: true,
+		reason: `该模型没有 ${requested} 档 ⇒ 按 pi 口径落到 ${nearest}`
+	};
+}
+/** 最接近的一档：先往更便宜的找，再往更贵的找（pi 的 clamp 口径）。 */
+function nearestLevel(supported, requested) {
+	const requestedIndex = costIndex(requested);
+	for (let i = requestedIndex; i < COST_ORDER.length; i++) {
+		const candidate = COST_ORDER[i];
+		if (supported.includes(candidate)) return candidate;
+	}
+	for (let i = requestedIndex - 1; i >= 0; i--) {
+		const candidate = COST_ORDER[i];
+		if (supported.includes(candidate)) return candidate;
+	}
+	return supported[0] ?? "off";
+}
+// src/core/coordinator-policy.ts
+const DEFAULT_COORDINATOR_CONFIG = {
+	enabled: true,
+	strictAudit: false,
+	steerMode: "immediate",
+	maxConcurrent: 3,
+	timelineWindow: 150,
+	maxEventBytes: 65536
+};
+function clampInt(value, min, max, fallback) {
+	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+	return Math.min(max, Math.max(min, Math.trunc(value)));
+}
+function parseCoordinatorConfig(raw) {
+	let parsed = raw;
+	const errors = [];
+	if (typeof raw === "string") try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return {
+			config: { ...DEFAULT_COORDINATOR_CONFIG },
+			errors: ["配置不是合法 JSON"]
+		};
+	}
+	const obj = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+	if (parsed !== null && (typeof parsed !== "object" || Array.isArray(parsed))) errors.push("配置顶层不是对象");
+	const config = { ...DEFAULT_COORDINATOR_CONFIG };
+	if (obj.enabled !== void 0) {
+		if (typeof obj.enabled === "boolean") config.enabled = obj.enabled;
+		else errors.push("enabled 必须是 boolean");
+	}
+	if (obj.executorThinking !== void 0) {
+		if (typeof obj.executorThinking === "string" && obj.executorThinking.trim() !== "") config.executorThinking = obj.executorThinking.trim();
+		else errors.push("executorThinking 必须是非空字符串");
+	}
+	if (obj.strictAudit !== void 0) {
+		if (typeof obj.strictAudit === "boolean") config.strictAudit = obj.strictAudit;
+		else errors.push("strictAudit 必须是 boolean");
+	}
+	if (obj.steerMode !== void 0) {
+		if (obj.steerMode === "immediate" || obj.steerMode === "queue") config.steerMode = obj.steerMode;
+		else errors.push("steerMode 必须是 immediate 或 queue");
+	}
+	if (obj.maxConcurrent !== void 0) {
+		const n = clampInt(obj.maxConcurrent, 1, 16, DEFAULT_COORDINATOR_CONFIG.maxConcurrent);
+		if (n !== obj.maxConcurrent) errors.push("maxConcurrent 越界，夹在 1..16");
+		config.maxConcurrent = n;
+	}
+	if (obj.timelineWindow !== void 0) {
+		const n = clampInt(obj.timelineWindow, 100, 200, DEFAULT_COORDINATOR_CONFIG.timelineWindow);
+		if (n !== obj.timelineWindow) errors.push("timelineWindow 越界，夹在 100..200");
+		config.timelineWindow = n;
+	}
+	if (obj.maxEventBytes !== void 0) {
+		const n = clampInt(obj.maxEventBytes, 1024, 4194304, config.maxEventBytes);
+		if (n !== obj.maxEventBytes) errors.push("maxEventBytes 越界");
+		config.maxEventBytes = n;
+	}
+	return {
+		config,
+		errors
+	};
+}
+/** 配置 → 受理快照（只留跨轮要用、且不被运行中改动的那几项）。 */
+function snapshotOf(config) {
+	return {
+		enabled: config.enabled,
+		...config.executorThinking ? { executorThinking: config.executorThinking } : {},
+		strictAudit: config.strictAudit,
+		steerMode: config.steerMode,
+		maxConcurrent: config.maxConcurrent
+	};
+}
+/**
+* 执行者默认思考档：单张派发显式给的优先；否则用桶配置的 executorThinking；
+* 都没有 ⇒ 取模型支持的最低可用档（不是 off——坑 5：deepseek-flash 的 off 也列在支持里）。
+* 模型目录查不到 ⇒ undefined（不拼后缀，沿用会话默认）。
+*/
+function resolveExecutorThinking(args) {
+	const explicit = args.perTask?.trim() || args.config.executorThinking?.trim();
+	if (explicit) return explicit;
+	return args.model ? lowestThinkingLevel(args.model) : void 0;
 }
 // src/audit/report-claims.ts
 /**
@@ -2286,6 +2528,8 @@ const TASK_STATUSES = [
 	"queued",
 	"running",
 	"stopping",
+	"awaiting_review",
+	"paused",
 	"succeeded",
 	"failed",
 	"canceled",
@@ -2339,7 +2583,8 @@ function isRestorableRecord(value) {
 		"ownerStartMs",
 		"startedAt",
 		"finishedAt",
-		"exitCode"
+		"exitCode",
+		"round"
 	]) {
 		const number = record[field];
 		if (number !== void 0 && !Number.isFinite(number)) return false;
@@ -2500,6 +2745,31 @@ var Storage = class {
 	/** playbook 的落点：<桶>/playbook.md（与 records/ 同级）。 */
 	playbookPath() {
 		return join(this.#base, "playbook.md");
+	}
+	/** 协调者桶级配置：<桶>/coordinator.json。 */
+	coordinatorConfigPath() {
+		return join(this.#base, "coordinator.json");
+	}
+	/** 协调者 session 目录：<桶>/sessions/<taskId>/。 */
+	sessionDirFor(taskId) {
+		if (!isSafeTaskId(taskId)) throw new Error(`invalid task id: ${taskId}`);
+		return join(this.#base, "sessions", taskId);
+	}
+	/** workflow 落点：<桶>/tasks/<taskId>/workflow.jsonl。 */
+	workflowPath(taskId) {
+		if (!isSafeTaskId(taskId)) throw new Error(`invalid task id: ${taskId}`);
+		return join(this.#paths.tasksDir, taskId, "workflow.jsonl");
+	}
+	/** 读协调者配置：不存在/坏文件返回 undefined，交给 coordinator-policy 解析默认。 */
+	readCoordinatorConfig() {
+		try {
+			if (!existsSync(this.coordinatorConfigPath())) return void 0;
+			const info = lstatSync(this.coordinatorConfigPath());
+			if (!info.isFile() || info.size > 4096) return void 0;
+			return readFileSync(this.coordinatorConfigPath(), "utf8");
+		} catch {
+			return;
+		}
 	}
 	/**
 	* 读 playbook 文本。core 对 playbook 的全部认知就是这个文件：
@@ -2784,139 +3054,6 @@ function processStartMs(pid) {
 	} catch {
 		return;
 	}
-}
-// src/core/thinking.ts
-/** 成本序：越往后越贵。xhigh ≈ max（两者预算相同）。 */
-const COST_ORDER = [
-	"off",
-	"minimal",
-	"low",
-	"medium",
-	"high",
-	"xhigh",
-	"max"
-];
-/**
-* 这个模型支持哪些档位（pi 的 getSupportedThinkingLevels 口径）。
-*   reasoning=false ⇒ 只有 off；
-*   thinkingLevelMap[档位] === null ⇒ 不支持；
-*   xhigh / max 缺键 ⇒ 也不支持（模型压根没提这一档）。
-*/
-function supportedThinkingLevels(model) {
-	if (!model.reasoning) return ["off"];
-	return COST_ORDER.filter((level) => {
-		const mapped = model.thinkingLevelMap?.[level];
-		if (mapped === null) return false;
-		if (level === "xhigh" || level === "max") return mapped !== void 0;
-		return true;
-	});
-}
-/**
-* 在目录里找模型：provider/id 精确命中；裸 id 唯一命中也算。
-* 命中不了（或裸 id 撞多个）⇒ undefined ⇒ 不校验、原样透传。
-*/
-function findThinkingModel(catalog, reference) {
-	if (!reference) return void 0;
-	const exact = catalog.find((m) => `${m.provider}/${m.id}` === reference);
-	if (exact) return exact;
-	const hits = catalog.filter((m) => m.id === reference);
-	if (hits.length === 1) return hits[0];
-	if (hits.length > 1) return void 0;
-}
-/** 档位在成本序里的下标；不在序里（认不出的档位）当最贵（不许升）。 */
-function costIndex(level) {
-	const index = COST_ORDER.indexOf(level);
-	return index < 0 ? COST_ORDER.length - 1 : index;
-}
-/**
-* 降级目标：比请求档位更便宜（或同价）里最贵的一档。
-* 规则：先试 low；low 不可用退 off；再不行取目录里最便宜的一档。
-* 例外：请求档位本身比 low 还便宜（off / minimal）时，不能「降级」反而更贵。
-*/
-function downgradeTarget(supported, requested) {
-	const requestedIndex = costIndex(requested);
-	const cheaper = supported.filter((level) => costIndex(level) <= requestedIndex);
-	if (cheaper.length === 0) return supported[0] ?? "off";
-	if (cheaper.includes("low")) return "low";
-	if (cheaper.includes("off")) return "off";
-	return cheaper[0];
-}
-/**
-* 解析思考档位。
-* 请求档位没给 ⇒ 不拼后缀（沿用会话默认），不擅自替父方降档。
-* 模型不在目录里 ⇒ 原样透传（modelKnown: false）。
-*/
-function resolveThinkingLevel(args) {
-	const requested = args.requested?.trim() || void 0;
-	if (!requested) return {
-		adjusted: false,
-		modelKnown: args.model !== void 0,
-		reason: "没给档位 ⇒ 沿用会话默认"
-	};
-	const model = args.model;
-	if (!model) return {
-		requested,
-		effective: requested,
-		adjusted: false,
-		modelKnown: false,
-		reason: "模型不在目录里 ⇒ 未校验，原样发"
-	};
-	if (!model.reasoning) return {
-		requested,
-		effective: "off",
-		adjusted: requested !== "off",
-		modelKnown: true,
-		reason: "该模型不支持思考 ⇒ off"
-	};
-	const supported = supportedThinkingLevels(model);
-	if (supported.includes(requested)) return {
-		requested,
-		effective: requested,
-		adjusted: false,
-		modelKnown: true,
-		reason: "模型支持该档"
-	};
-	if (!COST_ORDER.includes(requested)) {
-		const effective = downgradeTarget(supported, requested);
-		return {
-			requested,
-			effective,
-			adjusted: effective !== requested,
-			modelKnown: true,
-			reason: `认不出的档位 ${requested} ⇒ 降到 ${effective}`
-		};
-	}
-	if (model.thinkingLevelMap?.[requested] === null) {
-		const effective = downgradeTarget(supported, requested);
-		return {
-			requested,
-			effective,
-			adjusted: effective !== requested,
-			modelKnown: true,
-			reason: `该模型没有 ${requested} 档（thinkingLevelMap=null）⇒ 降到 ${effective}`
-		};
-	}
-	const nearest = nearestLevel(supported, requested);
-	return {
-		requested,
-		effective: nearest,
-		adjusted: nearest !== requested,
-		modelKnown: true,
-		reason: `该模型没有 ${requested} 档 ⇒ 按 pi 口径落到 ${nearest}`
-	};
-}
-/** 最接近的一档：先往更便宜的找，再往更贵的找（pi 的 clamp 口径）。 */
-function nearestLevel(supported, requested) {
-	const requestedIndex = costIndex(requested);
-	for (let i = requestedIndex; i < COST_ORDER.length; i++) {
-		const candidate = COST_ORDER[i];
-		if (supported.includes(candidate)) return candidate;
-	}
-	for (let i = requestedIndex - 1; i >= 0; i--) {
-		const candidate = COST_ORDER[i];
-		if (supported.includes(candidate)) return candidate;
-	}
-	return supported[0] ?? "off";
 }
 // src/core/worktree.ts
 /** git 调用的超时（毫秒）：挂死的 git 不许拖住整个流程。 */
@@ -3512,6 +3649,14 @@ async function prepareIsolationFor(git, repoRoot, record) {
 		ok: false,
 		error: "记录里没有 worktree 基线"
 	};
+	if (shouldReuseWorktree(base, record.round, existsSync)) return {
+		ok: true,
+		worktree: {
+			path: base.path,
+			branch: base.branch,
+			baseCommit: base.baseCommit
+		}
+	};
 	const created = await createWorktree(git, {
 		repoRoot,
 		path: base.path,
@@ -3530,6 +3675,25 @@ async function prepareIsolationFor(git, repoRoot, record) {
 			baseCommit: base.baseCommit
 		}
 	};
+}
+/** 跨轮用量累加：逐字段相加（每轮是增量，不是累计值）。 */
+function addChildUsage(prev, next) {
+	const sum = (a, b) => (a ?? 0) + (b ?? 0);
+	return {
+		input: sum(prev?.input, next.input),
+		output: sum(prev?.output, next.output),
+		cacheRead: sum(prev?.cacheRead, next.cacheRead),
+		cacheWrite: sum(prev?.cacheWrite, next.cacheWrite),
+		cost: sum(prev?.cost, next.cost)
+	};
+}
+/** C2：session 文件必须在受管目录内（防同 UID 孩子伪造路径）。 */
+function isWithinManagedDir(file, dir) {
+	return file.startsWith(dir.endsWith("/") ? dir : dir + "/");
+}
+/** 坑 4：worktree 跨轮复用——round≥2 且目录已存在就不再 git worktree add。 */
+function shouldReuseWorktree(worktree, round, exists) {
+	return Boolean(worktree) && (round ?? 1) >= 2 && exists(worktree.path);
 }
 /** 深度 + 编号：孩子知道自己 depth 与父任务 id；继承来的黑板 env 一律擦掉（G5）。 */
 function childEnvFor(baseEnv, taskId, blackboard, steerFile) {
@@ -3643,6 +3807,13 @@ var TaskEngine = class {
 	#repoRoot;
 	#owner;
 	#thinkingCatalog;
+	#coordinatorConfig;
+	/** 协调者续跑状态：taskId → { sessionFile, sessionId, cwd }（跨轮保留）。 */
+	#resumeStates = /* @__PURE__ */ new Map();
+	/** 跨轮 usage 累计：taskId → 已花（redo/resume 时不清零）。 */
+	#usageTotals = /* @__PURE__ */ new Map();
+	/** 协调者 input 留存：redo/resume 时重建排队输入。 */
+	#coordinatorInputs = /* @__PURE__ */ new Map();
 	/** 受理时解析出的思考档位后缀（拼进 --model 的 :<档位>）。key = taskId。 */
 	#thinkingSuffixes = /* @__PURE__ */ new Map();
 	/** 受理时读到的 playbook 文本（任务终态即清）。记录里只留回执，文本只为拼 argv。 */
@@ -3695,6 +3866,7 @@ var TaskEngine = class {
 		this.#allowScriptsDefault = cfg.allowScriptsDefault;
 		this.#hostMode = cfg.hostMode;
 		this.#thinkingCatalog = deps.thinkingCatalog;
+		this.#coordinatorConfig = deps.coordinatorConfig;
 		this.#sessionModel = deps.sessionModel;
 		this.#childHasExtension = deps.childHasExtension === true;
 		this.#now = cfg.now;
@@ -3738,7 +3910,17 @@ var TaskEngine = class {
 	/** 此刻还能不能再开一个（座位够 + 池子不紧） */
 	#canStart() {
 		if (this.#claimed.size >= this.#seatCap) return false;
+		const cap = this.#coordinatorMaxConcurrent();
+		if (cap !== void 0) {
+			if (this.#registry.list().filter((r) => r.coordinator !== void 0 && (r.status === "running" || r.status === "stopping") && this.#claimed.has(r.id)).length >= cap) return false;
+		}
 		return canOpenAnother(this.#machine.readAvailable(), this.#claimed.size, this.#spec);
+	}
+	/** 当前桶的协调者逻辑并发上限；非协调者模式返回 undefined（不设闸）。 */
+	#coordinatorMaxConcurrent() {
+		const config = this.#coordinatorConfig?.();
+		if (!config?.enabled) return void 0;
+		return config.maxConcurrent;
 	}
 	/**
 	* 此刻还剩几个座位（F1b 的提示与 F1d 的计数都用它）。
@@ -3911,12 +4093,16 @@ var TaskEngine = class {
 			const unknown = unknownDependsOn(deps, (id) => this.#registry.get(id) !== void 0);
 			if (unknown.length > 0) return rejection(`dependsOn 含未知任务 id：${unknown.join(", ")}`);
 		}
+		const coordConfig = this.#coordinatorConfig?.();
+		const coordinator = coordConfig !== void 0 && coordConfig.enabled && this.#hostMode === "long-lived" ? snapshotOf(coordConfig) : void 0;
 		const input = {
 			...rawInput,
 			why: whyEnabled ? rawInput.why : void 0,
 			allowScripts,
 			...rawInput.usageBudget ? { usageBudget: { ...rawInput.usageBudget } } : {},
-			...rawInput.dependsOn ? { dependsOn: [...new Set(rawInput.dependsOn)] } : {}
+			...rawInput.dependsOn ? { dependsOn: [...new Set(rawInput.dependsOn)] } : {},
+			...coordinator ? { coordinator } : {},
+			...coordinator && rawInput.doneWhen ? { doneWhen: [...rawInput.doneWhen] } : {}
 		};
 		let probe;
 		if (input.isolation === "worktree") {
@@ -3939,6 +4125,19 @@ var TaskEngine = class {
 		if (acceptedModel !== void 0) input.model = acceptedModel;
 		const playbook = this.#readPlaybook(input);
 		if (playbook) this.#playbookTexts.set(taskId, playbook.text);
+		if (coordinator) {
+			const effectiveModelForThinking = effectiveModel({
+				model: input.model,
+				sessionModel: this.#sessionModel?.()
+			});
+			const found = findThinkingModel(this.#thinkingCatalog?.() ?? [], effectiveModelForThinking);
+			const level = resolveExecutorThinking({
+				perTask: input.thinkingLevel,
+				config: coordConfig,
+				model: found
+			});
+			if (level) input.thinkingLevel = level;
+		}
 		const thinking = this.#resolveThinking(input);
 		if (thinking) this.#thinkingSuffixes.set(taskId, thinking.suffix);
 		const budget = input.usageBudget ? {
@@ -3968,12 +4167,19 @@ var TaskEngine = class {
 			...thinking ? { thinking: thinking.receipt } : {},
 			...acceptedModel !== void 0 ? { model: acceptedModel } : {},
 			...input.category !== void 0 ? { category: input.category } : {},
-			...playbook ? { playbook: playbook.receipt } : {}
+			...playbook ? { playbook: playbook.receipt } : {},
+			...coordinator ? {
+				coordinator,
+				round: 1,
+				workflowPath: this.#storage?.workflowPath(taskId),
+				...input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {}
+			} : {}
 		};
 		await this.#registry.submit({
 			kind: "spawn",
 			record
 		});
+		if (coordinator) this.#coordinatorInputs.set(taskId, input);
 		this.#inputs.set(taskId, input);
 		this.#startQueued();
 		if (this.#hostMode === "one-shot") {
@@ -4156,7 +4362,11 @@ var TaskEngine = class {
 			projectContext: input.projectContext,
 			allowScripts: input.allowScripts,
 			isolation: input.isolation,
-			blackboard: input.blackboard
+			blackboard: input.blackboard,
+			...input.coordinator ? {
+				workflowEnabled: true,
+				...this.#resumeStates.has(taskId) ? { resumeSessionFile: this.#resumeStates.get(taskId)?.sessionFile } : { sessionDir: this.#storage?.sessionDirFor(taskId) }
+			} : {}
 		};
 		return this.#host.buildArgv(request);
 	}
@@ -4280,7 +4490,13 @@ var TaskEngine = class {
 	/** 深度 + 编号：孩子知道自己 depth 与父任务 id。 */
 	#childEnv(taskId, input) {
 		const board = this.#registry.get(taskId)?.blackboard;
-		return childEnvFor(process.env, taskId, input.blackboard === true ? board : void 0, this.#storage?.steerPath(taskId));
+		const env = childEnvFor(process.env, taskId, input.blackboard === true ? board : void 0, this.#storage?.steerPath(taskId));
+		if (input.coordinator) {
+			env.PI_DISPATCH_COORDINATOR = "1";
+			const wf = this.#storage?.workflowPath(taskId);
+			if (wf) env.PI_DISPATCH_WORKFLOW_FILE = wf;
+		}
+		return env;
 	}
 	/**
 	* 盯住已经起好的孩子：超时 / 卡住 / 收四样 / 定终态。
@@ -4417,7 +4633,34 @@ var TaskEngine = class {
 			truncated: outputTruncated
 		});
 		if (this.#hostMode === "one-shot") this.#finalTexts.set(taskId, finalText);
-		const result = await this.#registry.submit({
+		const enterReview = this.#registry.get(taskId)?.coordinator !== void 0 && this.#hostMode === "long-lived" && exitCode === 0 && failure === void 0;
+		let result;
+		if (enterReview) {
+			const prev = this.#usageTotals.get(taskId);
+			if (parsed.observedUsageTotal) this.#usageTotals.set(taskId, addChildUsage(prev, parsed.observedUsageTotal));
+			if (parsed.sessionId && this.#storage) {
+				const dir = this.#storage.sessionDirFor(taskId);
+				const candidate = dir + "/" + parsed.sessionId + ".jsonl";
+				if (existsSync(candidate) && isWithinManagedDir(candidate, dir)) {
+					this.#resumeStates.set(taskId, {
+						sessionFile: candidate,
+						sessionId: parsed.sessionId,
+						cwd: parsed.sessionCwd ?? ""
+					});
+					await this.#registry.submit({
+						kind: "attach-session",
+						id: taskId,
+						sessionId: parsed.sessionId,
+						sessionFile: candidate
+					});
+				}
+			}
+			result = await this.#registry.submit({
+				kind: "review-ready",
+				id: taskId,
+				exitCode
+			});
+		} else result = await this.#registry.submit({
 			kind: "resolve-exit",
 			id: taskId,
 			exitCode,
@@ -4477,8 +4720,90 @@ var TaskEngine = class {
 		const next = this.#launchWaiters.shift();
 		if (next) next();
 	}
-	/** 停一个任务：排队的抽掉；在跑的 SIGTERM → SIGKILL。 */
-	async stop(taskId, reason) {
+	/**
+	* 协调者审核：pass → 终态 succeeded；redo → queued（round+1，重新排队续跑）。
+	* 只有 awaiting_review 的任务可审；strictAudit 下非 verified 的 pass 被拒。
+	*/
+	async review(taskId, decision, feedback) {
+		const record = this.#registry.get(taskId);
+		if (!record) return {
+			ok: false,
+			status: "lost",
+			error: "unknown task id"
+		};
+		if (record.status !== "awaiting_review") return {
+			ok: false,
+			status: record.status,
+			error: "task is not awaiting review"
+		};
+		if (decision === "pass" && record.coordinator?.strictAudit && record.deliverable !== "verified") return {
+			ok: false,
+			status: record.status,
+			error: "strictAudit: deliverable=" + (record.deliverable ?? "unknown") + "，请打回重做或显式确认覆盖"
+		};
+		const result = await this.#registry.submit({
+			kind: "review",
+			id: taskId,
+			decision,
+			feedback,
+			at: this.#now()
+		});
+		if (!result.changed) return {
+			ok: false,
+			status: result.record.status,
+			error: "review 竞态：状态已变"
+		};
+		if (decision === "redo") {
+			const input = this.#coordinatorInputs.get(taskId);
+			if (input) {
+				this.#inputs.set(taskId, input);
+				this.#startQueued();
+			}
+		} else {
+			this.#notifyTerminal(result.record);
+			this.#coordinatorInputs.delete(taskId);
+			this.#forgetTask(taskId);
+		}
+		return {
+			ok: true,
+			status: result.record.status
+		};
+	}
+	/** 协调者恢复暂停任务：paused → queued（round+1，原 session 续跑）。 */
+	async resume(taskId) {
+		const record = this.#registry.get(taskId);
+		if (!record) return {
+			ok: false,
+			status: "lost",
+			error: "unknown task id"
+		};
+		if (record.status !== "paused") return {
+			ok: false,
+			status: record.status,
+			error: "task is not paused"
+		};
+		const result = await this.#registry.submit({
+			kind: "resume",
+			id: taskId,
+			at: this.#now()
+		});
+		if (!result.changed) return {
+			ok: false,
+			status: result.record.status,
+			error: "resume 竞态：状态已变"
+		};
+		const input = this.#coordinatorInputs.get(taskId);
+		if (input) {
+			this.#inputs.set(taskId, input);
+			this.#startQueued();
+		}
+		return {
+			ok: true,
+			status: result.record.status
+		};
+	}
+	/** 停一个任务：排队的抽掉；在跑的 SIGTERM → SIGKILL。intent=pause 才转 paused。 */
+	async stop(taskId, reason, intent) {
 		if (!this.#registry.get(taskId)) return;
 		const canceled = await this.#registry.submit({
 			kind: "cancel-queued",
@@ -4494,7 +4819,8 @@ var TaskEngine = class {
 		await this.#registry.submit({
 			kind: "stop",
 			id: taskId,
-			reason
+			reason,
+			...intent ? { intent } : {}
 		}).catch(() => void 0);
 		const child = this.#children.get(taskId);
 		if (!child) return;
@@ -4711,11 +5037,17 @@ var NotificationCenter = class {
 	attach(registry) {
 		registry.subscribe((next, prev) => {
 			if (prev?.status === next.status) return;
-			if (!isTerminalStatus(next.status)) return;
+			const isReview = next.status === "awaiting_review";
+			if (!isTerminalStatus(next.status) && !isReview) return;
 			this.#pending.push({
 				taskId: next.id,
 				status: next.status,
 				at: next.finishedAt ?? Date.now(),
+				...isReview ? {
+					kind: "review",
+					round: next.round,
+					doneWhen: next.doneWhen ? [...next.doneWhen] : void 0
+				} : {},
 				...next.deliverable ? { deliverable: next.deliverable } : {},
 				...next.notes && next.notes.length > 0 ? { notes: [...next.notes] } : {},
 				...next.deliveryPartial ? { deliveryPartial: next.deliveryPartial } : {},
@@ -4751,6 +5083,24 @@ var NotificationCenter = class {
 function isTerminalStatus(status) {
 	return status === "succeeded" || status === "failed" || status === "canceled" || status === "lost";
 }
+// src/core/pi-launch.ts
+/** 一条命令段是不是在启动 pi CLI。 */
+function segmentLaunchesPi(tokens) {
+	if (tokens.length === 0) return false;
+	let i = 0;
+	while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i++;
+	const head = tokens[i];
+	if (!head) return false;
+	if (head === "pi") return true;
+	if ((head === "npx" || head === "bunx") && tokens[i + 1] === "pi") return true;
+	if ((head === "pnpm" || head === "yarn") && tokens[i + 1] === "exec" && tokens[i + 2] === "pi") return true;
+	if (head === "node" || head === "bun") return tokens.slice(i + 1).some((t) => /(^|\/)pi(\.js|\.mjs)?$/.test(t) || t === "pi");
+	return false;
+}
+/** 整条 bash 命令里有没有一段在起 pi。 */
+function isPiCliLaunch(command) {
+	return scanCommand(command, false).some((seg) => segmentLaunchesPi(seg.tokens));
+}
 // src/core/registry.ts
 /** 收据只能前进：迟到的 sent 不许把 seen 降回去。 */
 const STEER_ORDER = {
@@ -4768,14 +5118,30 @@ const ALLOWED_TRANSITIONS = {
 	],
 	running: [
 		"stopping",
+		"awaiting_review",
 		"succeeded",
 		"failed",
 		"lost"
 	],
 	stopping: [
+		"paused",
 		"succeeded",
 		"canceled",
 		"failed",
+		"lost"
+	],
+	awaiting_review: [
+		"queued",
+		"running",
+		"succeeded",
+		"paused",
+		"canceled",
+		"lost"
+	],
+	paused: [
+		"queued",
+		"running",
+		"canceled",
 		"lost"
 	],
 	succeeded: [],
@@ -4837,16 +5203,83 @@ function deliverablePatch(current) {
 *   终态 ⇒ undefined（迟到消息静默丢弃）。
 * 只算「去哪 + 补什么」，真正的写入仍由 #move 在写锁内做。
 */
-function applyResolveExit(current, command) {
-	if (current.status === "stopping") return {
-		to: command.exitCode === 0 ? "succeeded" : "canceled",
+/** 协调者正常退出：running → awaiting_review（座位释放，等审核）。 */
+function applyReviewReady(current, command) {
+	if (current.status !== "running") return void 0;
+	return {
+		to: "awaiting_review",
 		patch: {
 			...deliverablePatch(current),
-			...command.notStarted ? { startedAt: void 0 } : {},
 			exitCode: command.exitCode,
-			...command.exitCode !== 0 && command.detail && !current.stopReason ? { stopReason: command.detail } : {}
+			finishedAt: Date.now(),
+			round: current.round ?? 1
 		}
 	};
+}
+/** 协调者审核：pass → succeeded（终态）；redo → queued（round+1，重新排队续跑）。 */
+function applyReview(current, command) {
+	if (current.status !== "awaiting_review") return void 0;
+	const history = [...current.reviewHistory ?? [], {
+		round: current.round ?? 1,
+		decision: command.decision,
+		at: command.at,
+		...command.feedback ? { feedback: command.feedback } : {},
+		...current.deliverable ? { deliverable: current.deliverable } : {}
+	}];
+	if (command.decision === "pass") return {
+		to: "succeeded",
+		patch: {
+			reviewHistory: history,
+			finishedAt: command.at,
+			deliverable: current.deliverable
+		}
+	};
+	return {
+		to: "queued",
+		patch: {
+			reviewHistory: history,
+			round: (current.round ?? 1) + 1,
+			finishedAt: void 0,
+			startedAt: void 0,
+			deliverable: void 0,
+			...command.feedback ? { stopReason: command.feedback } : {}
+		}
+	};
+}
+/** 协调者恢复暂停：paused → queued（round+1，保留 sessionFile/worktree）。 */
+function applyResume(current, _command) {
+	if (current.status !== "paused") return void 0;
+	return {
+		to: "queued",
+		patch: {
+			round: (current.round ?? 1) + 1,
+			finishedAt: void 0,
+			startedAt: void 0,
+			stopReason: void 0
+		}
+	};
+}
+function applyResolveExit(current, command) {
+	if (current.status === "stopping") {
+		if (current.stopIntent === "pause") return {
+			to: "paused",
+			patch: {
+				exitCode: command.exitCode,
+				stopIntent: void 0,
+				finishedAt: void 0,
+				round: current.round ?? 1
+			}
+		};
+		return {
+			to: command.exitCode === 0 ? "succeeded" : "canceled",
+			patch: {
+				...deliverablePatch(current),
+				...command.notStarted ? { startedAt: void 0 } : {},
+				exitCode: command.exitCode,
+				...command.exitCode !== 0 && command.detail && !current.stopReason ? { stopReason: command.detail } : {}
+			}
+		};
+	}
 	if (current.status === "running") {
 		const failure = command.failure;
 		const verdict = deliverablePatch(current);
@@ -4959,7 +5392,10 @@ var TaskRegistry = class {
 					changed: true
 				};
 			case "transition": return this.#move(command.id, command.to, {});
-			case "stop": return this.#move(command.id, "stopping", { stopReason: command.reason });
+			case "stop": return this.#move(command.id, "stopping", {
+				stopReason: command.reason,
+				...command.intent === "pause" ? { stopIntent: "pause" } : {}
+			});
 			case "cancel-queued": {
 				const current = this.#require(command.id);
 				if (current.status !== "queued") return {
@@ -5022,6 +5458,51 @@ var TaskRegistry = class {
 				this.#records.set(command.id, next.record);
 				this.#emit(next.record, current);
 				return next;
+			}
+			case "review-ready": {
+				const current = this.#require(command.id);
+				const next = applyReviewReady(current, command);
+				if (!next) return {
+					record: current,
+					fromStatus: current.status,
+					changed: false
+				};
+				return this.#move(command.id, next.to, next.patch);
+			}
+			case "review": {
+				const current = this.#require(command.id);
+				const next = applyReview(current, command);
+				if (!next) return {
+					record: current,
+					fromStatus: current.status,
+					changed: false
+				};
+				return this.#move(command.id, next.to, next.patch);
+			}
+			case "resume": {
+				const current = this.#require(command.id);
+				const next = applyResume(current, command);
+				if (!next) return {
+					record: current,
+					fromStatus: current.status,
+					changed: false
+				};
+				return this.#move(command.id, next.to, next.patch);
+			}
+			case "attach-session": {
+				const current = this.#require(command.id);
+				const next = {
+					...current,
+					sessionId: command.sessionId,
+					sessionFile: command.sessionFile
+				};
+				this.#records.set(command.id, next);
+				this.#emit(next, current);
+				return {
+					record: next,
+					fromStatus: current.status,
+					changed: true
+				};
 			}
 			case "attach-steer": {
 				const current = this.#require(command.id);
@@ -5242,14 +5723,35 @@ function versionAtLeast(piVersion, major, minor) {
 *   user message 放最后          playbook + 任务 + why + 隔离契约（变的内容不进系统提示词）
 */
 function buildPiArgv(options) {
-	const argv = [
-		nonEmpty(options.piPath) ?? "pi",
+	const pi = nonEmpty(options.piPath) ?? "pi";
+	const resume = nonEmpty(options.resumeSessionFile);
+	const sessionDir = nonEmpty(options.sessionDir);
+	let argv;
+	if (resume) argv = [
+		pi,
+		"--session",
+		resume,
+		"-p",
+		"--mode",
+		"json"
+	];
+	else if (sessionDir) argv = [
+		pi,
+		"-p",
+		"--mode",
+		"json",
+		"--session-dir",
+		sessionDir
+	];
+	else argv = [
+		pi,
 		"-p",
 		"--no-session",
 		"--mode",
 		"json"
 	];
-	argv.push("--append-system-prompt", CONTRACT_BLOCK);
+	argv.push("--append-system-prompt", options.workflowEnabled ? `${CONTRACT_BLOCK}
+${WORKFLOW_CONTRACT_BLOCK}` : CONTRACT_BLOCK);
 	argv.push("--no-extensions", "--no-skills");
 	if (options.childExtensionPath) argv.push("-e", options.childExtensionPath);
 	if (options.projectContext === "none") argv.push("--no-context-files");
@@ -5304,6 +5806,8 @@ function emptyStreamAcc(limits) {
 		malformed: 0,
 		toolOpen: 0,
 		declaredTools: [],
+		sessionId: void 0,
+		sessionCwd: void 0,
 		queuedSteers: [],
 		deliveredSteers: [],
 		seenSteers: [],
@@ -5603,6 +6107,11 @@ function parseLine(line) {
 */
 /** 一个事件怎么进累积器：分支与顺序照旧，只是从循环里挪出来给增量解析器复用。 */
 function consumeEvent(event, acc, lineNo) {
+	if (event.type === "session") {
+		if (typeof event.id === "string" && event.id !== "") acc.sessionId = event.id;
+		if (typeof event.cwd === "string" && event.cwd !== "") acc.sessionCwd = event.cwd;
+		return;
+	}
 	if (event.type === "queue_update") {
 		takeSteerEvent(event, acc, lineNo);
 		return;
@@ -5662,6 +6171,8 @@ function finishAcc(acc) {
 			...acc.lostToolCall || danglingToolCall || acc.sink.toolCallsTruncated ? { toolCallsTruncated: true } : {}
 		},
 		declaredTools: acc.declaredTools,
+		...acc.sessionId !== void 0 ? { sessionId: acc.sessionId } : {},
+		...acc.sessionCwd !== void 0 ? { sessionCwd: acc.sessionCwd } : {},
 		steerEvidence: evidenceOf(acc)
 	};
 }
@@ -5765,6 +6276,9 @@ function piChildHost(options = {}) {
 			allowScripts: request.allowScripts,
 			isolation: request.isolation,
 			blackboard: request.blackboard,
+			sessionDir: request.sessionDir,
+			resumeSessionFile: request.resumeSessionFile,
+			workflowEnabled: request.workflowEnabled,
 			piVersion: piBinaryVersion(options.piPath) ?? options.piVersion,
 			piPath: options.piPath,
 			childExtensionPath: options.childExtensionPath
@@ -6109,7 +6623,9 @@ function isSessionRecord(record, owner) {
 const ACTIVE_TEXT = {
 	running: "在飞",
 	stopping: "收队",
-	queued: "排队"
+	queued: "排队",
+	awaiting_review: "待审",
+	paused: "暂停"
 };
 function count(records, status) {
 	return records.reduce((n, r) => r.status === status ? n + 1 : n, 0);
@@ -6130,7 +6646,10 @@ function costHint(record) {
 }
 /** 汇总行：在飞（含收队中）/排队 + 本会话终态四计数。 */
 function summaryLine(records) {
-	return `派单｜在飞 ${count(records, "running") + count(records, "stopping")} · 排队 ${count(records, "queued")} · 跑完 ${count(records, "succeeded")} · 失败 ${count(records, "failed")} · 取消 ${count(records, "canceled")} · 丢失 ${count(records, "lost")}`;
+	const flying = count(records, "running") + count(records, "stopping");
+	const review = count(records, "awaiting_review");
+	const paused = count(records, "paused");
+	return `派单｜在飞 ${flying} · 排队 ${count(records, "queued")} · 待审 ${review} · 暂停 ${paused} · 跑完 ${count(records, "succeeded")} · 失败 ${count(records, "failed")} · 取消 ${count(records, "canceled")} · 丢失 ${count(records, "lost")}`;
 }
 /**
 * widget 行（≤10 行）；无在飞/排队时返回 undefined（全跑完即清）。
@@ -6138,7 +6657,7 @@ function summaryLine(records) {
 */
 function renderWidgetLines(records, owner) {
 	const mine = records.filter((r) => isSessionRecord(r, owner));
-	const active = mine.filter((r) => r.status === "running" || r.status === "stopping");
+	const active = mine.filter((r) => r.status === "running" || r.status === "stopping" || r.status === "awaiting_review" || r.status === "paused");
 	const queued = mine.filter((r) => r.status === "queued");
 	if (active.length + queued.length === 0) return void 0;
 	const byAge = (a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0);
@@ -6158,9 +6677,12 @@ function renderStatusText(records, owner) {
 	const mine = records.filter((r) => isSessionRecord(r, owner));
 	const flying = count(mine, "running") + count(mine, "stopping");
 	const queued = count(mine, "queued");
-	if (flying + queued === 0) return void 0;
+	const review = count(mine, "awaiting_review");
+	const paused = count(mine, "paused");
+	if (flying + queued + review + paused === 0) return void 0;
 	const bad = count(mine, "failed") + count(mine, "lost");
-	return bad > 0 ? `派单 在飞${flying} · 排队${queued} · 败/丢${bad}` : `派单 在飞${flying} · 排队${queued}`;
+	const base = `派单 在飞${flying} · 排队${queued} · 待审${review} · 暂停${paused}`;
+	return bad > 0 ? `${base} · 败/丢${bad}` : base;
 }
 /** 面板与 /steer 用同一个 owner 戳；不一致会互相看不见任务。 */
 function currentOwner() {
@@ -6457,7 +6979,10 @@ function piDispatchEntry(pi) {
 		if (!engine) throw new Error("dispatch engine is not ready（没有活动会话）");
 		return engine;
 	};
-	if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) registerSteerCommand(pi, current);
+	if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) {
+		registerSteerCommand(pi, current);
+		registerCoordinatorCommand(pi);
+	}
 	pi.registerMarkdownTransformer(changelogTransformer, { messageTypes: ["changelog"] });
 	const depth = parseDepth(process.env.PI_DISPATCH_DEPTH);
 	try {
@@ -6470,6 +6995,10 @@ function piDispatchEntry(pi) {
 		if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
 			registerChildReportTool(pi);
 			registerBlackboardTools(pi);
+			if (process.env.PI_DISPATCH_COORDINATOR === "1") {
+				registerWorkflowTools(pi);
+				registerPiLaunchGuard(pi);
+			}
 			offSteerInbox?.();
 			offSteerInbox = registerSteerInbox(pi, steerCursor);
 			return;
@@ -6525,7 +7054,8 @@ function startSession(pi, ctx) {
 				return;
 			}
 		},
-		thinkingCatalog: () => thinkingCatalogOf(ctx)
+		thinkingCatalog: () => thinkingCatalogOf(ctx),
+		coordinatorConfig: () => parseCoordinatorConfig(storage.readCoordinatorConfig() ?? "{}").config
 	});
 	notifications.attach(engine.registry);
 	const detachTui = ctx.mode === "tui" ? attachTuiSurface({
@@ -6689,6 +7219,40 @@ function steerHint(tally) {
 	return `｜转向 ${tally.total} 条：送达 ${tally.delivered} / 生效 ${tally.seen}（未送达 ${tally.undelivered}）`;
 }
 /** 父方的三个工具。与会话生命周期分开：注册一次，闭包读 current()。 */
+/** /coordinator status|on|off：改桶级开关（只影响之后新开的派发）。 */
+function registerCoordinatorCommand(pi) {
+	pi.registerCommand("coordinator", {
+		description: "协调者模式开关：/coordinator status | on | off（只影响之后新开的派发）",
+		handler: (args, ctx) => {
+			if (!ctx.hasUI) return Promise.resolve();
+			const storage = new Storage(defaultRootDir(), findProjectRoot(ctx.cwd));
+			const path = storage.coordinatorConfigPath();
+			const read = () => parseCoordinatorConfig(storage.readCoordinatorConfig() ?? "{}").config;
+			const arg = (args ?? "").trim().toLowerCase();
+			if (arg === "status" || arg === "") {
+				const c = read();
+				ctx.ui.notify("协调者模式 " + (c.enabled ? "on" : "off") + " · maxConcurrent=" + c.maxConcurrent + " · strictAudit=" + c.strictAudit, "info");
+				return Promise.resolve();
+			}
+			if (arg !== "on" && arg !== "off") {
+				ctx.ui.notify("用法：/coordinator status | on | off", "warning");
+				return Promise.resolve();
+			}
+			try {
+				mkdirSync(dirname(path), { recursive: true });
+				const config = {
+					...read(),
+					enabled: arg === "on"
+				};
+				writeFileSync(path, JSON.stringify(config, null, 2) + "\n", "utf8");
+				ctx.ui.notify("协调者模式已设为 " + arg + "（只影响之后新开的派发）", "info");
+			} catch (error) {
+				ctx.ui.notify("写配置失败：" + (error instanceof Error ? error.message : String(error)), "error");
+			}
+			return Promise.resolve();
+		}
+	});
+}
 /** 人类在 TUI/RPC 里直接转向；只做交互，校验全交给 engine.steer / planSteer。 */
 function registerSteerCommand(pi, current) {
 	pi.registerCommand("steer", {
@@ -6971,9 +7535,70 @@ function registerTools(pi, current, projectRoot, hostMode) {
 		}
 	});
 	pi.registerTool({
+		name: "dispatch_review",
+		label: "审任务",
+		description: "协调者审核待审任务：pass = 通过交付；redo = 打回原 session 续跑（附具体原因）。只有 awaiting_review 的任务可审。",
+		parameters: {
+			type: "object",
+			properties: {
+				taskId: {
+					type: "string",
+					description: "任务编号"
+				},
+				decision: {
+					type: "string",
+					enum: ["pass", "redo"],
+					description: "通过或打回"
+				},
+				feedback: {
+					type: "string",
+					description: "打回原因（redo 时必填，写清要补什么）"
+				}
+			},
+			required: ["taskId", "decision"]
+		},
+		execute: async (_id, args) => {
+			const a = args;
+			if (typeof a.taskId !== "string" || a.taskId === "") return textResult({
+				ok: false,
+				error: "taskId 必须是非空字符串"
+			});
+			if (a.decision !== "pass" && a.decision !== "redo") return textResult({
+				ok: false,
+				error: "decision 必须是 pass 或 redo"
+			});
+			if (a.decision === "redo" && (typeof a.feedback !== "string" || a.feedback.trim() === "")) return textResult({
+				ok: false,
+				error: "redo 必须给 feedback（写清要补什么）"
+			});
+			return textResult(await current().review(a.taskId, a.decision, typeof a.feedback === "string" ? a.feedback : void 0));
+		}
+	});
+	pi.registerTool({
+		name: "dispatch_resume",
+		label: "恢复任务",
+		description: "恢复被暂停的协调者任务：原 session 续跑（round+1，重新排队）。只有 paused 的任务可恢复。",
+		parameters: {
+			type: "object",
+			properties: { taskId: {
+				type: "string",
+				description: "任务编号"
+			} },
+			required: ["taskId"]
+		},
+		execute: async (_id, args) => {
+			const a = args;
+			if (typeof a.taskId !== "string" || a.taskId === "") return textResult({
+				ok: false,
+				error: "taskId 必须是非空字符串"
+			});
+			return textResult(await current().resume(a.taskId));
+		}
+	});
+	pi.registerTool({
 		name: "dispatch_stop",
 		label: "停任务",
-		description: "停一个任务：排队中的抽掉；在跑的 SIGTERM→SIGKILL。",
+		description: "停一个任务：排队中的抽掉；在跑的 SIGTERM→SIGKILL。intent=pause 只暂停（保留 session 可恢复），默认 cancel 是取消。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -6984,12 +7609,21 @@ function registerTools(pi, current, projectRoot, hostMode) {
 				reason: {
 					type: "string",
 					description: "停的原因"
+				},
+				intent: {
+					type: "string",
+					enum: ["pause", "cancel"],
+					description: "pause = 先停一下（可 resume 续跑）；cancel = 取消（默认）。"
 				}
 			},
 			required: ["taskId"]
 		},
 		execute: async (_id, args) => {
 			const a = args;
+			if (a.intent !== void 0 && a.intent !== "pause" && a.intent !== "cancel") return textResult({
+				taskId: a.taskId,
+				error: "intent 必须是 pause 或 cancel"
+			});
 			if (typeof a.taskId !== "string" || a.taskId === "") return textResult({
 				taskId: a.taskId,
 				error: "taskId 必须是非空字符串"
@@ -7000,12 +7634,103 @@ function registerTools(pi, current, projectRoot, hostMode) {
 			});
 			const raw = typeof a.reason === "string" && a.reason.trim() !== "" ? a.reason : "user stop";
 			const reason = raw.length > MAX_STOP_REASON_CHARS ? raw.slice(0, MAX_STOP_REASON_CHARS) : raw;
-			await current().stop(a.taskId, reason);
+			await current().stop(a.taskId, reason, a.intent === "pause" ? "pause" : void 0);
 			return textResult({
 				taskId: a.taskId,
 				reason,
 				status: current().registry.get(a.taskId)?.status
 			});
+		}
+	});
+}
+/** 协调者执行者：拦截 bash 起 pi（轻量，不是沙箱——写脚本可绕过，如实标注）。 */
+function registerPiLaunchGuard(pi) {
+	try {
+		pi.on("tool_call", (event, _ctx) => {
+			if (event.toolName !== "bash") return void 0;
+			const command = event.input?.command;
+			if (typeof command !== "string" || !isPiCliLaunch(command)) return void 0;
+			return {
+				block: true,
+				reason: "单层执行者不得用 bash 另起 pi；用你自己的工具直接完成工作。"
+			};
+		});
+	} catch {}
+}
+/** 协调者执行者：workflow_plan / workflow_step 写 workflow.jsonl（追加不覆盖）。 */
+function registerWorkflowTools(pi) {
+	const file = process.env.PI_DISPATCH_WORKFLOW_FILE;
+	const taskId = process.env.PI_DISPATCH_TASK_ID ?? "unknown";
+	if (!file) return;
+	let seq = 0;
+	const append = (event) => {
+		try {
+			mkdirSync(dirname(file), { recursive: true });
+			appendFileSync(file, JSON.stringify({
+				v: 1,
+				seq: ++seq,
+				at: Date.now(),
+				taskId,
+				...event
+			}) + "\n", "utf8");
+		} catch {}
+	};
+	pi.registerTool({
+		name: "workflow_plan",
+		label: "写执行计划",
+		description: "写下本轮 Workflow 步骤树（root 数组：每步 id/title/doneWhen/status）。开工前调一次。",
+		parameters: {
+			type: "object",
+			properties: {
+				root: {
+					type: "array",
+					items: { type: "object" }
+				},
+				note: { type: "string" }
+			},
+			required: ["root", "note"]
+		},
+		execute: (_id, args) => {
+			const a = args;
+			append({
+				kind: "plan",
+				round: 1,
+				root: Array.isArray(a.root) ? a.root : [],
+				note: typeof a.note === "string" ? a.note : ""
+			});
+			return Promise.resolve(textResult({ ok: true }));
+		}
+	});
+	pi.registerTool({
+		name: "workflow_step",
+		label: "记步骤变化",
+		description: "记一步状态变化（id/status/note 必填；note 写清为什么变）。",
+		parameters: {
+			type: "object",
+			properties: {
+				id: { type: "string" },
+				status: { type: "string" },
+				note: { type: "string" }
+			},
+			required: [
+				"id",
+				"status",
+				"note"
+			]
+		},
+		execute: (_id, args) => {
+			const a = args;
+			append({
+				kind: "revise",
+				round: 1,
+				patches: [{
+					id: a.id,
+					status: a.status,
+					note: a.note
+				}],
+				note: typeof a.note === "string" ? a.note : ""
+			});
+			return Promise.resolve(textResult({ ok: true }));
 		}
 	});
 }
@@ -7137,4 +7862,4 @@ function safe(fn) {
 		return;
 	}
 }
-export { anchoredRead, piDispatchEntry as default, deliver, excerptDeliverable, isGitRepoAt, lineHash, registerSteerCommand, resolveRepoRoot, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode };
+export { anchoredRead, piDispatchEntry as default, deliver, excerptDeliverable, isGitRepoAt, lineHash, registerCoordinatorCommand, registerSteerCommand, resolveRepoRoot, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode };

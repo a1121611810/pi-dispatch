@@ -188,6 +188,16 @@ export const UNCOVERABLE: Uncovered[] = [
 // 可杀的语义在 budget.ts 的 `if (input.hard)`，由「预算：已经硬收过就一直是硬门」守。
 
 const CASES: Breakpoint[] = [
+  // ── 协调者 P3：并行闸 ─────────────────────────────────────────────────
+  {
+    feature: "P3：maxConcurrent 逻辑并发闸",
+    file: "src/core/engine.ts",
+    from: "      if (runningCoord >= cap) return false;",
+    to: "      if (runningCoord >= cap) return true;",
+    test: "test/coordinator-parallel.test.ts",
+    red: "P3：maxConcurrent=2 —— 3 张独立事项只起 2 个，第 3 张排队",
+    why: "越过逻辑并发上限 ⇒ 第 3 张也起，座位池外的并发失控",
+  },
   // ── 协调者 P2：TUI / 暂停恢复 ─────────────────────────────────────────
   {
     feature: "P2：TUI 待审/暂停不计入清空（坑 2）",
@@ -1429,10 +1439,10 @@ const CASES: Breakpoint[] = [
     from: `    if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
       registerChildReportTool(pi);
       registerBlackboardTools(pi);
-      offSteerInbox?.();`,
+      // 协调者执行者：注册 workflow 工具 + 轻量拦截 bash 起 pi（单层边界）。`,
     to: `    if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
       registerBlackboardTools(pi);
-      offSteerInbox?.();`,
+      // 协调者执行者：注册 workflow 工具 + 轻量拦截 bash 起 pi（单层边界）。`,
     test: "test/adapter.test.ts",
     red: "适配层：子代理进程（depth>0）只注册 child_report",
     why: "孩子拿不到回执工具，tool 通道永远不可达",
@@ -1834,8 +1844,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "TUI 转向命令工厂层只注册一次",
     file: "src/index.ts",
-    from: "  if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) registerSteerCommand(pi, current);",
-    to: "  if (false) registerSteerCommand(pi, current);",
+    from: "  if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) {\n    registerSteerCommand(pi, current);",
+    to: "  if (false) {\n    registerSteerCommand(pi, current);",
     test: "test/adapter.test.ts",
     red: "steer 命令：工厂层只注册一次 /steer",
     why: "TUI 里 /steer 不存在，功能整体不可达",
@@ -1897,8 +1907,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "TUI 转向命令孩子进程不注册",
     file: "src/index.ts",
-    from: "  if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) registerSteerCommand(pi, current);",
-    to: "  if (parseDepth(process.env.PI_DISPATCH_DEPTH) >= 0) registerSteerCommand(pi, current);",
+    from: "  if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) {\n    registerSteerCommand(pi, current);",
+    to: "  if (parseDepth(process.env.PI_DISPATCH_DEPTH) >= 0) {\n    registerSteerCommand(pi, current);",
     test: "test/adapter.test.ts",
     red: "steer 命令：depth>0 不注册（孩子进程里连命令都没有）",
     why: "子代理进程也拿到 /steer，孩子之间可以互相插话",
@@ -3451,8 +3461,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "附加块恒定（buildPiArgv）",
     file: "src/host/pi-protocol.ts",
-    from: '  argv.push("--append-system-prompt", CONTRACT_BLOCK);',
-    to: '  argv.push("--append-system-prompt", CONTRACT_BLOCK + (options.why ?? ""));',
+    from: "      : CONTRACT_BLOCK,",
+    to: '      : CONTRACT_BLOCK + (options.why ?? ""),',
     test: "test/child.test.ts",
     red: "拼命令：附加块恒定（why 不进系统提示词）",
     why: "why 回到系统提示词，每个子代理的前缀都不同",
@@ -5532,8 +5542,11 @@ const CASES: Breakpoint[] = [
   {
     feature: "引擎：第二次 stop 撞非法转移不许拖垮宿主",
     file: "src/core/engine.ts",
-    from: 'await this.#registry.submit({ kind: "stop", id: taskId, reason }).catch(() => undefined);',
-    to: 'await this.#registry.submit({ kind: "stop", id: taskId, reason });',
+    from: `await this.#registry
+      .submit({ kind: "stop", id: taskId, reason, ...(intent ? { intent } : {}) })
+      .catch(() => undefined);`,
+    to: `await this.#registry
+      .submit({ kind: "stop", id: taskId, reason, ...(intent ? { intent } : {}) });`,
     test: "test/engine.test.ts",
     red: "引擎：用户 stop 与超时定时器同时发生 ⇒ 不抛、任务仍到终态",
     why: "第二次 stop 撞 stopping → stopping（非法转移）⇒ registry 会 reject ⇒ 没接住就把宿主带崩",
