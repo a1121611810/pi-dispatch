@@ -22,8 +22,8 @@ const ALLOWED_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> =
   running: ["stopping", "awaiting_review", "succeeded", "failed", "lost"],
   stopping: ["paused", "succeeded", "canceled", "failed", "lost"],
   // 协调者：正常退出进待审；redo 回 running（round+1 重新排队）；pass 终态。
-  awaiting_review: ["running", "succeeded", "paused", "canceled", "lost"],
-  paused: ["running", "canceled", "lost"],
+  awaiting_review: ["queued", "running", "succeeded", "paused", "canceled", "lost"],
+  paused: ["queued", "running", "canceled", "lost"],
   succeeded: [],
   failed: [],
   canceled: [],
@@ -33,7 +33,7 @@ const ALLOWED_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> =
 export type TaskCommand =
   | { kind: "spawn"; record: TaskRecord }
   | { kind: "transition"; id: string; to: TaskStatus }
-  | { kind: "stop"; id: string; reason: string }
+  | { kind: "stop"; id: string; reason: string; intent?: "pause" }
   | { kind: "cancel-queued"; id: string; reason: string }
   | {
       kind: "resolve-exit";
@@ -88,7 +88,15 @@ export type TaskCommand =
       id: string;
       budget: NonNullable<TaskRecord["budget"]>;
       exhausted?: boolean;
-    };
+    }
+  /** 协调者正常退出：running → awaiting_review（带判词证据）。 */
+  | { kind: "review-ready"; id: string; exitCode: number }
+  /** 协调者审核：pass → succeeded；redo → queued（round+1 重新排队续跑）。 */
+  | { kind: "review"; id: string; decision: "pass" | "redo"; feedback?: string; at: number }
+  /** session 头落账（续跑要用）。 */
+  | { kind: "attach-session"; id: string; sessionId: string; sessionFile: string }
+  /** 协调者恢复暂停：paused → queued（round+1，原 session 续跑）。 */
+  | { kind: "resume"; id: string; at: number };
 
 export interface CommandResult {
   record: TaskRecord;
@@ -163,11 +171,92 @@ export const VERDICT_VERSION = 2;
  *   终态 ⇒ undefined（迟到消息静默丢弃）。
  * 只算「去哪 + 补什么」，真正的写入仍由 #move 在写锁内做。
  */
+/** 协调者正常退出：running → awaiting_review（座位释放，等审核）。 */
+export function applyReviewReady(
+  current: TaskRecord,
+  command: Extract<TaskCommand, { kind: "review-ready" }>,
+): { to: TaskStatus; patch: Partial<TaskRecord> } | undefined {
+  if (current.status !== "running") return undefined;
+  return {
+    to: "awaiting_review",
+    patch: {
+      ...deliverablePatch(current),
+      exitCode: command.exitCode,
+      finishedAt: Date.now(),
+      round: current.round ?? 1,
+    },
+  };
+}
+
+/** 协调者审核：pass → succeeded（终态）；redo → queued（round+1，重新排队续跑）。 */
+export function applyReview(
+  current: TaskRecord,
+  command: Extract<TaskCommand, { kind: "review" }>,
+): { to: TaskStatus; patch: Partial<TaskRecord> } | undefined {
+  if (current.status !== "awaiting_review") return undefined;
+  const history = [
+    ...(current.reviewHistory ?? []),
+    {
+      round: current.round ?? 1,
+      decision: command.decision,
+      at: command.at,
+      ...(command.feedback ? { feedback: command.feedback } : {}),
+      ...(current.deliverable ? { deliverable: current.deliverable } : {}),
+    },
+  ];
+  if (command.decision === "pass") {
+    return {
+      to: "succeeded",
+      patch: { reviewHistory: history, finishedAt: command.at, deliverable: current.deliverable },
+    };
+  }
+  return {
+    to: "queued",
+    patch: {
+      reviewHistory: history,
+      round: (current.round ?? 1) + 1,
+      // redo 重排：清掉本轮终态时刻与判词，让下一轮重新落账
+      finishedAt: undefined,
+      startedAt: undefined,
+      deliverable: undefined,
+      ...(command.feedback ? { stopReason: command.feedback } : {}),
+    },
+  };
+}
+
+/** 协调者恢复暂停：paused → queued（round+1，保留 sessionFile/worktree）。 */
+export function applyResume(
+  current: TaskRecord,
+  _command: Extract<TaskCommand, { kind: "resume" }>,
+): { to: TaskStatus; patch: Partial<TaskRecord> } | undefined {
+  if (current.status !== "paused") return undefined;
+  return {
+    to: "queued",
+    patch: {
+      round: (current.round ?? 1) + 1,
+      finishedAt: undefined,
+      startedAt: undefined,
+      stopReason: undefined,
+    },
+  };
+}
 export function applyResolveExit(
   current: TaskRecord,
   command: ResolveExitCommand,
 ): { to: TaskStatus; patch: Partial<TaskRecord> } | undefined {
   if (current.status === "stopping") {
+    // 坑 3：只有用户显式 pause 才转 paused；超时/停滞/预算硬门一律 canceled/failed。
+    if (current.stopIntent === "pause") {
+      return {
+        to: "paused",
+        patch: {
+          exitCode: command.exitCode,
+          stopIntent: undefined,
+          finishedAt: undefined,
+          round: current.round ?? 1,
+        },
+      };
+    }
     const to: TaskStatus = command.exitCode === 0 ? "succeeded" : "canceled";
     return {
       // 孩子已经成功退出（退出码 0）时 stop 来晚了：记 succeeded，不是 canceled
@@ -318,7 +407,10 @@ export class TaskRegistry {
       case "transition":
         return this.#move(command.id, command.to, {});
       case "stop":
-        return this.#move(command.id, "stopping", { stopReason: command.reason });
+        return this.#move(command.id, "stopping", {
+          stopReason: command.reason,
+          ...(command.intent === "pause" ? { stopIntent: "pause" as const } : {}),
+        });
       case "cancel-queued": {
         // 写入器读当前状态——还是 queued 才 canceled，不是则原样返回、不写、不报错
         const current = this.#require(command.id);
@@ -370,6 +462,35 @@ export class TaskRegistry {
         this.#records.set(command.id, next.record);
         this.#emit(next.record, current);
         return next;
+      }
+      case "review-ready": {
+        const current = this.#require(command.id);
+        const next = applyReviewReady(current, command);
+        if (!next) return { record: current, fromStatus: current.status, changed: false };
+        return this.#move(command.id, next.to, next.patch);
+      }
+      case "review": {
+        const current = this.#require(command.id);
+        const next = applyReview(current, command);
+        if (!next) return { record: current, fromStatus: current.status, changed: false };
+        return this.#move(command.id, next.to, next.patch);
+      }
+      case "resume": {
+        const current = this.#require(command.id);
+        const next = applyResume(current, command);
+        if (!next) return { record: current, fromStatus: current.status, changed: false };
+        return this.#move(command.id, next.to, next.patch);
+      }
+      case "attach-session": {
+        const current = this.#require(command.id);
+        const next: TaskRecord = {
+          ...current,
+          sessionId: command.sessionId,
+          sessionFile: command.sessionFile,
+        };
+        this.#records.set(command.id, next);
+        this.#emit(next, current);
+        return { record: next, fromStatus: current.status, changed: true };
       }
       case "attach-steer": {
         const current = this.#require(command.id);

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -15,6 +15,7 @@ import { CHILD_REPORT_TOOL_NAME } from "./core/child-contract.ts";
 import { TaskEngine } from "./core/engine.ts";
 import { parseDepth } from "./core/gates.ts";
 import { NotificationCenter } from "./core/notifications.ts";
+import { isPiCliLaunch } from "./core/pi-launch.ts";
 import type { DispatchResult } from "./core/record-types.ts";
 import { TaskRegistry } from "./core/registry.ts";
 import { parseSteerLines, steerWire, type SteerTally } from "./core/steer.ts";
@@ -324,6 +325,11 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
     if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
       registerChildReportTool(pi);
       registerBlackboardTools(pi);
+      // 协调者执行者：注册 workflow 工具 + 轻量拦截 bash 起 pi（单层边界）。
+      if (process.env.PI_DISPATCH_COORDINATOR === "1") {
+        registerWorkflowTools(pi);
+        registerPiLaunchGuard(pi);
+      }
       offSteerInbox?.();
       offSteerInbox = registerSteerInbox(pi, steerCursor);
       return;
@@ -892,19 +898,77 @@ function registerTools(
   });
 
   pi.registerTool({
+    name: "dispatch_review",
+    label: "审任务",
+    description:
+      "协调者审核待审任务：pass = 通过交付；redo = 打回原 session 续跑（附具体原因）。只有 awaiting_review 的任务可审。",
+    parameters: {
+      type: "object",
+      properties: {
+        taskId: { type: "string", description: "任务编号" },
+        decision: { type: "string", enum: ["pass", "redo"], description: "通过或打回" },
+        feedback: { type: "string", description: "打回原因（redo 时必填，写清要补什么）" },
+      },
+      required: ["taskId", "decision"],
+    } as never,
+    execute: async (_id, args) => {
+      const a = args as { taskId?: unknown; decision?: unknown; feedback?: unknown };
+      if (typeof a.taskId !== "string" || a.taskId === "")
+        return textResult({ ok: false, error: "taskId 必须是非空字符串" });
+      if (a.decision !== "pass" && a.decision !== "redo")
+        return textResult({ ok: false, error: "decision 必须是 pass 或 redo" });
+      if (a.decision === "redo" && (typeof a.feedback !== "string" || a.feedback.trim() === ""))
+        return textResult({ ok: false, error: "redo 必须给 feedback（写清要补什么）" });
+      return textResult(
+        await current().review(
+          a.taskId,
+          a.decision,
+          typeof a.feedback === "string" ? a.feedback : undefined,
+        ),
+      );
+    },
+  });
+
+  pi.registerTool({
+    name: "dispatch_resume",
+    label: "恢复任务",
+    description:
+      "恢复被暂停的协调者任务：原 session 续跑（round+1，重新排队）。只有 paused 的任务可恢复。",
+    parameters: {
+      type: "object",
+      properties: { taskId: { type: "string", description: "任务编号" } },
+      required: ["taskId"],
+    } as never,
+    execute: async (_id, args) => {
+      const a = args as { taskId?: unknown };
+      if (typeof a.taskId !== "string" || a.taskId === "")
+        return textResult({ ok: false, error: "taskId 必须是非空字符串" });
+      return textResult(await current().resume(a.taskId));
+    },
+  });
+
+  pi.registerTool({
     name: "dispatch_stop",
     label: "停任务",
-    description: "停一个任务：排队中的抽掉；在跑的 SIGTERM→SIGKILL。",
+    description:
+      "停一个任务：排队中的抽掉；在跑的 SIGTERM→SIGKILL。intent=pause 只暂停（保留 session 可恢复），默认 cancel 是取消。",
     parameters: {
       type: "object",
       properties: {
         taskId: { type: "string", description: "任务编号" },
         reason: { type: "string", description: "停的原因" },
+        intent: {
+          type: "string",
+          enum: ["pause", "cancel"],
+          description: "pause = 先停一下（可 resume 续跑）；cancel = 取消（默认）。",
+        },
       },
       required: ["taskId"],
     } as never,
     execute: async (_id, args) => {
-      const a = args as { taskId?: unknown; reason?: unknown };
+      const a = args as { taskId?: unknown; reason?: unknown; intent?: unknown };
+      if (a.intent !== undefined && a.intent !== "pause" && a.intent !== "cancel")
+        return textResult({ taskId: a.taskId, error: "intent 必须是 pause 或 cancel" });
       if (typeof a.taskId !== "string" || a.taskId === "")
         return textResult({ taskId: a.taskId, error: "taskId 必须是非空字符串" });
       // 理由必须是非字符串或没给：不是字符串就是坏值，拒掉（写进 stopReason 的是父方的原话）
@@ -914,13 +978,91 @@ function registerTools(
       const raw = typeof a.reason === "string" && a.reason.trim() !== "" ? a.reason : "user stop";
       // 理由随每条记录在每次 dispatch_list 里重发：超长截断（不拒——stop 不能被一句注脚挡住）
       const reason = raw.length > MAX_STOP_REASON_CHARS ? raw.slice(0, MAX_STOP_REASON_CHARS) : raw;
-      await current().stop(a.taskId, reason);
+      await current().stop(a.taskId, reason, a.intent === "pause" ? "pause" : undefined);
       // 停完要回一句话（pi 的 details 是必填；text 不能是 undefined）
       return textResult({
         taskId: a.taskId,
         reason,
         status: current().registry.get(a.taskId)?.status,
       });
+    },
+  });
+}
+
+/** 协调者执行者：拦截 bash 起 pi（轻量，不是沙箱——写脚本可绕过，如实标注）。 */
+function registerPiLaunchGuard(pi: ExtensionAPI): void {
+  try {
+    pi.on("tool_call", (event, _ctx) => {
+      if (event.toolName !== "bash") return undefined;
+      const command = (event.input as { command?: unknown })?.command;
+      if (typeof command !== "string" || !isPiCliLaunch(command)) return undefined;
+      return {
+        block: true,
+        reason: "单层执行者不得用 bash 另起 pi；用你自己的工具直接完成工作。",
+      };
+    });
+  } catch {
+    // 老版本 pi 不认这个事件 ⇒ 不炸（拦截降级为无，契约块里仍有文字约定）。
+  }
+}
+
+/** 协调者执行者：workflow_plan / workflow_step 写 workflow.jsonl（追加不覆盖）。 */
+function registerWorkflowTools(pi: ExtensionAPI): void {
+  const file = process.env.PI_DISPATCH_WORKFLOW_FILE;
+  const taskId = process.env.PI_DISPATCH_TASK_ID ?? "unknown";
+  if (!file) return;
+  let seq = 0;
+  const append = (event: Record<string, unknown>): void => {
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      appendFileSync(
+        file,
+        JSON.stringify({ v: 1, seq: ++seq, at: Date.now(), taskId, ...event }) + "\n",
+        "utf8",
+      );
+    } catch {
+      // 落盘失败不阻断执行者干活。
+    }
+  };
+  pi.registerTool({
+    name: "workflow_plan",
+    label: "写执行计划",
+    description:
+      "写下本轮 Workflow 步骤树（root 数组：每步 id/title/doneWhen/status）。开工前调一次。",
+    parameters: {
+      type: "object",
+      properties: { root: { type: "array", items: { type: "object" } }, note: { type: "string" } },
+      required: ["root", "note"],
+    } as never,
+    execute: (_id, args) => {
+      const a = args as { root?: unknown; note?: unknown };
+      append({
+        kind: "plan",
+        round: 1,
+        root: Array.isArray(a.root) ? a.root : [],
+        note: typeof a.note === "string" ? a.note : "",
+      });
+      return Promise.resolve(textResult({ ok: true }));
+    },
+  });
+  pi.registerTool({
+    name: "workflow_step",
+    label: "记步骤变化",
+    description: "记一步状态变化（id/status/note 必填；note 写清为什么变）。",
+    parameters: {
+      type: "object",
+      properties: { id: { type: "string" }, status: { type: "string" }, note: { type: "string" } },
+      required: ["id", "status", "note"],
+    } as never,
+    execute: (_id, args) => {
+      const a = args as { id?: unknown; status?: unknown; note?: unknown };
+      append({
+        kind: "revise",
+        round: 1,
+        patches: [{ id: a.id, status: a.status, note: a.note }],
+        note: typeof a.note === "string" ? a.note : "",
+      });
+      return Promise.resolve(textResult({ ok: true }));
     },
   });
 }

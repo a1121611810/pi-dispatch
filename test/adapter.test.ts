@@ -121,6 +121,8 @@ test("适配层：session_start 触发两次后，turn_end 只剩 1 个 handler"
       "dispatch_list",
       "dispatch_playbook",
       "dispatch_read",
+      "dispatch_resume",
+      "dispatch_review",
       "dispatch_steer",
       "dispatch_stop",
       "dispatch_task",

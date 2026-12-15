@@ -110,6 +110,8 @@ export interface TaskRecord {
   sessionFile?: string;
   workflowPath?: string;
   reviewHistory?: ReviewRecord[];
+  /** 用户显式暂停意图（只有它让 stopping → paused；预算硬门等一律不写）。 */
+  stopIntent?: "pause";
 }
 
 /** 跑完之后的完整结果。 */

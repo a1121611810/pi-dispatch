@@ -188,6 +188,70 @@ export const UNCOVERABLE: Uncovered[] = [
 // 可杀的语义在 budget.ts 的 `if (input.hard)`，由「预算：已经硬收过就一直是硬门」守。
 
 const CASES: Breakpoint[] = [
+  // ── 协调者 P1：单轮执行 + 审核闭环 ─────────────────────────────────────
+  {
+    feature: "P1：审核就绪走 awaiting_review 不直接终态",
+    file: "src/core/registry.ts",
+    from: '    to: "awaiting_review",',
+    to: '    to: "succeeded",',
+    test: "test/coordinator-p1.test.ts",
+    red: "P1：审核就绪——running → awaiting_review，带轮次与判词",
+    why: "正常退出直接 succeeded ⇒ 协调者没有审核机会",
+  },
+  {
+    feature: "P1：redo → queued（round+1）不直接终态",
+    file: "src/core/registry.ts",
+    from: '  return {\n    to: "queued",\n    patch: {\n      reviewHistory: history,',
+    to: '  return {\n    to: "succeeded",\n    patch: {\n      reviewHistory: history,',
+    test: "test/coordinator-p1.test.ts",
+    red: "P1：审核 redo → queued（round+1，清终态时刻，留反馈）",
+    why: "打回后进终态 ⇒ 执行者不再续跑",
+  },
+  {
+    feature: "坑 3：预算硬门不转 paused（只有 pause 意图才可以）",
+    file: "src/core/registry.ts",
+    from: '    if (current.stopIntent === "pause") {',
+    to: "    if (false) {",
+    test: "test/coordinator-p1.test.ts",
+    red: "坑 3：只有显式 pause 意图才让 stopping → paused",
+    why: "预算硬门也被暂停 ⇒ 还能 resume 继续烧额度",
+  },
+  {
+    feature: "P1：跨轮 usage 累加不被覆盖",
+    file: "src/core/engine.ts",
+    from: "    input: sum(prev?.input, next.input),",
+    to: "    input: next.input,",
+    test: "test/coordinator-p1.test.ts",
+    red: "P1：跨轮 usage 累加，不被第二轮覆盖",
+    why: "第二轮用量覆盖第一轮 ⇒ 账单少算",
+  },
+  {
+    feature: "C2：session 文件受管目录校验",
+    file: "src/core/engine.ts",
+    from: '  return file.startsWith(dir.endsWith("/") ? dir : dir + "/");',
+    to: "  return true;",
+    test: "test/coordinator-p1.test.ts",
+    red: "C2：session 文件必须在受管目录内（路径伪造被拒）",
+    why: "孩子伪造 sessionFile 路径 ⇒ 父方读任意文件",
+  },
+  {
+    feature: "坑 4：worktree 跨轮复用",
+    file: "src/core/engine.ts",
+    from: "  return Boolean(worktree) && (round ?? 1) >= 2 && exists(worktree!.path);",
+    to: "  return false;",
+    test: "test/coordinator-p1.test.ts",
+    red: "坑 4：worktree 跨轮复用——round>=2 且目录存在",
+    why: "每轮都重新 worktree add ⇒ 第二轮必失败",
+  },
+  {
+    feature: "单层边界：bash 起 pi 拦截",
+    file: "src/core/pi-launch.ts",
+    from: '  if (head === "pi") return true;',
+    to: "  if (false) return true;",
+    test: "test/coordinator-p1.test.ts",
+    red: "单层边界：bash 起 pi 被识别（含 npx/pnpm/node 形式）",
+    why: "不拦 pi 启动 ⇒ 执行者套娃无限派发",
+  },
   // ── 协调者 P0：协议与状态机底座 ─────────────────────────────────────────
   {
     feature: "C1：最低思考档不被 off 截胡",

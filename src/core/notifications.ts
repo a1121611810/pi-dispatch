@@ -43,6 +43,15 @@ export interface TaskNotification {
    * 被队列上限挤掉的更早通知条数（丢通知 = 父方永远不知道某个任务终态，不能静默丢）。
    */
   droppedNotifications?: number;
+  /** 待审通知（协调者）：轮次、判词证据、验收标准。 */
+  kind?: "review";
+  round?: number;
+  doneWhen?: string[];
+  deliverableOfReview?: string;
+  deliveryUnverifiedOfReview?: boolean;
+  verifyUnverifiedOfReview?: boolean;
+  deliveryPartialOfReview?: ClaimCoverage;
+  verifyPartialOfReview?: ClaimCoverage;
 }
 
 export const NOTIFICATION_BATCH_MAX_BYTES = 100 * 1024;
@@ -82,11 +91,19 @@ export class NotificationCenter {
   attach(registry: TaskRegistry): void {
     registry.subscribe((next, prev) => {
       if (prev?.status === next.status) return;
-      if (!isTerminalStatus(next.status)) return;
+      const isReview = next.status === "awaiting_review";
+      if (!isTerminalStatus(next.status) && !isReview) return;
       this.#pending.push({
         taskId: next.id,
         status: next.status,
         at: next.finishedAt ?? Date.now(),
+        ...(isReview
+          ? {
+              kind: "review" as const,
+              round: next.round,
+              doneWhen: next.doneWhen ? [...next.doneWhen] : undefined,
+            }
+          : {}),
         ...(next.deliverable ? { deliverable: next.deliverable } : {}),
         ...(next.notes && next.notes.length > 0 ? { notes: [...next.notes] } : {}),
         ...(next.deliveryPartial ? { deliveryPartial: next.deliveryPartial } : {}),
