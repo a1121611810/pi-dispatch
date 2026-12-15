@@ -32,6 +32,8 @@ const ACTIVE_TEXT: Readonly<Record<string, string>> = {
   running: "在飞",
   stopping: "收队",
   queued: "排队",
+  awaiting_review: "待审",
+  paused: "暂停",
 };
 
 function count(records: readonly TaskRecord[], status: TaskStatus): number {
@@ -58,8 +60,11 @@ function costHint(record: TaskRecord): string {
 /** 汇总行：在飞（含收队中）/排队 + 本会话终态四计数。 */
 function summaryLine(records: readonly TaskRecord[]): string {
   const flying = count(records, "running") + count(records, "stopping");
+  const review = count(records, "awaiting_review");
+  const paused = count(records, "paused");
   return (
     `派单｜在飞 ${flying} · 排队 ${count(records, "queued")} · ` +
+    `待审 ${review} · 暂停 ${paused} · ` +
     `跑完 ${count(records, "succeeded")} · 失败 ${count(records, "failed")} · ` +
     `取消 ${count(records, "canceled")} · 丢失 ${count(records, "lost")}`
   );
@@ -74,8 +79,15 @@ export function renderWidgetLines(
   owner: TuiOwner,
 ): string[] | undefined {
   const mine = records.filter((r) => isSessionRecord(r, owner));
-  const active = mine.filter((r) => r.status === "running" || r.status === "stopping");
+  const active = mine.filter(
+    (r) =>
+      r.status === "running" ||
+      r.status === "stopping" ||
+      r.status === "awaiting_review" ||
+      r.status === "paused",
+  );
   const queued = mine.filter((r) => r.status === "queued");
+  // 坑 2：待审/暂停也算「有事在身」，四者都为 0 才清屏（否则待审任务把面板清了）。
   if (active.length + queued.length === 0) return undefined;
   const byAge = (a: TaskRecord, b: TaskRecord): number => (a.startedAt ?? 0) - (b.startedAt ?? 0);
   const lines = [...active.sort(byAge), ...queued].map(
@@ -102,11 +114,12 @@ export function renderStatusText(
   const mine = records.filter((r) => isSessionRecord(r, owner));
   const flying = count(mine, "running") + count(mine, "stopping");
   const queued = count(mine, "queued");
-  if (flying + queued === 0) return undefined;
+  const review = count(mine, "awaiting_review");
+  const paused = count(mine, "paused");
+  if (flying + queued + review + paused === 0) return undefined;
   const bad = count(mine, "failed") + count(mine, "lost");
-  return bad > 0
-    ? `派单 在飞${flying} · 排队${queued} · 败/丢${bad}`
-    : `派单 在飞${flying} · 排队${queued}`;
+  const base = `派单 在飞${flying} · 排队${queued} · 待审${review} · 暂停${paused}`;
+  return bad > 0 ? `${base} · 败/丢${bad}` : base;
 }
 
 /** 面板与 /steer 用同一个 owner 戳；不一致会互相看不见任务。 */

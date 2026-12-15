@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,6 +12,8 @@ import { changelogTransformer } from "./changelog.ts";
 import { BLACKBOARD_READ, BLACKBOARD_WRITE, BlackboardStore } from "./core/blackboard.ts";
 import { cacheWarmingDecision } from "./core/cache-warming.ts";
 import { CHILD_REPORT_TOOL_NAME } from "./core/child-contract.ts";
+import { parseCoordinatorConfig } from "./core/coordinator-policy.ts";
+import type { CoordinatorConfig } from "./core/coordinator-types.ts";
 import { TaskEngine } from "./core/engine.ts";
 import { parseDepth } from "./core/gates.ts";
 import { NotificationCenter } from "./core/notifications.ts";
@@ -297,7 +299,10 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
   };
 
   // 命令在工厂层注册一次；放 session_start 会随 /new/resume 重复注册。
-  if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) registerSteerCommand(pi, current);
+  if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) {
+    registerSteerCommand(pi, current);
+    registerCoordinatorCommand(pi);
+  }
 
   // 更新面板按语言显示。只读 changelog 面；旧 pi 忽略 options ⇒ ctx 守卫让它原样返回。
   // 中文文件读不到时 transformer 内部静默降级留英文，不抛 ⇒ 照常注册。
@@ -415,6 +420,8 @@ function startSession(
     },
     // 模型目录快照：只取 core 认识的几个字段（摊成纯数据，core 不 import pi）。
     thinkingCatalog: () => thinkingCatalogOf(ctx),
+    // 协调者桶级配置：带 mtime 缓存，避免每单同步读盘。
+    coordinatorConfig: () => parseCoordinatorConfig(storage.readCoordinatorConfig() ?? "{}").config,
   });
   notifications.attach(engine.registry);
 
@@ -602,6 +609,50 @@ export function steerHint(tally: SteerTally): string {
 }
 
 /** 父方的三个工具。与会话生命周期分开：注册一次，闭包读 current()。 */
+/** /coordinator status|on|off：改桶级开关（只影响之后新开的派发）。 */
+export function registerCoordinatorCommand(pi: ExtensionAPI): void {
+  pi.registerCommand("coordinator", {
+    description: "协调者模式开关：/coordinator status | on | off（只影响之后新开的派发）",
+    handler: (args, ctx): Promise<void> => {
+      if (!ctx.hasUI) return Promise.resolve();
+      const storage = new Storage(defaultRootDir(), findProjectRoot(ctx.cwd));
+      const path = storage.coordinatorConfigPath();
+      const read = (): CoordinatorConfig =>
+        parseCoordinatorConfig(storage.readCoordinatorConfig() ?? "{}").config;
+      const arg = (args ?? "").trim().toLowerCase();
+      if (arg === "status" || arg === "") {
+        const c = read();
+        ctx.ui.notify(
+          "协调者模式 " +
+            (c.enabled ? "on" : "off") +
+            " · maxConcurrent=" +
+            c.maxConcurrent +
+            " · strictAudit=" +
+            c.strictAudit,
+          "info",
+        );
+        return Promise.resolve();
+      }
+      if (arg !== "on" && arg !== "off") {
+        ctx.ui.notify("用法：/coordinator status | on | off", "warning");
+        return Promise.resolve();
+      }
+      try {
+        mkdirSync(dirname(path), { recursive: true });
+        const config = { ...read(), enabled: arg === "on" };
+        writeFileSync(path, JSON.stringify(config, null, 2) + "\n", "utf8");
+        ctx.ui.notify("协调者模式已设为 " + arg + "（只影响之后新开的派发）", "info");
+      } catch (error) {
+        ctx.ui.notify(
+          "写配置失败：" + (error instanceof Error ? error.message : String(error)),
+          "error",
+        );
+      }
+      return Promise.resolve();
+    },
+  });
+}
+
 /** 人类在 TUI/RPC 里直接转向；只做交互，校验全交给 engine.steer / planSteer。 */
 export function registerSteerCommand(pi: ExtensionAPI, current: () => TaskEngine): void {
   pi.registerCommand("steer", {

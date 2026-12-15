@@ -102,13 +102,13 @@ test("tui：在飞与排队给出汇总行和逐条行", () => {
   assert.match(lines[2]!, /#1111aaaa 在飞 读日志/);
   assert.match(lines[3]!, /#3333cccc 排队 写报告/);
   // 没有败/丢时 footer 是干净形态（不带败/丢后缀）
-  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队1");
+  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队1 · 待审0 · 暂停0");
   // 在飞 == 排队 时：和为 2（非零要显示），差为 0（漏了就当空闲清掉）
   const oneEach = [
     rec({ id: "5555eeee", status: "running", task: "一个", startedAt: 30 }),
     rec({ id: "6666ffff", status: "queued", task: "一个" }),
   ];
-  assert.equal(renderStatusText(oneEach, OWNER), "派单 在飞1 · 排队1");
+  assert.equal(renderStatusText(oneEach, OWNER), "派单 在飞1 · 排队1 · 待审0 · 暂停0");
 });
 
 test("tui：行内带预算到点与档位降级提示", () => {
@@ -221,6 +221,27 @@ test("tui：全部终态即清", () => {
   assert.equal(renderStatusText(records, OWNER), undefined);
 });
 
+test("tui：待审/暂停不计入清空——面板还在场且带计数", () => {
+  const records = [
+    rec({ id: "aaaa1111", status: "awaiting_review", task: "待审的活" }),
+    rec({ id: "bbbb2222", status: "paused", task: "暂停的活" }),
+  ];
+  const lines = renderWidgetLines(records, OWNER);
+  assert.ok(lines, "有待审/暂停任务时面板不清空");
+  assert.ok(
+    lines.some((l) => l.includes("待审")),
+    "汇总行带待审计数",
+  );
+  assert.ok(
+    lines.some((l) => l.includes("暂停")),
+    "汇总行带暂停计数",
+  );
+  assert.ok(lines.some((l) => l.includes("待审的活")));
+  assert.ok(lines.some((l) => l.includes("暂停的活")));
+  assert.match(renderStatusText(records, OWNER) ?? "", /待审1 · 暂停1/);
+  // 坑 2：只有待审任务也不能清屏
+  assert.ok(renderWidgetLines([records[0]!], OWNER));
+});
 test("tui：footer 报败/丢合计", () => {
   const records = [
     rec({ id: "1111aaaa", status: "running", task: "在飞", startedAt: 10 }),
@@ -228,10 +249,10 @@ test("tui：footer 报败/丢合计", () => {
     rec({ id: "3333cccc", status: "failed", task: "翻", startedAt: 5, finishedAt: 8 }),
   ];
   // 1 running + 1 stopping = 在飞2；单个 failed 也要报（>0 不是 >1）
-  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队0 · 败/丢1");
+  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队0 · 待审0 · 暂停0 · 败/丢1");
   // 败与丢是相加不是相减：各有 1 个时合计 2
   records.push(rec({ id: "4444dddd", status: "lost", task: "丢", startedAt: 6, finishedAt: 9 }));
-  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队0 · 败/丢2");
+  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队0 · 待审0 · 暂停0 · 败/丢2");
 });
 
 test("tui：attach 订阅 registry——spawn 上面板，终态清面板", async () => {

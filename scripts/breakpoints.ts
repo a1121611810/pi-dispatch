@@ -188,6 +188,25 @@ export const UNCOVERABLE: Uncovered[] = [
 // 可杀的语义在 budget.ts 的 `if (input.hard)`，由「预算：已经硬收过就一直是硬门」守。
 
 const CASES: Breakpoint[] = [
+  // ── 协调者 P2：TUI / 暂停恢复 ─────────────────────────────────────────
+  {
+    feature: "P2：TUI 待审/暂停不计入清空（坑 2）",
+    file: "src/tui.ts",
+    from: '      r.status === "awaiting_review" ||\n      r.status === "paused",',
+    to: '      r.status === "never" ||\n      r.status === "never",',
+    test: "test/tui.test.ts",
+    red: "tui：待审/暂停不计入清空——面板还在场且带计数",
+    why: "待审/暂停任务面板清空或漏计数 ⇒ 用户看不到要审的活",
+  },
+  {
+    feature: "P2：footer 带待审/暂停计数",
+    file: "src/tui.ts",
+    from: "  if (flying + queued + review + paused === 0) return undefined;",
+    to: "  if (flying + queued === 0) return undefined;",
+    test: "test/tui.test.ts",
+    red: "tui：待审/暂停不计入清空——面板还在场且带计数",
+    why: "待审/暂停任务面板清空或漏计数 ⇒ 用户看不到要审的活",
+  },
   // ── 协调者 P1：单轮执行 + 审核闭环 ─────────────────────────────────────
   {
     feature: "P1：审核就绪走 awaiting_review 不直接终态",
