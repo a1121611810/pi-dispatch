@@ -4857,7 +4857,7 @@ var TaskEngine = class {
 			const unknown = unknownDependsOn(record.dependsOn, (id) => known.has(id));
 			const notes = unknown.length > 0 ? [...record.notes ?? [], `恢复时 dependsOn 未知 id 已放行：${unknown.join(", ")}`] : void 0;
 			await this.#registry.submit({
-				kind: "spawn",
+				kind: "restore",
 				record: notes ? {
 					...record,
 					notes
@@ -5389,6 +5389,14 @@ var TaskRegistry = class {
 				return {
 					record: command.record,
 					fromStatus: null,
+					changed: true
+				};
+			case "restore":
+				if (this.#records.has(command.record.id)) throw new Error(`duplicate task id ${command.record.id}`);
+				this.#records.set(command.record.id, command.record);
+				return {
+					record: command.record,
+					fromStatus: command.record.status,
 					changed: true
 				};
 			case "transition": return this.#move(command.id, command.to, {});
