@@ -419,7 +419,7 @@ export class TaskRegistry {
       }
       case "restore": {
         // 装载既有记录：插入内存，不发变迁事件（见 TaskCommand 里的「restore」说明）。
-        // 重复编号不抛错——恢复时同一份记录可能被两个会话各装一次，后装的覆盖先装的。
+        // 重复编号抛错（由恢复循环 catch 兜底，保留先装的记录）。
         if (this.#records.has(command.record.id))
           throw new Error(`duplicate task id ${command.record.id}`);
         this.#records.set(command.record.id, command.record);

@@ -15,6 +15,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { stripComments } from "./docs-facts.ts";
+
 export type Severity = "error" | "warning";
 
 export type FileChange = {
@@ -59,7 +61,8 @@ export const oxfmtNormalizer: Normalizer = (path, text) => {
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
     });
-    return { text: out, ok: true };
+    // 注释是说明不是行为：剥掉注释，并抹掉注释行留下的纯空白行。
+    return { text: stripComments(out).replaceAll(/^[ \t]*\n/gm, ""), ok: true };
   } catch {
     return { text, ok: false };
   }

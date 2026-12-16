@@ -94,6 +94,18 @@ test("纪律检查：只有格式化差异 ⇒ 不算行为变更（pnpm fmt 不
   assert.deepEqual(errorsOf(cs, spacingOnly), []);
 });
 
+test("纪律检查：只有注释差异 ⇒ 不算行为变更（改注释不该逼人补测试）", () => {
+  // 走真 oxfmtNormalizer：行尾注释、独占一行的注释与空行差异都不算行为变更；
+  // 字符串里的 https:// 不被误剥（真变了仍会在别的用例里判红）。
+  const before = 'export const url = "https://example.com"; // 旧注释\n';
+  const after = 'export const url = "https://example.com"; // 新注释\n// 新增说明\n/* 块注释 */\n';
+  const cs: ChangeSet = {
+    base: "HEAD",
+    files: [change("src/core/x.ts", before, after)],
+  };
+  assert.deepEqual(checkDiscipline(cs), []);
+});
+
 test("纪律检查：AGENTS.md / GLOSSARY.md 里的规范措辞不判红（文档是参考，不是铁律）", () => {
   const cs: ChangeSet = {
     base: "HEAD",

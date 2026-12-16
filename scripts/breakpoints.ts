@@ -5381,6 +5381,15 @@ const CASES: Breakpoint[] = [
     why: "破坏点没长也不判红 ⇒ 纪律检查自己退化成建议",
   },
   {
+    feature: "纪律检查：纯注释差异不算行为变更",
+    file: "scripts/discipline.ts",
+    from: '    return { text: stripComments(out).replaceAll(/^[ \\t]*\\n/gm, ""), ok: true };',
+    to: "    return { text: out, ok: true };",
+    test: "test/discipline.test.ts",
+    red: "纪律检查：只有注释差异 ⇒ 不算行为变更（改注释不该逼人补测试）",
+    why: "不剥注释 ⇒ 改一句过期注释也被当成行为变更，逼人无谓地补测试与破坏点",
+  },
+  {
     feature: "隐私：包名@版本不是邮箱（锁文件里的 spec）",
     file: "scripts/privacy.ts",
     from: "      if (VERSION_LIKE_DOMAIN_RE.test(match[1]!)) continue;",
