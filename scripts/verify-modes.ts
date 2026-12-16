@@ -795,14 +795,19 @@ os.close(slave)
 screen = pyte.Screen(COLS, ROWS)
 stream = pyte.Stream(screen)
 saw_widget = False
+saw_review = False
+saw_receipt = False
+saw_dispatch = False
 saw_clear = False
 clear_streak = 0
 sent_prompt = False
 sent_cr = False
+sent_dispatch = False
+dispatch_closed = False
 sent_review = False
 tail = b""
 start = time.time()
-while time.time() - start < 150:
+while time.time() - start < 260:
     r, _, _ = select.select([master], [], [], 0.5)
     if r:
         try:
@@ -821,17 +826,24 @@ while time.time() - start < 150:
         os.write(master, b"\r")
         sent_cr = True
     text = "\n".join(screen.display)
-    if "派单" in text and "在飞" in text:
+    if "派单" in text and "进行中" in text:
         saw_widget = True
-    # 协调者模式：跑完进 awaiting_review，待审也占面板。检测到待审后自动审核通过，
-    # 让任务进终态、面板清空——这一步替代旧语义里的「孩子跑完自己清」。
-    if saw_widget and not sent_review and "待审 1" in text and "在飞 0" in text:
-        os.write(master, b"Use dispatch_review to pass the awaiting_review task (decision pass).")
+    if "✓ 派任务" in text or "✓ 审任务" in text:
+        saw_receipt = True
+    # 协调者模式：跑完进 awaiting_review（空闲唤醒显示复核中，忙时显示待你拍板）。
+    if saw_widget and ("待你拍板" in text or "复核中" in text):
+        saw_review = True
+    if saw_review and not sent_dispatch:
+        os.write(master, b"/dispatch --all\r")
+        sent_dispatch = True
+    if sent_dispatch and not dispatch_closed and ("派单任务" in text or "操作 #" in text):
+        saw_dispatch = True
+        os.write(master, b"\x1b")
+        dispatch_closed = True
+    if saw_dispatch and dispatch_closed and not sent_review:
+        os.write(master, b"Use dispatch_review to pass the awaiting_review task (decision pass).\r")
         sent_review = True
-    if sent_review and "待审" in text and "在飞 0" in text:
-        # 审核命令发出后再补一次回车提交
-        os.write(master, b"\r")
-    if saw_widget:
+    if saw_review:
         clear_streak = clear_streak + 1 if "派单" not in text else 0
         if clear_streak >= 3:
             saw_clear = True
@@ -848,13 +860,19 @@ try:
     os.close(master)
 except Exception:
     pass
-print(json.dumps({"sawWidget": saw_widget, "sawClear": saw_clear, "tail": tail.decode("utf-8", "ignore")[-2000:]}))
+print(json.dumps({"sawWidget": saw_widget, "sawReview": saw_review, "sawReceipt": saw_receipt, "sawDispatch": saw_dispatch, "sawClear": saw_clear, "tail": tail.decode("utf-8", "ignore")[-2000:]}))
 `;
 
-function runTuiDriver(
-  cwd: string,
-  prompt: string,
-): Promise<{ sawWidget: boolean; sawClear: boolean; tail: string }> {
+interface TuiDriverResult {
+  sawWidget: boolean;
+  sawReview: boolean;
+  sawReceipt: boolean;
+  sawDispatch: boolean;
+  sawClear: boolean;
+  tail: string;
+}
+
+function runTuiDriver(cwd: string, prompt: string): Promise<TuiDriverResult> {
   return new Promise((resolve) => {
     const child = spawn("python3", ["-c", TUI_DRIVER, EXT, cwd, prompt, TEST_MODEL], {
       stdio: ["ignore", "pipe", "pipe"],
@@ -865,17 +883,27 @@ function runTuiDriver(
     child.stderr.on("data", (c) => (stderr += String(c)));
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      resolve({ sawWidget: false, sawClear: false, tail: `[driver 超时] ${stderr.slice(-400)}` });
-    }, 180_000);
+      resolve({
+        sawWidget: false,
+        sawReview: false,
+        sawReceipt: false,
+        sawDispatch: false,
+        sawClear: false,
+        tail: `[driver 超时] ${stderr.slice(-400)}`,
+      });
+    }, 300_000);
     child.on("close", () => {
       clearTimeout(timer);
       const line = stdout.trim().split("\n").at(-1) ?? "";
       try {
-        const parsed = JSON.parse(line) as { sawWidget: boolean; sawClear: boolean; tail: string };
+        const parsed = JSON.parse(line) as Omit<TuiDriverResult, "tail"> & { tail: string };
         resolve({ ...parsed, tail: `${parsed.tail}${stderr.slice(-400)}` });
       } catch {
         resolve({
           sawWidget: false,
+          sawReview: false,
+          sawReceipt: false,
+          sawDispatch: false,
           sawClear: false,
           tail: `${stdout.slice(-800)}${stderr.slice(-400)}`,
         });
@@ -1007,20 +1035,33 @@ async function caseTuiDispatch(): Promise<void> {
     try {
       execFileSync("python3", ["-c", "import pyte"], { stdio: "ignore" });
     } catch {
-      report("tui", "在飞状态上过屏", true, "跳过：python3 缺 pyte（pip3 install pyte）", true);
+      report("tui", "进行中状态上过屏", true, "跳过：python3 缺 pyte（pip3 install pyte）", true);
+      report("tui", "/dispatch 菜单上屏", true, "跳过：python3 缺 pyte（pip3 install pyte）", true);
+      report("tui", "单行回执上屏", true, "跳过：python3 缺 pyte（pip3 install pyte）", true);
       report("tui", "跑完面板即清", true, "跳过：python3 缺 pyte（pip3 install pyte）", true);
       return;
     }
-    // 协调者模式下跑完进 awaiting_review（待审也占面板，坑 2）——要测「跑完即清」
-    // 就得让模型审核通过：派发后立刻 dispatch_review(pass)，任务进终态、面板清空。
-    const prompt =
-      'Use dispatch_task with taskDescription "Say hi". Then immediately call dispatch_review with the returned taskId and decision "pass".';
+    const prompt = 'Use dispatch_task with taskDescription "Say hi". Report the taskId.';
     const result = await runTuiDriver(dir, prompt);
     report(
       "tui",
-      "在飞状态上过屏",
-      result.sawWidget,
-      result.sawWidget ? "" : `屏幕帧里没见面板；回放尾流：${result.tail.slice(-400)}`,
+      "进行中/待审状态上过屏",
+      result.sawWidget && result.sawReview,
+      result.sawWidget && result.sawReview
+        ? ""
+        : `屏幕帧里没见面板；回放尾流：${result.tail.slice(-400)}`,
+    );
+    report(
+      "tui",
+      "/dispatch 菜单上屏",
+      result.sawDispatch,
+      result.sawDispatch ? "" : `屏幕帧里没见 /dispatch 菜单；回放尾流：${result.tail.slice(-400)}`,
+    );
+    report(
+      "tui",
+      "单行回执上屏",
+      result.sawReceipt,
+      result.sawReceipt ? "" : `屏幕帧里没见单行回执；回放尾流：${result.tail.slice(-400)}`,
     );
     report(
       "tui",

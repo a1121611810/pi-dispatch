@@ -1285,6 +1285,7 @@ export class TaskEngine {
     // 协调者执行者：孩子侧据这个开关注册 workflow 工具与 bash 起 pi 拦截。
     if (input.coordinator) {
       env.PI_DISPATCH_COORDINATOR = "1";
+      env.PI_DISPATCH_ROUND = String(this.#registry.get(taskId)?.round ?? 1);
       const wf = this.#storage?.workflowPath(taskId);
       if (wf) env.PI_DISPATCH_WORKFLOW_FILE = wf;
     }

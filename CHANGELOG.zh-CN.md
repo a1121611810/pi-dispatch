@@ -5,6 +5,20 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.0] - 2026-12-16
+
+### 新增
+
+- `dispatch_task` 新增 `doneWhen` 参数：验收标准在受理时钉进记录，注入孩子契约块，并随待审通知回传给协调者。
+- 子代理进入待审或终态时主动唤醒空闲父会话（合并同拍推送 + `turn_end` 兜底），不再干等父会话下一次动作。
+- 协调者 TUI 看板：按行动优先级分桶排序（待你拍板 > 失败 > 已暂停 > 复核中 > 进行中 > 排队，已完成折叠），支持 CJK 列宽截断与窄终端降级；9 个父方工具统一单行语义回执（`ctrl+o` 展开）；新增 `/dispatch [id]` 键盘动作菜单。
+- `dispatch_list` 对协调者任务增量返回 `round`、`doneWhen`、最近 5 条 `reviewHistory` 与 `sessionId`（默认关闭路径保持逐字节不变）。
+
+### 修复
+
+- 打回续跑（R2+）时 `workflow.jsonl` 的事件序号从上一轮最大值续接，并写入真实轮次（`PI_DISPATCH_ROUND`），不再因序号从 0 重计而被投影去重丢弃。
+- TUI 常态停止向 footer 双写派单计数，状态栏只保留宿主原生信息。
+
 ## [0.8.3] - 2026-12-16
 
 ### 修复
@@ -18,7 +32,7 @@
 
 - 只改文档：扩展的行为与 0.8.1 完全一致。README 现在按协调者模式的真实行为来写——默认在 `rpc` 与 `tui` 开启，主会话只审阅不做实现，孩子干净退出后进待审，`redo` 或 `dispatch_resume` 在原 session 续跑；工具清单与 `/coordinator`、`/steer` 两个命令也都写进去了。
 - 0.8.0 的条目说 TUI 会展示 Workflow 时间线。实际没有这个视图：面板显示任务列表与 `待审 N · 暂停 N` 计数，`timelineWindow` 配置被接受并校验，但还没有视图读它。
-- 目标与验收标准写在任务描述里——`doneWhen` 不是 `dispatch_task` 的参数。`steerMode: "queue"` 是预留值：转向仍在下一个回合边界送达。
+- 目标与验收标准写在任务描述里——0.8.2 当时 `doneWhen` 还不是 `dispatch_task` 的参数（后续版本已补上，见 Unreleased）。`steerMode: "queue"` 是预留值：转向仍在下一个回合边界送达。
 
 ### 修复
 

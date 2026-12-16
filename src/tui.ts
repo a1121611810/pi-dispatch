@@ -1,114 +1,91 @@
-// pi TUI 常驻面：在飞/排队状态给人看。模型面终态通知仍走 turn 边界的 sendMessage（src/index.ts deliver），不动这里。
-// 只在 ctx.mode === "tui" 时挂载；core 不 import 这里。
+// pi TUI 常驻面门面：看板投影在 tui-board.ts，键盘动作在 tui-actions.ts，
+// 工具回执在 tui-receipts.ts，Workflow 缓存在 tui-workflow.ts。core 不 import 这里。
 
+import type { TaskNotification } from "./core/notifications.ts";
 import type { TaskRecord } from "./core/record-types.ts";
 import type { TaskRegistry } from "./core/registry.ts";
 import { processStartMs } from "./core/storage/probe.ts";
 import type { SteerOutcome, TaskStatus } from "./core/task-types.ts";
+import {
+  isSessionRecord,
+  projectBoard,
+  renderBoardLines,
+  type BoardModel,
+  type TuiOwner,
+  type WorkflowSummary,
+} from "./tui-board.ts";
+import { WorkflowCache } from "./tui-workflow.ts";
+
+export {
+  displayWidth,
+  firstLine,
+  formatDuration,
+  isSessionRecord,
+  projectBoard,
+  renderBoardLines,
+  truncateToWidth,
+  WIDGET_MAX_LINES,
+  type BoardBucket,
+  type BoardModel,
+  type BoardRow,
+  type TuiOwner,
+  type WorkflowSummary,
+} from "./tui-board.ts";
+export {
+  actionsFor,
+  dispatchChoiceLabel,
+  dispatchTaskOptions,
+  formatReviewError,
+  runDispatchCommand,
+  CANCEL_CONFIRM,
+  TAKEOVER_CONFIRM,
+  type DispatchDeps,
+  type DispatchUi,
+} from "./tui-actions.ts";
+export {
+  dispatchToolRenderers,
+  linesComponent,
+  PARENT_TOOL_NAMES,
+  type ParentToolName,
+  type ReceiptComponent,
+} from "./tui-receipts.ts";
+export { WorkflowCache } from "./tui-workflow.ts";
 
 export const TUI_WIDGET_KEY = "pi-dispatch";
 export const TUI_STATUS_KEY = "pi-dispatch";
 
-/** 宿主 InteractiveMode.MAX_WIDGET_LINES = 10；超了宿主只给一行截断提示，行数预算自己守。 */
-const WIDGET_MAX_LINES = 10;
-/** 任务行里描述的上限：CJK 全宽会折行，给终端窄窗口留余量。 */
-const SNIPPET_MAX_CHARS = 36;
-
-/** 主方戳：引擎派发时盖 ownerPid=process.pid + ownerStartMs=processStartMs(pid)。 */
-export interface TuiOwner {
-  pid: number;
-  startMs: number;
+/** 结构兼容 pi 的 Component（不依赖未导出的 pi-tui 类型）。 */
+export interface BoardComponent {
+  render(width: number): string[];
+  invalidate(): void;
+  dispose?(): void;
 }
 
-/**
- * 本会话记录 = 主方戳两个都对（与引擎 restore 判活同口径）。
- * restore 装回的历史记录、同项目别家进程的记录，全部排除——不污染面板计数。
- */
-export function isSessionRecord(record: TaskRecord, owner: TuiOwner): boolean {
-  return record.ownerPid === owner.pid && record.ownerStartMs === owner.startMs;
-}
-
-const ACTIVE_TEXT: Readonly<Record<string, string>> = {
-  running: "在飞",
-  stopping: "收队",
-  queued: "排队",
-  awaiting_review: "待审",
-  paused: "暂停",
-};
+export type WidgetContent =
+  | string[]
+  | ((tui: unknown, theme: unknown) => BoardComponent)
+  | undefined;
 
 function count(records: readonly TaskRecord[], status: TaskStatus): number {
   return records.reduce((n, r) => (r.status === status ? n + 1 : n), 0);
 }
 
-function snippet(task: string): string {
-  const first = task.split("\n", 1)[0]?.trim() ?? "";
-  return first.length > SNIPPET_MAX_CHARS ? `${first.slice(0, SNIPPET_MAX_CHARS)}…` : first;
-}
-
-/**
- * 行内成本提示：预算到点 / 档位降级。
- * 没有就不占位——面板行宽有限，提示只在真发生时出现。
- */
-function costHint(record: TaskRecord): string {
-  const hints: string[] = [];
-  if (record.budgetExhausted) hints.push("预算到点");
-  if (record.thinking?.adjusted && record.thinking.requested && record.thinking.effective)
-    hints.push(`档位 ${record.thinking.requested}→${record.thinking.effective}`);
-  return hints.length > 0 ? `｜${hints.join("｜")}` : "";
-}
-
-/** 汇总行：在飞（含收队中）/排队 + 本会话终态四计数。 */
-function summaryLine(records: readonly TaskRecord[]): string {
-  const flying = count(records, "running") + count(records, "stopping");
-  const review = count(records, "awaiting_review");
-  const paused = count(records, "paused");
-  // 纯 0.7.8（没有待审/暂停记录）时逐字节保持原字符串；只有协调者状态真出现才加计数。
-  const coord = review > 0 || paused > 0 ? `待审 ${review} · 暂停 ${paused} · ` : "";
-  return (
-    `派单｜在飞 ${flying} · 排队 ${count(records, "queued")} · ` +
-    coord +
-    `跑完 ${count(records, "succeeded")} · 失败 ${count(records, "failed")} · ` +
-    `取消 ${count(records, "canceled")} · 丢失 ${count(records, "lost")}`
-  );
-}
-
-/**
- * widget 行（≤10 行）；无在飞/排队时返回 undefined（全跑完即清）。
- * 终态只进汇总计数——面板是「正在干」的面，账在 dispatch_list。
- */
+/** 兼容导出的字符串看板（RPC 回退与既有调用方）；新接线走 projectBoard + Component。 */
 export function renderWidgetLines(
   records: readonly TaskRecord[],
   owner: TuiOwner,
+  width = 100,
+  reviewingIds?: ReadonlySet<string>,
+  workflowSummary?: (r: TaskRecord) => WorkflowSummary | undefined,
 ): string[] | undefined {
-  const mine = records.filter((r) => isSessionRecord(r, owner));
-  const active = mine.filter(
-    (r) =>
-      r.status === "running" ||
-      r.status === "stopping" ||
-      r.status === "awaiting_review" ||
-      r.status === "paused",
+  const lines = renderBoardLines(
+    projectBoard(records, owner, reviewingIds, workflowSummary),
+    width,
   );
-  const queued = mine.filter((r) => r.status === "queued");
-  // 坑 2：待审/暂停也算「有事在身」，四者都为 0 才清屏（否则待审任务把面板清了）。
-  if (active.length + queued.length === 0) return undefined;
-  const byAge = (a: TaskRecord, b: TaskRecord): number => (a.startedAt ?? 0) - (b.startedAt ?? 0);
-  const lines = [...active.sort(byAge), ...queued].map(
-    (r) =>
-      `#${r.id.slice(0, 8)} ${ACTIVE_TEXT[r.status] ?? r.status} ${snippet(r.task)}${costHint(r)}`,
-  );
-  const budget = WIDGET_MAX_LINES - 1; // 汇总行占 1
-  if (lines.length > budget) {
-    const hidden = lines.length - (budget - 1);
-    return [
-      summaryLine(mine),
-      ...lines.slice(0, budget - 1),
-      `… 还有 ${hidden} 个（dispatch_list 看全）`,
-    ];
-  }
-  return [summaryLine(mine), ...lines];
+  return lines.length > 0 ? lines : undefined;
 }
 
-/** footer 一行：无在飞/排队时 undefined。 */
+/** footer 一行：无进行中/排队/待审/暂停时 undefined。常态 attach 不再写 footer。 */
 export function renderStatusText(
   records: readonly TaskRecord[],
   owner: TuiOwner,
@@ -120,13 +97,12 @@ export function renderStatusText(
   const paused = count(mine, "paused");
   if (flying + queued + review + paused === 0) return undefined;
   const bad = count(mine, "failed") + count(mine, "lost");
-  // 纯 0.7.8（没有待审/暂停记录）时逐字节保持原字符串，不给所有用户塞零计数。
   const coord = review > 0 || paused > 0 ? ` · 待审${review} · 暂停${paused}` : "";
-  const base = `派单 在飞${flying} · 排队${queued}${coord}`;
+  const base = `派单 进行中${flying} · 排队${queued}${coord}`;
   return bad > 0 ? `${base} · 败/丢${bad}` : base;
 }
 
-/** 面板与 /steer 用同一个 owner 戳；不一致会互相看不见任务。 */
+/** 面板与 /steer、/dispatch 用同一个 owner 戳；不一致会互相看不见任务。 */
 export function currentOwner(): TuiOwner {
   return { pid: process.pid, startMs: processStartMs(process.pid) ?? 0 };
 }
@@ -139,7 +115,9 @@ export function runningSteerTargets(records: readonly TaskRecord[], owner: TuiOw
 }
 
 export function steerChoiceLabel(record: TaskRecord): string {
-  return `#${record.id.slice(0, 8)} ${snippet(record.task)}`;
+  const first = record.task.split("\n", 1)[0]?.trim() ?? "";
+  const snippet = first.length > 36 ? `${first.slice(0, 36)}…` : first;
+  return `#${record.id.slice(0, 8)} ${snippet}`;
 }
 
 /** 序号让选项字符串唯一；调用方用 index 回映记录，绝不解析字符串当 id。 */
@@ -177,13 +155,13 @@ export async function runSteerCommand(deps: SteerDeps): Promise<void> {
   if (!deps.hasUI) return;
   const targets = runningSteerTargets(deps.records, deps.owner);
   if (targets.length === 0) {
-    deps.ui.notify("没有在飞任务（排队中的先 dispatch_stop 再重派）", "warning");
+    deps.ui.notify("没有进行中任务（排队中的先 dispatch_stop 再重派）", "warning");
     return;
   }
   let target = targets[0]!;
   if (targets.length > 1) {
     const options = renderSteerOptions(targets);
-    const choice = await deps.ui.select("转向哪个在飞任务？", options);
+    const choice = await deps.ui.select("转向哪个进行中任务？", options);
     if (choice === undefined) return;
     const index = options.indexOf(choice);
     if (index < 0) {
@@ -215,36 +193,181 @@ export async function runSteerCommand(deps: SteerDeps): Promise<void> {
   }
 }
 
+/**
+ * 「◌ 复核中」适配层只读标志：只有空闲 triggerTurn 触发的 before_agent_start(custom)
+ * 才把 stage 的待审通知激活为复核中；忙时 followUp 不触发该事件，保持「◇ 待你拍板」。
+ * 清除挂在 agent_settled（clearAll）、registry 离开 awaiting_review、或超时兜底。
+ */
+export class ReviewingTracker {
+  readonly #ids = new Set<string>();
+  readonly #pending = new Set<string>();
+  readonly #timers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #listeners = new Set<() => void>();
+  readonly #timeoutMs: number;
+  readonly #onChange: () => void;
+
+  constructor(opts: { timeoutMs?: number; onChange?: () => void } = {}) {
+    this.#timeoutMs = opts.timeoutMs ?? 120_000;
+    this.#onChange = opts.onChange ?? (() => undefined);
+  }
+
+  get ids(): ReadonlySet<string> {
+    return this.#ids;
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  #notify(): void {
+    this.#onChange();
+    for (const listener of this.#listeners) listener();
+  }
+
+  has(taskId: string): boolean {
+    return this.#ids.has(taskId);
+  }
+
+  /** deliver 投递前登记本批待审通知（尚未确证父会话空闲）。 */
+  stage(batch: readonly TaskNotification[]): void {
+    for (const n of batch) {
+      if (n.kind === "review") this.#pending.add(n.taskId);
+    }
+  }
+
+  /** before_agent_start(custom) 确认是通知唤醒：激活复核中并挂超时兜底。 */
+  activatePending(): boolean {
+    if (this.#pending.size === 0) return false;
+    let changed = false;
+    for (const id of this.#pending) {
+      this.#pending.delete(id);
+      if (this.#ids.has(id)) continue;
+      this.#ids.add(id);
+      changed = true;
+      const timer = setTimeout(() => {
+        this.#timers.delete(id);
+        if (this.#ids.delete(id)) this.#notify();
+      }, this.#timeoutMs);
+      timer.unref();
+      this.#timers.set(id, timer);
+    }
+    if (changed) this.#notify();
+    return changed;
+  }
+
+  clearOnTransition(next: TaskRecord): boolean {
+    if (next.status === "awaiting_review") return false;
+    this.#pending.delete(next.id);
+    const timer = this.#timers.get(next.id);
+    if (timer) clearTimeout(timer);
+    this.#timers.delete(next.id);
+    const removed = this.#ids.delete(next.id);
+    if (removed) this.#notify();
+    return removed;
+  }
+
+  clearAll(): void {
+    this.#pending.clear();
+    for (const timer of this.#timers.values()) clearTimeout(timer);
+    this.#timers.clear();
+    if (this.#ids.size > 0) {
+      this.#ids.clear();
+      this.#notify();
+    }
+  }
+}
+
 /** 接线用的最小 ui 面（ctx.ui 结构兼容）。 */
 export interface TuiUi {
-  setWidget(key: string, content: string[] | undefined): void;
+  setWidget(key: string, content: WidgetContent): void;
   setStatus(key: string, text: string | undefined): void;
 }
 
 /**
- * 订阅 registry 驱动 widget + footer；返回清面句柄（会话重配/关机时调）。
- * UI 调用 best-effort：宿主面挂了不拖垮派发。
+ * 订阅 registry 驱动看板；同拍事件用 queueMicrotask 合并一次刷新；
+ * 有进行中任务才挂 1s unref 定时器刷净工作时长；常态不写 footer，cleanup 清掉残留。
  */
 export function attachTuiSurface(opts: {
   registry: Pick<TaskRegistry, "subscribe" | "list">;
   ui: TuiUi;
   /** 测试注入；缺省用本进程戳。 */
   owner?: TuiOwner;
+  /** rpc 模式回退 string[] 看板；默认 tui 用结构化 Component 工厂。 */
+  mode?: "tui" | "rpc";
+  reviewing?: ReviewingTracker;
+  workflow?: WorkflowCache;
+  now?: () => number;
 }): () => void {
   // shortcut: ps 读不到本进程启动时刻时面板静默空白；engine 判活同依赖 ps，残宿主下不是面板独有的问题
   const owner = opts.owner ?? currentOwner();
+  const now = opts.now ?? Date.now;
+  const workflow = opts.workflow ?? new WorkflowCache();
+  let disposed = false;
+  let queuedMicrotask = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+
+  const buildModel = (): BoardModel =>
+    projectBoard(
+      opts.registry.list(),
+      owner,
+      opts.reviewing?.ids,
+      (r) => workflow.summary(r, now()),
+      now(),
+    );
+
+  const syncTimer = (model: BoardModel): void => {
+    const needsTick = model.rows.some((r) => r.bucket === "running");
+    if (needsTick && timer === undefined) {
+      timer = setInterval(() => scheduleUpdate(), 1_000);
+      timer.unref();
+    } else if (!needsTick && timer !== undefined) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+  };
+
   const update = (): void => {
+    if (disposed) return;
     try {
-      const records = opts.registry.list();
-      opts.ui.setWidget(TUI_WIDGET_KEY, renderWidgetLines(records, owner));
-      opts.ui.setStatus(TUI_STATUS_KEY, renderStatusText(records, owner));
+      const model = buildModel();
+      syncTimer(model);
+      if (opts.mode === "rpc") {
+        const lines = renderBoardLines(model, 100);
+        opts.ui.setWidget(TUI_WIDGET_KEY, lines.length > 0 ? lines : undefined);
+      } else {
+        opts.ui.setWidget(
+          TUI_WIDGET_KEY,
+          model.active
+            ? (_tui, _theme) => ({
+                invalidate(): void {},
+                render: (width: number) => renderBoardLines(buildModel(), width),
+              })
+            : undefined,
+        );
+      }
     } catch {
       // best-effort：面板挂了不影响派发
     }
   };
+
+  function scheduleUpdate(): void {
+    if (disposed || queuedMicrotask) return;
+    queuedMicrotask = true;
+    queueMicrotask(() => {
+      queuedMicrotask = false;
+      update();
+    });
+  }
+
   update();
-  opts.registry.subscribe(() => update());
+  opts.registry.subscribe(scheduleUpdate);
+  const offReview = opts.reviewing?.subscribe(scheduleUpdate);
   return () => {
+    offReview?.();
+    disposed = true;
+    if (timer !== undefined) clearInterval(timer);
+    timer = undefined;
     try {
       opts.ui.setWidget(TUI_WIDGET_KEY, undefined);
       opts.ui.setStatus(TUI_STATUS_KEY, undefined);

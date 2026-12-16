@@ -25,7 +25,11 @@ const machine = {
 };
 
 /** 两轮续跑：每轮吐 session 头 + 一条 assistant，退出 0；首轮 spawn 后写 session 文件。 */
-function makeHost(argvs: string[][], sessionDirHolder: { value: string }): ChildHost {
+function makeHost(
+  argvs: string[][],
+  sessionDirHolder: { value: string },
+  envs?: Array<Record<string, string | undefined>>,
+): ChildHost {
   const buildArgv = (r: ChildLaunchRequest): string[] => {
     const out = ["pi", "-p"];
     if (r.resumeSessionFile) out.push("--session", r.resumeSessionFile);
@@ -40,6 +44,7 @@ function makeHost(argvs: string[][], sessionDirHolder: { value: string }): Child
     buildArgv,
     launch: (spec) => {
       argvs.push([...spec.argv]);
+      envs?.push({ ...spec.env });
       const listeners: Array<(s: string) => void> = [];
       const exits: Array<(c: number, e: string) => void> = [];
       let done = false;
@@ -81,7 +86,8 @@ test("引擎两轮续跑：round2 用 --session 恢复，不带 --no-session/--s
   const storage = new Storage(home, project);
   const argvs: string[][] = [];
   const holder = { value: "" };
-  const host = makeHost(argvs, holder);
+  const envs: Array<Record<string, string | undefined>> = [];
+  const host = makeHost(argvs, holder, envs);
   const registry = new TaskRegistry();
   const engine = new TaskEngine({
     registry,
@@ -104,6 +110,11 @@ test("引擎两轮续跑：round2 用 --session 恢复，不带 --no-session/--s
   await waitStatus(registry, taskId, "awaiting_review");
   assert.equal(registry.get(taskId)?.round, 2);
   assert.equal(argvs.length, 2, "起了两次进程");
+  assert.deepEqual(
+    envs.map((e) => e.PI_DISPATCH_ROUND),
+    ["1", "2"],
+    "每轮把孩子真实轮次注入 PI_DISPATCH_ROUND",
+  );
   const r2 = argvs[1]!;
   assert.ok(r2.includes("--session"), "第二轮带 --session");
   assert.ok(

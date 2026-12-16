@@ -752,7 +752,7 @@ function createReceiptSink(limits) {
 }
 // src/audit/session-receipts.ts
 const recordOf = (value) => value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
-const str = (value) => typeof value === "string" && value !== "" ? value : void 0;
+const str$1 = (value) => typeof value === "string" && value !== "" ? value : void 0;
 /** 退出码三态的唯一映射：数字 0 ⇒ ok，数字非 0 ⇒ failed，缺码 ⇒ unknown（不写 0）。 */
 function outcomeOfExitCode(exitCode) {
 	if (exitCode === void 0) return { outcome: "unknown" };
@@ -782,7 +782,7 @@ function commandOutcomeOf(result, isError) {
 * ——与离线 omp 适配器同一口径（相对路径要靠 cwd 解析成绝对，否则与自述里的绝对路径对不上）。
 */
 function writtenPathOf(details, args) {
-	return str(details.resolvedPath) ?? str(details.path) ?? str(args.path);
+	return str$1(details.resolvedPath) ?? str$1(details.path) ?? str$1(args.path);
 }
 function absolutePath(cwd, path) {
 	if (cwd !== void 0 && !nodePath.isAbsolute(path)) return nodePath.join(cwd, path);
@@ -797,7 +797,7 @@ function sessionReceiptsOf(facts, options = {}) {
 	for (const fact of facts) {
 		if (fact.toolName === "bash") {
 			const details = recordOf(recordOf(fact.result).details);
-			const command = str(recordOf(fact.args).command) ?? str(details.command);
+			const command = str$1(recordOf(fact.args).command) ?? str$1(details.command);
 			if (command === void 0) continue;
 			sink.noteCommand(command);
 			sink.noteOutcome(command, commandOutcomeOf(fact.result, fact.isError === true));
@@ -4495,6 +4495,7 @@ var TaskEngine = class {
 		const env = childEnvFor(process.env, taskId, input.blackboard === true ? board : void 0, this.#storage?.steerPath(taskId));
 		if (input.coordinator) {
 			env.PI_DISPATCH_COORDINATOR = "1";
+			env.PI_DISPATCH_ROUND = String(this.#registry.get(taskId)?.round ?? 1);
 			const wf = this.#storage?.workflowPath(taskId);
 			if (wf) env.PI_DISPATCH_WORKFLOW_FILE = wf;
 		}
@@ -5576,6 +5577,94 @@ var TaskRegistry = class {
 		};
 	}
 };
+// src/core/workflow.ts
+/** 重放坏行跳过并计数（与 parseChildStream 的畸形行姿态一致）。 */
+function parseWorkflowLine(line) {
+	if (!line.trim()) return void 0;
+	try {
+		const value = JSON.parse(line);
+		if (value?.v !== 1 || typeof value.seq !== "number" || typeof value.kind !== "string") return void 0;
+		return value;
+	} catch {
+		return;
+	}
+}
+function cloneNode(node) {
+	return {
+		...node,
+		history: [...node.history]
+	};
+}
+/**
+* 把事件流投影成树。按 seq 幂等（重放同一条不重复打补丁）；plan 建树，
+* revise 打补丁（旧步骤被改成 superseded 时留痕、标 retireReason），
+* lifecycle 把 active 叶子降 paused（进程退出、座位释放）。
+*/
+function projectWorkflow(events) {
+	let nodes = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const event of [...events].sort((a, b) => a.seq - b.seq)) {
+		if (seen.has(event.seq)) continue;
+		seen.add(event.seq);
+		if (event.kind === "plan") {
+			nodes = event.root.map(cloneNode);
+			continue;
+		}
+		if (event.kind === "revise") {
+			for (const patch of event.patches) nodes = nodes.map((node) => {
+				if (node.id !== patch.id) return node;
+				const from = node.status;
+				const retireReason = patch.status === "superseded" ? "superseded" : patch.status === "retired" ? "canceled" : void 0;
+				return {
+					...node,
+					status: patch.status,
+					...patch.progress ? { progress: patch.progress } : {},
+					...retireReason ? { retireReason } : {},
+					history: [...node.history, {
+						round: event.round,
+						at: event.at,
+						from,
+						to: patch.status,
+						...patch.progress ? { progress: patch.progress } : {},
+						note: patch.note
+					}]
+				};
+			});
+			continue;
+		}
+		if (event.status === "resumed") continue;
+		nodes = nodes.map((node) => {
+			if (node.status !== "active" || hasActiveChild(node, nodes)) return node;
+			return {
+				...node,
+				status: "paused",
+				history: [...node.history, {
+					round: event.round,
+					at: event.at,
+					from: "active",
+					to: "paused",
+					note: event.note
+				}]
+			};
+		});
+	}
+	return nodes;
+}
+function hasActiveChild(node, all) {
+	return all.some((candidate) => candidate.parent === node.id && candidate.status === "active");
+}
+/** 双轨耗时：workMs 只累计叶子处于 active 的区间，剔除 awaiting_review / paused 等待期。 */
+function workMsOf(node, now = Date.now()) {
+	let ms = 0;
+	let activeFrom;
+	for (const rev of node.history) {
+		if (rev.from === "active" && activeFrom !== void 0) ms += rev.at - activeFrom;
+		if (rev.to === "active") activeFrom = rev.at;
+		else if (rev.from === "active") activeFrom = void 0;
+	}
+	if (node.status === "active" && activeFrom !== void 0) ms += now - activeFrom;
+	return Math.max(0, ms);
+}
 // src/dispatch-guidance.ts
 /** dispatch_task 的描述：正面判据 + 否定式清单 + 等待方式（方案 F1a）。 */
 const DISPATCH_TASK_DESCRIPTION = "派一个子代理出去干活。立刻返回编号（长驻宿主）或等它跑完返回结果（一次性宿主）。互不依赖的活一次多派几条、并行跑：判据是互不共享待改文件、没有先后、不需要彼此的结果。反过来，有依赖先后、要改同一个文件或同一 worktree、需要先看上一条结果再决定的，不要并行——用 dependsOn 声明依赖让引擎排队，或自己串行并写明理由。派完结束回合等终态通知下一回合到，不要轮询；写任务并行时各给 isolation:worktree（只读任务可给 readOnly:strict）。长驻宿主（rpc/tui）默认开协调者模式：验收标准用 doneWhen 传，孩子进 awaiting_review 后用 dispatch_review 判 pass 或 redo（redo 原 session 续跑）闭环。";
@@ -6003,7 +6092,7 @@ function takeAssistant(message, acc) {
 	if (typeof message.model === "string") acc.observedModel = message.model;
 	if (typeof message.provider === "string") acc.observedProvider = message.provider;
 	if (message.stopReason === "error" && typeof message.errorMessage === "string") {
-		const reason = firstLine(message.errorMessage);
+		const reason = firstLine$1(message.errorMessage);
 		if (reason !== "") acc.runError = reason;
 	}
 	acc.text = (Array.isArray(message.content) ? message.content : []).filter((part) => Boolean(part) && typeof part === "object" && part.type === "text").map((part) => typeof part.text === "string" ? part.text : "").join("\n");
@@ -6015,7 +6104,7 @@ function takeAssistant(message, acc) {
 	}
 }
 /** 失败原因取第一行（provider 错误是一整行 JSON，模型与调用方先读得懂第一行）。 */
-function firstLine(text) {
+function firstLine$1(text) {
 	const line = text.trim().split("\n")[0] ?? "";
 	return line.length > 200 ? `${line.slice(0, 200)}…` : line;
 }
@@ -6620,11 +6709,6 @@ function prunePlaybook(recordsDir, playbookPath, cap = {}) {
 		dropped: dropped.length
 	};
 }
-// src/tui.ts
-const TUI_WIDGET_KEY = "pi-dispatch";
-const TUI_STATUS_KEY = "pi-dispatch";
-/** 任务行里描述的上限：CJK 全宽会折行，给终端窄窗口留余量。 */
-const SNIPPET_MAX_CHARS = 36;
 /**
 * 本会话记录 = 主方戳两个都对（与引擎 restore 判活同口径）。
 * restore 装回的历史记录、同项目别家进程的记录，全部排除——不污染面板计数。
@@ -6632,72 +6716,626 @@ const SNIPPET_MAX_CHARS = 36;
 function isSessionRecord(record, owner) {
 	return record.ownerPid === owner.pid && record.ownerStartMs === owner.startMs;
 }
-const ACTIVE_TEXT = {
-	running: "在飞",
-	stopping: "收队",
-	queued: "排队",
-	awaiting_review: "待审",
-	paused: "暂停"
+const BUCKET_ORDER = {
+	decision: 0,
+	failed: 1,
+	paused: 2,
+	reviewing: 3,
+	running: 4,
+	queued: 5,
+	done: 6
 };
-function count(records, status) {
-	return records.reduce((n, r) => r.status === status ? n + 1 : n, 0);
+const BUCKET_LABEL = {
+	decision: "◇ 待你拍板",
+	failed: "✕ 失败",
+	paused: "Ⅱ 已暂停",
+	reviewing: "◌ 复核中",
+	running: "● 进行中",
+	queued: "· 排队",
+	done: "✓ 已完成"
+};
+const BUCKET_SHORT = {
+	decision: "待拍板",
+	failed: "失败",
+	paused: "暂停",
+	reviewing: "复核",
+	running: "进行中",
+	queued: "排队",
+	done: "完成"
+};
+function firstLine(task) {
+	return task.split("\n", 1)[0]?.trim() ?? "";
 }
-function snippet(task) {
-	const first = task.split("\n", 1)[0]?.trim() ?? "";
-	return first.length > SNIPPET_MAX_CHARS ? `${first.slice(0, SNIPPET_MAX_CHARS)}…` : first;
+/** CJK / 全角 / 常见 emoji 计 2 列，组合符与控制字符计 0，其余计 1。 */
+function displayWidth(text) {
+	let width = 0;
+	for (const ch of text) {
+		const cp = ch.codePointAt(0) ?? 0;
+		if (cp < 32 || cp >= 127 && cp < 160 || cp >= 768 && cp <= 879) continue;
+		width += isWide(cp) ? 2 : 1;
+	}
+	return width;
 }
-/**
-* 行内成本提示：预算到点 / 档位降级。
-* 没有就不占位——面板行宽有限，提示只在真发生时出现。
-*/
+function isWide(cp) {
+	return cp >= 4352 && cp <= 4447 || cp >= 11904 && cp <= 42191 && cp !== 12351 || cp >= 44032 && cp <= 55203 || cp >= 63744 && cp <= 64255 || cp >= 65072 && cp <= 65103 || cp >= 65280 && cp <= 65376 || cp >= 65504 && cp <= 65510 || cp >= 127744 && cp <= 129791 || cp >= 131072 && cp <= 262141;
+}
+/** 按显示列宽尾部省略：超宽时砍到 maxCols-1 列再加 …，保证结果不折行。 */
+function truncateToWidth(text, maxCols) {
+	if (maxCols <= 0) return "";
+	if (displayWidth(text) <= maxCols) return text;
+	let out = "";
+	let used = 0;
+	for (const ch of text) {
+		const cw = displayWidth(ch);
+		if (used + cw > maxCols - 1) break;
+		out += ch;
+		used += cw;
+	}
+	return out + "…";
+}
+function formatDuration(ms) {
+	const totalSec = Math.max(0, Math.floor(ms / 1e3));
+	const min = Math.floor(totalSec / 60);
+	const sec = totalSec % 60;
+	return min > 0 ? `${min}m${String(sec).padStart(2, "0")}s` : `${sec}s`;
+}
 function costHint(record) {
 	const hints = [];
 	if (record.budgetExhausted) hints.push("预算到点");
 	if (record.thinking?.adjusted && record.thinking.requested && record.thinking.effective) hints.push(`档位 ${record.thinking.requested}→${record.thinking.effective}`);
-	return hints.length > 0 ? `｜${hints.join("｜")}` : "";
+	return hints.length > 0 ? hints.join("｜") : void 0;
 }
-/** 汇总行：在飞（含收队中）/排队 + 本会话终态四计数。 */
-function summaryLine(records) {
-	const flying = count(records, "running") + count(records, "stopping");
-	const review = count(records, "awaiting_review");
-	const paused = count(records, "paused");
-	const coord = review > 0 || paused > 0 ? `待审 ${review} · 暂停 ${paused} · ` : "";
-	return `派单｜在飞 ${flying} · 排队 ${count(records, "queued")} · ` + coord + `跑完 ${count(records, "succeeded")} · 失败 ${count(records, "failed")} · 取消 ${count(records, "canceled")} · 丢失 ${count(records, "lost")}`;
+function bucketOf(record, reviewingIds) {
+	switch (record.status) {
+		case "awaiting_review": return record.coordinator?.enabled === true && reviewingIds.has(record.id) ? "reviewing" : "decision";
+		case "failed":
+		case "lost": return "failed";
+		case "paused": return "paused";
+		case "running":
+		case "stopping": return "running";
+		default: return "queued";
+	}
+}
+function projectBoard(records, owner, reviewingIds = /* @__PURE__ */ new Set(), workflowSummary, now = Date.now()) {
+	const mine = records.filter((r) => isSessionRecord(r, owner));
+	const doneRecords = mine.filter((r) => r.status === "succeeded" || r.status === "canceled").sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0) || a.id.localeCompare(b.id));
+	const last = doneRecords[0];
+	const lastDone = last ? {
+		taskId: last.id,
+		shortId: last.id.slice(0, 8),
+		bucket: "done",
+		round: last.round ?? 1,
+		title: firstLine(last.task),
+		doneWhenCount: last.doneWhen?.length ?? 0,
+		...last.startedAt !== void 0 && last.finishedAt !== void 0 ? { workMs: Math.max(0, last.finishedAt - last.startedAt) } : {}
+	} : void 0;
+	const counts = {
+		decision: 0,
+		failed: 0,
+		paused: 0,
+		reviewing: 0,
+		running: 0,
+		queued: 0,
+		done: doneRecords.length
+	};
+	const activeRecords = mine.filter((r) => r.status === "running" || r.status === "stopping" || r.status === "queued" || r.status === "awaiting_review" || r.status === "paused" || r.status === "failed" || r.status === "lost");
+	if (!activeRecords.some((r) => r.status !== "failed" && r.status !== "lost")) return {
+		rows: [],
+		counts,
+		doneCount: doneRecords.length,
+		...lastDone ? { lastDone } : {},
+		active: false
+	};
+	const byAge = (a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || a.id.localeCompare(b.id);
+	return {
+		rows: [...activeRecords].sort((a, b) => BUCKET_ORDER[bucketOf(a, reviewingIds)] - BUCKET_ORDER[bucketOf(b, reviewingIds)] || byAge(a, b)).map((r) => {
+			const bucket = bucketOf(r, reviewingIds);
+			counts[bucket] += 1;
+			const round = r.round ?? 1;
+			const wf = bucket === "running" && round === 1 && r.coordinator?.enabled === true ? workflowSummary?.(r) : void 0;
+			const statusHint = costHint(r) ?? ((bucket === "failed" || bucket === "paused") && r.stopReason ? r.stopReason : void 0);
+			return {
+				taskId: r.id,
+				shortId: r.id.slice(0, 8),
+				bucket,
+				round,
+				title: firstLine(r.task),
+				doneWhenCount: r.doneWhen?.length ?? 0,
+				...r.deliverable ? { deliverable: r.deliverable } : {},
+				...wf ? { steps: {
+					done: wf.done,
+					total: wf.total
+				} } : {},
+				...wf?.workMs !== void 0 ? { workMs: wf.workMs } : bucket === "running" && r.startedAt !== void 0 ? { workMs: Math.max(0, now - r.startedAt) } : {},
+				...bucket === "decision" ? { waitMs: Math.max(0, now - (r.finishedAt ?? r.startedAt ?? now)) } : {},
+				...statusHint ? { statusHint } : {}
+			};
+		}),
+		counts,
+		doneCount: doneRecords.length,
+		...lastDone ? { lastDone } : {},
+		active: true
+	};
+}
+function stepText(row, graphical) {
+	if (!row.steps) return "";
+	const { done, total } = row.steps;
+	if (!graphical) return `步骤 ${done}/${total}`;
+	const filled = Math.max(0, Math.min(total, done));
+	return `${"█".repeat(filled)}${"░".repeat(Math.max(0, total - filled))} ${done}/${total}`;
+}
+function rowLine(row, tier, width) {
+	const label = BUCKET_LABEL[row.bucket];
+	const idPart = `#${row.shortId}`;
+	if (tier === 2) return truncateToWidth(`${label} ${idPart} · ${row.title}`, width);
+	const head = `${label} ${idPart}${row.round > 1 ? ` R${row.round}` : ""}`;
+	const tail = tier === 0 ? ` → /dispatch #${row.shortId}` : "";
+	let meta = "";
+	if (row.bucket === "decision") {
+		const parts = [
+			row.deliverable,
+			row.doneWhenCount > 0 ? `${row.doneWhenCount} 条验收` : "",
+			row.waitMs !== void 0 ? `已等 ${formatDuration(row.waitMs)}` : ""
+		].filter(Boolean);
+		if (parts.length > 0) meta = ` · ${parts.join(" · ")}`;
+	} else if (row.bucket === "reviewing") meta = row.doneWhenCount > 0 ? ` · 核对 ${row.doneWhenCount} 条验收` : "";
+	else if (row.bucket === "running") {
+		const parts = [stepText(row, tier === 0), row.workMs !== void 0 && tier === 0 ? `净工作 ${formatDuration(row.workMs)}` : ""].filter(Boolean);
+		if (parts.length > 0) meta = ` · ${parts.join(" · ")}`;
+	} else if (row.bucket === "failed" || row.bucket === "paused") {
+		if (row.statusHint) meta = ` · ${row.statusHint}`;
+	}
+	const cost = row.bucket !== "failed" && row.bucket !== "paused" && row.statusHint ? `｜${row.statusHint}` : "";
+	return truncateToWidth(`${head}${meta} · ${row.title}${cost}${tail}`, width);
 }
 /**
-* widget 行（≤10 行）；无在飞/排队时返回 undefined（全跑完即清）。
-* 终态只进汇总计数——面板是「正在干」的面，账在 dispatch_list。
+* 把看板模型渲染成 ≤9 行字符串：常态 3–6 行；已完成折叠行固定占最后一行不被挤掉；
+* <48 列退化为单行汇总。返回空数组表示清屏。
 */
-function renderWidgetLines(records, owner) {
-	const mine = records.filter((r) => isSessionRecord(r, owner));
-	const active = mine.filter((r) => r.status === "running" || r.status === "stopping" || r.status === "awaiting_review" || r.status === "paused");
-	const queued = mine.filter((r) => r.status === "queued");
-	if (active.length + queued.length === 0) return void 0;
-	const byAge = (a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0);
-	const lines = [...active.sort(byAge), ...queued].map((r) => `#${r.id.slice(0, 8)} ${ACTIVE_TEXT[r.status] ?? r.status} ${snippet(r.task)}${costHint(r)}`);
-	if (lines.length > 9) {
-		const hidden = lines.length - 8;
-		return [
-			summaryLine(mine),
-			...lines.slice(0, 8),
-			`… 还有 ${hidden} 个（dispatch_list 看全）`
-		];
+function renderBoardLines(model, width) {
+	if (!model.active) return [];
+	const safeWidth = Math.max(1, Math.floor(width));
+	if (safeWidth < 48) return [truncateToWidth(`${[
+		"decision",
+		"failed",
+		"paused",
+		"reviewing",
+		"running",
+		"queued"
+	].filter((b) => model.counts[b] > 0).map((b) => `${model.counts[b]} ${BUCKET_SHORT[b]}`).join(" · ")} · /dispatch`, safeWidth)];
+	const tier = safeWidth >= 84 ? 0 : safeWidth >= 64 ? 1 : 2;
+	const header = truncateToWidth(`派单 · ${[
+		"decision",
+		"failed",
+		"paused",
+		"reviewing",
+		"running",
+		"queued"
+	].filter((b) => model.counts[b] > 0).map((b) => `${model.counts[b]} 项${BUCKET_LABEL[b].replace(/^\S+\s*/, "")}`).join(" · ")}`, safeWidth);
+	const queued = model.rows.filter((r) => r.bucket === "queued");
+	const visibleRows = queued.length > 1 ? [...model.rows.filter((r) => r.bucket !== "queued"), {
+		taskId: queued[0].taskId,
+		shortId: queued[0].shortId,
+		bucket: "queued",
+		round: 1,
+		title: `${queued.length} 项等座位/依赖`,
+		doneWhenCount: 0
+	}] : model.rows;
+	const doneLine = model.doneCount > 0 ? truncateToWidth(`✓ 已完成 ${model.doneCount} 项${model.lastDone ? `（最近 #${model.lastDone.shortId}${model.lastDone.workMs !== void 0 ? ` · 总耗时 ${formatDuration(model.lastDone.workMs)}` : ""}）` : ""} ▸`, safeWidth) : void 0;
+	if (1 + visibleRows.length + (doneLine ? 1 : 0) <= 9) return [
+		header,
+		...visibleRows.map((r) => rowLine(r, tier, safeWidth)),
+		...doneLine ? [doneLine] : []
+	];
+	const bodyBudget = 7;
+	const hidden = visibleRows.length - bodyBudget;
+	const lastLine = doneLine ? truncateToWidth(`${doneLine} · 另 ${hidden} 项 ▸`, safeWidth) : truncateToWidth(`… 还有 ${hidden} 项（/dispatch 查看）`, safeWidth);
+	return [
+		header,
+		...visibleRows.slice(0, bodyBudget).map((r) => rowLine(r, tier, safeWidth)),
+		lastLine
+	];
+}
+// src/tui-workflow.ts
+var WorkflowCache = class {
+	#cache = /* @__PURE__ */ new Map();
+	#read;
+	constructor(read = (path) => readFileSync(path, "utf8")) {
+		this.#read = read;
 	}
-	return [summaryLine(mine), ...lines];
+	summary(record, now = Date.now()) {
+		const path = record.workflowPath;
+		if (!path) return void 0;
+		let stat;
+		try {
+			stat = statSync(path);
+		} catch {
+			return;
+		}
+		let entry = this.#cache.get(path);
+		if (!entry || entry.mtimeMs !== stat.mtimeMs || entry.size !== stat.size) {
+			let nodes = [];
+			try {
+				const events = [];
+				for (const line of this.#read(path).split("\n")) {
+					const event = parseWorkflowLine(line);
+					if (event) events.push(event);
+				}
+				nodes = projectWorkflow(events);
+			} catch {
+				nodes = [];
+			}
+			entry = {
+				mtimeMs: stat.mtimeMs,
+				size: stat.size,
+				nodes
+			};
+			this.#cache.set(path, entry);
+		}
+		if (entry.nodes.length === 0) return void 0;
+		const parents = new Set(entry.nodes.map((n) => n.parent).filter((p) => p !== void 0));
+		const leaves = entry.nodes.filter((n) => !parents.has(n.id) && n.status !== "superseded" && n.status !== "retired");
+		if (leaves.length === 0) return void 0;
+		return {
+			done: leaves.filter((n) => n.status === "done").length,
+			total: leaves.length,
+			workMs: leaves.reduce((sum, n) => sum + workMsOf(n, now), 0)
+		};
+	}
+	clear() {
+		this.#cache.clear();
+	}
+};
+function formatReviewError(error) {
+	if (error && (error.includes("not awaiting review") || error.includes("review 竞态"))) return "该任务已由协调者或人工结案";
+	return error ?? "操作未完成";
 }
-/** footer 一行：无在飞/排队时 undefined。 */
-function renderStatusText(records, owner) {
-	const mine = records.filter((r) => isSessionRecord(r, owner));
-	const flying = count(mine, "running") + count(mine, "stopping");
-	const queued = count(mine, "queued");
-	const review = count(mine, "awaiting_review");
-	const paused = count(mine, "paused");
-	if (flying + queued + review + paused === 0) return void 0;
-	const bad = count(mine, "failed") + count(mine, "lost");
-	const base = `派单 在飞${flying} · 排队${queued}${review > 0 || paused > 0 ? ` · 待审${review} · 暂停${paused}` : ""}`;
-	return bad > 0 ? `${base} · 败/丢${bad}` : base;
+function actionsFor(record, isReviewing) {
+	switch (record.status) {
+		case "awaiting_review": return isReviewing ? [
+			"查看对质明细",
+			"人工通过（二次确认）",
+			"人工打回（二次确认）"
+		] : [
+			"审核通过",
+			"打回重跑（输入反馈）",
+			"查看对质明细"
+		];
+		case "running": return [
+			"插话纠偏（/steer）",
+			"暂停（可恢复）",
+			"取消（二次确认）",
+			"查看对质明细"
+		];
+		case "paused": return [
+			"恢复续跑",
+			"查看对质明细",
+			"取消（二次确认）"
+		];
+		case "queued": return ["查看依赖", "取消排队（二次确认）"];
+		case "failed":
+		case "lost": return [
+			"查看原因",
+			"查产出",
+			"重派（复制任务描述）"
+		];
+		default: return ["查看对质明细"];
+	}
 }
-/** 面板与 /steer 用同一个 owner 戳；不一致会互相看不见任务。 */
+function dispatchTaskOptions(records, owner, includeDone) {
+	const rank = (s) => s === "awaiting_review" ? 0 : s === "failed" || s === "lost" ? 1 : s === "paused" ? 2 : s === "running" ? 3 : s === "queued" ? 4 : 5;
+	return records.filter((r) => isSessionRecord(r, owner) && (includeDone || r.status !== "succeeded" && r.status !== "canceled")).sort((a, b) => rank(a.status) - rank(b.status) || (a.startedAt ?? 0) - (b.startedAt ?? 0) || a.id.localeCompare(b.id));
+}
+function dispatchChoiceLabel(record, index) {
+	const round = (record.round ?? 1) > 1 ? ` R${record.round}` : "";
+	return truncateToWidth(`${index + 1}) ${record.status} #${record.id.slice(0, 8)}${round} ${firstLine(record.task)}`, 88);
+}
+async function confirmAction(ui, title) {
+	const yes = "确认";
+	return await ui.select(title, [yes, "返回"]) === yes;
+}
+async function showDetail(deps, record) {
+	const lines = [
+		`判词：${record.deliverable ?? "—"} · 轮次 R${record.round ?? 1} · 状态 ${record.status}`,
+		...record.doneWhen && record.doneWhen.length > 0 ? ["验收标准：", ...record.doneWhen.map((d, i) => `  ${i + 1}. ${d}`)] : ["验收标准：未提供"],
+		...record.stopReason ? [`停止原因：${record.stopReason}`] : [],
+		...record.worktree ? [`worktree：${record.worktree.branch} · ${record.worktree.path}`] : [],
+		...record.reviewHistory && record.reviewHistory.length > 0 ? ["审核历史：", ...record.reviewHistory.slice(-5).map((h) => `  R${h.round} ${h.decision}${h.feedback ? `：${h.feedback}` : ""}`)] : [],
+		...record.steers && record.steers.length > 0 ? [`转向：${record.steers.map((s) => `seq ${s.seq} ${s.state}`).join(" · ")}`] : [],
+		"（Esc 关闭）"
+	];
+	await deps.ui.select(`明细 #${record.id.slice(0, 8)}`, lines);
+}
+async function runTaskAction(deps, record, action) {
+	const short = record.id.slice(0, 8);
+	const reviewing = record.coordinator?.enabled === true && deps.reviewingIds?.has(record.id) === true;
+	if (action === "查看对质明细" || action === "查看原因") {
+		await showDetail(deps, record);
+		return;
+	}
+	if (action === "查产出") {
+		if (await confirmAction(deps.ui, `用 dispatch_read 读取 #${short} 产出？`)) deps.ui.notify(`请调用 dispatch_read({ taskId: "${record.id}" }) 查看带行锚产出`, "info");
+		return;
+	}
+	if (action === "重派（复制任务描述）") {
+		if (deps.ui.pasteToEditor) {
+			deps.ui.pasteToEditor(record.task);
+			deps.ui.notify("已把原任务描述填入编辑器，补充后重新派发", "info");
+		} else deps.ui.notify(record.task, "info");
+		return;
+	}
+	if (action === "审核通过" || action === "人工通过（二次确认）") {
+		if (reviewing && !await confirmAction(deps.ui, "协调者可能同时在审；引擎先到先赢，迟到方会收到 review 竞态拒绝。确认人工介入？")) return;
+		const res = await deps.review(record.id, "pass");
+		if (res.ok) deps.ui.notify(`✓ 审任务 #${short} · 已通过`, "info");
+		else deps.ui.notify(formatReviewError(res.error), res.error?.includes("strictAudit") ? "error" : "warning");
+		deps.refresh?.();
+		return;
+	}
+	if (action === "打回重跑（输入反馈）" || action === "人工打回（二次确认）") {
+		const feedback = await deps.ui.input(`打回 #${short}：`, "写清要补什么（原 session 续跑 R+1）");
+		if (feedback === void 0) return;
+		if (feedback.trim() === "") {
+			deps.ui.notify("打回原因不能为空，没发", "warning");
+			return;
+		}
+		if (reviewing && !await confirmAction(deps.ui, "协调者可能同时在审；引擎先到先赢，迟到方会收到 review 竞态拒绝。确认人工介入？")) return;
+		const res = await deps.review(record.id, "redo", feedback.trim());
+		if (res.ok) deps.ui.notify(`↺ 审任务 #${short} · 已打回 · 原 session 续跑`, "info");
+		else deps.ui.notify(formatReviewError(res.error), "warning");
+		deps.refresh?.();
+		return;
+	}
+	if (action === "插话纠偏（/steer）") {
+		if (deps.ui.pasteToEditor) {
+			deps.ui.pasteToEditor(`/steer #${short} `);
+			deps.ui.notify("已填入 /steer，补一句话回车发送", "info");
+		} else {
+			const text = await deps.ui.input(`转向 #${short}：`, "一句话，下一回合生效");
+			if (text === void 0) return;
+			if (text.trim() === "") {
+				deps.ui.notify("空转向，没发", "warning");
+				return;
+			}
+			const outcome = await deps.steer(record.id, text.trim());
+			if (outcome.ok) deps.ui.notify(`已受理 #${short} · seq ${outcome.seq} · state=sent`, "info");
+			else deps.ui.notify(outcome.error, "error");
+		}
+		return;
+	}
+	if (action === "暂停（可恢复）") {
+		await deps.stop(record.id, "user pause", "pause");
+		deps.ui.notify(`Ⅱ 已暂停 #${short}（保留 worktree 与 session）`, "info");
+		deps.refresh?.();
+		return;
+	}
+	if (action === "恢复续跑") {
+		const res = await deps.resume(record.id);
+		if (res.ok) deps.ui.notify(`✓ 恢复任务 #${short} · 已重新排队续跑`, "info");
+		else deps.ui.notify(formatReviewError(res.error), "warning");
+		deps.refresh?.();
+		return;
+	}
+	if (action === "取消（二次确认）" || action === "取消排队（二次确认）") {
+		if (!await confirmAction(deps.ui, "取消会终止子进程（排队中则直接抽掉），确认取消？")) return;
+		await deps.stop(record.id, "user cancel");
+		deps.ui.notify(`✓ 停任务 #${short} · 已取消`, "info");
+		deps.refresh?.();
+		return;
+	}
+	if (action === "查看依赖") deps.ui.notify(record.dependsOn && record.dependsOn.length > 0 ? `等待依赖：${record.dependsOn.map((id) => `#${id.slice(0, 8)}`).join("、")}` : "无显式依赖，等待座位释放", "info");
+}
+/** /dispatch [短码]：无参列会话任务选择器；带短码直达动作菜单；--all 含已完成。 */
+async function runDispatchCommand(deps) {
+	if (!deps.hasUI) return;
+	const raw = deps.args.trim();
+	const includeDone = raw === "--all";
+	const mine = deps.records.filter((r) => isSessionRecord(r, deps.owner));
+	if (mine.length === 0) {
+		deps.ui.notify("本会话还没有派发任务", "warning");
+		return;
+	}
+	let target;
+	if (!includeDone && raw !== "") {
+		const key = raw.replace(/^#/, "").toLowerCase();
+		const matches = mine.filter((r) => r.id.toLowerCase().startsWith(key));
+		if (matches.length === 0) {
+			deps.ui.notify(`没有匹配短码 #${key} 的本会话任务（/dispatch --all 查全账）`, "warning");
+			return;
+		}
+		if (matches.length > 1) {
+			deps.ui.notify(`短码 #${key} 不唯一：${matches.map((m) => `#${m.id.slice(0, 8)}`).join("、")}`, "warning");
+			return;
+		}
+		target = matches[0];
+	}
+	const candidates = dispatchTaskOptions(deps.records, deps.owner, includeDone);
+	if (candidates.length === 0) {
+		deps.ui.notify("没有未结任务（/dispatch --all 看已完成）", "info");
+		return;
+	}
+	if (!target) {
+		const options = candidates.map(dispatchChoiceLabel);
+		const picked = await deps.ui.select("派单任务（↑↓ 选择，Enter 管理）", options);
+		if (picked === void 0) return;
+		const index = options.indexOf(picked);
+		if (index < 0) {
+			deps.ui.notify("选择器返回了未知选项，未执行", "error");
+			return;
+		}
+		target = candidates[index];
+	}
+	const chosen = target;
+	if (!chosen) return;
+	const actions = actionsFor(chosen, deps.reviewingIds?.has(chosen.id) === true);
+	const action = await deps.ui.select(`操作 #${chosen.id.slice(0, 8)} · R${chosen.round ?? 1}`, actions);
+	if (action === void 0) return;
+	if (!actions.includes(action)) {
+		deps.ui.notify("选择器返回了未知动作，未执行", "error");
+		return;
+	}
+	try {
+		await runTaskAction(deps, chosen, action);
+	} catch (error) {
+		deps.ui.notify(`操作失败：${error instanceof Error ? error.message : String(error)}`, "error");
+	}
+}
+// src/tui-receipts.ts
+const PARENT_TOOL_NAMES = [
+	"dispatch_task",
+	"dispatch_list",
+	"dispatch_playbook",
+	"dispatch_blackboard",
+	"dispatch_read",
+	"dispatch_steer",
+	"dispatch_review",
+	"dispatch_resume",
+	"dispatch_stop"
+];
+function linesComponent(lines) {
+	return {
+		invalidate() {},
+		render(width) {
+			return width > 0 ? lines.map((line) => truncateToWidth(line, width)) : [...lines];
+		}
+	};
+}
+function parsePayload(result) {
+	const details = result.details !== null && typeof result.details === "object" && !Array.isArray(result.details) ? result.details : {};
+	const text = result.content?.find((c) => c.type === "text")?.text;
+	if (!text) return details;
+	try {
+		const value = JSON.parse(text);
+		return value !== null && typeof value === "object" && !Array.isArray(value) ? {
+			...details,
+			...value
+		} : details;
+	} catch {
+		return details;
+	}
+}
+function str(value) {
+	return typeof value === "string" && value !== "" ? value : void 0;
+}
+function num(value) {
+	return typeof value === "number" && Number.isFinite(value) ? value : void 0;
+}
+function shortId(value) {
+	const id = str(value) ?? "";
+	return id ? `#${id.slice(0, 8)}` : "";
+}
+function errorOf(payload, result) {
+	const err = str(payload.error);
+	if (err) return err;
+	if (payload.ok === false) return "操作被拒绝";
+	if (result.isError) return "工具执行失败";
+}
+function receiptLine(name, args, payload, result) {
+	const err = errorOf(payload, result);
+	const id = shortId(payload.taskId ?? args.taskId);
+	if (err) return `✕ ${labelOf(name)} ${id} · ${err}`;
+	switch (name) {
+		case "dispatch_task":
+			if (payload.status === "queued") {
+				const dw = Array.isArray(args.doneWhen) ? ` · 验收 ${args.doneWhen.length} 条` : "";
+				return `✓ 派任务 ${id} · 排队${args.isolation === "worktree" ? " · worktree" : ""}${dw}`;
+			}
+			if (typeof payload.status === "string") {
+				const dur = num(payload.durationMs);
+				return `✓ 派任务 ${id} · ${payload.status}${dur !== void 0 ? ` · ${Math.round(dur / 1e3)}s` : ""}`;
+			}
+			return `✓ 派任务 ${id} · 已受理`;
+		case "dispatch_list": {
+			const records = Array.isArray(payload.records) ? payload.records : [];
+			const count = (s) => records.filter((r) => r !== null && typeof r === "object" && r.status === s).length;
+			return `✓ 查任务 · 共 ${num(payload.total) ?? records.length} 条 · 待审 ${count("awaiting_review")} · 进行中 ${count("running") + count("stopping")} · 排队 ${count("queued")}`;
+		}
+		case "dispatch_playbook": {
+			const action = str(args.action) ?? "read";
+			if (payload.exists === false) return "✓ 经验手册 · 尚未生成（先跑 refresh）";
+			if (action === "refresh") return `✓ 经验手册 · 刷新 ${num(payload.selected) ?? 0} 条（保留手动 ${num(payload.manualKept) ?? 0} 条）`;
+			if (action === "prune") return `✓ 经验手册 · 重裁保留 ${num(payload.kept) ?? 0} 条`;
+			return `✓ 经验手册 · ${num(payload.entries) ?? 0} 条`;
+		}
+		case "dispatch_blackboard": return `✓ 读黑板 · ${Array.isArray(payload.notes) ? payload.notes.length : 0} 条留言（trust=unverified）`;
+		case "dispatch_read": {
+			const total = num(payload.totalLines);
+			const from = num(payload.from);
+			const to = num(payload.to);
+			return `✓ 读产出 ${id} · ${from !== void 0 && to !== void 0 ? `第 ${from}–${to} 行（共 ${total ?? "?"} 行）` : `共 ${total ?? "?"} 行`} · 带行锚`;
+		}
+		case "dispatch_steer": return `✓ 转向 ${id} · seq ${num(payload.seq) ?? "?"} 已写入信箱（送达看结束通知）`;
+		case "dispatch_review": {
+			const verdict = str(payload.deliverable) ?? "";
+			if (args.decision === "redo") return `↺ 审任务 ${id} · 已打回${verdict ? ` · 判词 ${verdict}` : ""} · 原 session 续跑`;
+			return `✓ 审任务 ${id} · 已通过${verdict ? ` · 判词 ${verdict}` : ""}`;
+		}
+		case "dispatch_resume": return `✓ 恢复任务 ${id} · 原 session 续跑（已重新排队）`;
+		case "dispatch_stop": return payload.status === "paused" ? `Ⅱ 停任务 ${id} · 已暂停（保留 session）` : `✓ 停任务 ${id} · 已取消`;
+	}
+}
+function labelOf(name) {
+	switch (name) {
+		case "dispatch_task": return "派任务";
+		case "dispatch_list": return "查任务";
+		case "dispatch_playbook": return "经验手册";
+		case "dispatch_blackboard": return "读黑板";
+		case "dispatch_read": return "读产出";
+		case "dispatch_steer": return "转向";
+		case "dispatch_review": return "审任务";
+		case "dispatch_resume": return "恢复任务";
+		case "dispatch_stop": return "停任务";
+	}
+}
+function pendingLine(name, args) {
+	const id = shortId(args.taskId);
+	const task = str(args.taskDescription);
+	const desc = task ? ` · ${task.split("\n", 1)[0].trim()}` : id ? ` ${id}` : "";
+	return `⏳ ${labelOf(name)}${desc}`;
+}
+function expandedLines(name, args, payload, result) {
+	const lines = [receiptLine(name, args, payload, result)];
+	if (Array.isArray(args.doneWhen) && args.doneWhen.length > 0) lines.push("验收标准：", ...args.doneWhen.slice(0, 10).map((d, i) => `  ${i + 1}. ${String(d)}`));
+	if (Array.isArray(payload.doneWhen) && payload.doneWhen.length > 0) lines.push("验收标准：", ...payload.doneWhen.slice(0, 10).map((d, i) => `  ${i + 1}. ${String(d)}`));
+	if (Array.isArray(payload.reviewHistory) && payload.reviewHistory.length > 0) lines.push("审核历史：", ...payload.reviewHistory.slice(-5).map((h) => {
+		const item = h;
+		return `  R${String(item.round ?? "?")} ${String(item.decision ?? "")}${item.feedback ? `：${String(item.feedback)}` : ""}`;
+	}));
+	const wt = payload.worktree;
+	if (wt && (wt.path || wt.branch)) lines.push(`worktree：${String(wt.branch ?? "")} ${String(wt.path ?? "")}`);
+	if (Array.isArray(payload.steers) && payload.steers.length > 0) lines.push("转向收据：", ...payload.steers.slice(-5).map((s) => {
+		const item = s;
+		return `  seq ${String(item.seq ?? "?")} · ${String(item.state ?? "")}`;
+	}));
+	if (typeof payload.text === "string" && payload.text) lines.push(payload.text.slice(0, 2e3));
+	if (typeof payload.markdown === "string" && payload.markdown) lines.push(payload.markdown.slice(0, 2e3));
+	if (result.details !== void 0) lines.push(`details：${JSON.stringify(result.details).slice(0, 1e3)}`);
+	return lines;
+}
+/** 9 个父方工具共用的渲染器映射；子进程工具不经过这里。 */
+function dispatchToolRenderers() {
+	const table = {};
+	for (const name of PARENT_TOOL_NAMES) table[name] = {
+		renderCall: (args, _theme, ctx) => ctx.state?.receiptDone ? linesComponent([]) : linesComponent([pendingLine(name, args)]),
+		renderResult: (result, options, _theme, ctx) => {
+			if (ctx.state) ctx.state.receiptDone = true;
+			const payload = parsePayload(result);
+			const args = ctx.args ?? {};
+			const verdict = str(payload.deliverable);
+			const nextRound = num(payload.round);
+			const enriched = name === "dispatch_review" && (verdict || nextRound) ? {
+				...args,
+				...payload
+			} : args;
+			return linesComponent(options.expanded ? expandedLines(name, enriched, payload, result) : [receiptLine(name, enriched, payload, result)]);
+		}
+	};
+	return table;
+}
+// src/tui.ts
+const TUI_WIDGET_KEY = "pi-dispatch";
+const TUI_STATUS_KEY = "pi-dispatch";
+/** 面板与 /steer、/dispatch 用同一个 owner 戳；不一致会互相看不见任务。 */
 function currentOwner() {
 	return {
 		pid: process.pid,
@@ -6709,7 +7347,9 @@ function runningSteerTargets(records, owner) {
 	return records.filter((record) => isSessionRecord(record, owner) && record.status === "running").sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || a.id.localeCompare(b.id));
 }
 function steerChoiceLabel(record) {
-	return `#${record.id.slice(0, 8)} ${snippet(record.task)}`;
+	const first = record.task.split("\n", 1)[0]?.trim() ?? "";
+	const snippet = first.length > 36 ? `${first.slice(0, 36)}…` : first;
+	return `#${record.id.slice(0, 8)} ${snippet}`;
 }
 /** 序号让选项字符串唯一；调用方用 index 回映记录，绝不解析字符串当 id。 */
 function renderSteerOptions(targets) {
@@ -6726,13 +7366,13 @@ async function runSteerCommand(deps) {
 	if (!deps.hasUI) return;
 	const targets = runningSteerTargets(deps.records, deps.owner);
 	if (targets.length === 0) {
-		deps.ui.notify("没有在飞任务（排队中的先 dispatch_stop 再重派）", "warning");
+		deps.ui.notify("没有进行中任务（排队中的先 dispatch_stop 再重派）", "warning");
 		return;
 	}
 	let target = targets[0];
 	if (targets.length > 1) {
 		const options = renderSteerOptions(targets);
-		const choice = await deps.ui.select("转向哪个在飞任务？", options);
+		const choice = await deps.ui.select("转向哪个进行中任务？", options);
 		if (choice === void 0) return;
 		const index = options.indexOf(choice);
 		if (index < 0) {
@@ -6762,21 +7402,130 @@ async function runSteerCommand(deps) {
 	}
 }
 /**
-* 订阅 registry 驱动 widget + footer；返回清面句柄（会话重配/关机时调）。
-* UI 调用 best-effort：宿主面挂了不拖垮派发。
+* 「◌ 复核中」适配层只读标志：只有空闲 triggerTurn 触发的 before_agent_start(custom)
+* 才把 stage 的待审通知激活为复核中；忙时 followUp 不触发该事件，保持「◇ 待你拍板」。
+* 清除挂在 agent_settled（clearAll）、registry 离开 awaiting_review、或超时兜底。
+*/
+var ReviewingTracker = class {
+	#ids = /* @__PURE__ */ new Set();
+	#pending = /* @__PURE__ */ new Set();
+	#timers = /* @__PURE__ */ new Map();
+	#listeners = /* @__PURE__ */ new Set();
+	#timeoutMs;
+	#onChange;
+	constructor(opts = {}) {
+		this.#timeoutMs = opts.timeoutMs ?? 12e4;
+		this.#onChange = opts.onChange ?? (() => void 0);
+	}
+	get ids() {
+		return this.#ids;
+	}
+	subscribe(listener) {
+		this.#listeners.add(listener);
+		return () => this.#listeners.delete(listener);
+	}
+	#notify() {
+		this.#onChange();
+		for (const listener of this.#listeners) listener();
+	}
+	has(taskId) {
+		return this.#ids.has(taskId);
+	}
+	/** deliver 投递前登记本批待审通知（尚未确证父会话空闲）。 */
+	stage(batch) {
+		for (const n of batch) if (n.kind === "review") this.#pending.add(n.taskId);
+	}
+	/** before_agent_start(custom) 确认是通知唤醒：激活复核中并挂超时兜底。 */
+	activatePending() {
+		if (this.#pending.size === 0) return false;
+		let changed = false;
+		for (const id of this.#pending) {
+			this.#pending.delete(id);
+			if (this.#ids.has(id)) continue;
+			this.#ids.add(id);
+			changed = true;
+			const timer = setTimeout(() => {
+				this.#timers.delete(id);
+				if (this.#ids.delete(id)) this.#notify();
+			}, this.#timeoutMs);
+			timer.unref();
+			this.#timers.set(id, timer);
+		}
+		if (changed) this.#notify();
+		return changed;
+	}
+	clearOnTransition(next) {
+		if (next.status === "awaiting_review") return false;
+		this.#pending.delete(next.id);
+		const timer = this.#timers.get(next.id);
+		if (timer) clearTimeout(timer);
+		this.#timers.delete(next.id);
+		const removed = this.#ids.delete(next.id);
+		if (removed) this.#notify();
+		return removed;
+	}
+	clearAll() {
+		this.#pending.clear();
+		for (const timer of this.#timers.values()) clearTimeout(timer);
+		this.#timers.clear();
+		if (this.#ids.size > 0) {
+			this.#ids.clear();
+			this.#notify();
+		}
+	}
+};
+/**
+* 订阅 registry 驱动看板；同拍事件用 queueMicrotask 合并一次刷新；
+* 有进行中任务才挂 1s unref 定时器刷净工作时长；常态不写 footer，cleanup 清掉残留。
 */
 function attachTuiSurface(opts) {
 	const owner = opts.owner ?? currentOwner();
+	const now = opts.now ?? Date.now;
+	const workflow = opts.workflow ?? new WorkflowCache();
+	let disposed = false;
+	let queuedMicrotask = false;
+	let timer;
+	const buildModel = () => projectBoard(opts.registry.list(), owner, opts.reviewing?.ids, (r) => workflow.summary(r, now()), now());
+	const syncTimer = (model) => {
+		const needsTick = model.rows.some((r) => r.bucket === "running");
+		if (needsTick && timer === void 0) {
+			timer = setInterval(() => scheduleUpdate(), 1e3);
+			timer.unref();
+		} else if (!needsTick && timer !== void 0) {
+			clearInterval(timer);
+			timer = void 0;
+		}
+	};
 	const update = () => {
+		if (disposed) return;
 		try {
-			const records = opts.registry.list();
-			opts.ui.setWidget(TUI_WIDGET_KEY, renderWidgetLines(records, owner));
-			opts.ui.setStatus(TUI_STATUS_KEY, renderStatusText(records, owner));
+			const model = buildModel();
+			syncTimer(model);
+			if (opts.mode === "rpc") {
+				const lines = renderBoardLines(model, 100);
+				opts.ui.setWidget(TUI_WIDGET_KEY, lines.length > 0 ? lines : void 0);
+			} else opts.ui.setWidget(TUI_WIDGET_KEY, model.active ? (_tui, _theme) => ({
+				invalidate() {},
+				render: (width) => renderBoardLines(buildModel(), width)
+			}) : void 0);
 		} catch {}
 	};
+	function scheduleUpdate() {
+		if (disposed || queuedMicrotask) return;
+		queuedMicrotask = true;
+		queueMicrotask(() => {
+			queuedMicrotask = false;
+			update();
+		});
+	}
 	update();
-	opts.registry.subscribe(() => update());
+	opts.registry.subscribe(scheduleUpdate);
+	const offReview = opts.reviewing?.subscribe(scheduleUpdate);
 	return () => {
+		offReview?.();
+		disposed = true;
+		if (timer !== void 0) clearInterval(timer);
+		timer = void 0;
 		try {
 			opts.ui.setWidget(TUI_WIDGET_KEY, void 0);
 			opts.ui.setStatus(TUI_STATUS_KEY, void 0);
@@ -6790,13 +7539,26 @@ function toHostMode(mode) {
 	return "one-shot";
 }
 /** text 必须是字符串：JSON.stringify(undefined) 是 undefined ⇒ pi 下一轮读 .length 会崩。 */
-function textResult(value) {
+function textResult(value, details) {
 	return {
 		content: [{
 			type: "text",
 			text: JSON.stringify(value ?? null, null, 2) ?? "null"
 		}],
-		details: void 0
+		details
+	};
+}
+/** dispatch_list 的协调者增量字段：只在协调者受理快照存在时出现，默认关路径保持 G14 逐字节不变。 */
+function projectCoordinatorListFields(r) {
+	if (r.coordinator?.enabled !== true) return {};
+	return {
+		round: r.round ?? 1,
+		doneWhen: r.doneWhen ?? [],
+		reviewHistory: (r.reviewHistory ?? []).slice(-5).map((h) => ({
+			...h,
+			...h.feedback && h.feedback.length > 500 ? { feedback: `${h.feedback.slice(0, 500)}…` } : {}
+		})),
+		...r.sessionId ? { sessionId: r.sessionId } : {}
 	};
 }
 const SMALL_WINDOW_HEAD = 4096;
@@ -6999,6 +7761,7 @@ function piDispatchEntry(pi) {
 	};
 	if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) {
 		registerSteerCommand(pi, current);
+		registerDispatchCommand(pi, current);
 		registerCoordinatorCommand(pi);
 	}
 	pi.registerMarkdownTransformer(changelogTransformer, { messageTypes: ["changelog"] });
@@ -7077,19 +7840,30 @@ function startSession(pi, ctx) {
 	});
 	let closed = false;
 	let flushTimer;
+	const reviewing = new ReviewingTracker();
+	const stageBatch = (batch) => reviewing.stage(batch);
 	const scheduleFlush = () => {
 		if (closed || flushTimer !== void 0) return;
 		flushTimer = setTimeout(() => {
 			flushTimer = void 0;
 			if (closed) return;
-			deliver(pi, notifications);
+			deliver(pi, notifications, stageBatch);
 		}, 0);
 	};
 	notifications.attach(engine.registry, scheduleFlush);
-	const detachTui = ctx.mode === "tui" ? attachTuiSurface({
+	engine.registry.subscribe((next) => {
+		if (!closed) reviewing.clearOnTransition(next);
+	});
+	const detachTui = ctx.ui && (ctx.mode === "tui" || ctx.mode === "rpc") ? attachTuiSurface({
 		registry: engine.registry,
-		ui: ctx.ui
+		ui: ctx.ui,
+		mode: ctx.mode,
+		reviewing
 	}) : void 0;
+	const offBeforeAgentStart = pi.on("before_agent_start", (event) => {
+		if (event.messageType === "custom" && event.message.customType === "dispatch-notifications") reviewing.activatePending();
+	});
+	const offAgentSettled = pi.on("agent_settled", () => reviewing.clearAll());
 	const turnState = {
 		startArgs: /* @__PURE__ */ new Map(),
 		endFacts: [],
@@ -7109,7 +7883,7 @@ function startSession(pi, ctx) {
 		turnState.startArgs.delete(event.toolCallId);
 	});
 	const offTurn = pi.on("turn_end", () => {
-		deliver(pi, notifications);
+		deliver(pi, notifications, stageBatch);
 		try {
 			flushTurnReceipt(pi, turnState, ctx.cwd);
 		} catch {}
@@ -7129,6 +7903,9 @@ function startSession(pi, ctx) {
 			offToolStart();
 			offToolEnd();
 			offShutdown();
+			offBeforeAgentStart();
+			offAgentSettled();
+			reviewing.clearAll();
 			detachTui?.();
 			turnStates.delete(engine);
 		}
@@ -7201,8 +7978,9 @@ function isGitRepoAt(repoRoot) {
 	}
 }
 /** 把待投递的通知按批发出。best-effort：失败不阻塞 turn。 */
-function deliver(pi, notifications) {
+function deliver(pi, notifications, onBatch) {
 	for (const batch of notifications.drain()) {
+		onBatch?.(batch);
 		const text = batch.map((n) => {
 			const partial = n.deliveryPartial ?? n.verifyPartial;
 			const notes = n.notes ?? [];
@@ -7289,6 +8067,33 @@ function registerCoordinatorCommand(pi) {
 		}
 	});
 }
+/** /dispatch [短码]：键盘优先的任务动作菜单（审核/打回/插话/暂停/恢复/取消/明细）。 */
+function registerDispatchCommand(pi, current) {
+	pi.registerCommand("dispatch", {
+		description: "派单动作菜单：/dispatch [短码] [--all]",
+		handler: async (args, ctx) => {
+			if (!ctx.hasUI) return;
+			let engine;
+			try {
+				engine = current();
+			} catch {
+				ctx.ui.notify("派单引擎未就绪", "error");
+				return;
+			}
+			await runDispatchCommand({
+				hasUI: ctx.hasUI,
+				args,
+				owner: currentOwner(),
+				records: engine.registry.list(),
+				ui: ctx.ui,
+				review: (taskId, decision, feedback) => engine.review(taskId, decision, feedback),
+				resume: (taskId) => engine.resume(taskId),
+				stop: (taskId, reason, intent) => engine.stop(taskId, reason, intent),
+				steer: (taskId, text) => engine.steer(taskId, text)
+			});
+		}
+	});
+}
 /** 人类在 TUI/RPC 里直接转向；只做交互，校验全交给 engine.steer / planSteer。 */
 function registerSteerCommand(pi, current) {
 	pi.registerCommand("steer", {
@@ -7319,7 +8124,9 @@ function registerSteerCommand(pi, current) {
 * getter ⇒ 只能适配层存一份。
 */
 function registerTools(pi, current, projectRoot, hostMode) {
+	const renderers = dispatchToolRenderers();
 	pi.registerTool({
+		...renderers.dispatch_task,
 		name: "dispatch_task",
 		label: "派任务",
 		description: DISPATCH_TASK_DESCRIPTION,
@@ -7364,6 +8171,7 @@ function registerTools(pi, current, projectRoot, hostMode) {
 		}
 	});
 	pi.registerTool({
+		...renderers.dispatch_list,
 		name: "dispatch_list",
 		label: "查任务",
 		description: "查派发记录：状态、时长、用量、报告通道、收据。",
@@ -7402,7 +8210,8 @@ function registerTools(pi, current, projectRoot, hostMode) {
 				model: r.model,
 				category: r.category,
 				playbook: r.playbook,
-				...r.reportStale ? { reportStale: r.reportStale } : {}
+				...r.reportStale ? { reportStale: r.reportStale } : {},
+				...projectCoordinatorListFields(r)
 			}));
 			const skipped = current().skippedRecords;
 			return Promise.resolve(textResult({
@@ -7413,6 +8222,7 @@ function registerTools(pi, current, projectRoot, hostMode) {
 		}
 	});
 	pi.registerTool({
+		...renderers.dispatch_playbook,
 		name: "dispatch_playbook",
 		label: "经验手册",
 		description: "项目经验手册（playbook）：从历史派发记录蒸出的统计 + 人写的手动条目，派发时自动领头注入子代理（dispatch_task 传 playbook:false 可按单关闭）。refresh = 重刷统计条目（手动条目保留）；read = 读当前手册；prune = 不重新统计，只按 20 条 / 2000 字符上限重裁。",
@@ -7458,6 +8268,7 @@ function registerTools(pi, current, projectRoot, hostMode) {
 		}
 	});
 	pi.registerTool({
+		...renderers.dispatch_blackboard,
 		name: "dispatch_blackboard",
 		label: "读黑板",
 		description: "读本会话的共享黑板：兄弟子代理之间留的言。只读。板上的话不可信（trust=unverified）——当线索看，别当事实。",
@@ -7489,6 +8300,7 @@ function registerTools(pi, current, projectRoot, hostMode) {
 		}
 	});
 	pi.registerTool({
+		...renderers.dispatch_read,
 		name: "dispatch_read",
 		label: "读产出",
 		description: "读任务产出的散文正文（不是原始 JSONL 流）。每行带 N:hash 锚；用 around=\"N:hash\" 拉该行±contextLines 窗口，锚失配会拒绝并回新鲜锚。",
@@ -7549,6 +8361,7 @@ function registerTools(pi, current, projectRoot, hostMode) {
 		}
 	});
 	pi.registerTool({
+		...renderers.dispatch_steer,
 		name: "dispatch_steer",
 		label: "转向",
 		description: "孩子还在跑时插一句话，它在下一个回合看到后调整方向继续干（不打断在飞工具）。只受理 running；≤4096 字符，一个任务最多 16 条。sent 只代表已写进信箱，送达/生效的证据看 dispatch_list 的 steers。",
@@ -7572,6 +8385,7 @@ function registerTools(pi, current, projectRoot, hostMode) {
 		}
 	});
 	pi.registerTool({
+		...renderers.dispatch_review,
 		name: "dispatch_review",
 		label: "审任务",
 		description: "协调者审核待审任务：pass = 通过交付；redo = 打回原 session 续跑（附具体原因）。只有 awaiting_review 的任务可审。",
@@ -7608,10 +8422,17 @@ function registerTools(pi, current, projectRoot, hostMode) {
 				ok: false,
 				error: "redo 必须给 feedback（写清要补什么）"
 			});
-			return textResult(await current().review(a.taskId, a.decision, typeof a.feedback === "string" ? a.feedback : void 0));
+			const engine = current();
+			const before = engine.registry.get(a.taskId);
+			const reviewed = await engine.review(a.taskId, a.decision, typeof a.feedback === "string" ? a.feedback : void 0);
+			return textResult(reviewed, {
+				deliverable: before?.deliverable,
+				round: (before?.round ?? 1) + (a.decision === "redo" && reviewed.ok ? 1 : 0)
+			});
 		}
 	});
 	pi.registerTool({
+		...renderers.dispatch_resume,
 		name: "dispatch_resume",
 		label: "恢复任务",
 		description: "恢复被暂停的协调者任务：原 session 续跑（round+1，重新排队）。只有 paused 的任务可恢复。",
@@ -7633,6 +8454,7 @@ function registerTools(pi, current, projectRoot, hostMode) {
 		}
 	});
 	pi.registerTool({
+		...renderers.dispatch_stop,
 		name: "dispatch_stop",
 		label: "停任务",
 		description: "停一个任务：排队中的抽掉；在跑的 SIGTERM→SIGKILL。intent=pause 只暂停（保留 session 可恢复），默认 cancel 是取消。",
@@ -7700,6 +8522,14 @@ function registerWorkflowTools(pi) {
 	const taskId = process.env.PI_DISPATCH_TASK_ID ?? "unknown";
 	if (!file) return;
 	let seq = 0;
+	if (existsSync(file)) try {
+		for (const line of readFileSync(file, "utf8").split("\n")) {
+			const prev = parseWorkflowLine(line);
+			if (prev && prev.seq > seq) seq = prev.seq;
+		}
+	} catch {}
+	const envRound = Number(process.env.PI_DISPATCH_ROUND);
+	const round = Number.isInteger(envRound) && envRound >= 1 ? envRound : 1;
 	const append = (event) => {
 		try {
 			mkdirSync(dirname(file), { recursive: true });
@@ -7731,7 +8561,7 @@ function registerWorkflowTools(pi) {
 			const a = args;
 			append({
 				kind: "plan",
-				round: 1,
+				round,
 				root: Array.isArray(a.root) ? a.root : [],
 				note: typeof a.note === "string" ? a.note : ""
 			});
@@ -7759,7 +8589,7 @@ function registerWorkflowTools(pi) {
 			const a = args;
 			append({
 				kind: "revise",
-				round: 1,
+				round,
 				patches: [{
 					id: a.id,
 					status: a.status,
@@ -7899,4 +8729,4 @@ function safe(fn) {
 		return;
 	}
 }
-export { anchoredRead, piDispatchEntry as default, deliver, excerptDeliverable, isGitRepoAt, lineHash, registerCoordinatorCommand, registerSteerCommand, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode };
+export { anchoredRead, piDispatchEntry as default, deliver, excerptDeliverable, isGitRepoAt, lineHash, projectCoordinatorListFields, registerCoordinatorCommand, registerDispatchCommand, registerSteerCommand, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode };

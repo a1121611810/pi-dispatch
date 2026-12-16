@@ -4,6 +4,20 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-12-16
+
+### Added
+
+- `dispatch_task` accepts `doneWhen`: acceptance criteria are pinned into the record, injected into the child contract, and echoed back to the coordinator in the awaiting-review notification.
+- Awaiting-review and terminal child states proactively wake an idle parent session (coalesced push + `turn_end` fallback) instead of waiting for the parent's next action.
+- Coordinator TUI board: priority-bucketed ordering (decision needed > failed > paused > reviewing > running > queued, with done collapsed), CJK display-width truncation and narrow-terminal degradation; single-line receipts for all 9 parent tools (expand with `ctrl+o`); a `/dispatch [id]` keyboard action menu.
+- `dispatch_list` incrementally returns `round`, `doneWhen`, the last 5 `reviewHistory` entries, and `sessionId` for coordinator tasks (default-off output stays byte-for-byte unchanged).
+
+### Fixed
+
+- Redo continuation rounds (R2+) append `workflow.jsonl` events with sequence numbers continuing from the previous maximum and the real round (`PI_DISPATCH_ROUND`), so the projection no longer drops them as duplicates.
+- The TUI no longer mirrors dispatch counters into the footer on every update; the footer keeps only native host info.
+
 ## [0.8.3] - 2026-12-16
 
 ### Fixed
@@ -17,7 +31,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and 
 
 - Documentation only: the extension behaves exactly as in 0.8.1. The README now describes coordinator mode the way it actually works — on by default in `rpc` and `tui`, the main session reviews instead of implementing, a clean child exit waits for review, and `redo` or `dispatch_resume` continues the same session. The full tool list and the `/coordinator` and `/steer` commands are documented too.
 - The 0.8.0 notes promised a Workflow timeline in the TUI. No timeline view ships yet: the panel shows the task list and the `待审 N · 暂停 N` counters, and the `timelineWindow` setting is accepted and validated but no view reads it.
-- The goal and the acceptance criteria go in the task description — `doneWhen` is not a `dispatch_task` parameter. The `steerMode: "queue"` value is reserved: steering still arrives at the next turn boundary.
+- The goal and the acceptance criteria go in the task description — `doneWhen` was not yet a `dispatch_task` parameter in 0.8.2 (added later; see Unreleased). The `steerMode: "queue"` value is reserved: steering still arrives at the next turn boundary.
 
 ### Fixed
 

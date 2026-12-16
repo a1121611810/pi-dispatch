@@ -134,6 +134,7 @@ test("测试环境：继承来的测试上下文与派发注入全套擦掉、lo
     PI_DISPATCH_STEER_FILE: "/tmp/steer.jsonl",
     PI_DISPATCH_COORDINATOR: "1",
     PI_DISPATCH_WORKFLOW_FILE: "/tmp/workflow.jsonl",
+    PI_DISPATCH_ROUND: "2",
   });
   assert.deepEqual(env, {
     PATH: "/usr/bin",
@@ -147,6 +148,7 @@ test("测试环境：继承来的测试上下文与派发注入全套擦掉、lo
     "PI_DISPATCH_BLACKBOARD_ID",
     "PI_DISPATCH_COORDINATOR",
     "PI_DISPATCH_DEPTH",
+    "PI_DISPATCH_ROUND",
     "PI_DISPATCH_STEER_FILE",
     "PI_DISPATCH_TASK_ID",
     "PI_DISPATCH_WORKFLOW_FILE",
