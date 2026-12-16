@@ -53,6 +53,22 @@ export type ReadOnlyTier = "strict" | "lenient";
 /** 项目上下文加载方式。 */
 export type ProjectContext = "auto" | "none";
 
+/** 结构化 doneWhen 的可执行校验：命令精确匹配工具收据，真实退出码等于 expectExit（默认 0）。 */
+export interface DoneWhenVerify {
+  command: string;
+  expectExit?: number;
+}
+
+/** 结构化 doneWhen 条目：id 用于回指，text 是判据，verify 可选。 */
+export interface DoneWhenEntry {
+  id: string;
+  text: string;
+  verify?: DoneWhenVerify;
+}
+
+/** doneWhen 兼容形状：旧字符串写法继续可用，结构化条目可带 verify。 */
+export type DoneWhenItem = string | DoneWhenEntry;
+
 /** 隔离档位。v1 只有一种：独立 git 工作区。 */
 export type Isolation = "worktree";
 
@@ -88,7 +104,7 @@ export interface DispatchInput {
    */
   dependsOn?: string[];
   /** 协调者给的验收标准清单（执行者自拆步骤，父方只给目标与 done_when）。 */
-  doneWhen?: string[];
+  doneWhen?: DoneWhenItem[];
   /** 受理时钉死的协调者配置快照；没有 = 走 0.7.8 直接终态。 */
   coordinator?: CoordinatorSnapshot;
 }

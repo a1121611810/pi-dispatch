@@ -26,7 +26,7 @@ import {
 import { attributableRedirectTargets } from "../core/match.ts";
 import { effectiveModel, nonEmpty } from "../core/model.ts";
 import { steerSeqFromText, textOfContent, type SteerEvidence } from "../core/steer.ts";
-import type { Isolation } from "../core/task-types.ts";
+import type { DoneWhenItem, Isolation } from "../core/task-types.ts";
 import { isToolReceiptTool, toolCallArgsOf } from "../core/tool-calls.ts";
 import type { ChildUsage, TurnUsage } from "../core/usage-types.ts";
 /**
@@ -132,7 +132,7 @@ export interface BuildArgvOptions {
   /** 协调者模式：追加 workflow 契约块。 */
   workflowEnabled?: boolean;
   /** 协调者模式：验收标准清单，进 user message 的 doneWhen 块。 */
-  doneWhen?: readonly string[];
+  doneWhen?: readonly DoneWhenItem[];
 }
 
 /**

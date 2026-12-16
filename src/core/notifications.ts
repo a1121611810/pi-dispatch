@@ -1,6 +1,8 @@
 import type { ClaimCoverage, Deliverable } from "./delivery-types.ts";
+import { cloneDoneWhen, verifyChecks, type DoneWhenVerifyCheck } from "./done-when.ts";
 import type { TaskRegistry } from "./registry.ts";
 import { tallySteers, type SteerTally } from "./steer.ts";
+import type { DoneWhenItem } from "./task-types.ts";
 import type { ThinkingReceipt } from "./thinking-types.ts";
 
 // 通知：后台任务完成的消息按批发给父方。
@@ -46,7 +48,9 @@ export interface TaskNotification {
   /** 待审通知（协调者）：轮次、判词证据、验收标准。 */
   kind?: "review";
   round?: number;
-  doneWhen?: string[];
+  doneWhen?: DoneWhenItem[];
+  /** 结构化 doneWhen 带 verify 时的逐条对质情况（只在有 verify 条目时出现） */
+  doneWhenVerify?: DoneWhenVerifyCheck[];
   deliverableOfReview?: string;
   deliveryUnverifiedOfReview?: boolean;
   verifyUnverifiedOfReview?: boolean;
@@ -93,6 +97,7 @@ export class NotificationCenter {
       if (prev?.status === next.status) return;
       const isReview = next.status === "awaiting_review";
       if (!isTerminalStatus(next.status) && !isReview) return;
+      const verifyStatus = verifyChecks(next.doneWhen, next.delivery?.commandOutcomes);
       this.#pending.push({
         taskId: next.id,
         status: next.status,
@@ -101,9 +106,11 @@ export class NotificationCenter {
           ? {
               kind: "review" as const,
               round: next.round,
-              doneWhen: next.doneWhen ? [...next.doneWhen] : undefined,
+              doneWhen: next.doneWhen ? cloneDoneWhen(next.doneWhen) : undefined,
+              ...(verifyStatus.length > 0 ? { doneWhenVerify: verifyStatus } : {}),
             }
           : {}),
+        ...(!isReview && verifyStatus.length > 0 ? { doneWhenVerify: verifyStatus } : {}),
         ...(next.deliverable ? { deliverable: next.deliverable } : {}),
         ...(next.notes && next.notes.length > 0 ? { notes: [...next.notes] } : {}),
         ...(next.deliveryPartial ? { deliveryPartial: next.deliveryPartial } : {}),

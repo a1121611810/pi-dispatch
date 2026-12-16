@@ -1,4 +1,5 @@
 // /dispatch [短码] 键盘动作菜单：全程走 pi 原生 ctx.ui.select / input，零新增依赖。
+import { renderDoneWhenLine } from "./core/done-when.ts";
 import type { TaskRecord } from "./core/record-types.ts";
 import type { SteerOutcome, TaskStatus } from "./core/task-types.ts";
 import { firstLine, isSessionRecord, truncateToWidth, type TuiOwner } from "./tui-board.ts";
@@ -111,7 +112,7 @@ async function showDetail(deps: DispatchDeps, record: TaskRecord): Promise<void>
   const lines = [
     `判词：${record.deliverable ?? "—"} · 轮次 R${record.round ?? 1} · 状态 ${record.status}`,
     ...(record.doneWhen && record.doneWhen.length > 0
-      ? ["验收标准：", ...record.doneWhen.map((d, i) => `  ${i + 1}. ${d}`)]
+      ? ["验收标准：", ...record.doneWhen.map((d, i) => `  ${i + 1}. ${renderDoneWhenLine(d)}`)]
       : ["验收标准：未提供"]),
     ...(record.stopReason ? [`停止原因：${record.stopReason}`] : []),
     ...(record.worktree ? [`worktree：${record.worktree.branch} · ${record.worktree.path}`] : []),

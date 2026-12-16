@@ -10,9 +10,10 @@ import {
   parseCoordinatorConfig,
 } from "../src/core/coordinator-policy.ts";
 import { TaskEngine } from "../src/core/engine.ts";
-import { NotificationCenter } from "../src/core/notifications.ts";
+import { NotificationCenter, type TaskNotification } from "../src/core/notifications.ts";
 import { TaskRegistry } from "../src/core/registry.ts";
 import { Storage } from "../src/core/storage.ts";
+import type { DoneWhenItem } from "../src/core/task-types.ts";
 import { lowestThinkingLevel } from "../src/core/thinking.ts";
 import {
   projectWorkflow,
@@ -22,6 +23,7 @@ import {
   workMsOf,
 } from "../src/core/workflow.ts";
 import { buildPiArgv, createStreamParser, parseChildStream } from "../src/host/pi-protocol.ts";
+import { deliver } from "../src/index.ts";
 
 test("C1：deepseek-flash 最低思考档落 low，不被 off 截胡", () => {
   const model = {
@@ -360,6 +362,212 @@ test("协调者引擎：doneWhen 从受理透传到 launch 请求与待审通知
       .find((n) => n.taskId === taskId && n.kind === "review");
     assert.equal(round2?.round, 2);
     assert.deepEqual(round2?.doneWhen, doneWhen, "第二轮待审通知仍回传 doneWhen");
+  } finally {
+    await engine.shutdown();
+  }
+});
+
+type ScriptedStep = {
+  outcomes: Array<{ id: string; command: string; exitCode?: number; isError?: boolean }>;
+  report?: Record<string, unknown>;
+};
+
+/** 假宿主：按队列吐 bash 工具收据与 assistant 报告，用于验证 doneWhen verify 对质。 */
+function makeScriptedHost(requests: ChildLaunchRequest[], steps: ScriptedStep[]): ChildHost {
+  let sessionDir = "";
+  let launchCount = 0;
+  return {
+    buildArgv(request) {
+      requests.push(request);
+      sessionDir = request.sessionDir ?? "";
+      return ["pi", "--", request.task];
+    },
+    launch(): ChildHandle {
+      const step = steps[launchCount] ?? { outcomes: [] };
+      launchCount += 1;
+      const sessionId = `sess-verify-${launchCount}`;
+      const listeners: Array<(s: string) => void> = [];
+      const exits: Array<(c: number, e: string) => void> = [];
+      let done = false;
+      setTimeout(() => {
+        const events: string[] = [
+          JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: "/work" }),
+        ];
+        for (const outcome of step.outcomes) {
+          events.push(
+            JSON.stringify({
+              type: "tool_execution_start",
+              toolCallId: outcome.id,
+              toolName: "bash",
+              args: { command: outcome.command },
+            }),
+          );
+          events.push(
+            JSON.stringify({
+              type: "tool_execution_end",
+              toolCallId: outcome.id,
+              toolName: "bash",
+              ...(outcome.exitCode !== undefined
+                ? { result: { structuredContent: { exit_code: outcome.exitCode } } }
+                : {}),
+              isError: outcome.isError ?? false,
+            }),
+          );
+        }
+        const text = step.report
+          ? ["完成", "```json", JSON.stringify(step.report), "```"].join("\n")
+          : "done";
+        events.push(
+          JSON.stringify({
+            type: "message_end",
+            message: { role: "assistant", content: [{ type: "text", text }] },
+          }),
+        );
+        const stdout = events.join("\n");
+        for (const listener of listeners) listener(stdout);
+        if (sessionDir) {
+          mkdirSync(sessionDir, { recursive: true });
+          writeFileSync(join(sessionDir, `${sessionId}.jsonl`), stdout + "\n", "utf8");
+        }
+        done = true;
+        for (const listener of exits) listener(0, "");
+      }, 5);
+      return {
+        pid: 1,
+        onOutput: (cb) => listeners.push(cb),
+        onExit: (cb) => {
+          exits.push(cb);
+          if (done) cb(0, "");
+        },
+        kill: () => {},
+      };
+    },
+    parser: () => createStreamParser(),
+  };
+}
+
+const verifiedReport = {
+  summary: "完成 pnpm test",
+  why: "验收要求",
+  assessment: "风险：只在 pnpm test 上验证过，并发与回滚场景未覆盖，需要人工复核失败路径。",
+  verified: [{ command: "pnpm test", exitCode: 0 }],
+};
+
+test("协调者闭环：结构化 doneWhen 透传到契约与待审通知，strictAudit 按收据拒/放 pass", async () => {
+  const home = mkdtempSync(join(tmpdir(), "coord-verify-home-"));
+  const project = mkdtempSync(join(tmpdir(), "coord-verify-proj-"));
+  const storage = new Storage(home, project);
+  const requests: ChildLaunchRequest[] = [];
+  const registry = new TaskRegistry();
+  const notifications = new NotificationCenter();
+  notifications.attach(registry);
+  const engine = new TaskEngine({
+    registry,
+    machineReader: machine,
+    host: makeScriptedHost(requests, [
+      { outcomes: [{ id: "c1", command: "pnpm test", exitCode: 0 }], report: verifiedReport },
+      {
+        outcomes: [
+          { id: "c1", command: "pnpm test", exitCode: 0 },
+          { id: "c2", command: "pnpm lint", exitCode: 2 },
+        ],
+        report: verifiedReport,
+      },
+    ]),
+    storage,
+    hostMode: "long-lived",
+    coordinatorConfig: () => ({ ...DEFAULT_COORDINATOR_CONFIG, strictAudit: true }),
+  });
+  const partialDoneWhen: DoneWhenItem[] = [
+    { id: "tests", text: "单测通过", verify: { command: "pnpm test" } },
+    { id: "lint", text: "lint 期望退出码 2", verify: { command: "pnpm lint", expectExit: 2 } },
+    { id: "notes", text: "说明写清楚" },
+  ];
+  const fullDoneWhen: DoneWhenItem[] = [
+    { id: "tests", text: "单测通过", verify: { command: "pnpm test" } },
+    { id: "lint", text: "lint 期望退出码 2", verify: { command: "pnpm lint", expectExit: 2 } },
+  ];
+  const captured: string[] = [];
+  const piStub = {
+    sendMessage: (message: { content?: unknown }) => {
+      captured.push(String(message.content ?? ""));
+      return Promise.resolve();
+    },
+  } as never;
+  try {
+    // 1) 第一轮只跑了 pnpm test：deliverable 本身是 verified，但 doneWhen verify 未全命中 ⇒ 拒 pass
+    const first = await engine.dispatch({ task: "干活", doneWhen: partialDoneWhen });
+    assert.ok("taskId" in first);
+    const firstId = first.taskId;
+    await waitFor(() => registry.get(firstId)?.status === "awaiting_review");
+    assert.equal(registry.get(firstId)?.deliverable, "verified", "判词本身已 verified");
+    assert.deepEqual(
+      requests[0]!.doneWhen,
+      partialDoneWhen,
+      "结构化 doneWhen 透传到子代理 launch 请求（契约）",
+    );
+    assert.deepEqual(
+      registry.get(firstId)?.doneWhen,
+      partialDoneWhen,
+      "受理记录钉死结构化 doneWhen",
+    );
+    const seenFirst: TaskNotification[] = [];
+    deliver(piStub, notifications, (batch) => seenFirst.push(...batch));
+    const firstReview = seenFirst.find((n) => n.taskId === firstId && n.kind === "review");
+    assert.ok(firstReview, "待审通知已发出");
+    assert.equal(firstReview.round, 1);
+    assert.deepEqual(firstReview.doneWhen, partialDoneWhen);
+    assert.deepEqual(
+      firstReview.doneWhenVerify?.map((c) => ({
+        id: c.id,
+        command: c.command,
+        expectExit: c.expectExit,
+        matched: c.matched,
+      })),
+      [
+        { id: "tests", command: "pnpm test", expectExit: 0, matched: true },
+        { id: "lint", command: "pnpm lint", expectExit: 2, matched: false },
+      ],
+      "待审通知带 verify 对质情况（无 verify 的 notes 不在其中）",
+    );
+    assert.ok(
+      captured.some((text) => text.includes("验收 verify 命中 1/2（未命中：lint）")),
+      "通知文本带 verify 情况",
+    );
+    const rejected = await engine.review(firstId, "pass");
+    assert.equal(rejected.ok, false, "verify 未全部命中时 strictAudit 拒绝 pass");
+    assert.equal(rejected.status, "awaiting_review");
+    assert.match(rejected.error ?? "", /strictAudit/);
+    assert.match(rejected.error ?? "", /lint/);
+    assert.match(rejected.error ?? "", /pnpm lint/);
+
+    // 2) 第二轮两条 verify 都被真实收据命中 ⇒ strictAudit 放行 pass
+    const second = await engine.dispatch({ task: "干活", doneWhen: fullDoneWhen });
+    assert.ok("taskId" in second);
+    const secondId = second.taskId;
+    await waitFor(() => registry.get(secondId)?.status === "awaiting_review");
+    assert.equal(registry.get(secondId)?.deliverable, "verified");
+    assert.deepEqual(
+      requests[1]!.doneWhen,
+      fullDoneWhen,
+      "结构化 doneWhen 透传到子代理 launch 请求（契约）",
+    );
+    const seenSecond: TaskNotification[] = [];
+    deliver(piStub, notifications, (batch) => seenSecond.push(...batch));
+    const secondReview = seenSecond.find((n) => n.taskId === secondId && n.kind === "review");
+    assert.ok(secondReview, "第二轮待审通知已发出");
+    assert.deepEqual(
+      secondReview.doneWhenVerify?.map((c) => c.matched),
+      [true, true],
+      "全命中时待审通知标 matched",
+    );
+    assert.ok(
+      captured.some((text) => text.includes("验收 verify 命中 2/2")),
+      "全命中时通知文本带命中数",
+    );
+    const passed = await engine.review(secondId, "pass");
+    assert.equal(passed.ok, true, "verify 全命中时 strictAudit 放行 pass");
+    assert.equal(registry.get(secondId)?.status, "succeeded");
   } finally {
     await engine.shutdown();
   }

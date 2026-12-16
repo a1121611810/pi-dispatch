@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { constants as osConstants } from "node:os";
 
 import type { StreamParser } from "./child-stream-types.ts";
-import type { Isolation } from "./task-types.ts";
+import type { DoneWhenItem, Isolation } from "./task-types.ts";
 
 // 匹配原语（scanCommand / segmentsMatch / pathMatches / redirectTargets）已下沉到
 // ./match.ts——判词唯一实现（src/audit/verdict.ts）与在线链共用一份，这里只做再导出。
@@ -134,7 +134,7 @@ export interface ChildLaunchRequest {
   /** 协调者模式：追加 workflow 契约块。 */
   workflowEnabled?: boolean;
   /** 协调者模式：验收标准清单，进 user message 的 doneWhen 块。 */
-  doneWhen?: string[];
+  doneWhen?: DoneWhenItem[];
 }
 
 /**

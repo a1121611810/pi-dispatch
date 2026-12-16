@@ -1455,14 +1455,44 @@ test("适配层：dispatch_task 的 schema 暴露 doneWhen，且描述带协调�
     const def = tools.get("dispatch_task") as {
       description: string;
       parameters: {
-        properties: Record<string, { type: string; description: string; items?: { type: string } }>;
+        properties: Record<
+          string,
+          {
+            type: string;
+            description: string;
+            items?: { type?: string; anyOf?: Array<Record<string, unknown>> };
+          }
+        >;
       };
     };
     const doneWhen = def.parameters.properties.doneWhen!;
     assert.equal(doneWhen.type, "array");
-    assert.equal(doneWhen.items?.type, "string");
+    const shapes = doneWhen.items?.anyOf ?? [];
+    assert.deepEqual(
+      shapes.map((shape) => shape.type),
+      ["string", "object"],
+      "doneWhen 接受旧字符串与新结构化对象两种形状",
+    );
+    const structured = shapes[1] as {
+      required?: string[];
+      properties?: Record<
+        string,
+        {
+          type?: string;
+          properties?: Record<string, { type?: string }>;
+          required?: string[];
+        }
+      >;
+    };
+    assert.deepEqual(structured.required, ["id", "text"]);
+    assert.equal(structured.properties?.verify?.properties?.command?.type, "string");
+    assert.equal(structured.properties?.verify?.properties?.expectExit?.type, "number");
+    assert.deepEqual(structured.properties?.verify?.required, ["command"]);
     assert.match(doneWhen.description, /协调者/, "写明是协调者模式的验收标准");
     assert.match(doneWhen.description, /待审通知/, "写明随待审通知回传");
+    assert.match(doneWhen.description, /verify/, "写明结构化 verify 形状");
+    assert.match(doneWhen.description, /不写 verify 就不必填/, "写明否定式引导");
+    assert.match(doneWhen.description, /旧字符串写法继续可用/, "写明旧格式兼容");
     assert.match(def.description, /doneWhen/, "工具描述引导用 doneWhen 传验收标准");
     assert.match(def.description, /awaiting_review/, "工具描述提到待审状态");
     assert.match(def.description, /dispatch_review/, "工具描述引导用 dispatch_review 闭环");

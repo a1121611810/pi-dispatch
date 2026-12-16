@@ -1,6 +1,7 @@
 import type { UsageBudget } from "./budget-types.ts";
 import { hasC0 } from "./c0.ts";
 import { buildUserMessage } from "./child-contract.ts";
+import { validateDoneWhen } from "./done-when.ts";
 import type { DispatchInput, ReadOnlyTier, TaskRejection } from "./task-types.ts";
 
 // 安检：纯函数。给输入，只回答「过」或「不过加理由」。
@@ -83,6 +84,15 @@ export const playbookGate: Gate = (input) =>
   input.playbook !== undefined && typeof input.playbook !== "boolean"
     ? rejection(`invalid playbook value: ${String(input.playbook)}（必须是 boolean，不 coerce）`)
     : null;
+
+/**
+ * 15 · doneWhen 形状闸：兼容旧 string[] 与结构化 { id, text, verify? }。
+ * 只做派发入参安检——形状不对拒单；验收执行（verify 对质）归审核链，不在这里做。
+ */
+export const doneWhenGate: Gate = (input) => {
+  const error = validateDoneWhen(input.doneWhen);
+  return error === null ? null : rejection(error);
+};
 
 /**
  * 11 · 项目上下文档位的值合法吗。
@@ -199,6 +209,7 @@ export function defaultGates(deps: {
     usageBudgetGate,
     messageBytesGate,
     playbookGate,
+    doneWhenGate,
   ];
 }
 

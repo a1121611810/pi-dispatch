@@ -4,8 +4,9 @@
 // pi 的线上格式（argv、事件流）住在 src/host/pi-protocol.ts。
 
 import type { ChildReport, ReportChannel } from "./delivery-types.ts";
+import { renderDoneWhenLine } from "./done-when.ts";
 import { VERIFIED_COMMAND_MAX_CHARS } from "./match.ts";
-import type { Isolation } from "./task-types.ts";
+import type { DoneWhenItem, Isolation } from "./task-types.ts";
 import type { ChildUsage } from "./usage-types.ts";
 /** 附加块：告诉子代理它是什么、交付物是什么。 */
 export const SUBAGENT_CONTEXT_BLOCK = [
@@ -95,7 +96,7 @@ export function buildUserMessage(options: {
   why?: string;
   isolation?: Isolation;
   playbook?: string;
-  doneWhen?: readonly string[];
+  doneWhen?: readonly DoneWhenItem[];
 }): string {
   return [
     options.playbook
@@ -104,7 +105,7 @@ export function buildUserMessage(options: {
     options.task,
     options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",
     options.doneWhen && options.doneWhen.length > 0
-      ? `<pi-dispatch-done-when>\n${options.doneWhen.map((line) => `- ${escapeXmlText(line)}`).join("\n")}\n</pi-dispatch-done-when>`
+      ? `<pi-dispatch-done-when>\n${options.doneWhen.map((line) => `- ${escapeXmlText(renderDoneWhenLine(line))}`).join("\n")}\n</pi-dispatch-done-when>`
       : "",
     options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : "",
   ]

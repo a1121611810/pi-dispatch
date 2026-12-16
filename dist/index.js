@@ -1239,6 +1239,80 @@ function changelogTransformer(markdown, ctx) {
 function cacheWarmingDecision(depth) {
 	return depth > 0 ? { action: "stop" } : void 0;
 }
+// src/core/done-when.ts
+const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const isNonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
+/**
+* doneWhen 形状校验：合法返回 null，非法返回原因。
+* 兼容旧 string[] 与结构化 { id, text, verify?: { command, expectExit? } }。
+* 只看形状，不执行验收。
+*/
+function validateDoneWhen(value) {
+	if (value === void 0) return null;
+	if (!Array.isArray(value)) return "invalid doneWhen：必须是数组（元素为字符串或 { id, text, verify? }）";
+	for (let i = 0; i < value.length; i++) {
+		const item = value[i];
+		if (typeof item === "string") continue;
+		const where = `doneWhen[${i}]`;
+		if (!isPlainObject(item)) return `invalid ${where}：必须是字符串或 { id, text, verify? } 对象`;
+		if (!isNonEmptyString(item.id)) return `invalid ${where}.id：必须是非空字符串`;
+		if (!isNonEmptyString(item.text)) return `invalid ${where}.text：必须是非空字符串`;
+		if (item.verify === void 0) continue;
+		if (!isPlainObject(item.verify)) return `invalid ${where}.verify：必须是 { command, expectExit? } 对象`;
+		if (!isNonEmptyString(item.verify.command)) return `invalid ${where}.verify.command：必须是非空字符串`;
+		if (item.verify.expectExit !== void 0) {
+			const code = item.verify.expectExit;
+			if (typeof code !== "number" || !Number.isInteger(code) || code < 0 || code > 255) return `invalid ${where}.verify.expectExit：必须是 0..255 的整数退出码（不 coerce）`;
+		}
+	}
+	return null;
+}
+/** 深拷贝 doneWhen（受理时钉死，排队/续跑期间调用方改数组不影响这一单）。 */
+function cloneDoneWhen(doneWhen) {
+	return doneWhen.map((item) => typeof item === "string" ? item : {
+		id: item.id,
+		text: item.text,
+		...item.verify ? { verify: {
+			command: item.verify.command,
+			...item.verify.expectExit !== void 0 ? { expectExit: item.verify.expectExit } : {}
+		} } : {}
+	});
+}
+/** 单条验收标准的渲染文本：旧字符串原样返回；结构化条目带 id / text / verify 命令与期望退出码。 */
+function renderDoneWhenLine(item) {
+	if (typeof item === "string") return item;
+	if (!isPlainObject(item) || typeof item.id !== "string" || typeof item.text !== "string") return String(item);
+	const verify = item.verify;
+	if (!isPlainObject(verify) || typeof verify.command !== "string") return `[${item.id}] ${item.text}`;
+	const expectExit = typeof verify.expectExit === "number" ? verify.expectExit : 0;
+	return `[${item.id}] ${item.text}（验证命令：${verify.command}，期望退出码 ${expectExit}）`;
+}
+/**
+* 结构化 doneWhen 里带 verify 的条目逐条对照真实工具收据。
+* 命中只认 record.delivery.commandOutcomes：command 精确相等且真实退出码等于 expectExit（默认 0）。
+* 模型自述不算、没有退出码的记录不算；没有 verify 或旧字符串格式返回空数组（行为不变）。
+*/
+function verifyChecks(doneWhen, outcomes) {
+	const checks = [];
+	for (const item of doneWhen ?? []) {
+		if (typeof item === "string" || !item.verify) continue;
+		const { command } = item.verify;
+		const expectExit = item.verify.expectExit ?? 0;
+		const matched = (outcomes ?? []).some((outcome) => outcome.command === command && typeof outcome.exitCode === "number" && outcome.exitCode === expectExit);
+		checks.push({
+			id: item.id,
+			text: item.text,
+			command,
+			expectExit,
+			matched
+		});
+	}
+	return checks;
+}
+/** verify 未命中的条目（strictAudit 拒 pass 用）。 */
+function unmetVerifyChecks(doneWhen, outcomes) {
+	return verifyChecks(doneWhen, outcomes).filter((check) => !check.matched);
+}
 // src/core/child-contract.ts
 /** 附加块：告诉子代理它是什么、交付物是什么。 */
 const SUBAGENT_CONTEXT_BLOCK = [
@@ -1320,7 +1394,7 @@ function buildUserMessage(options) {
 		options.playbook ? `<pi-dispatch-playbook>\n${PLAYBOOK_BLOCK_HEADER}\n${escapeXmlText(options.playbook)}\n</pi-dispatch-playbook>` : "",
 		options.task,
 		options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",
-		options.doneWhen && options.doneWhen.length > 0 ? `<pi-dispatch-done-when>\n${options.doneWhen.map((line) => `- ${escapeXmlText(line)}`).join("\n")}\n</pi-dispatch-done-when>` : "",
+		options.doneWhen && options.doneWhen.length > 0 ? `<pi-dispatch-done-when>\n${options.doneWhen.map((line) => `- ${escapeXmlText(renderDoneWhenLine(line))}`).join("\n")}\n</pi-dispatch-done-when>` : "",
 		options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : ""
 	].filter(Boolean).join("\n\n");
 }
@@ -2124,6 +2198,14 @@ const textFieldsGate = (input) => {
 */
 const playbookGate = (input) => input.playbook !== void 0 && typeof input.playbook !== "boolean" ? rejection(`invalid playbook value: ${String(input.playbook)}（必须是 boolean，不 coerce）`) : null;
 /**
+* 15 · doneWhen 形状闸：兼容旧 string[] 与结构化 { id, text, verify? }。
+* 只做派发入参安检——形状不对拒单；验收执行（verify 对质）归审核链，不在这里做。
+*/
+const doneWhenGate = (input) => {
+	const error = validateDoneWhen(input.doneWhen);
+	return error === null ? null : rejection(error);
+};
+/**
 * 11 · 项目上下文档位的值合法吗。
 * 错值方向只是「多加载上下文」，不是扩权——但写错值也不该被悄悄当成 auto：
 * 父方写 "none" 想少加载上下文，拼错成了 "NON"，加载量就悄悄变多了。
@@ -2176,7 +2258,8 @@ function defaultGates(deps) {
 		projectContextGate,
 		usageBudgetGate,
 		messageBytesGate,
-		playbookGate
+		playbookGate,
+		doneWhenGate
 	];
 }
 /**
@@ -4103,7 +4186,7 @@ var TaskEngine = class {
 			...rawInput.usageBudget ? { usageBudget: { ...rawInput.usageBudget } } : {},
 			...rawInput.dependsOn ? { dependsOn: [...new Set(rawInput.dependsOn)] } : {},
 			...coordinator ? { coordinator } : {},
-			...coordinator && rawInput.doneWhen ? { doneWhen: [...rawInput.doneWhen] } : {}
+			...coordinator && rawInput.doneWhen ? { doneWhen: cloneDoneWhen(rawInput.doneWhen) } : {}
 		};
 		let probe;
 		if (input.isolation === "worktree") {
@@ -4173,7 +4256,7 @@ var TaskEngine = class {
 				coordinator,
 				round: 1,
 				workflowPath: this.#storage?.workflowPath(taskId),
-				...input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {}
+				...input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: cloneDoneWhen(input.doneWhen) } : {}
 			} : {}
 		};
 		await this.#registry.submit({
@@ -4739,11 +4822,19 @@ var TaskEngine = class {
 			status: record.status,
 			error: "task is not awaiting review"
 		};
-		if (decision === "pass" && record.coordinator?.strictAudit && record.deliverable !== "verified") return {
-			ok: false,
-			status: record.status,
-			error: "strictAudit: deliverable=" + (record.deliverable ?? "unknown") + "，请打回重做或显式确认覆盖"
-		};
+		if (decision === "pass" && record.coordinator?.strictAudit) {
+			if (record.deliverable !== "verified") return {
+				ok: false,
+				status: record.status,
+				error: "strictAudit: deliverable=" + (record.deliverable ?? "unknown") + "，请打回重做或显式确认覆盖"
+			};
+			const unmet = unmetVerifyChecks(record.doneWhen, record.delivery?.commandOutcomes);
+			if (unmet.length > 0) return {
+				ok: false,
+				status: record.status,
+				error: "strictAudit: doneWhen verify 未全部命中：" + unmet.map((check) => `${check.id}（${check.command} 期望退出码 ${check.expectExit}）`).join("、")
+			};
+		}
 		const result = await this.#registry.submit({
 			kind: "review",
 			id: taskId,
@@ -5042,6 +5133,7 @@ var NotificationCenter = class {
 			if (prev?.status === next.status) return;
 			const isReview = next.status === "awaiting_review";
 			if (!isTerminalStatus(next.status) && !isReview) return;
+			const verifyStatus = verifyChecks(next.doneWhen, next.delivery?.commandOutcomes);
 			this.#pending.push({
 				taskId: next.id,
 				status: next.status,
@@ -5049,8 +5141,10 @@ var NotificationCenter = class {
 				...isReview ? {
 					kind: "review",
 					round: next.round,
-					doneWhen: next.doneWhen ? [...next.doneWhen] : void 0
+					doneWhen: next.doneWhen ? cloneDoneWhen(next.doneWhen) : void 0,
+					...verifyStatus.length > 0 ? { doneWhenVerify: verifyStatus } : {}
 				} : {},
+				...!isReview && verifyStatus.length > 0 ? { doneWhenVerify: verifyStatus } : {},
 				...next.deliverable ? { deliverable: next.deliverable } : {},
 				...next.notes && next.notes.length > 0 ? { notes: [...next.notes] } : {},
 				...next.deliveryPartial ? { deliveryPartial: next.deliveryPartial } : {},
@@ -5603,9 +5697,10 @@ function cloneNode(node) {
 function projectWorkflow(events) {
 	let nodes = [];
 	const seen = /* @__PURE__ */ new Set();
-	for (const event of [...events].sort((a, b) => a.seq - b.seq)) {
-		if (seen.has(event.seq)) continue;
-		seen.add(event.seq);
+	for (const event of [...events].sort((a, b) => (a.round ?? 1) - (b.round ?? 1) || a.seq - b.seq)) {
+		const key = `${event.round ?? 1}:${event.seq}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
 		if (event.kind === "plan") {
 			nodes = event.root.map(cloneNode);
 			continue;
@@ -5667,7 +5762,7 @@ function workMsOf(node, now = Date.now()) {
 }
 // src/dispatch-guidance.ts
 /** dispatch_task 的描述：正面判据 + 否定式清单 + 等待方式（方案 F1a）。 */
-const DISPATCH_TASK_DESCRIPTION = "派一个子代理出去干活。立刻返回编号（长驻宿主）或等它跑完返回结果（一次性宿主）。互不依赖的活一次多派几条、并行跑：判据是互不共享待改文件、没有先后、不需要彼此的结果。反过来，有依赖先后、要改同一个文件或同一 worktree、需要先看上一条结果再决定的，不要并行——用 dependsOn 声明依赖让引擎排队，或自己串行并写明理由。派完结束回合等终态通知下一回合到，不要轮询；写任务并行时各给 isolation:worktree（只读任务可给 readOnly:strict）。长驻宿主（rpc/tui）默认开协调者模式：验收标准用 doneWhen 传，孩子进 awaiting_review 后用 dispatch_review 判 pass 或 redo（redo 原 session 续跑）闭环。";
+const DISPATCH_TASK_DESCRIPTION = "派一个子代理出去干活。立刻返回编号（长驻宿主）或等它跑完返回结果（一次性宿主）。互不依赖的活一次多派几条、并行跑：判据是互不共享待改文件、没有先后、不需要彼此的结果。反过来，有依赖先后、要改同一个文件或同一 worktree、需要先看上一条结果再决定的，不要并行——用 dependsOn 声明依赖让引擎排队，或自己串行并写明理由。派完结束回合等终态通知下一回合到，不要轮询；写任务并行时各给 isolation:worktree（只读任务可给 readOnly:strict）。长驻宿主（rpc/tui）默认开协调者模式：验收标准用 doneWhen 传，孩子进 awaiting_review 后用 dispatch_review 判 pass 或 redo（redo 原 session 续跑）闭环。doneWhen 每项可写字符串，或 { id, text, verify?: { command, expectExit? } }（expectExit 默认 0）；verify 只在确实会用对应命令验证时写，不写 verify 就不必填，旧字符串写法继续可用。";
 /** dependsOn 参数的说明（方案 H2：未知 id 拒单，失败则下游取消）。 */
 const DEPENDS_ON_DESCRIPTION = "等这些任务成功后再起（填任务编号）。只声明真实的数据或文件依赖：未知 id 拒单；依赖失败、取消或丢失时本任务转 canceled 并写明原因。没有依赖就别填——独立任务应当并行派。";
 /** 空座提示：座位 >=2 才提醒一次，座位紧张时不打扰（方案 F1b）。 */
@@ -7037,7 +7132,7 @@ async function confirmAction(ui, title) {
 async function showDetail(deps, record) {
 	const lines = [
 		`判词：${record.deliverable ?? "—"} · 轮次 R${record.round ?? 1} · 状态 ${record.status}`,
-		...record.doneWhen && record.doneWhen.length > 0 ? ["验收标准：", ...record.doneWhen.map((d, i) => `  ${i + 1}. ${d}`)] : ["验收标准：未提供"],
+		...record.doneWhen && record.doneWhen.length > 0 ? ["验收标准：", ...record.doneWhen.map((d, i) => `  ${i + 1}. ${renderDoneWhenLine(d)}`)] : ["验收标准：未提供"],
 		...record.stopReason ? [`停止原因：${record.stopReason}`] : [],
 		...record.worktree ? [`worktree：${record.worktree.branch} · ${record.worktree.path}`] : [],
 		...record.reviewHistory && record.reviewHistory.length > 0 ? ["审核历史：", ...record.reviewHistory.slice(-5).map((h) => `  R${h.round} ${h.decision}${h.feedback ? `：${h.feedback}` : ""}`)] : [],
@@ -7295,8 +7390,8 @@ function pendingLine(name, args) {
 }
 function expandedLines(name, args, payload, result) {
 	const lines = [receiptLine(name, args, payload, result)];
-	if (Array.isArray(args.doneWhen) && args.doneWhen.length > 0) lines.push("验收标准：", ...args.doneWhen.slice(0, 10).map((d, i) => `  ${i + 1}. ${String(d)}`));
-	if (Array.isArray(payload.doneWhen) && payload.doneWhen.length > 0) lines.push("验收标准：", ...payload.doneWhen.slice(0, 10).map((d, i) => `  ${i + 1}. ${String(d)}`));
+	if (Array.isArray(args.doneWhen) && args.doneWhen.length > 0) lines.push("验收标准：", ...args.doneWhen.slice(0, 10).map((d, i) => `  ${i + 1}. ${renderDoneWhenLine(d)}`));
+	if (Array.isArray(payload.doneWhen) && payload.doneWhen.length > 0) lines.push("验收标准：", ...payload.doneWhen.slice(0, 10).map((d, i) => `  ${i + 1}. ${renderDoneWhenLine(d)}`));
 	if (Array.isArray(payload.reviewHistory) && payload.reviewHistory.length > 0) lines.push("审核历史：", ...payload.reviewHistory.slice(-5).map((h) => {
 		const item = h;
 		return `  R${String(item.round ?? "?")} ${String(item.decision ?? "")}${item.feedback ? `：${String(item.feedback)}` : ""}`;
@@ -7674,8 +7769,36 @@ const DISPATCH_TASK_SCHEMA = {
 		},
 		doneWhen: {
 			type: "array",
-			items: { type: "string" },
-			description: "协调者模式的验收标准（逐条列可检查的判据）。会写进孩子 user message 的 <pi-dispatch-done-when> 块，并随待审通知回传；孩子进 awaiting_review 后按它逐条对质。"
+			items: { anyOf: [{ type: "string" }, {
+				type: "object",
+				properties: {
+					id: {
+						type: "string",
+						description: "条目标识（回指用）。"
+					},
+					text: {
+						type: "string",
+						description: "可检查的验收判据。"
+					},
+					verify: {
+						type: "object",
+						description: "可执行校验：命令须与真实工具收据精确匹配且退出码等于 expectExit（默认 0）。只在确实会用对应命令验证时写；不写 verify 就不必填。",
+						properties: {
+							command: {
+								type: "string",
+								description: "要执行的验证命令（与工具调用的命令精确一致）。"
+							},
+							expectExit: {
+								type: "number",
+								description: "期望退出码（默认 0）。"
+							}
+						},
+						required: ["command"]
+					}
+				},
+				required: ["id", "text"]
+			}] },
+			description: "协调者模式的验收标准（逐条列可检查的判据）。每项可写字符串，或 { id, text, verify?: { command, expectExit? } }（expectExit 默认 0）；verify 只在确实会用对应命令验证时写，不写 verify 就不必填，旧字符串写法继续可用。会写进孩子 user message 的 <pi-dispatch-done-when> 块，并随待审通知回传；孩子进 awaiting_review 后按它逐条对质。"
 		},
 		readOnly: {
 			type: "string",
@@ -7997,7 +8120,8 @@ function deliver(pi, notifications, onBatch) {
 				n.steers ? steerHint(n.steers) : "",
 				n.budgetExhausted ? "｜预算到点（降级交付）" : "",
 				n.thinking?.adjusted && n.thinking.requested && n.thinking.effective ? `｜思考档位 ${n.thinking.requested}→${n.thinking.effective}` : "",
-				n.droppedNotifications ? `｜队列上限挤掉了 ${n.droppedNotifications} 条更早的终态通知（那些任务没收到通知，查 dispatch_list 复核）` : ""
+				n.droppedNotifications ? `｜队列上限挤掉了 ${n.droppedNotifications} 条更早的终态通知（那些任务没收到通知，查 dispatch_list 复核）` : "",
+				n.doneWhenVerify ? `｜验收 verify 命中 ${n.doneWhenVerify.filter((c) => c.matched).length}/${n.doneWhenVerify.length}` + (n.doneWhenVerify.some((c) => !c.matched) ? `（未命中：${n.doneWhenVerify.filter((c) => !c.matched).map((c) => c.id).join("、")}）` : "") : ""
 			].join("");
 			return `· 任务 ${n.taskId.slice(0, 8)}… ${n.status}（${new Date(n.at).toLocaleTimeString()}）${hint}`;
 		}).join("\n");

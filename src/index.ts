@@ -23,7 +23,7 @@ import { TaskRegistry } from "./core/registry.ts";
 import { parseSteerLines, steerWire, type SteerTally } from "./core/steer.ts";
 import { Storage } from "./core/storage.ts";
 import { findProjectRoot } from "./core/storage/paths.ts";
-import type { DispatchInput, HostMode, SteerRecord } from "./core/task-types.ts";
+import type { DispatchInput, DoneWhenItem, HostMode, SteerRecord } from "./core/task-types.ts";
 import type { ThinkingModelInfo } from "./core/thinking.ts";
 import { parseWorkflowLine } from "./core/workflow.ts";
 import {
@@ -238,9 +238,34 @@ const DISPATCH_TASK_SCHEMA = {
     },
     doneWhen: {
       type: "array",
-      items: { type: "string" },
+      items: {
+        anyOf: [
+          { type: "string" },
+          {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "条目标识（回指用）。" },
+              text: { type: "string", description: "可检查的验收判据。" },
+              verify: {
+                type: "object",
+                description:
+                  "可执行校验：命令须与真实工具收据精确匹配且退出码等于 expectExit（默认 0）。只在确实会用对应命令验证时写；不写 verify 就不必填。",
+                properties: {
+                  command: {
+                    type: "string",
+                    description: "要执行的验证命令（与工具调用的命令精确一致）。",
+                  },
+                  expectExit: { type: "number", description: "期望退出码（默认 0）。" },
+                },
+                required: ["command"],
+              },
+            },
+            required: ["id", "text"],
+          },
+        ],
+      },
       description:
-        "协调者模式的验收标准（逐条列可检查的判据）。会写进孩子 user message 的 <pi-dispatch-done-when> 块，并随待审通知回传；孩子进 awaiting_review 后按它逐条对质。",
+        "协调者模式的验收标准（逐条列可检查的判据）。每项可写字符串，或 { id, text, verify?: { command, expectExit? } }（expectExit 默认 0）；verify 只在确实会用对应命令验证时写，不写 verify 就不必填，旧字符串写法继续可用。会写进孩子 user message 的 <pi-dispatch-done-when> 块，并随待审通知回传；孩子进 awaiting_review 后按它逐条对质。",
     },
     readOnly: {
       type: "string",
@@ -646,6 +671,15 @@ export function deliver(
           n.droppedNotifications
             ? `｜队列上限挤掉了 ${n.droppedNotifications} 条更早的终态通知（那些任务没收到通知，查 dispatch_list 复核）`
             : "",
+          n.doneWhenVerify
+            ? `｜验收 verify 命中 ${n.doneWhenVerify.filter((c) => c.matched).length}/${n.doneWhenVerify.length}` +
+              (n.doneWhenVerify.some((c) => !c.matched)
+                ? `（未命中：${n.doneWhenVerify
+                    .filter((c) => !c.matched)
+                    .map((c) => c.id)
+                    .join("、")}）`
+                : "")
+            : "",
         ].join("");
         return `· 任务 ${n.taskId.slice(0, 8)}… ${n.status}（${new Date(n.at).toLocaleTimeString()}）${hint}`;
       })
@@ -806,7 +840,7 @@ function registerTools(
       const a = args as {
         taskDescription: string;
         why?: string;
-        doneWhen?: string[];
+        doneWhen?: DoneWhenItem[];
         readOnly?: "strict" | "lenient";
         model?: string;
         thinkingLevel?: string;

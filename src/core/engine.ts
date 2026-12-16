@@ -32,6 +32,7 @@ import {
 } from "./child.ts";
 import { resolveExecutorThinking, snapshotOf } from "./coordinator-policy.ts";
 import type { CoordinatorConfig, CoordinatorSnapshot } from "./coordinator-types.ts";
+import { cloneDoneWhen, unmetVerifyChecks } from "./done-when.ts";
 import { defaultGates, parseDepth, type Gate, rejection } from "./gates.ts";
 import { effectiveModel } from "./model.ts";
 import {
@@ -783,7 +784,7 @@ export class TaskEngine {
       ...(rawInput.dependsOn ? { dependsOn: [...new Set(rawInput.dependsOn)] } : {}),
       // 协调者快照在受理时钉死：之后 /coordinator 切换不追溯这一单。
       ...(coordinator ? { coordinator } : {}),
-      ...(coordinator && rawInput.doneWhen ? { doneWhen: [...rawInput.doneWhen] } : {}),
+      ...(coordinator && rawInput.doneWhen ? { doneWhen: cloneDoneWhen(rawInput.doneWhen) } : {}),
     };
     // 闸后、铸 id 前：钉死 base（受理时的 HEAD）——排队期间父仓 HEAD 前进也不漂移。
     // 钉不住就退回：闸在铸 id 前，不留记录不占座位。
@@ -880,7 +881,9 @@ export class TaskEngine {
             coordinator,
             round: 1,
             workflowPath: this.#storage?.workflowPath(taskId),
-            ...(input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {}),
+            ...(input.doneWhen && input.doneWhen.length > 0
+              ? { doneWhen: cloneDoneWhen(input.doneWhen) }
+              : {}),
           }
         : {}),
     };
@@ -1601,19 +1604,30 @@ export class TaskEngine {
     if (!record) return { ok: false, status: "lost", error: "unknown task id" };
     if (record.status !== "awaiting_review")
       return { ok: false, status: record.status, error: "task is not awaiting review" };
-    if (
-      decision === "pass" &&
-      record.coordinator?.strictAudit &&
-      record.deliverable !== "verified"
-    ) {
-      return {
-        ok: false,
-        status: record.status,
-        error:
-          "strictAudit: deliverable=" +
-          (record.deliverable ?? "unknown") +
-          "，请打回重做或显式确认覆盖",
-      };
+    if (decision === "pass" && record.coordinator?.strictAudit) {
+      if (record.deliverable !== "verified") {
+        return {
+          ok: false,
+          status: record.status,
+          error:
+            "strictAudit: deliverable=" +
+            (record.deliverable ?? "unknown") +
+            "，请打回重做或显式确认覆盖",
+        };
+      }
+      // 结构化 doneWhen 带 verify 时也必须全部命中真实工具收据；旧字符串/无 verify 不变。
+      const unmet = unmetVerifyChecks(record.doneWhen, record.delivery?.commandOutcomes);
+      if (unmet.length > 0) {
+        return {
+          ok: false,
+          status: record.status,
+          error:
+            "strictAudit: doneWhen verify 未全部命中：" +
+            unmet
+              .map((check) => `${check.id}（${check.command} 期望退出码 ${check.expectExit}）`)
+              .join("、"),
+        };
+      }
     }
     const result = await this.#registry.submit({
       kind: "review",

@@ -14,6 +14,7 @@ import type {
 } from "./delivery-types.ts";
 import type {
   DispatchHandle,
+  DoneWhenItem,
   Isolation,
   ReadOnlyTier,
   SteerRecord,
@@ -102,7 +103,7 @@ export interface TaskRecord {
   playbook?: PlaybookReceipt;
   // ── 协调者模式（只在受理快照存在时出现，默认关时 Object.keys 不变）──
   coordinator?: CoordinatorSnapshot;
-  doneWhen?: string[];
+  doneWhen?: DoneWhenItem[];
   /** 当前轮次：每打回 / 恢复一次 +1。 */
   round?: number;
   sessionId?: string;

@@ -1,6 +1,7 @@
 // 9 个父方工具的单行语义回执：结构化 Component（纯 render(width) 接口，零 pi-tui 运行时依赖）。
 // 模型侧 content 逐字节不变；展开态（ctrl+o）只读 result.details / 解析后的 JSON。
 
+import { renderDoneWhenLine } from "./core/done-when.ts";
 import { truncateToWidth } from "./tui-board.ts";
 
 export const PARENT_TOOL_NAMES = [
@@ -190,13 +191,13 @@ function expandedLines(
   if (Array.isArray(args.doneWhen) && args.doneWhen.length > 0) {
     lines.push(
       "验收标准：",
-      ...args.doneWhen.slice(0, 10).map((d, i) => `  ${i + 1}. ${String(d)}`),
+      ...args.doneWhen.slice(0, 10).map((d, i) => `  ${i + 1}. ${renderDoneWhenLine(d)}`),
     );
   }
   if (Array.isArray(payload.doneWhen) && payload.doneWhen.length > 0) {
     lines.push(
       "验收标准：",
-      ...payload.doneWhen.slice(0, 10).map((d, i) => `  ${i + 1}. ${String(d)}`),
+      ...payload.doneWhen.slice(0, 10).map((d, i) => `  ${i + 1}. ${renderDoneWhenLine(d)}`),
     );
   }
   if (Array.isArray(payload.reviewHistory) && payload.reviewHistory.length > 0) {

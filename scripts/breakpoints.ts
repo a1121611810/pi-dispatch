@@ -3634,13 +3634,13 @@ const CASES: Breakpoint[] = [
       "    options.task,\n" +
       '    options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",\n' +
       "    options.doneWhen && options.doneWhen.length > 0\n" +
-      '      ? `<pi-dispatch-done-when>\\n${options.doneWhen.map((line) => `- ${escapeXmlText(line)}`).join("\\n")}\\n</pi-dispatch-done-when>`\n' +
+      '      ? `<pi-dispatch-done-when>\\n${options.doneWhen.map((line) => `- ${escapeXmlText(renderDoneWhenLine(line))}`).join("\\n")}\\n</pi-dispatch-done-when>`\n' +
       '      : "",\n' +
       '    options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : "",',
     to:
       "    options.task,\n" +
       "    options.doneWhen && options.doneWhen.length > 0\n" +
-      '      ? `<pi-dispatch-done-when>\\n${options.doneWhen.map((line) => `- ${escapeXmlText(line)}`).join("\\n")}\\n</pi-dispatch-done-when>`\n' +
+      '      ? `<pi-dispatch-done-when>\\n${options.doneWhen.map((line) => `- ${escapeXmlText(renderDoneWhenLine(line))}`).join("\\n")}\\n</pi-dispatch-done-when>`\n' +
       '      : "",\n' +
       '    options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : "",\n' +
       '    options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",',
@@ -6756,11 +6756,58 @@ const CASES: Breakpoint[] = [
   {
     feature: "dispatch_task 描述带协调者闭环引导",
     file: "src/dispatch-guidance.ts",
-    from: '  "长驻宿主（rpc/tui）默认开协调者模式：验收标准用 doneWhen 传，孩子进 awaiting_review 后用 dispatch_review 判 pass 或 redo（redo 原 session 续跑）闭环。";',
+    from:
+      '  "长驻宿主（rpc/tui）默认开协调者模式：验收标准用 doneWhen 传，孩子进 awaiting_review 后用 dispatch_review 判 pass 或 redo（redo 原 session 续跑）闭环。" +\n' +
+      '  "doneWhen 每项可写字符串，或 { id, text, verify?: { command, expectExit? } }（expectExit 默认 0）；verify 只在确实会用对应命令验证时写，不写 verify 就不必填，旧字符串写法继续可用。";',
     to: '  "派完结束回合等终态通知下一回合到，不要轮询；写任务并行时各给 isolation:worktree（只读任务可给 readOnly:strict）。";',
     test: "test/adapter.test.ts",
     red: "适配层：dispatch_task 的 schema 暴露 doneWhen，且描述带协调者闭环引导",
     why: "删掉引导句 ⇒ 父模型不知道默认开协调者、该用 doneWhen 传验收标准并用 dispatch_review 闭环",
+  },
+  {
+    feature: "doneWhen 形状闸：非法形状拒单（gates 只做入参安检）",
+    file: "src/core/gates.ts",
+    from: "export const doneWhenGate: Gate = (input) => {\n  const error = validateDoneWhen(input.doneWhen);\n  return error === null ? null : rejection(error);\n};",
+    to: "export const doneWhenGate: Gate = (input) => {\n  void input;\n  return null;\n};",
+    test: "test/done-when.test.ts",
+    red: "doneWhenGate：非法形状拒单，旧字符串与结构化合法形状放行",
+    why: "闸不校验形状 ⇒ 非法 doneWhen 进受理与渲染，验收标准变成坏数据",
+  },
+  {
+    feature: "doneWhen 结构化渲染带 verify 命令与期望退出码",
+    file: "src/core/done-when.ts",
+    from: "  return `[${item.id}] ${item.text}（验证命令：${verify.command}，期望退出码 ${expectExit}）`;",
+    to: "  return `[${item.id}] ${item.text}`;",
+    test: "test/done-when.test.ts",
+    red: "doneWhen 渲染：旧字符串逐字节不变，结构化条目带 id/text/verify/期望退出码",
+    why: "结构化条目丢掉 verify 命令与期望退出码 ⇒ 孩子不知道该跑什么命令验收",
+  },
+  {
+    feature: "verify 只认工具收据命令精确匹配且真实退出码等于 expectExit",
+    file: "src/core/done-when.ts",
+    from: '        outcome.command === command &&\n        typeof outcome.exitCode === "number" &&\n        outcome.exitCode === expectExit,',
+    to: '        outcome.command === command &&\n        typeof outcome.exitCode === "number" &&\n        outcome.exitCode !== expectExit,',
+    test: "test/done-when.test.ts",
+    red: "verify：只认工具收据 command 精确匹配且真实退出码等于 expectExit（默认 0）",
+    why: "退出码比较取反 ⇒ 成功当失败/失败当成功，验收对质全错",
+  },
+  {
+    feature: "strictAudit 拒 pass：结构化 doneWhen verify 未全部命中",
+    file: "src/core/engine.ts",
+    from: "      const unmet = unmetVerifyChecks(record.doneWhen, record.delivery?.commandOutcomes);",
+    to: "      const unmet: ReturnType<typeof unmetVerifyChecks> = [];",
+    test: "test/coordinator.test.ts",
+    red: "协调者闭环：结构化 doneWhen 透传到契约与待审通知，strictAudit 按收据拒/放 pass",
+    why: "strictAudit 不看 doneWhen verify 收据 ⇒ 验收命令没跑/跑挂也能 pass",
+  },
+  {
+    feature: "待审通知带结构化 doneWhen 的 verify 对质情况",
+    file: "src/core/notifications.ts",
+    from: "      const verifyStatus = verifyChecks(next.doneWhen, next.delivery?.commandOutcomes);",
+    to: "      const verifyStatus: ReturnType<typeof verifyChecks> = [];",
+    test: "test/coordinator.test.ts",
+    red: "协调者闭环：结构化 doneWhen 透传到契约与待审通知，strictAudit 按收据拒/放 pass",
+    why: "待审通知丢 verify 情况 ⇒ 协调者审核时看不到哪条验收命令命中/未命中",
   },
   {
     feature: "测试门禁擦掉协调者注入的 PI_DISPATCH_* 变量",
