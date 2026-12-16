@@ -4,6 +4,13 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.3] - 2026-12-16
+
+### Fixed
+
+- Restart recovery no longer replays historical terminal notifications. Loading existing records from disk uses a dedicated `restore` command that inserts them into memory without emitting a status-change event, so tasks that already finished in an earlier session no longer flood the parent on startup while remaining queryable via `dispatch_list`. Orphaned tasks from a dead owner are still marked `lost` and notified, and a restored task that finishes later still notifies as usual.
+- `check:discipline` no longer treats comment-only edits in source files as behavior changes, so fixing a stale comment no longer triggers the change gate.
+
 ## [0.8.2] - 2026-12-16
 
 ### Changed
