@@ -32,6 +32,19 @@ const ALLOWED_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> =
 
 export type TaskCommand =
   | { kind: "spawn"; record: TaskRecord }
+  /**
+   * 装载磁盘上的既有记录（重启恢复）：插入内存，但**不发状态变迁事件**。
+   *
+   * 为什么单独一条命令：spawn 是「新建一条任务」，emit 的 prev 是 null，
+   * 监听器据此判定「状态变了」⇒ 推进终态通知队列。而恢复时装载的往往
+   * **已经是终态**的历史记录（上次会话跑完、没收到通知的那批）——
+   * 把它们当「刚跑完」重播一遍，父方每次开会话就被一个月前的旧通知刷屏
+   * （2026-12-16 实测：13 条 11 月的旧任务被重播，白烧上下文）。
+   *
+   * 装载不是变迁 ⇒ 不发事件。TUI 面板不靠事件过滤（它按 owner 戳挑自己的任务），
+   * 持久化靠「写入即落盘」（本命令不改记录 ⇒ 不必重写磁盘）。
+   */
+  | { kind: "restore"; record: TaskRecord }
   | { kind: "transition"; id: string; to: TaskStatus }
   | { kind: "stop"; id: string; reason: string; intent?: "pause" }
   | { kind: "cancel-queued"; id: string; reason: string }
@@ -403,6 +416,14 @@ export class TaskRegistry {
         this.#records.set(command.record.id, command.record);
         this.#emit(command.record, null);
         return { record: command.record, fromStatus: null, changed: true };
+      }
+      case "restore": {
+        // 装载既有记录：插入内存，不发变迁事件（见 TaskCommand 里的「restore」说明）。
+        // 重复编号不抛错——恢复时同一份记录可能被两个会话各装一次，后装的覆盖先装的。
+        if (this.#records.has(command.record.id))
+          throw new Error(`duplicate task id ${command.record.id}`);
+        this.#records.set(command.record.id, command.record);
+        return { record: command.record, fromStatus: command.record.status, changed: true };
       }
       case "transition":
         return this.#move(command.id, command.to, {});
