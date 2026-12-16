@@ -4,6 +4,18 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.2] - 2026-12-16
+
+### Changed
+
+- Documentation only: the extension behaves exactly as in 0.8.1. The README now describes coordinator mode the way it actually works — on by default in `rpc` and `tui`, the main session reviews instead of implementing, a clean child exit waits for review, and `redo` or `dispatch_resume` continues the same session. The full tool list and the `/coordinator` and `/steer` commands are documented too.
+- The 0.8.0 notes promised a Workflow timeline in the TUI. No timeline view ships yet: the panel shows the task list and the `待审 N · 暂停 N` counters, and the `timelineWindow` setting is accepted and validated but no view reads it.
+- The goal and the acceptance criteria go in the task description — `doneWhen` is not a `dispatch_task` parameter. The `steerMode: "queue"` value is reserved: steering still arrives at the next turn boundary.
+
+### Fixed
+
+- The design specification no longer contradicts itself about whether coordinator mode is on by default.
+
 ## [0.8.1] - 2026-12-16
 
 ### Fixed

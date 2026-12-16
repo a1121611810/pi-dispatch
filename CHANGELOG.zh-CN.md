@@ -5,6 +5,18 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.8.2] - 2026-12-16
+
+### 变更
+
+- 只改文档：扩展的行为与 0.8.1 完全一致。README 现在按协调者模式的真实行为来写——默认在 `rpc` 与 `tui` 开启，主会话只审阅不做实现，孩子干净退出后进待审，`redo` 或 `dispatch_resume` 在原 session 续跑；工具清单与 `/coordinator`、`/steer` 两个命令也都写进去了。
+- 0.8.0 的条目说 TUI 会展示 Workflow 时间线。实际没有这个视图：面板显示任务列表与 `待审 N · 暂停 N` 计数，`timelineWindow` 配置被接受并校验，但还没有视图读它。
+- 目标与验收标准写在任务描述里——`doneWhen` 不是 `dispatch_task` 的参数。`steerMode: "queue"` 是预留值：转向仍在下一个回合边界送达。
+
+### 修复
+
+- 设计规格不再自相矛盾地一会儿说协调者模式默认关、一会儿说默认开。
+
 ## [0.8.1] - 2026-12-16
 
 ### 修复
