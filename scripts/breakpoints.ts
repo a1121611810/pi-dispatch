@@ -6648,6 +6648,15 @@ const CASES: Breakpoint[] = [
     red: "适配层：dispatch_task 的 schema 暴露 doneWhen，且描述带协调者闭环引导",
     why: "删掉引导句 ⇒ 父模型不知道默认开协调者、该用 doneWhen 传验收标准并用 dispatch_review 闭环",
   },
+  {
+    feature: "测试门禁擦掉协调者注入的 PI_DISPATCH_* 变量",
+    file: "scripts/test-env.ts",
+    from: '  "PI_DISPATCH_WORKFLOW_FILE",\n',
+    to: "",
+    test: "test/test-runner.test.ts",
+    red: "测试环境：继承来的测试上下文与派发注入全套擦掉、locale 固定，其余原样",
+    why: "少擦 PI_DISPATCH_WORKFLOW_FILE ⇒ 协调者子代理里跑 pnpm test 多装 workflow 工具而假红",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */
