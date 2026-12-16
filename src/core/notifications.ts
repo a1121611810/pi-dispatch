@@ -87,8 +87,8 @@ export class NotificationCenter {
   /** 被上限挤掉的条数：随下一批带出去（父方得知道有终态没收到）。 */
   #dropped = 0;
 
-  /** 挂到 registry：终态变迁进待投递队列。 */
-  attach(registry: TaskRegistry): void {
+  /** 挂到 registry：终态变迁进待投递队列，并回调 onNotify 触发投递。 */
+  attach(registry: TaskRegistry, onNotify?: () => void): void {
     registry.subscribe((next, prev) => {
       if (prev?.status === next.status) return;
       const isReview = next.status === "awaiting_review";
@@ -121,6 +121,7 @@ export class NotificationCenter {
         this.#pending.shift();
         this.#dropped += 1;
       }
+      onNotify?.();
     });
   }
 

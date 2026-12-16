@@ -6657,6 +6657,43 @@ const CASES: Breakpoint[] = [
     red: "测试环境：继承来的测试上下文与派发注入全套擦掉、locale 固定，其余原样",
     why: "少擦 PI_DISPATCH_WORKFLOW_FILE ⇒ 协调者子代理里跑 pnpm test 多装 workflow 工具而假红",
   },
+  // ── 子代理终态/待审主动唤醒父会话 ─────────────────────────────────────
+  {
+    feature: "终态通知主动唤醒（triggerTurn 空闲开新回合）",
+    file: "src/index.ts",
+    from: '          { triggerTurn: true, deliverAs: "followUp" },',
+    to: '          { triggerTurn: false, deliverAs: "followUp" },',
+    test: "test/adapter.test.ts",
+    red: "deliver：以 triggerTurn + followUp 投递（空闲主动开新回合，忙时排在回合后）",
+    why: "triggerTurn=false 时空闲父会话只入队不开回合，子代理跑完仍要等用户发话",
+  },
+  {
+    feature: "终态通知忙时排 followUp（不退回 nextTurn）",
+    file: "src/index.ts",
+    from: '          { triggerTurn: true, deliverAs: "followUp" },',
+    to: '          { triggerTurn: true, deliverAs: "nextTurn" },',
+    test: "test/adapter.test.ts",
+    red: "deliver：以 triggerTurn + followUp 投递（空闲主动开新回合，忙时排在回合后）",
+    why: "nextTurn 只塞 _pendingNextTurnMessages，父会话忙时/空闲时都不按 followUp 语义续跑",
+  },
+  {
+    feature: "通知入队即回调唤醒（空闲自动投递）",
+    file: "src/core/notifications.ts",
+    from: "      onNotify?.();",
+    to: "      void onNotify;",
+    test: "test/adapter.test.ts",
+    red: "适配层：空闲父会话不等 turn_end——待审与终态同拍合并自动投递一次",
+    why: "入队不回调 ⇒ 空闲父会话没有 turn_end，待审/终态通知一直躺在队列里",
+  },
+  {
+    feature: "会话 cleanup 阻断迟到通知唤醒",
+    file: "src/index.ts",
+    from: "      closed = true;",
+    to: "      closed = false;",
+    test: "test/adapter.test.ts",
+    red: "适配层：cleanup 后已排定与迟到的通知都不再触发 sendMessage",
+    why: "cleanup 不置 closed ⇒ 旧引擎关停期的迟到终态仍会排定时器，向已切换/关闭的会话发消息",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */

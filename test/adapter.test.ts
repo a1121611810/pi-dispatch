@@ -41,6 +41,7 @@ import entry, {
   isGitRepoAt,
   lineHash,
   resolveRepoRoot,
+  startSession,
   textResult,
   toHostMode,
 } from "../src/index.ts";
@@ -54,6 +55,7 @@ function fakePi(
   const commands = new Map<string, { handler: (...args: unknown[]) => unknown }>();
   const commandRegistrations: string[] = [];
   const sent: Array<{ content: unknown; options: unknown }> = [];
+  const customSent: Array<{ message: unknown; options: unknown }> = [];
   const transformers: Array<{
     fn: (markdown: string, ctx: unknown) => string;
     options: unknown;
@@ -65,6 +67,7 @@ function fakePi(
     commands,
     commandRegistrations,
     sent,
+    customSent,
     transformers,
     pi: {
       on(event: string, handler: (...args: unknown[]) => unknown) {
@@ -87,7 +90,9 @@ function fakePi(
       ) {
         transformers.push({ fn, options: transformerOptions });
       },
-      sendMessage() {},
+      sendMessage(message: unknown, sendOptions: unknown) {
+        customSent.push({ message, options: sendOptions });
+      },
       ...(options.noSendUserMessage
         ? {}
         : {
@@ -590,6 +595,123 @@ test("deliver：sendMessage 抛错不冒出去（best-effort）", async () => {
   };
   assert.doesNotThrow(() => deliver(pi as never, notifications));
   assert.equal(notifications.pendingCount(), 0, "失败也取走了，不阻塞下一轮");
+});
+
+test("deliver：以 triggerTurn + followUp 投递（空闲主动开新回合，忙时排在回合后）", async () => {
+  const registry = new TaskRegistry();
+  const notifications = new NotificationCenter();
+  notifications.attach(registry as never);
+  await registry.submit({
+    kind: "spawn",
+    record: { id: "wake-opts-1", status: "succeeded", task: "t", finishedAt: 1700000000000 },
+  });
+  const sent: Array<{ options?: unknown }> = [];
+  deliver(
+    { sendMessage: (_m: unknown, options: unknown) => sent.push({ options }) } as never,
+    notifications,
+  );
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
+});
+
+test("deliver：sendMessage 返回 rejected Promise 不产生未捕获异常", async () => {
+  const registry = new TaskRegistry();
+  const notifications = new NotificationCenter();
+  notifications.attach(registry as never);
+  await registry.submit({ kind: "spawn", record: { id: "rej-1", status: "succeeded", task: "t" } });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown): void => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const pi = { sendMessage: () => Promise.reject(new Error("session closed")) };
+    assert.doesNotThrow(() => deliver(pi as never, notifications));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(
+      unhandled,
+      [],
+      "会话关闭时的异步 reject 必须吞掉，不能冒成 unhandledRejection",
+    );
+    assert.equal(notifications.pendingCount(), 0);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("适配层：空闲父会话不等 turn_end——待审与终态同拍合并自动投递一次", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-idle-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  const { pi, customSent } = fakePi();
+  const session = startSession(pi as never, fakeCtx(home) as never);
+  try {
+    // 不触发任何 turn_end：模拟父会话空闲时子代理跑完。
+    await session.engine.registry.submit({
+      kind: "spawn",
+      record: { id: "idle-rev-0001", status: "running", task: "t", startedAt: 1 },
+    });
+    await Promise.all([
+      session.engine.registry.submit({ kind: "review-ready", id: "idle-rev-0001", exitCode: 0 }),
+      session.engine.registry.submit({
+        kind: "spawn",
+        record: { id: "idle-done-0001", status: "succeeded", task: "t", finishedAt: 1700000000000 },
+      }),
+    ]);
+    assert.equal(customSent.length, 0, "同拍推送先合并，不在提交栈里立刻逐条发");
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(customSent.length, 1, "同拍两条变迁只唤醒投递一次");
+    assert.deepEqual(customSent[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
+    const content = (customSent[0]!.message as { content?: string }).content ?? "";
+    assert.match(content, /idle-rev/);
+    assert.match(content, /awaiting_review/);
+    assert.match(content, /idle-don/);
+    assert.match(content, /succeeded/);
+    assert.equal(session.engine.registry.get("idle-rev-0001")?.status, "awaiting_review");
+  } finally {
+    session.cleanup();
+    await session.engine.shutdown();
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});
+
+test("适配层：cleanup 后已排定与迟到的通知都不再触发 sendMessage", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-closed-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  const { pi, customSent } = fakePi();
+  const session = startSession(pi as never, fakeCtx(home) as never);
+  try {
+    // 1. 定时器已排定、尚未 tick 时 cleanup：取消掉这一跳。
+    await session.engine.registry.submit({
+      kind: "spawn",
+      record: { id: "late-cancel-1", status: "succeeded", task: "t", finishedAt: 1700000000000 },
+    });
+    session.cleanup();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(customSent.length, 0, "cleanup 取消已排定的唤醒定时器");
+
+    // 2. cleanup 之后旧引擎关停期的迟到终态（session_start 里 cleanup 先于 engine.shutdown）：
+    //    不许再排新定时器唤醒旧会话。
+    await session.engine.registry.submit({
+      kind: "spawn",
+      record: {
+        id: "late-after-cleanup-1",
+        status: "failed",
+        task: "t",
+        finishedAt: 1700000000001,
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(customSent.length, 0, "cleanup 后迟到的终态通知不再调 sendMessage");
+  } finally {
+    session.cleanup();
+    await session.engine.shutdown();
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
 });
 
 test("deliver：转向收据写进终态通知（送达 = 进了孩子 transcript）", async () => {

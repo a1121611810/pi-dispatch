@@ -5035,8 +5035,8 @@ var NotificationCenter = class {
 	#pending = [];
 	/** 被上限挤掉的条数：随下一批带出去（父方得知道有终态没收到）。 */
 	#dropped = 0;
-	/** 挂到 registry：终态变迁进待投递队列。 */
-	attach(registry) {
+	/** 挂到 registry：终态变迁进待投递队列，并回调 onNotify 触发投递。 */
+	attach(registry, onNotify) {
 		registry.subscribe((next, prev) => {
 			if (prev?.status === next.status) return;
 			const isReview = next.status === "awaiting_review";
@@ -5066,6 +5066,7 @@ var NotificationCenter = class {
 				this.#pending.shift();
 				this.#dropped += 1;
 			}
+			onNotify?.();
 		});
 	}
 	pendingCount() {
@@ -7074,7 +7075,17 @@ function startSession(pi, ctx) {
 		thinkingCatalog: () => thinkingCatalogOf(ctx),
 		coordinatorConfig: () => parseCoordinatorConfig(storage.readCoordinatorConfig() ?? "{}").config
 	});
-	notifications.attach(engine.registry);
+	let closed = false;
+	let flushTimer;
+	const scheduleFlush = () => {
+		if (closed || flushTimer !== void 0) return;
+		flushTimer = setTimeout(() => {
+			flushTimer = void 0;
+			if (closed) return;
+			deliver(pi, notifications);
+		}, 0);
+	};
+	notifications.attach(engine.registry, scheduleFlush);
 	const detachTui = ctx.mode === "tui" ? attachTuiSurface({
 		registry: engine.registry,
 		ui: ctx.ui
@@ -7109,6 +7120,11 @@ function startSession(pi, ctx) {
 	return {
 		engine,
 		cleanup: () => {
+			closed = true;
+			if (flushTimer !== void 0) {
+				clearTimeout(flushTimer);
+				flushTimer = void 0;
+			}
 			offTurn();
 			offToolStart();
 			offToolEnd();
@@ -7208,11 +7224,14 @@ function deliver(pi, notifications) {
 			return `· 任务 ${n.taskId.slice(0, 8)}… ${n.status}（${new Date(n.at).toLocaleTimeString()}）${hint}`;
 		}).join("\n");
 		try {
-			pi.sendMessage({
+			Promise.resolve(pi.sendMessage({
 				customType: "dispatch-notifications",
 				content: text,
 				display: true
-			}, { deliverAs: "nextTurn" });
+			}, {
+				triggerTurn: true,
+				deliverAs: "followUp"
+			})).catch(() => {});
 		} catch {}
 	}
 }
@@ -7880,4 +7899,4 @@ function safe(fn) {
 		return;
 	}
 }
-export { anchoredRead, piDispatchEntry as default, deliver, excerptDeliverable, isGitRepoAt, lineHash, registerCoordinatorCommand, registerSteerCommand, resolveRepoRoot, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode };
+export { anchoredRead, piDispatchEntry as default, deliver, excerptDeliverable, isGitRepoAt, lineHash, registerCoordinatorCommand, registerSteerCommand, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode };

@@ -388,7 +388,7 @@ function flushTurnReceipt(pi: ExtensionAPI, state: TurnAuditState, cwd: string):
 }
 
 /** 一个会话的装配：引擎 + 通知投递 + 退订句柄。 */
-function startSession(
+export function startSession(
   pi: ExtensionAPI,
   ctx: Parameters<Parameters<ExtensionAPI["on"]>[1]>[1],
 ): { engine: TaskEngine; cleanup: () => void } {
@@ -429,9 +429,21 @@ function startSession(
     // 协调者桶级配置：带 mtime 缓存，避免每单同步读盘。
     coordinatorConfig: () => parseCoordinatorConfig(storage.readCoordinatorConfig() ?? "{}").config,
   });
-  notifications.attach(engine.registry);
+  // 子代理进待审/终态时父会话可能正空闲（没有 turn_end）：0ms 定时器合并同拍推送，主动唤醒投递；
+  // turn_end 仍保留兜底。cleanup 置 closed 并取消定时器，旧引擎关停期的迟到通知不再唤醒。
+  let closed = false;
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleFlush = (): void => {
+    if (closed || flushTimer !== undefined) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = undefined;
+      if (closed) return;
+      deliver(pi, notifications);
+    }, 0);
+  };
+  notifications.attach(engine.registry, scheduleFlush);
 
-  // TUI 常驻面：在飞/排队给人看（模型面终态通知仍走 turn 边界的 deliver）
+  // TUI 常驻面：在飞/排队给人看（模型面终态通知走 deliver 主动唤醒）
   const detachTui =
     ctx.mode === "tui" ? attachTuiSurface({ registry: engine.registry, ui: ctx.ui }) : undefined;
 
@@ -453,7 +465,7 @@ function startSession(
     turnState.startArgs.delete(event.toolCallId);
   });
 
-  // 终态进待投递队列，turn 边界按 100 KB 分批投递；同一钩子里落本回合收据。
+  // turn 边界兜底投递（按 100 KB 分批）；同一钩子里落本回合收据。
   const offTurn = pi.on("turn_end", () => {
     deliver(pi, notifications);
     try {
@@ -468,6 +480,11 @@ function startSession(
   return {
     engine,
     cleanup: () => {
+      closed = true;
+      if (flushTimer !== undefined) {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+      }
       offTurn();
       offToolStart();
       offToolEnd();
@@ -583,10 +600,14 @@ export function deliver(pi: ExtensionAPI, notifications: NotificationCenter): vo
       })
       .join("\n");
     try {
-      pi.sendMessage(
-        { customType: "dispatch-notifications", content: text, display: true },
-        { deliverAs: "nextTurn" },
-      );
+      // 空闲时 triggerTurn 主动开新回合；父会话忙时 followUp 排在当前回合之后。
+      // 同步 throw 与异步 reject（如会话已关闭）都吞掉：通知是 best-effort。
+      void Promise.resolve(
+        pi.sendMessage(
+          { customType: "dispatch-notifications", content: text, display: true },
+          { triggerTurn: true, deliverAs: "followUp" },
+        ),
+      ).catch(() => {});
     } catch {
       // 通知是 best-effort：失败不阻塞 turn
     }
