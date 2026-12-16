@@ -6,24 +6,28 @@
 
 [![pi-dispatch: subagent dispatch with receipts](https://raw.githubusercontent.com/a1121611810/pi-dispatch/main/assets/social-preview.png)](https://pi.dev/packages/@goodali/pi-dispatch)
 
-Two jobs for [pi](https://pi.dev): run child agents, and check what they say they did.
+Delegate work to child agents from [pi](https://pi.dev), then check what they say they did.
 
-- **Dispatch** sizes seats from a memory budget, queues when they run out, and can stop or steer a
-  running child. It runs inside pi.
+- **Coordinate** (default in long-lived hosts): the main session reviews while child executors plan
+  their own Workflow, run to completion, and come back for a `pass` or a same-session `redo`.
+- **Dispatch** sizes seats from a memory budget, caps concurrent coordinators, queues the rest FIFO,
+  and can stop, pause, resume, or steer a child.
 - **Audit** reads any session log — pi, Codex, Claude Code — and matches each claim against the
   receipts the agent's own actions left behind. No model call, and it works on logs pi never wrote.
 
 ```
-Dispatch (live, inside pi)
-  dispatch_task ──▶ seat pool ──▶ child pi ──▶ tool calls
-                    (memory budget; no seat free? queue, FIFO, never reject)
+Coordinate (live, inside pi; on by default in rpc/tui)
+  depth 0: dispatch_task ──▶ seat pool + maxConcurrent ──▶ depth 1 executor
+           (goal + doneWhen in taskDescription)               workflow_plan / workflow_step
+  clean exit ──▶ awaiting_review (seat released)               └─▶ workflow.jsonl
+           ├─▶ dispatch_review pass ──▶ succeeded
+           └─▶ dispatch_review redo ──▶ pi --session <file> (round+1, context kept)
+  dispatch_stop intent:"pause" ──▶ paused ──▶ dispatch_resume ──▶ same session
   dispatch_steer ──▶ mailbox ──▶ child reads at next turn boundary
   dispatch_stop  ──▶ SIGTERM ──▶ SIGKILL
-  dispatch_list  ◀── ledger ──▶ status      = exit code
-                     ~/.pi/…      deliverable = claims vs receipts
 
-Audit (after the fact, anywhere)
-  codex / claude / pi .jsonl ──▶ claims vs receipts ──▶ verdict
+Audit (evidence base; also offline on any log)
+  claims vs receipts ──▶ deliverable: verified / unclaimed / partial / unverified / absent
   CLI: session-audit          library: @goodali/pi-dispatch/audit
 ```
 
@@ -42,7 +46,7 @@ pi install git:github.com/a1121611810/pi-dispatch
 Auditing needs neither: `npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex`
 runs straight from the package.
 
-The git form tracks `main`; append `@v0.1.1` to pin. The npm form takes `@0.1.1`.
+The git form tracks `main`; append `@v0.8.1` to pin. The npm form takes `@0.8.1`.
 
 Use the scoped name. `pi-dispatch` on npm is a different project by another author.
 
@@ -62,7 +66,7 @@ appears in the tool list — a missing entry point is the failure this check is 
 - `@earendil-works/pi-coding-agent` >= 1.0.0 (peer)
 - Host modes: `rpc` and `tui` dispatch asynchronously and notify on completion; `print` and `json`
   wait for the terminal state, because a one-shot host process exits before a background child
-  could deliver anything.
+  could deliver anything. Coordinator mode runs in `rpc` and `tui`; one-shot hosts dispatch directly.
 
 Update notes in pi's panel follow your terminal locale. Set `PI_DISPATCH_LANG=zh` or
 `PI_DISPATCH_LANG=en` before starting pi to choose explicitly; `zh-CN` and `en-US` work too.
@@ -79,7 +83,8 @@ order when the seats run out. A one-shot host cannot free a seat, so it returns
 The threshold is 5 minutes by default; it is configurable, and 0 turns it off.
 
 **Stop.** `dispatch_stop` removes a queued task, or sends SIGTERM then SIGKILL to a running one.
-Stopping one child leaves the others running.
+Stopping one child leaves the others running. In coordinator mode, `intent: "pause"` parks a running
+executor as `paused` instead of canceling it.
 
 **Steer.** `dispatch_steer` writes into a mailbox the child reads at its next turn boundary. In-flight
 tool calls are not interrupted. Up to 4096 characters per message, 16 messages per task.
@@ -90,23 +95,55 @@ assigned an id — by a gate, or by the one-shot capacity check — leaves no re
 
 ## Coordinator mode
 
-Coordinator mode turns the main session (depth 0) into a reviewer instead of an implementer. Enable
-it with `/coordinator on` (writes `<bucket>/coordinator.json`; `status` / `off` also available).
-It is **off for every dispatch that was already accepted** — the switch only affects new ones; a
-disabled bucket keeps the 0.7.8 wire format byte-for-byte.
+Coordinator mode is **on by default** in long-lived hosts (`rpc` and `tui`). It turns the main
+session (depth 0) into a reviewer: executors (depth 1) do the work, and Audit supplies the evidence
+for the review. Toggle it with `/coordinator on|off|status`, which writes
+`<bucket>/coordinator.json`. The config snapshot is pinned when a task is accepted, so the switch
+only affects new dispatches; with it off, records and `dispatch_list` output match 0.7.8
+byte-for-byte.
 
-With it on, each dispatch is a short-lived executor (depth 1): the child writes its own Workflow to
-`<bucket>/tasks/<id>/workflow.jsonl` via `workflow_plan` / `workflow_step`, and the parent gives
-only a goal plus `doneWhen`. A clean exit moves the task to `awaiting_review` (seat released, no
-child left resident); the coordinator judges against `doneWhen` with Audit evidence:
-`dispatch_review({ taskId, decision: "pass" })` finishes it, while `redo` resumes the **same
-session** with `pi --session <file>` at round+1, so context is not lost. `dispatch_stop` with
-`intent: "pause"` moves a task to `paused` (resumable via `dispatch_resume`); budget hard limits,
-timeouts and cancel never do. Thinking level defaults to the model's lowest supported reasoning
-level (configurable with `coordinator.executorThinking` or per-task), not a hard-coded `off`.
-Executors are single-layer: a lightweight `tool_call` guard blocks bash from launching another
-`pi` (a string check, not a sandbox). Parallelism is bounded by both the seat pool and
-`coordinator.maxConcurrent` (default 3).
+**Review loop.** Each dispatch is a short-lived executor: the coordinator states the goal and
+acceptance criteria (`doneWhen`) in `taskDescription`, and the executor breaks the work into a
+Workflow via `workflow_plan` / `workflow_step`, appended to `<bucket>/tasks/<id>/workflow.jsonl`. A
+clean exit moves the task to `awaiting_review` and releases its seat. The coordinator checks the
+report and Audit verdict against the acceptance criteria:
+
+- `dispatch_review({ taskId, decision: "pass" })` marks it `succeeded`. With `strictAudit: true`,
+  non-`verified` deliveries are rejected.
+- `dispatch_review({ taskId, decision: "redo", feedback })` resumes the **same session** via
+  `pi --session <file>` at `round + 1`, keeping prior context.
+- `dispatch_stop({ taskId, intent: "pause" })` parks a running executor as `paused`;
+  `dispatch_resume` continues the same session. Timeouts, stalls, and hard budget limits stay
+  terminal.
+
+**Executors stay single-layer.** Children at depth > 0 never get `dispatch_*` tools, and a
+lightweight `tool_call` guard rejects bash commands that launch another `pi` (a string check, not a
+sandbox). Executor thinking defaults to the model's lowest supported reasoning level — not a
+hard-coded `off` — and can be overridden with `coordinator.executorThinking` or per-task
+`thinkingLevel`.
+
+**Bounded parallelism.** Coordinator executors run under both the memory seat pool and
+`coordinator.maxConcurrent` (default 3). Same-tick batch dispatches count toward the cap too: with
+`maxConcurrent: 3`, a 4-way burst queues the fourth executor until a slot frees. One dispatch runs
+one executor serially through its own Workflow; split a large request into independent dispatches to
+run in parallel.
+
+**Configuration.** `<bucket>/coordinator.json` accepts:
+
+| Key                | Default       | Meaning                                                      |
+| ------------------ | ------------- | ------------------------------------------------------------ |
+| `enabled`          | `true`        | Coordinator review loop for new dispatches                   |
+| `strictAudit`      | `false`       | Reject `pass` unless `deliverable` is `verified`             |
+| `steerMode`        | `"immediate"` | Also accepts `"queue"` (reserved; steering uses the mailbox) |
+| `maxConcurrent`    | `3`           | Max running coordinators, 1–16, alongside the seat pool      |
+| `timelineWindow`   | `150`         | Workflow timeline window, 100–200 (parsed; no viewer yet)    |
+| `maxEventBytes`    | `65536`       | Workflow event byte cap, 1024–4194304                        |
+| `executorThinking` | model minimum | Explicit executor reasoning level                            |
+
+In the TUI, the task panel stays visible while tasks are running, queued, awaiting review, or
+paused, and the status bar adds `待审 N · 暂停 N` only when those records exist. For state
+transitions and edge cases, see [`docs/spec/core-spec.html`](./docs/spec/core-spec.html) (§21,
+Coordinator–executor mode).
 
 ## Learn
 
@@ -131,7 +168,8 @@ classification.
 
 ## Audit
 
-The final report a child writes is a claim. The receipts are what pi observed it do. A dispatch
+The final report a child writes is a claim. The receipts are what pi observed it do. In coordinator
+mode, this verdict is the evidence the reviewer reads before calling `dispatch_review`. A dispatch
 ends with two values that are computed separately:
 
 - `status` — the process outcome. An exit code decides `succeeded` or `failed`; `canceled` (removed
@@ -225,37 +263,51 @@ documentation:
 - [`@quintinshaw/pi-dynamic-workflows`](https://github.com/QuintinShaw/pi-dynamic-workflows) — JavaScript fan-out with journaled resume.
 - [`pi-better-subagents`](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-subagents) — detached runs in an OS sandbox.
 
-Two design choices separate this package, and both are about defaults rather than features:
-
-|                         | pi-dispatch                                            | A configured concurrency cap       |
-| ----------------------- | ------------------------------------------------------ | ---------------------------------- |
-| When a child waits      | seats sized from available memory, minus a 10% reserve | the number you wrote down          |
-| What a dispatch returns | exit code **plus** a verdict checked against receipts  | exit code plus the child's summary |
-
 The packages above check work too: by running a command you configure, or by asking other models to
 vote. This one reads the `edit`, `write`, and command receipts the parent already observed, so there
 is nothing to configure. That is a different mechanism, not a stronger one.
 
-Where they are ahead: OS sandboxing, journaled resume, workflow and persona systems, and a live UI.
-If you need those, use them.
+|                         | pi-dispatch                                                                  | A configured concurrency cap       |
+| ----------------------- | ---------------------------------------------------------------------------- | ---------------------------------- |
+| When a child waits      | seats sized from available memory, minus a 10% reserve; plus `maxConcurrent` | the number you wrote down          |
+| What a dispatch returns | exit code **plus** a verdict checked against receipts                        | exit code plus the child's summary |
+| Who plans the steps     | the executor writes its own Workflow (`workflow_plan` / `workflow_step`)     | the coordinator's prompt           |
+| Rework and live view    | `redo` / `dispatch_resume` on the same session; TUI task panel               | re-prompt a fresh child            |
+
+Where they are ahead: OS sandboxing, journaled multi-agent graph resume, persona / named-agent
+systems, and rich fleet dashboards. If you need those, use them.
 
 _Package descriptions were checked against upstream documentation on 2026-11-26. Upstreams move
 quickly; verify before relying on any claim here._
 
-## Dispatch tools
+## Tools and commands
+
+Depth 0 (main session):
 
 | Tool                  | What it does                                                                  |
 | --------------------- | ----------------------------------------------------------------------------- |
 | `dispatch_task`       | Dispatch a child. `taskDescription` is required; everything else is optional. |
 | `dispatch_list`       | Read records: status, duration, usage, report, receipts.                      |
+| `dispatch_read`       | Read a task's prose output, or a line window via `around: "N:hash"`.          |
+| `dispatch_review`     | Judge an `awaiting_review` task: `pass`, or `redo` with `feedback`.           |
+| `dispatch_resume`     | Resume a `paused` coordinator task on its original session.                   |
+| `dispatch_steer`      | Change a running child's direction at its next turn boundary.                 |
+| `dispatch_stop`       | Dequeue or signal a task; `intent: "pause"` parks a coordinator executor.     |
 | `dispatch_playbook`   | Refresh, read, or prune the project playbook.                                 |
 | `dispatch_blackboard` | Read this session's shared blackboard. Read-only.                             |
-| `dispatch_steer`      | Change a running child's direction. Running tasks only.                       |
-| `dispatch_stop`       | Stop a task: remove it from the queue, or signal it.                          |
 
-Optional `dispatch_task` parameters include `readOnly` (`strict` or `lenient`), `model`,
+Optional `dispatch_task` parameters: `why`, `readOnly` (`strict` or `lenient`), `model`,
 `thinkingLevel`, `timeoutMs`, `projectContext`, `allowScripts`, `isolation`, `blackboard`,
-`category`, `playbook`, and `usageBudget`.
+`category`, `playbook`, `dependsOn`, and `usageBudget`. In coordinator mode, put the goal and
+acceptance criteria (`doneWhen`) in `taskDescription` — 0.8.1 does not expose `doneWhen` as a
+separate tool parameter.
+
+Depth 1 (child sessions): `child_report` is always registered; `blackboard_write` and
+`blackboard_read` appear when `blackboard: true`; coordinator executors also get `workflow_plan`
+and `workflow_step`, and never get `dispatch_*` tools.
+
+Slash commands (depth 0): `/coordinator status|on|off` toggles coordinator mode for new dispatches;
+`/steer [message]` sends a steer to a running child from the TUI or RPC prompt.
 
 ## Isolation and blackboard
 
@@ -293,8 +345,6 @@ the board is just noise.
   delivered on the _next_ turn, so a child finishing at the end of turn N is seen at turn N+1.
 - **A synchronous wait can be long.** In `print` and `json` the parent's tool call stays open for the
   child's whole run. `timeoutMs` and the stall check bound it.
-- **Zero seats returns immediately.** Under memory pressure `seatCap` is 0; no child in this process
-  can finish and free a seat, so the dispatch returns "machine is too tight" rather than hanging.
 - **`readOnly: "strict"` is not a sandbox.** It blocks writes, not reads.
 
 ## Documentation
