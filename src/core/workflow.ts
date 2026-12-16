@@ -52,10 +52,14 @@ function cloneNode(node: WorkflowNode): WorkflowNode {
  */
 export function projectWorkflow(events: readonly WorkflowEvent[]): WorkflowNode[] {
   let nodes: WorkflowNode[] = [];
-  const seen = new Set<number>();
-  for (const event of [...events].sort((a, b) => a.seq - b.seq)) {
-    if (seen.has(event.seq)) continue;
-    seen.add(event.seq);
+  // 幂等键是 (round, seq)：每轮子进程的 seq 各自从 1 起，只用 seq 会把 R2 当 R1 重放丢掉。
+  const seen = new Set<string>();
+  for (const event of [...events].sort(
+    (a, b) => (a.round ?? 1) - (b.round ?? 1) || a.seq - b.seq,
+  )) {
+    const key = `${event.round ?? 1}:${event.seq}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     if (event.kind === "plan") {
       nodes = event.root.map(cloneNode);
       continue;

@@ -364,6 +364,15 @@ const CASES: Breakpoint[] = [
     red: "workflow：单条事件超 64 KiB 截断 note/title 并标 clipped",
     why: "超大事件不截 ⇒ 一条日志撑爆父方上下文",
   },
+  {
+    feature: "workflow：跨轮按 (round, seq) 去重，两轮各自从 seq=1 起都保留",
+    file: "src/core/workflow.ts",
+    from: "    const key = `${event.round ?? 1}:${event.seq}`;",
+    to: "    const key = String(event.seq);",
+    test: "test/workflow.test.ts",
+    red: "workflow：跨轮事件按 (round, seq) 去重，两轮各自从 seq=1 起都保留",
+    why: "只按 seq 全局去重 ⇒ R2 从 seq=1 起的事件被当 R1 重放丢弃",
+  },
   // ── 判词基线（scripts/verdict-baseline.ts） ─────────────────────────────
   {
     feature: "基线真值：谎报成功要段级证据（收据证明某段真挂了）",
