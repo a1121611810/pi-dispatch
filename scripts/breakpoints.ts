@@ -217,6 +217,15 @@ const CASES: Breakpoint[] = [
     red: "P3：maxConcurrent=2 —— 3 张独立事项只起 2 个，第 3 张排队",
     why: "越过逻辑并发上限 ⇒ 第 3 张也起，座位池外的并发失控",
   },
+  {
+    feature: "P3：同拍认领未落盘 running 的协调者任务也计入在飞数",
+    file: "src/core/engine.ts",
+    from: '            (r.status === "queued" || r.status === "running" || r.status === "stopping"),',
+    to: '            (r.status === "running" || r.status === "stopping"),',
+    test: "test/coordinator-parallel.test.ts",
+    red: "P3：同拍连发 4 张协调者事项（maxConcurrent=3）—— 第 4 张排队，前 3 个终态后才补位",
+    why: "只数已落盘 running/stopping ⇒ 同一拍连发时已认领任务仍算 0，4 张全部越过 maxConcurrent=3",
+  },
   // ── 协调者 P2：TUI / 暂停恢复 ─────────────────────────────────────────
   {
     feature: "P2：TUI 待审/暂停不计入清空（坑 2）",

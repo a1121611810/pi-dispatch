@@ -562,7 +562,7 @@ export class TaskEngine {
     // #claimed 就是「已占用」：先进 claimed，起了之后同时也在 children 里，结束时一起删。
     // 把两个相加会把每个在跑的任务数两次——错峰时座位空着也不放行。
     if (this.#claimed.size >= this.#seatCap) return false;
-    // 协调者逻辑并发上限：running 的协调者任务数 >= maxConcurrent 时不再起新的。
+    // 协调者逻辑并发上限：在飞协调者（含刚认领、状态尚未落盘 running 的 queued）>= maxConcurrent 时不再起新的。
     // 与座位池取小——座位够也不越过逻辑上限。非协调者任务不受此限。
     const cap = this.#coordinatorMaxConcurrent();
     if (cap !== undefined) {
@@ -571,8 +571,8 @@ export class TaskEngine {
         .filter(
           (r) =>
             r.coordinator !== undefined &&
-            (r.status === "running" || r.status === "stopping") &&
-            this.#claimed.has(r.id),
+            this.#claimed.has(r.id) &&
+            (r.status === "queued" || r.status === "running" || r.status === "stopping"),
         ).length;
       if (runningCoord >= cap) return false;
     }

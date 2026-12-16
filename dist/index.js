@@ -3912,7 +3912,7 @@ var TaskEngine = class {
 		if (this.#claimed.size >= this.#seatCap) return false;
 		const cap = this.#coordinatorMaxConcurrent();
 		if (cap !== void 0) {
-			if (this.#registry.list().filter((r) => r.coordinator !== void 0 && (r.status === "running" || r.status === "stopping") && this.#claimed.has(r.id)).length >= cap) return false;
+			if (this.#registry.list().filter((r) => r.coordinator !== void 0 && this.#claimed.has(r.id) && (r.status === "queued" || r.status === "running" || r.status === "stopping")).length >= cap) return false;
 		}
 		return canOpenAnother(this.#machine.readAvailable(), this.#claimed.size, this.#spec);
 	}
