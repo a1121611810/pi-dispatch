@@ -376,6 +376,60 @@ test("通知：非终态不进队列（queued/running/stopping 都不进）", as
   assert.equal(nc.pendingCount(), 0);
 });
 
+test("通知：装载既有记录（restore）不算状态变迁 ⇒ 历史终态不重播", async () => {
+  const registry = new TaskRegistry();
+  const nc = new NotificationCenter();
+  nc.attach(registry as never);
+  // 装载一条**已经是终态**的旧记录（重启恢复的情形）
+  await registry.submit({
+    kind: "restore",
+    record: { id: "old", status: "succeeded", task: "上月跑完的", finishedAt: 1700000000000 },
+  });
+  assert.equal(nc.pendingCount(), 0, "装载不是变迁 ⇒ 不产通知");
+  // 装载后记录照样在账上（父方仍能用 dispatch_list 查它）
+  assert.equal(registry.get("old")?.status, "succeeded");
+});
+
+test("通知：装载之后再变迁 ⇒ 通知照常产（restore 不把监听器焊死）", async () => {
+  const registry = new TaskRegistry();
+  const nc = new NotificationCenter();
+  nc.attach(registry as never);
+  await registry.submit({ kind: "restore", record: { id: "a", status: "queued", task: "t" } });
+  await registry.submit({ kind: "transition", id: "a", to: "running" });
+  await registry.submit({ kind: "resolve-exit", id: "a", exitCode: 0 });
+  assert.equal(nc.pendingCount(), 1, "装载过的任务后来真跑完了 ⇒ 通知照常");
+  assert.equal(nc.drain()[0]![0]!.taskId, "a");
+});
+
+test("引擎：重启恢复不把历史终态重播成通知（装载不是变迁）", async () => {
+  const root = mkdtempSync(join(tmpdir(), "dispatch-restore-notify-"));
+  const project = join(root, "proj");
+  mkdirSync(join(project, ".git"), { recursive: true });
+  const storage = new Storage(join(root, "dispatch"), project);
+  // 盘上留一条上次会话跑完的终态记录（owner 已死）
+  storage.persistRecord({
+    id: "finished-last-time",
+    status: "succeeded",
+    task: "上次跑完的",
+    ownerPid: 2 ** 22,
+    ownerStartMs: 123456,
+    finishedAt: 1700000000000,
+  });
+  const registry = new TaskRegistry();
+  const nc = new NotificationCenter();
+  nc.attach(registry as never);
+  const engine = new TaskEngine({
+    registry,
+    machineReader: machineReader(),
+    host: fakeChildHost(fakeSpawn({})),
+    storage,
+    hostMode: "one-shot",
+  });
+  await engine.ready; // 等重启恢复做完
+  assert.equal(registry.get("finished-last-time")?.status, "succeeded", "记录照旧装回来");
+  assert.equal(nc.pendingCount(), 0, "历史终态不重播（父方不会被旧通知刷屏）");
+});
+
 // ── 引擎：安检与记录 ─────────────────────────────────────────────────────
 
 test("引擎：安检不过要退回，且不留记录不占座位", async () => {

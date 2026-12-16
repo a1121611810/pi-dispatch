@@ -1722,7 +1722,7 @@ export class TaskEngine {
           ? [...(record.notes ?? []), `恢复时 dependsOn 未知 id 已放行：${unknown.join(", ")}`]
           : undefined;
       await this.#registry
-        .submit({ kind: "spawn", record: notes ? { ...record, notes } : record })
+        .submit({ kind: "restore", record: notes ? { ...record, notes } : record })
         .catch(() => undefined);
     }
     this.#registry.subscribe((record, prev) => {

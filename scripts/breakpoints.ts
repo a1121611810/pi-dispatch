@@ -6559,6 +6559,25 @@ const CASES: Breakpoint[] = [
     red: "破坏点跑器：# 开头的标题也能验红（TAP 标题要照 node 的口径转义）",
     why: "标题以井号开头时 node 的 TAP 会转义 ⇒ 跑器认不出 ⇒ 破坏点被误判成「原本不是绿的」",
   },
+  // ── 重启恢复：装载不是变迁（历史终态不重播） ───────────────────────────
+  {
+    feature: "恢复装载不发变迁事件（历史终态不重播成通知）",
+    file: "src/core/registry.ts",
+    from: "        this.#records.set(command.record.id, command.record);\n        return { record: command.record, fromStatus: command.record.status, changed: true };",
+    to: "        this.#records.set(command.record.id, command.record);\n        this.#emit(command.record, null);\n        return { record: command.record, fromStatus: command.record.status, changed: true };",
+    test: "test/engine.test.ts",
+    red: "通知：装载既有记录（restore）不算状态变迁 ⇒ 历史终态不重播",
+    why: "装载当成变迁 ⇒ 父方每次开会话都被上次的旧终态通知刷屏（白烧上下文）",
+  },
+  {
+    feature: "恢复装载不发变迁事件（引擎侧：恢复不重播）",
+    file: "src/core/engine.ts",
+    from: '        .submit({ kind: "restore", record: notes ? { ...record, notes } : record })',
+    to: '        .submit({ kind: "spawn", record: notes ? { ...record, notes } : record })',
+    test: "test/engine.test.ts",
+    red: "引擎：重启恢复不把历史终态重播成通知（装载不是变迁）",
+    why: "引擎恢复走 spawn ⇒ 发变迁事件 ⇒ 历史终态被当「刚跑完」重播给父方",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */
