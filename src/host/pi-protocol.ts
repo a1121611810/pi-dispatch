@@ -131,6 +131,8 @@ export interface BuildArgvOptions {
   resumeSessionFile?: string;
   /** 协调者模式：追加 workflow 契约块。 */
   workflowEnabled?: boolean;
+  /** 协调者模式：验收标准清单，进 user message 的 doneWhen 块。 */
+  doneWhen?: readonly string[];
 }
 
 /**
@@ -174,7 +176,7 @@ function versionAtLeast(piVersion: string | undefined, major: number, minor: num
  *   -e builtin:codemode          allowScripts 时把写程序的能力显式带进来
  *   --tools 名单                 只读档位收窄；带 codemode 才不会被名单砍掉
  *   --tools +codemode            非 strict + allowScripts：激活 codemode（增量语义）
- *   user message 放最后          playbook + 任务 + why + 隔离契约（变的内容不进系统提示词）
+ *   user message 放最后          playbook + 任务 + why + doneWhen + 隔离契约（变的内容不进系统提示词）
  */
 export function buildPiArgv(options: BuildArgvOptions): string[] {
   // 默认关路径逐字节不变：-p --no-session --mode json。

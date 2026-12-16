@@ -11,7 +11,8 @@ export const DISPATCH_TASK_DESCRIPTION =
   "互不依赖的活一次多派几条、并行跑：判据是互不共享待改文件、没有先后、不需要彼此的结果。" +
   "反过来，有依赖先后、要改同一个文件或同一 worktree、需要先看上一条结果再决定的，不要并行——" +
   "用 dependsOn 声明依赖让引擎排队，或自己串行并写明理由。" +
-  "派完结束回合等终态通知下一回合到，不要轮询；写任务并行时各给 isolation:worktree（只读任务可给 readOnly:strict）。";
+  "派完结束回合等终态通知下一回合到，不要轮询；写任务并行时各给 isolation:worktree（只读任务可给 readOnly:strict）。" +
+  "长驻宿主（rpc/tui）默认开协调者模式：验收标准用 doneWhen 传，孩子进 awaiting_review 后用 dispatch_review 判 pass 或 redo（redo 原 session 续跑）闭环。";
 
 /** dependsOn 参数的说明（方案 H2：未知 id 拒单，失败则下游取消）。 */
 export const DEPENDS_ON_DESCRIPTION =

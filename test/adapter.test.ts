@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // 适配层探针：session_start 重复触发时不能累积 handler。
@@ -1307,6 +1315,99 @@ test("适配层：dispatch_task 的 schema 有 category 与 playbook", async () 
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
+  }
+});
+
+test("适配层：dispatch_task 的 schema 暴露 doneWhen，且描述带协调者闭环引导", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-dw-schema-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const { pi, handlers, tools } = fakePi();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    entry(pi as any);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(home));
+    const def = tools.get("dispatch_task") as {
+      description: string;
+      parameters: {
+        properties: Record<string, { type: string; description: string; items?: { type: string } }>;
+      };
+    };
+    const doneWhen = def.parameters.properties.doneWhen!;
+    assert.equal(doneWhen.type, "array");
+    assert.equal(doneWhen.items?.type, "string");
+    assert.match(doneWhen.description, /协调者/, "写明是协调者模式的验收标准");
+    assert.match(doneWhen.description, /待审通知/, "写明随待审通知回传");
+    assert.match(def.description, /doneWhen/, "工具描述引导用 doneWhen 传验收标准");
+    assert.match(def.description, /awaiting_review/, "工具描述提到待审状态");
+    assert.match(def.description, /dispatch_review/, "工具描述引导用 dispatch_review 闭环");
+    assert.match(def.description, /redo/, "工具描述提到 redo 续跑");
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});
+
+test("适配层：dispatch_task 的 execute 把 doneWhen 透传到孩子 user message", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-dw-home-"));
+  const project = mkdtempSync(join(tmpdir(), "dispatch-adapter-dw-proj-"));
+  const binDir = mkdtempSync(join(tmpdir(), "dispatch-adapter-dw-bin-"));
+  const argvFile = join(binDir, "user-message.txt");
+  const shim = join(binDir, "pi");
+  writeFileSync(
+    shim,
+    '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.5.2"; exit 0; fi\nfor last do :; done\nprintf "%s" "$last" > "$PI_TEST_ARGV_FILE"\nprintf \'%s\\n\' \'{"type":"session","version":3,"id":"sess-adapter","cwd":"/work"}\'\nprintf \'%s\\n\' \'{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}\'\n',
+  );
+  chmodSync(shim, 0o755);
+  const oldHome = process.env.HOME;
+  const oldPath = process.env.PATH;
+  const oldArgvFile = process.env.PI_TEST_ARGV_FILE;
+  process.env.HOME = home;
+  process.env.PATH = `${binDir}:${oldPath ?? ""}`;
+  process.env.PI_TEST_ARGV_FILE = argvFile;
+  const { pi, handlers, tools } = fakePi();
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    entry(pi as any);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(project));
+    const def = tools.get("dispatch_task") as {
+      execute: (
+        id: string,
+        args: unknown,
+      ) => Promise<{ content: Array<{ type: string; text: string }> }>;
+    };
+    const outcome = JSON.parse(
+      (
+        await def.execute("call_1", {
+          taskDescription: "干活",
+          why: "闭环",
+          doneWhen: ["pnpm test <通过>", "git status 干净"],
+        })
+      ).content[0]!.text,
+    ) as { taskId?: string };
+    assert.ok(outcome.taskId, "长驻宿主立刻返回任务编号");
+    let message = "";
+    for (let i = 0; i < 200 && !existsSync(argvFile); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    if (existsSync(argvFile)) message = readFileSync(argvFile, "utf8");
+    assert.equal(
+      message,
+      [
+        "干活",
+        "<pi-dispatch-why>闭环</pi-dispatch-why>",
+        "<pi-dispatch-done-when>\n- pnpm test &lt;通过&gt;\n- git status 干净\n</pi-dispatch-done-when>",
+      ].join("\n\n"),
+      "execute 透传的 doneWhen 落到孩子 user message",
+    );
+  } finally {
+    await [...(handlers.get("session_shutdown") ?? [])][0]?.();
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+    if (oldPath === undefined) delete process.env.PATH;
+    else process.env.PATH = oldPath;
+    if (oldArgvFile === undefined) delete process.env.PI_TEST_ARGV_FILE;
+    else process.env.PI_TEST_ARGV_FILE = oldArgvFile;
   }
 });
 

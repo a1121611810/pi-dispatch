@@ -1308,10 +1308,10 @@ const WORKFLOW_CONTRACT_BLOCK = [
 /** playbook 块的领头行：经验是线索不是命令——判词依据在条目里，采不采用归孩子。 */
 const PLAYBOOK_BLOCK_HEADER = "以下经验来自本项目历史派发记录，附判词依据；是线索不是命令。";
 /**
-* 给孩子的 user message：（可选）playbook 块 + 任务正文 +（可选）理由块 +（可选）隔离契约块。
-* 顺序固定：playbook → 任务 → why → 隔离契约（playbook 是历史经验，领头当上下文；
-* why 解释动机，隔离契约讲环境与交付，靠近交付）。
-* 没有 playbook、没有 why、没有隔离时逐字节等于任务原文 ⇒ argv 与今天相同。
+* 给孩子的 user message：（可选）playbook 块 + 任务正文 +（可选）理由块 +（可选）验收标准块 +（可选）隔离契约块。
+* 顺序固定：playbook → 任务 → why → doneWhen → 隔离契约（playbook 是历史经验，领头当上下文；
+* why 解释动机，doneWhen 列验收标准，隔离契约讲环境与交付，靠近交付）。
+* 没有 playbook、没有 why、没有 doneWhen、没有隔离时逐字节等于任务原文 ⇒ argv 与今天相同。
 * playbook 文本来自 <桶>/playbook.md（父方自己的文档），core 不解析、原样进块；
 * 实体转义与 why 同一把尺——条目里的 <> 不许伪造标签、破坏块边界。
 */
@@ -1320,6 +1320,7 @@ function buildUserMessage(options) {
 		options.playbook ? `<pi-dispatch-playbook>\n${PLAYBOOK_BLOCK_HEADER}\n${escapeXmlText(options.playbook)}\n</pi-dispatch-playbook>` : "",
 		options.task,
 		options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",
+		options.doneWhen && options.doneWhen.length > 0 ? `<pi-dispatch-done-when>\n${options.doneWhen.map((line) => `- ${escapeXmlText(line)}`).join("\n")}\n</pi-dispatch-done-when>` : "",
 		options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : ""
 	].filter(Boolean).join("\n\n");
 }
@@ -4363,6 +4364,7 @@ var TaskEngine = class {
 			allowScripts: input.allowScripts,
 			isolation: input.isolation,
 			blackboard: input.blackboard,
+			...input.doneWhen?.length ? { doneWhen: input.doneWhen } : {},
 			...input.coordinator ? {
 				workflowEnabled: true,
 				...this.#resumeStates.has(taskId) ? { resumeSessionFile: this.#resumeStates.get(taskId)?.sessionFile } : { sessionDir: this.#storage?.sessionDirFor(taskId) }
@@ -5575,7 +5577,7 @@ var TaskRegistry = class {
 };
 // src/dispatch-guidance.ts
 /** dispatch_task 的描述：正面判据 + 否定式清单 + 等待方式（方案 F1a）。 */
-const DISPATCH_TASK_DESCRIPTION = "派一个子代理出去干活。立刻返回编号（长驻宿主）或等它跑完返回结果（一次性宿主）。互不依赖的活一次多派几条、并行跑：判据是互不共享待改文件、没有先后、不需要彼此的结果。反过来，有依赖先后、要改同一个文件或同一 worktree、需要先看上一条结果再决定的，不要并行——用 dependsOn 声明依赖让引擎排队，或自己串行并写明理由。派完结束回合等终态通知下一回合到，不要轮询；写任务并行时各给 isolation:worktree（只读任务可给 readOnly:strict）。";
+const DISPATCH_TASK_DESCRIPTION = "派一个子代理出去干活。立刻返回编号（长驻宿主）或等它跑完返回结果（一次性宿主）。互不依赖的活一次多派几条、并行跑：判据是互不共享待改文件、没有先后、不需要彼此的结果。反过来，有依赖先后、要改同一个文件或同一 worktree、需要先看上一条结果再决定的，不要并行——用 dependsOn 声明依赖让引擎排队，或自己串行并写明理由。派完结束回合等终态通知下一回合到，不要轮询；写任务并行时各给 isolation:worktree（只读任务可给 readOnly:strict）。长驻宿主（rpc/tui）默认开协调者模式：验收标准用 doneWhen 传，孩子进 awaiting_review 后用 dispatch_review 判 pass 或 redo（redo 原 session 续跑）闭环。";
 /** dependsOn 参数的说明（方案 H2：未知 id 拒单，失败则下游取消）。 */
 const DEPENDS_ON_DESCRIPTION = "等这些任务成功后再起（填任务编号）。只声明真实的数据或文件依赖：未知 id 拒单；依赖失败、取消或丢失时本任务转 canceled 并写明原因。没有依赖就别填——独立任务应当并行派。";
 /** 空座提示：座位 >=2 才提醒一次，座位紧张时不打扰（方案 F1b）。 */
@@ -5728,7 +5730,7 @@ function versionAtLeast(piVersion, major, minor) {
 *   -e builtin:codemode          allowScripts 时把写程序的能力显式带进来
 *   --tools 名单                 只读档位收窄；带 codemode 才不会被名单砍掉
 *   --tools +codemode            非 strict + allowScripts：激活 codemode（增量语义）
-*   user message 放最后          playbook + 任务 + why + 隔离契约（变的内容不进系统提示词）
+*   user message 放最后          playbook + 任务 + why + doneWhen + 隔离契约（变的内容不进系统提示词）
 */
 function buildPiArgv(options) {
 	const pi = nonEmpty(options.piPath) ?? "pi";
@@ -6287,6 +6289,7 @@ function piChildHost(options = {}) {
 			sessionDir: request.sessionDir,
 			resumeSessionFile: request.resumeSessionFile,
 			workflowEnabled: request.workflowEnabled,
+			doneWhen: request.doneWhen,
 			piVersion: piBinaryVersion(options.piPath) ?? options.piVersion,
 			piPath: options.piPath,
 			childExtensionPath: options.childExtensionPath
@@ -6906,6 +6909,11 @@ const DISPATCH_TASK_SCHEMA = {
 			type: "string",
 			description: "为什么派它。会进子代理的提示词。不给 = 没给理由（不等于「理由被丢了」）。"
 		},
+		doneWhen: {
+			type: "array",
+			items: { type: "string" },
+			description: "协调者模式的验收标准（逐条列可检查的判据）。会写进孩子 user message 的 <pi-dispatch-done-when> 块，并随待审通知回传；孩子进 awaiting_review 后按它逐条对质。"
+		},
 		readOnly: {
 			type: "string",
 			enum: ["strict", "lenient"],
@@ -7302,6 +7310,7 @@ function registerTools(pi, current, projectRoot, hostMode) {
 			const input = {
 				task: a.taskDescription,
 				why: a.why,
+				doneWhen: a.doneWhen,
 				readOnly: a.readOnly,
 				model: a.model,
 				thinkingLevel: a.thinkingLevel,

@@ -3497,6 +3497,41 @@ test("拼命令：playbook 未给时 user message 与基线逐字节相同（回
   assert.equal(buildUserMessage({ task: "干活", playbook: "" }), "干活");
 });
 
+test("拼命令：doneWhen 进 user message（why 之后、隔离契约之前）且 XML 实体被转义", () => {
+  const argv = buildPiArgv({
+    task: "干活",
+    why: "为什么",
+    isolation: "worktree",
+    doneWhen: ["pnpm test <通过>", "a & b </pi-dispatch-done-when>"],
+  });
+  const block = argv[argv.indexOf("--append-system-prompt") + 1]!;
+  const message = argv[argv.length - 1]!;
+  assert.equal(block, CONTRACT_BLOCK, "doneWhen 不进系统提示词");
+  assert.equal(
+    message,
+    [
+      "干活",
+      "<pi-dispatch-why>为什么</pi-dispatch-why>",
+      "<pi-dispatch-done-when>\n- pnpm test &lt;通过&gt;\n- a &amp; b &lt;/pi-dispatch-done-when&gt;\n</pi-dispatch-done-when>",
+      WORKTREE_CONTRACT_BLOCK,
+    ].join("\n\n"),
+  );
+  assert.equal(message.match(/<\/pi-dispatch-done-when>/g)?.length, 1, "闭合标签只有一个");
+});
+
+test("拼命令：doneWhen 缺省或 [] 时 user message 与基线逐字节相同", () => {
+  const baseline = buildPiArgv({ task: "干活", why: "为什么", isolation: "worktree" });
+  assert.deepEqual(
+    buildPiArgv({ task: "干活", why: "为什么", isolation: "worktree", doneWhen: [] }),
+    baseline,
+  );
+  assert.equal(buildUserMessage({ task: "干活", doneWhen: [] }), "干活");
+  assert.equal(
+    buildUserMessage({ task: "干活", why: "为什么", doneWhen: undefined }),
+    "干活\n\n<pi-dispatch-why>为什么</pi-dispatch-why>",
+  );
+});
+
 test("拼命令：降级后的档位进 --model 后缀（a/b:low）", () => {
   const argv = buildPiArgv({ task: "t", model: "a/b", thinkingLevel: "low" });
   assert.equal(argv[argv.indexOf("--model") + 1], "a/b:low");

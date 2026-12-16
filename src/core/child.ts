@@ -133,6 +133,8 @@ export interface ChildLaunchRequest {
   resumeSessionFile?: string;
   /** 协调者模式：追加 workflow 契约块。 */
   workflowEnabled?: boolean;
+  /** 协调者模式：验收标准清单，进 user message 的 doneWhen 块。 */
+  doneWhen?: string[];
 }
 
 /**

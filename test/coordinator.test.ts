@@ -1,7 +1,18 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
-import { parseCoordinatorConfig } from "../src/core/coordinator-policy.ts";
+import type { ChildHandle, ChildHost, ChildLaunchRequest } from "../src/core/child.ts";
+import {
+  DEFAULT_COORDINATOR_CONFIG,
+  parseCoordinatorConfig,
+} from "../src/core/coordinator-policy.ts";
+import { TaskEngine } from "../src/core/engine.ts";
+import { NotificationCenter } from "../src/core/notifications.ts";
+import { TaskRegistry } from "../src/core/registry.ts";
+import { Storage } from "../src/core/storage.ts";
 import { lowestThinkingLevel } from "../src/core/thinking.ts";
 import {
   projectWorkflow,
@@ -10,7 +21,7 @@ import {
   parseWorkflowLine,
   workMsOf,
 } from "../src/core/workflow.ts";
-import { buildPiArgv, parseChildStream } from "../src/host/pi-protocol.ts";
+import { buildPiArgv, createStreamParser, parseChildStream } from "../src/host/pi-protocol.ts";
 
 test("C1：deepseek-flash 最低思考档落 low，不被 off 截胡", () => {
   const model = {
@@ -244,4 +255,112 @@ test("session 头事件：缺字段不污染解析", () => {
   const parsed = parseChildStream('{"type":"session","id":""}');
   assert.equal(parsed.sessionId, undefined);
   assert.equal(parsed.sessionCwd, undefined);
+});
+
+const GiB = 1024 * 1024 * 1024;
+const machine = {
+  readSpec: () => ({ totalBytes: 24 * GiB, cpus: 10 }),
+  readAvailable: () => 6 * GiB,
+};
+
+async function waitFor(predicate: () => boolean): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+/** 假宿主：记下每次 launch 请求，吐 session 头 + assistant 正文后退出 0。 */
+function makeRecordingHost(requests: ChildLaunchRequest[]): ChildHost {
+  let sessionDir = "";
+  return {
+    buildArgv(request) {
+      requests.push(request);
+      sessionDir = request.sessionDir ?? "";
+      return ["pi", "--", request.task];
+    },
+    launch(): ChildHandle {
+      const listeners: Array<(s: string) => void> = [];
+      const exits: Array<(c: number, e: string) => void> = [];
+      let done = false;
+      setTimeout(() => {
+        const stdout = [
+          JSON.stringify({ type: "session", version: 3, id: "sess-dw", cwd: "/work" }),
+          JSON.stringify({
+            type: "message_end",
+            message: { role: "assistant", content: [{ type: "text", text: "done" }] },
+          }),
+        ].join("\n");
+        for (const l of listeners) l(stdout);
+        if (sessionDir) {
+          mkdirSync(sessionDir, { recursive: true });
+          writeFileSync(join(sessionDir, "sess-dw.jsonl"), stdout + "\n", "utf8");
+        }
+        done = true;
+        for (const l of exits) l(0, "");
+      }, 5);
+      return {
+        pid: 1,
+        onOutput: (cb) => listeners.push(cb),
+        onExit: (cb) => {
+          exits.push(cb);
+          if (done) cb(0, "");
+        },
+        kill: () => {},
+      };
+    },
+    parser: () => createStreamParser(),
+  };
+}
+
+test("协调者引擎：doneWhen 从受理透传到 launch 请求与待审通知，redo 后 round+1 仍保留", async () => {
+  const home = mkdtempSync(join(tmpdir(), "coord-dw-home-"));
+  const project = mkdtempSync(join(tmpdir(), "coord-dw-proj-"));
+  const storage = new Storage(home, project);
+  const requests: ChildLaunchRequest[] = [];
+  const registry = new TaskRegistry();
+  const notifications = new NotificationCenter();
+  notifications.attach(registry);
+  const engine = new TaskEngine({
+    registry,
+    machineReader: machine,
+    host: makeRecordingHost(requests),
+    storage,
+    hostMode: "long-lived",
+    coordinatorConfig: () => ({ ...DEFAULT_COORDINATOR_CONFIG }),
+  });
+  const doneWhen = ["pnpm test 通过", "改动已提交"];
+  try {
+    const outcome = await engine.dispatch({ task: "干活", doneWhen });
+    assert.ok("taskId" in outcome);
+    const taskId = outcome.taskId;
+    await waitFor(() => registry.get(taskId)?.status === "awaiting_review");
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0]!.doneWhen, doneWhen, "首轮 launch 请求带 doneWhen");
+    assert.deepEqual(registry.get(taskId)?.doneWhen, doneWhen, "受理记录钉死 doneWhen");
+    const round1 = notifications
+      .drain()
+      .flat()
+      .find((n) => n.taskId === taskId && n.kind === "review");
+    assert.equal(round1?.round, 1);
+    assert.deepEqual(round1?.doneWhen, doneWhen, "首轮待审通知回传 doneWhen");
+
+    const review = await engine.review(taskId, "redo", "补边界用例");
+    assert.equal(review.ok, true);
+    await waitFor(
+      () => requests.length === 2 && registry.get(taskId)?.status === "awaiting_review",
+    );
+    assert.equal(registry.get(taskId)?.round, 2);
+    assert.deepEqual(requests[1]!.doneWhen, doneWhen, "redo 续跑轮 launch 请求仍带 doneWhen");
+    assert.ok(requests[1]!.resumeSessionFile, "redo 用原 session 续跑");
+    assert.deepEqual(registry.get(taskId)?.doneWhen, doneWhen, "round+1 记录仍保留 doneWhen");
+    const round2 = notifications
+      .drain()
+      .flat()
+      .find((n) => n.taskId === taskId && n.kind === "review");
+    assert.equal(round2?.round, 2);
+    assert.deepEqual(round2?.doneWhen, doneWhen, "第二轮待审通知仍回传 doneWhen");
+  } finally {
+    await engine.shutdown();
+  }
 });

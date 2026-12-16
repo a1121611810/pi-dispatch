@@ -296,11 +296,12 @@ Depth 0 (main session):
 | `dispatch_playbook`   | Refresh, read, or prune the project playbook.                                 |
 | `dispatch_blackboard` | Read this session's shared blackboard. Read-only.                             |
 
-Optional `dispatch_task` parameters: `why`, `readOnly` (`strict` or `lenient`), `model`,
-`thinkingLevel`, `timeoutMs`, `projectContext`, `allowScripts`, `isolation`, `blackboard`,
-`category`, `playbook`, `dependsOn`, and `usageBudget`. In coordinator mode, put the goal and
-acceptance criteria (`doneWhen`) in `taskDescription` — 0.8.1 does not expose `doneWhen` as a
-separate tool parameter.
+Optional `dispatch_task` parameters: `why`, `doneWhen`, `readOnly` (`strict` or `lenient`),
+`model`, `thinkingLevel`, `timeoutMs`, `projectContext`, `allowScripts`, `isolation`, `blackboard`,
+`category`, `playbook`, `dependsOn`, and `usageBudget`. In coordinator mode (on by default in
+long-lived `rpc`/`tui` sessions), pass acceptance criteria as a string array in `doneWhen`: they
+are injected into the child's user message and returned with the `awaiting_review` notification,
+which you close out with `dispatch_review` (`pass`, or `redo` to resume the same session).
 
 Depth 1 (child sessions): `child_report` is always registered; `blackboard_write` and
 `blackboard_read` appear when `blackboard: true`; coordinator executors also get `workflow_plan`

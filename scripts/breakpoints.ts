@@ -3519,9 +3519,15 @@ const CASES: Breakpoint[] = [
     from:
       "    options.task,\n" +
       '    options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",\n' +
+      "    options.doneWhen && options.doneWhen.length > 0\n" +
+      '      ? `<pi-dispatch-done-when>\\n${options.doneWhen.map((line) => `- ${escapeXmlText(line)}`).join("\\n")}\\n</pi-dispatch-done-when>`\n' +
+      '      : "",\n' +
       '    options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : "",',
     to:
       "    options.task,\n" +
+      "    options.doneWhen && options.doneWhen.length > 0\n" +
+      '      ? `<pi-dispatch-done-when>\\n${options.doneWhen.map((line) => `- ${escapeXmlText(line)}`).join("\\n")}\\n</pi-dispatch-done-when>`\n' +
+      '      : "",\n' +
       '    options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : "",\n' +
       '    options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",',
     test: "test/child.test.ts",
@@ -6586,6 +6592,61 @@ const CASES: Breakpoint[] = [
     test: "test/engine.test.ts",
     red: "引擎：重启恢复不把历史终态重播成通知（装载不是变迁）",
     why: "引擎恢复走 spawn ⇒ 发变迁事件 ⇒ 历史终态被当「刚跑完」重播给父方",
+  },
+  // ── 协调者 doneWhen 端到端透传 ────────────────────────────────────────
+  {
+    feature: "dispatch_task 透传 doneWhen",
+    file: "src/index.ts",
+    from: "        doneWhen: a.doneWhen,",
+    to: "        doneWhen: undefined,",
+    test: "test/adapter.test.ts",
+    red: "适配层：dispatch_task 的 execute 把 doneWhen 透传到孩子 user message",
+    why: "壳层不透传 ⇒ 调用方给的验收标准在工具边界被吞，执行者提示词里没有 doneWhen 块",
+  },
+  {
+    feature: "协调者引擎 #buildArgv 把 doneWhen 交给宿主",
+    file: "src/core/engine.ts",
+    from: "      ...(input.doneWhen?.length ? { doneWhen: input.doneWhen } : {}),",
+    to: "",
+    test: "test/coordinator.test.ts",
+    red: "协调者引擎：doneWhen 从受理透传到 launch 请求与待审通知，redo 后 round+1 仍保留",
+    why: "引擎不把 doneWhen 放进 launch 请求 ⇒ 协调者首轮与 redo 轮孩子都看不到验收标准",
+  },
+  {
+    feature: "pi 宿主适配器透传 doneWhen 给 buildPiArgv",
+    file: "src/host/pi-host.ts",
+    from: "        doneWhen: request.doneWhen,",
+    to: "        doneWhen: undefined,",
+    test: "test/adapter.test.ts",
+    red: "适配层：dispatch_task 的 execute 把 doneWhen 透传到孩子 user message",
+    why: "宿主适配器漏掉 doneWhen ⇒ ChildLaunchRequest 到 BuildArgvOptions 之间断链",
+  },
+  {
+    feature: "buildUserMessage 生成 doneWhen 块",
+    file: "src/core/child-contract.ts",
+    from: "    options.doneWhen && options.doneWhen.length > 0",
+    to: "    false",
+    test: "test/child.test.ts",
+    red: "拼命令：doneWhen 进 user message（why 之后、隔离契约之前）且 XML 实体被转义",
+    why: "不生成 doneWhen 块 ⇒ 验收标准到不了孩子提示词，转义与顺序也无从谈起",
+  },
+  {
+    feature: "buildPiArgv 把 options.doneWhen 交给 buildUserMessage",
+    file: "src/host/pi-protocol.ts",
+    from: '  argv.push("--", buildUserMessage(options));',
+    to: '  argv.push("--", buildUserMessage({ task: options.task, why: options.why, isolation: options.isolation, playbook: options.playbook }));',
+    test: "test/child.test.ts",
+    red: "拼命令：doneWhen 进 user message（why 之后、隔离契约之前）且 XML 实体被转义",
+    why: "宿主拼 argv 时丢掉 options.doneWhen ⇒ user message 没有验收标准块",
+  },
+  {
+    feature: "dispatch_task 描述带协调者闭环引导",
+    file: "src/dispatch-guidance.ts",
+    from: '  "长驻宿主（rpc/tui）默认开协调者模式：验收标准用 doneWhen 传，孩子进 awaiting_review 后用 dispatch_review 判 pass 或 redo（redo 原 session 续跑）闭环。";',
+    to: '  "派完结束回合等终态通知下一回合到，不要轮询；写任务并行时各给 isolation:worktree（只读任务可给 readOnly:strict）。";',
+    test: "test/adapter.test.ts",
+    red: "适配层：dispatch_task 的 schema 暴露 doneWhen，且描述带协调者闭环引导",
+    why: "删掉引导句 ⇒ 父模型不知道默认开协调者、该用 doneWhen 传验收标准并用 dispatch_review 闭环",
   },
 ];
 

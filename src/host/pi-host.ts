@@ -63,6 +63,7 @@ export function piChildHost(options: PiHostOptions = {}): ChildHost {
         sessionDir: request.sessionDir,
         resumeSessionFile: request.resumeSessionFile,
         workflowEnabled: request.workflowEnabled,
+        doneWhen: request.doneWhen,
         // 版本门按**跑着的那个二进制**判；探不到就退回宿主给的版本（旧行为）。
         piVersion: piBinaryVersion(options.piPath) ?? options.piVersion,
         piPath: options.piPath,

@@ -209,6 +209,12 @@ const DISPATCH_TASK_SCHEMA = {
       type: "string",
       description: "为什么派它。会进子代理的提示词。不给 = 没给理由（不等于「理由被丢了」）。",
     },
+    doneWhen: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "协调者模式的验收标准（逐条列可检查的判据）。会写进孩子 user message 的 <pi-dispatch-done-when> 块，并随待审通知回传；孩子进 awaiting_review 后按它逐条对质。",
+    },
     readOnly: {
       type: "string",
       enum: ["strict", "lenient"],
@@ -698,6 +704,7 @@ function registerTools(
       const a = args as {
         taskDescription: string;
         why?: string;
+        doneWhen?: string[];
         readOnly?: "strict" | "lenient";
         model?: string;
         thinkingLevel?: string;
@@ -719,6 +726,7 @@ function registerTools(
       const input: DispatchInput = {
         task: a.taskDescription,
         why: a.why,
+        doneWhen: a.doneWhen,
         readOnly: a.readOnly,
         model: a.model,
         thinkingLevel: a.thinkingLevel,

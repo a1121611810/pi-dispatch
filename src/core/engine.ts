@@ -1119,6 +1119,8 @@ export class TaskEngine {
       allowScripts: input.allowScripts,
       isolation: input.isolation,
       blackboard: input.blackboard,
+      // 验收标准只在给了非空清单时带键（默认关时 request 形状不变）。
+      ...(input.doneWhen?.length ? { doneWhen: input.doneWhen } : {}),
       ...(input.coordinator
         ? {
             workflowEnabled: true,
