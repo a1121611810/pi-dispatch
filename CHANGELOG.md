@@ -4,6 +4,12 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.1] - 2026-12-16
+
+### Fixed
+
+- Same-tick batch dispatches no longer bypass `coordinator.maxConcurrent`: `#canStart()` now counts coordinator tasks already in `#claimed` whose `queued` → `running` transition is still pending on the microtask queue, so a 4-way burst with `maxConcurrent=3` queues the fourth executor until a slot is released. Non-coordinator dispatches are unaffected.
+
 ## [0.8.0] - 2026-12-16
 
 ### Added

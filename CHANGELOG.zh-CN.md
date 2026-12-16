@@ -5,6 +5,12 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.8.1] - 2026-12-16
+
+### 修复
+
+- 同一拍批量派发不再突破 `coordinator.maxConcurrent`：`#canStart()` 现在会把已在 `#claimed` 中、但 `queued` → `running` 迁移还在微任务队列里的协调者任务一并计入在飞数；4 路并发配 `maxConcurrent=3` 时第 4 个执行者会排队等座位释放。非协调者派发不受影响。
+
 ## [0.8.0] - 2026-12-16
 
 ### 新增
