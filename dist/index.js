@@ -1617,6 +1617,57 @@ function clampInt(value, min, max, fallback) {
 	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
 	return Math.min(max, Math.max(min, Math.trunc(value)));
 }
+const MAX_TIMER_MS = 0x7fffffff;
+function parseUsageBudgetValue(raw, label) {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { errors: [`${label} 必须是对象`] };
+	const obj = raw;
+	const errors = [];
+	const budget = {};
+	if (obj.maxUsd !== void 0) {
+		if (typeof obj.maxUsd === "number" && Number.isFinite(obj.maxUsd) && obj.maxUsd > 0) budget.maxUsd = obj.maxUsd;
+		else errors.push(`${label}.maxUsd 必须是正的有限数`);
+	}
+	if (obj.maxTokens !== void 0) {
+		if (typeof obj.maxTokens === "number" && Number.isFinite(obj.maxTokens) && obj.maxTokens > 0) budget.maxTokens = obj.maxTokens;
+		else errors.push(`${label}.maxTokens 必须是正的有限数`);
+	}
+	if (obj.hardFactor !== void 0) {
+		if (typeof obj.hardFactor === "number" && Number.isFinite(obj.hardFactor) && obj.hardFactor >= 1) budget.hardFactor = obj.hardFactor;
+		else errors.push(`${label}.hardFactor 必须是 ≥ 1 的有限数`);
+	}
+	if (obj.hardGraceMs !== void 0) {
+		if (typeof obj.hardGraceMs === "number" && Number.isFinite(obj.hardGraceMs) && obj.hardGraceMs > 0 && obj.hardGraceMs <= MAX_TIMER_MS) budget.hardGraceMs = obj.hardGraceMs;
+		else errors.push(`${label}.hardGraceMs 必须是正的有限数且不超过定时器上限`);
+	}
+	if (budget.maxUsd === void 0 && budget.maxTokens === void 0) errors.push(`${label} 至少要给一个上限（maxUsd / maxTokens）`);
+	return errors.length > 0 ? { errors } : {
+		budget,
+		errors
+	};
+}
+function parseRoutingPolicy(raw, label) {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { errors: [`${label} 必须是对象`] };
+	const obj = raw;
+	const errors = [];
+	const policy = {};
+	if (obj.model !== void 0) {
+		if (typeof obj.model === "string" && obj.model.trim() !== "") policy.model = obj.model.trim();
+		else errors.push(`${label}.model 必须是非空字符串`);
+	}
+	if (obj.thinkingLevel !== void 0) {
+		if (typeof obj.thinkingLevel === "string" && obj.thinkingLevel.trim() !== "") policy.thinkingLevel = obj.thinkingLevel.trim();
+		else errors.push(`${label}.thinkingLevel 必须是非空字符串`);
+	}
+	if (obj.usageBudget !== void 0) {
+		const parsedBudget = parseUsageBudgetValue(obj.usageBudget, `${label}.usageBudget`);
+		errors.push(...parsedBudget.errors);
+		if (parsedBudget.budget) policy.usageBudget = parsedBudget.budget;
+	}
+	return {
+		policy,
+		errors
+	};
+}
 function parseCoordinatorConfig(raw) {
 	let parsed = raw;
 	const errors = [];
@@ -1638,6 +1689,35 @@ function parseCoordinatorConfig(raw) {
 	if (obj.executorThinking !== void 0) {
 		if (typeof obj.executorThinking === "string" && obj.executorThinking.trim() !== "") config.executorThinking = obj.executorThinking.trim();
 		else errors.push("executorThinking 必须是非空字符串");
+	}
+	if (obj.model !== void 0) {
+		if (typeof obj.model === "string" && obj.model.trim() !== "") config.model = obj.model.trim();
+		else errors.push("model 必须是非空字符串");
+	}
+	if (obj.usageBudget !== void 0) {
+		const parsedBudget = parseUsageBudgetValue(obj.usageBudget, "usageBudget");
+		errors.push(...parsedBudget.errors);
+		if (parsedBudget.budget) config.usageBudget = parsedBudget.budget;
+	}
+	if (obj.routing !== void 0) {
+		if (obj.routing && typeof obj.routing === "object" && !Array.isArray(obj.routing)) {
+			const routing = {};
+			for (const [rawCategory, rawPolicy] of Object.entries(obj.routing)) {
+				const category = rawCategory.trim();
+				if (category === "") {
+					errors.push("routing 的 category 键必须是非空字符串");
+					continue;
+				}
+				if (category === "__proto__" || category === "constructor" || category === "prototype") {
+					errors.push(`routing 不接受保留键 ${category}`);
+					continue;
+				}
+				const parsedPolicy = parseRoutingPolicy(rawPolicy, `routing.${category}`);
+				errors.push(...parsedPolicy.errors);
+				if (parsedPolicy.policy && Object.keys(parsedPolicy.policy).length > 0) routing[category] = parsedPolicy.policy;
+			}
+			if (Object.keys(routing).length > 0) config.routing = routing;
+		} else errors.push("routing 必须是 category → { model?, thinkingLevel?, usageBudget? } 对象");
 	}
 	if (obj.strictAudit !== void 0) {
 		if (typeof obj.strictAudit === "boolean") config.strictAudit = obj.strictAudit;
@@ -1686,6 +1766,27 @@ function resolveExecutorThinking(args) {
 	const explicit = args.perTask?.trim() || args.config.executorThinking?.trim();
 	if (explicit) return explicit;
 	return args.model ? lowestThinkingLevel(args.model) : void 0;
+}
+/**
+* 桶级路由解析（纯函数）：每个字段独立按
+*   per-task 显式 → routing[category] → 桶级默认 → 会话默认/模型最低档 取值。
+* 未配置 routing/model/usageBudget 时只透传 per-task 与既有默认，不改变旧行为。
+*/
+function resolveTaskRouting(args) {
+	const perTask = args.perTask ?? {};
+	const category = args.category?.trim();
+	const entry = category && args.config.routing && Object.hasOwn(args.config.routing, category) ? args.config.routing[category] : void 0;
+	const pickText = (...values) => {
+		for (const value of values) if (value !== void 0 && value.trim() !== "") return value;
+	};
+	const model = pickText(perTask.model, entry?.model, args.config.model, args.sessionModel);
+	const thinkingLevel = pickText(perTask.thinkingLevel, entry?.thinkingLevel, args.config.executorThinking)?.trim() ?? lowestThinkingLevel(findThinkingModel(args.catalog ?? [], model));
+	const usageBudget = perTask.usageBudget ?? entry?.usageBudget ?? args.config.usageBudget;
+	return {
+		...model !== void 0 ? { model } : {},
+		...thinkingLevel !== void 0 ? { thinkingLevel } : {},
+		...usageBudget !== void 0 ? { usageBudget } : {}
+	};
 }
 // src/audit/report-claims.ts
 /**
@@ -4179,11 +4280,25 @@ var TaskEngine = class {
 		}
 		const coordConfig = this.#coordinatorConfig?.();
 		const coordinator = coordConfig !== void 0 && coordConfig.enabled && this.#hostMode === "long-lived" ? snapshotOf(coordConfig) : void 0;
+		const routed = coordinator ? resolveTaskRouting({
+			perTask: {
+				model: rawInput.model,
+				thinkingLevel: rawInput.thinkingLevel,
+				usageBudget: rawInput.usageBudget
+			},
+			config: coordConfig,
+			category: rawInput.category,
+			sessionModel: this.#sessionModel?.(),
+			catalog: this.#thinkingCatalog?.() ?? []
+		}) : void 0;
+		const routedBudget = routed?.usageBudget ?? rawInput.usageBudget;
 		const input = {
 			...rawInput,
 			why: whyEnabled ? rawInput.why : void 0,
 			allowScripts,
-			...rawInput.usageBudget ? { usageBudget: { ...rawInput.usageBudget } } : {},
+			...routed?.model !== void 0 ? { model: routed.model } : {},
+			...routed?.thinkingLevel !== void 0 ? { thinkingLevel: routed.thinkingLevel } : {},
+			...routedBudget ? { usageBudget: { ...routedBudget } } : {},
 			...rawInput.dependsOn ? { dependsOn: [...new Set(rawInput.dependsOn)] } : {},
 			...coordinator ? { coordinator } : {},
 			...coordinator && rawInput.doneWhen ? { doneWhen: cloneDoneWhen(rawInput.doneWhen) } : {}
@@ -6891,8 +7006,105 @@ function bucketOf(record, reviewingIds) {
 		default: return "queued";
 	}
 }
+function timelineBucketOf(record, reviewingIds) {
+	if (record.status === "succeeded" || record.status === "canceled") return "done";
+	return bucketOf(record, reviewingIds);
+}
+/**
+* 按 TaskRecord.dependsOn 把本会话任务串成协调者时间线/树。
+* 父先于子；多父取最大深度；未知依赖进 missingDeps；环路标 cycle 并断边，不递归死循环。
+*/
+function buildCoordinatorTimeline(records, owner, reviewingIds = /* @__PURE__ */ new Set(), workflowSummary) {
+	const mine = records.filter((r) => isSessionRecord(r, owner));
+	const byId = new Map(mine.map((r) => [r.id, r]));
+	const drafts = /* @__PURE__ */ new Map();
+	for (const r of mine) {
+		const deps = Array.isArray(r.dependsOn) ? r.dependsOn : [];
+		const parents = [];
+		const missingDeps = [];
+		for (const dep of deps) {
+			if (typeof dep !== "string") continue;
+			if (byId.has(dep)) {
+				if (!parents.includes(dep)) parents.push(dep);
+			} else if (!missingDeps.includes(dep)) missingDeps.push(dep);
+		}
+		drafts.set(r.id, {
+			record: r,
+			parents,
+			missingDeps,
+			cycle: false,
+			depth: 0
+		});
+	}
+	const ordered = [];
+	const state = /* @__PURE__ */ new Map();
+	const visit = (id, stack) => {
+		const existing = state.get(id);
+		const draft = drafts.get(id);
+		if (existing === 2) return draft.depth;
+		if (existing === 1) {
+			const from = stack.indexOf(id);
+			for (const s of from >= 0 ? stack.slice(from) : [id]) drafts.get(s).cycle = true;
+			draft.cycle = true;
+			return draft.depth;
+		}
+		state.set(id, 1);
+		stack.push(id);
+		let depth = 0;
+		for (const parent of draft.parents) {
+			if (parent === id) {
+				draft.cycle = true;
+				continue;
+			}
+			if (state.get(parent) === 1) {
+				const from = stack.indexOf(parent);
+				for (const s of from >= 0 ? stack.slice(from) : [parent]) drafts.get(s).cycle = true;
+				draft.cycle = true;
+				continue;
+			}
+			const parentDepth = visit(parent, stack) + 1;
+			if (parentDepth > depth) depth = parentDepth;
+		}
+		draft.depth = depth;
+		stack.pop();
+		state.set(id, 2);
+		ordered.push(id);
+		return depth;
+	};
+	const roots = [...mine].sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || a.id.localeCompare(b.id));
+	for (const r of roots) if (!state.has(r.id)) visit(r.id, []);
+	return ordered.map((id) => {
+		const draft = drafts.get(id);
+		const r = draft.record;
+		const round = r.round ?? 1;
+		const bucket = timelineBucketOf(r, reviewingIds);
+		const wf = r.coordinator?.enabled === true && round === 1 ? workflowSummary?.(r) : void 0;
+		return {
+			taskId: r.id,
+			shortId: r.id.slice(0, 8),
+			title: firstLine(r.task),
+			status: r.status,
+			bucket,
+			round,
+			parents: draft.parents,
+			missingDeps: draft.missingDeps,
+			cycle: draft.cycle,
+			depth: draft.depth,
+			...wf ? { steps: {
+				done: wf.done,
+				total: wf.total
+			} } : {},
+			...wf?.workMs !== void 0 ? { workMs: wf.workMs } : {}
+		};
+	});
+}
 function projectBoard(records, owner, reviewingIds = /* @__PURE__ */ new Set(), workflowSummary, now = Date.now()) {
 	const mine = records.filter((r) => isSessionRecord(r, owner));
+	const summaryCache = /* @__PURE__ */ new Map();
+	const cachedSummary = workflowSummary ? (r) => {
+		if (!summaryCache.has(r.id)) summaryCache.set(r.id, workflowSummary(r));
+		return summaryCache.get(r.id);
+	} : void 0;
 	const doneRecords = mine.filter((r) => r.status === "succeeded" || r.status === "canceled").sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0) || a.id.localeCompare(b.id));
 	const last = doneRecords[0];
 	const lastDone = last ? {
@@ -6922,34 +7134,37 @@ function projectBoard(records, owner, reviewingIds = /* @__PURE__ */ new Set(), 
 		active: false
 	};
 	const byAge = (a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || a.id.localeCompare(b.id);
+	const rows = [...activeRecords].sort((a, b) => BUCKET_ORDER[bucketOf(a, reviewingIds)] - BUCKET_ORDER[bucketOf(b, reviewingIds)] || byAge(a, b)).map((r) => {
+		const bucket = bucketOf(r, reviewingIds);
+		counts[bucket] += 1;
+		const round = r.round ?? 1;
+		const wf = bucket === "running" && round === 1 && r.coordinator?.enabled === true ? cachedSummary?.(r) : void 0;
+		const statusHint = costHint(r) ?? ((bucket === "failed" || bucket === "paused") && r.stopReason ? r.stopReason : void 0);
+		return {
+			taskId: r.id,
+			shortId: r.id.slice(0, 8),
+			bucket,
+			round,
+			title: firstLine(r.task),
+			doneWhenCount: r.doneWhen?.length ?? 0,
+			...r.deliverable ? { deliverable: r.deliverable } : {},
+			...wf ? { steps: {
+				done: wf.done,
+				total: wf.total
+			} } : {},
+			...wf?.workMs !== void 0 ? { workMs: wf.workMs } : bucket === "running" && r.startedAt !== void 0 ? { workMs: Math.max(0, now - r.startedAt) } : {},
+			...bucket === "decision" ? { waitMs: Math.max(0, now - (r.finishedAt ?? r.startedAt ?? now)) } : {},
+			...statusHint ? { statusHint } : {}
+		};
+	});
+	const timeline = mine.some((r) => Array.isArray(r.dependsOn) && r.dependsOn.length > 0) ? buildCoordinatorTimeline(mine, owner, reviewingIds, cachedSummary) : void 0;
 	return {
-		rows: [...activeRecords].sort((a, b) => BUCKET_ORDER[bucketOf(a, reviewingIds)] - BUCKET_ORDER[bucketOf(b, reviewingIds)] || byAge(a, b)).map((r) => {
-			const bucket = bucketOf(r, reviewingIds);
-			counts[bucket] += 1;
-			const round = r.round ?? 1;
-			const wf = bucket === "running" && round === 1 && r.coordinator?.enabled === true ? workflowSummary?.(r) : void 0;
-			const statusHint = costHint(r) ?? ((bucket === "failed" || bucket === "paused") && r.stopReason ? r.stopReason : void 0);
-			return {
-				taskId: r.id,
-				shortId: r.id.slice(0, 8),
-				bucket,
-				round,
-				title: firstLine(r.task),
-				doneWhenCount: r.doneWhen?.length ?? 0,
-				...r.deliverable ? { deliverable: r.deliverable } : {},
-				...wf ? { steps: {
-					done: wf.done,
-					total: wf.total
-				} } : {},
-				...wf?.workMs !== void 0 ? { workMs: wf.workMs } : bucket === "running" && r.startedAt !== void 0 ? { workMs: Math.max(0, now - r.startedAt) } : {},
-				...bucket === "decision" ? { waitMs: Math.max(0, now - (r.finishedAt ?? r.startedAt ?? now)) } : {},
-				...statusHint ? { statusHint } : {}
-			};
-		}),
+		rows,
 		counts,
 		doneCount: doneRecords.length,
 		...lastDone ? { lastDone } : {},
-		active: true
+		active: true,
+		...timeline ? { timeline } : {}
 	};
 }
 function stepText(row, graphical) {
@@ -6983,6 +7198,15 @@ function rowLine(row, tier, width) {
 	const cost = row.bucket !== "failed" && row.bucket !== "paused" && row.statusHint ? `｜${row.statusHint}` : "";
 	return truncateToWidth(`${head}${meta} · ${row.title}${cost}${tail}`, width);
 }
+function timelineLine(node, width) {
+	const indent = node.depth > 0 ? `${"  ".repeat(Math.min(node.depth, 3))}↳ ` : "";
+	const label = BUCKET_LABEL[node.bucket];
+	const parents = node.parents.length > 0 ? ` ← ${node.parents.map((p) => `#${p.slice(0, 8)}`).join(",")}` : "";
+	const missing = node.missingDeps.length > 0 ? ` · 依赖未知 ${node.missingDeps.map((d) => `#${d.slice(0, 8)}`).join(",")}` : "";
+	const cycle = node.cycle ? " ↻循环" : "";
+	const steps = node.steps ? ` · 步骤 ${node.steps.done}/${node.steps.total}` : "";
+	return truncateToWidth(`${indent}${label} #${node.shortId}${steps} · ${node.title}${parents}${missing}${cycle}`, width);
+}
 /**
 * 把看板模型渲染成 ≤9 行字符串：常态 3–6 行；已完成折叠行固定占最后一行不被挤掉；
 * <48 列退化为单行汇总。返回空数组表示清屏。
@@ -7007,6 +7231,24 @@ function renderBoardLines(model, width) {
 		"running",
 		"queued"
 	].filter((b) => model.counts[b] > 0).map((b) => `${model.counts[b]} 项${BUCKET_LABEL[b].replace(/^\S+\s*/, "")}`).join(" · ")}`, safeWidth);
+	const doneLine = model.doneCount > 0 ? truncateToWidth(`✓ 已完成 ${model.doneCount} 项${model.lastDone ? `（最近 #${model.lastDone.shortId}${model.lastDone.workMs !== void 0 ? ` · 总耗时 ${formatDuration(model.lastDone.workMs)}` : ""}）` : ""} ▸`, safeWidth) : void 0;
+	if (model.timeline) {
+		const parentIds = new Set(model.timeline.flatMap((n) => n.parents));
+		const visible = model.timeline.filter((n) => n.bucket !== "done" || n.parents.length > 0 || parentIds.has(n.taskId));
+		if (1 + visible.length + (doneLine ? 1 : 0) <= 9) return [
+			header,
+			...visible.map((n) => timelineLine(n, safeWidth)),
+			...doneLine ? [doneLine] : []
+		];
+		const timelineBudget = 7;
+		const hiddenTimeline = visible.length - timelineBudget;
+		const lastTimeline = doneLine ? truncateToWidth(`${doneLine} · 另 ${hiddenTimeline} 项 ▸`, safeWidth) : truncateToWidth(`… 还有 ${hiddenTimeline} 项（/dispatch 查看）`, safeWidth);
+		return [
+			header,
+			...visible.slice(0, timelineBudget).map((n) => timelineLine(n, safeWidth)),
+			lastTimeline
+		];
+	}
 	const queued = model.rows.filter((r) => r.bucket === "queued");
 	const visibleRows = queued.length > 1 ? [...model.rows.filter((r) => r.bucket !== "queued"), {
 		taskId: queued[0].taskId,
@@ -7016,7 +7258,6 @@ function renderBoardLines(model, width) {
 		title: `${queued.length} 项等座位/依赖`,
 		doneWhenCount: 0
 	}] : model.rows;
-	const doneLine = model.doneCount > 0 ? truncateToWidth(`✓ 已完成 ${model.doneCount} 项${model.lastDone ? `（最近 #${model.lastDone.shortId}${model.lastDone.workMs !== void 0 ? ` · 总耗时 ${formatDuration(model.lastDone.workMs)}` : ""}）` : ""} ▸`, safeWidth) : void 0;
 	if (1 + visibleRows.length + (doneLine ? 1 : 0) <= 9) return [
 		header,
 		...visibleRows.map((r) => rowLine(r, tier, safeWidth)),

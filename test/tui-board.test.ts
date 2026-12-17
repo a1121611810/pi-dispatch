@@ -1304,3 +1304,188 @@ test("tui-board：rowLine 295 行 parts.length > 0 的排他边界经 reviewing 
   );
   assert.match(lines[1]!, /#d1 · 已等 0s · x/);
 });
+
+test("tui-board：协调者时间线按 dependsOn 链式串联（父→子、WorkflowSummary 步骤与待审/暂停状态）", () => {
+  const records = [
+    rec({
+      id: "aaaaaaaa-0001",
+      status: "running",
+      task: "根任务",
+      coordinator: COORD,
+      round: 1,
+      startedAt: 10,
+    }),
+    rec({
+      id: "bbbbbbbb-0002",
+      status: "awaiting_review",
+      task: "待审任务",
+      coordinator: COORD,
+      dependsOn: ["aaaaaaaa-0001"],
+      startedAt: 20,
+    }),
+    rec({
+      id: "cccccccc-0003",
+      status: "paused",
+      task: "暂停任务",
+      coordinator: COORD,
+      dependsOn: ["bbbbbbbb-0002"],
+      startedAt: 30,
+    }),
+    rec({ id: "dddddddd-0004", status: "queued", task: "等依赖", dependsOn: ["cccccccc-0003"] }),
+  ];
+  const model = projectBoard(
+    records,
+    OWNER,
+    new Set(),
+    (r) => (r.id === "aaaaaaaa-0001" ? { done: 1, total: 3, workMs: 5000 } : { done: 2, total: 4 }),
+    10_000,
+  );
+  const timeline = model.timeline;
+  assert.ok(timeline, "有 dependsOn 时产出时间线");
+  assert.deepEqual(
+    timeline.map((n) => n.taskId),
+    ["aaaaaaaa-0001", "bbbbbbbb-0002", "cccccccc-0003", "dddddddd-0004"],
+  );
+  assert.deepEqual(
+    timeline.map((n) => n.depth),
+    [0, 1, 2, 3],
+  );
+  assert.deepEqual(
+    timeline.map((n) => n.status),
+    ["running", "awaiting_review", "paused", "queued"],
+  );
+  assert.deepEqual(timeline[0]!.steps, { done: 1, total: 3 });
+  assert.deepEqual(timeline[1]!.steps, { done: 2, total: 4 }, "待审节点也带 workflow 进度");
+  assert.deepEqual(timeline[1]!.parents, ["aaaaaaaa-0001"]);
+  const lines = renderBoardLines(model, 120);
+  assert.match(lines[1]!, /^● 进行中 #aaaaaaaa · 步骤 1\/3 · 根任务$/, "根节点无缩进无父引用");
+  assert.match(lines[2]!, /^  ↳ ◇ 待你拍板 #bbbbbbbb · 步骤 2\/4 · 待审任务 ← #aaaaaaaa$/);
+  assert.match(lines[3]!, /^    ↳ Ⅱ 已暂停 #cccccccc · 步骤 2\/4 · 暂停任务 ← #bbbbbbbb$/);
+  assert.match(lines[4]!, /^      ↳ · 排队 #dddddddd · 等依赖 ← #cccccccc$/);
+  for (const line of lines) assert.ok(displayWidth(line) <= 120, `超宽：${line}`);
+});
+
+test("tui-board：时间线多父多子与无依赖时保持原看板投影", () => {
+  const multi = projectBoard(
+    [
+      rec({ id: "aaaaaaaa-0001", status: "running", task: "甲", startedAt: 1 }),
+      rec({ id: "bbbbbbbb-0002", status: "running", task: "乙", startedAt: 2 }),
+      rec({
+        id: "cccccccc-0003",
+        status: "queued",
+        task: "丙",
+        dependsOn: ["aaaaaaaa-0001", "bbbbbbbb-0002"],
+      }),
+      rec({ id: "dddddddd-0004", status: "queued", task: "丁", dependsOn: ["aaaaaaaa-0001"] }),
+      rec({
+        id: "eeeeeeee-0005",
+        status: "queued",
+        task: "戊",
+        dependsOn: ["aaaaaaaa-0001", "bbbbbbbb-0002"],
+      }),
+    ],
+    OWNER,
+  );
+  const timeline = multi.timeline!;
+  assert.deepEqual(
+    timeline.map((n) => n.taskId),
+    ["aaaaaaaa-0001", "bbbbbbbb-0002", "cccccccc-0003", "dddddddd-0004", "eeeeeeee-0005"],
+    "父先于子，根按 startedAt 排",
+  );
+  assert.deepEqual(timeline[2]!.parents, ["aaaaaaaa-0001", "bbbbbbbb-0002"], "多父全部保留");
+  assert.equal(timeline[2]!.depth, 1);
+  assert.deepEqual(timeline[3]!.parents, ["aaaaaaaa-0001"]);
+  assert.equal(timeline[3]!.depth, 1);
+  assert.equal(timeline[0]!.depth, 0);
+  const lines = renderBoardLines(multi, 120);
+  assert.ok(
+    lines.some((l) => l.includes("← #aaaaaaaa,#bbbbbbbb")),
+    "多父以逗号串出",
+  );
+  assert.ok(lines.some((l) => l.includes("← #aaaaaaaa") && !l.includes("#bbbbbbbb")));
+
+  // 无依赖（含显式空数组）：不产出 timeline，渲染与旧看板一致
+  const plain = projectBoard(
+    [
+      rec({ id: "p1", status: "running", task: "裸跑", startedAt: 1 }),
+      rec({ id: "p2", status: "queued", task: "空依赖", dependsOn: [] }),
+    ],
+    OWNER,
+  );
+  assert.equal(plain.timeline, undefined);
+  assert.equal("timeline" in plain, false);
+  const plainLines = renderBoardLines(plain, 100);
+  assert.ok(plainLines.every((l) => !l.includes("↳")));
+  assert.match(plainLines[1]!, /^● 进行中 #p1 · .*裸跑 → \/dispatch #p1$/);
+});
+
+test("tui-board：时间线未知依赖/断链/自依赖与循环依赖安全降级", () => {
+  const foreign = rec({ id: "foreign-0001", status: "running", task: "别家", startedAt: 1 });
+  const records = [
+    rec({
+      id: "aaaaaaaa-0001",
+      status: "running",
+      task: "环甲",
+      dependsOn: ["bbbbbbbb-0002"],
+      startedAt: 10,
+    }),
+    rec({
+      id: "bbbbbbbb-0002",
+      status: "paused",
+      task: "环乙",
+      dependsOn: ["aaaaaaaa-0001"],
+      startedAt: 20,
+    }),
+    rec({
+      id: "cccccccc-0003",
+      status: "running",
+      task: "断链",
+      dependsOn: ["ghost-dep-0001"],
+      startedAt: 30,
+    }),
+    rec({
+      id: "dddddddd-0004",
+      status: "running",
+      task: "自依赖",
+      dependsOn: ["dddddddd-0004"],
+      startedAt: 40,
+    }),
+    rec({
+      id: "eeeeeeee-0005",
+      status: "queued",
+      task: "跨会话依赖",
+      dependsOn: ["foreign-0001"],
+      startedAt: 50,
+    }),
+    { ...foreign, ownerPid: 9999 },
+  ];
+  const model = projectBoard(records, OWNER);
+  const timeline = model.timeline!;
+  assert.deepEqual(
+    timeline.map((n) => n.taskId).sort(),
+    ["aaaaaaaa-0001", "bbbbbbbb-0002", "cccccccc-0003", "dddddddd-0004", "eeeeeeee-0005"],
+    "循环/断链节点不丢也不重复，别家会话节点不混入",
+  );
+  const byId = new Map(timeline.map((n) => [n.taskId, n]));
+  assert.equal(byId.get("aaaaaaaa-0001")!.cycle, true);
+  assert.equal(byId.get("bbbbbbbb-0002")!.cycle, true);
+  assert.equal(byId.get("dddddddd-0004")!.cycle, true, "自依赖算环");
+  assert.equal(byId.get("cccccccc-0003")!.cycle, false);
+  assert.deepEqual(byId.get("cccccccc-0003")!.missingDeps, ["ghost-dep-0001"]);
+  assert.deepEqual(
+    byId.get("eeeeeeee-0005")!.missingDeps,
+    ["foreign-0001"],
+    "别家会话的 id 视为断链",
+  );
+  for (const node of timeline) assert.ok(Number.isFinite(node.depth) && node.depth >= 0);
+  const lines = renderBoardLines(model, 120);
+  assert.ok(lines.length <= 9, "时间线仍守 ≤9 行");
+  assert.ok(
+    lines.some((l) => l.includes("依赖未知 #ghost-de")),
+    "未知依赖显式标出",
+  );
+  assert.ok(
+    lines.some((l) => l.includes("↻循环")),
+    "环节点带循环标记",
+  );
+});

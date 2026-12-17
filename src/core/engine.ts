@@ -30,7 +30,7 @@ import {
   type ChildLaunchRequest,
   type ChildSpec,
 } from "./child.ts";
-import { resolveExecutorThinking, snapshotOf } from "./coordinator-policy.ts";
+import { resolveExecutorThinking, resolveTaskRouting, snapshotOf } from "./coordinator-policy.ts";
 import type { CoordinatorConfig, CoordinatorSnapshot } from "./coordinator-types.ts";
 import { cloneDoneWhen, unmetVerifyChecks } from "./done-when.ts";
 import { defaultGates, parseDepth, type Gate, rejection } from "./gates.ts";
@@ -774,12 +774,30 @@ export class TaskEngine {
     const coordinator: CoordinatorSnapshot | undefined = coordinatorEnabled
       ? snapshotOf(coordConfig!)
       : undefined;
+    // 桶级 routing：per-task 显式 → routing[category] → 桶级默认 → 会话默认/模型最低档。
+    // 只在协调者启用时解析；未配置 routing/model/usageBudget 时结果与旧行为逐字节一致。
+    const routed = coordinator
+      ? resolveTaskRouting({
+          perTask: {
+            model: rawInput.model,
+            thinkingLevel: rawInput.thinkingLevel,
+            usageBudget: rawInput.usageBudget,
+          },
+          config: coordConfig!,
+          category: rawInput.category,
+          sessionModel: this.#sessionModel?.(),
+          catalog: this.#thinkingCatalog?.() ?? [],
+        })
+      : undefined;
+    const routedBudget = routed?.usageBudget ?? rawInput.usageBudget;
     const input: DispatchInput = {
       ...rawInput,
       why: whyEnabled ? rawInput.why : undefined,
       allowScripts,
+      ...(routed?.model !== undefined ? { model: routed.model } : {}),
+      ...(routed?.thinkingLevel !== undefined ? { thinkingLevel: routed.thinkingLevel } : {}),
       // 预算在受理时钉死：克隆一份，排队期间调用方改参数不影响这一单。
-      ...(rawInput.usageBudget ? { usageBudget: { ...rawInput.usageBudget } } : {}),
+      ...(routedBudget ? { usageBudget: { ...routedBudget } } : {}),
       // 依赖也在受理时钉死（去重 + 克隆）：排队期间调用方改数组不影响这一单。
       ...(rawInput.dependsOn ? { dependsOn: [...new Set(rawInput.dependsOn)] } : {}),
       // 协调者快照在受理时钉死：之后 /coordinator 切换不追溯这一单。

@@ -8,6 +8,7 @@ import type { ChildHandle, ChildHost, ChildLaunchRequest } from "../src/core/chi
 import {
   DEFAULT_COORDINATOR_CONFIG,
   parseCoordinatorConfig,
+  resolveTaskRouting,
 } from "../src/core/coordinator-policy.ts";
 import { TaskEngine } from "../src/core/engine.ts";
 import { NotificationCenter, type TaskNotification } from "../src/core/notifications.ts";
@@ -78,6 +79,127 @@ test("配置解析：坏 JSON / 越界值回落默认且带错误", () => {
   const broken = parseCoordinatorConfig("not json");
   assert.equal(broken.config.enabled, true);
   assert.equal(broken.errors.length, 1);
+});
+
+test("配置解析：桶级 routing 按 category 解析 model/thinkingLevel/usageBudget，坏值报错不落", () => {
+  const parsed = parseCoordinatorConfig({
+    routing: {
+      code: {
+        model: "deepseek-flash",
+        thinkingLevel: " high ",
+        usageBudget: { maxUsd: 2, hardFactor: 2 },
+      },
+      review: { thinkingLevel: "low" },
+      bad: { model: "", thinkingLevel: 3, usageBudget: { maxUsd: -1 } },
+      empty: {},
+    },
+    model: " bucket-model ",
+    usageBudget: { maxTokens: 1000, hardGraceMs: 60000 },
+  });
+  assert.deepEqual(parsed.config.routing, {
+    code: {
+      model: "deepseek-flash",
+      thinkingLevel: "high",
+      usageBudget: { maxUsd: 2, hardFactor: 2 },
+    },
+    review: { thinkingLevel: "low" },
+  });
+  assert.equal(parsed.config.model, "bucket-model");
+  assert.deepEqual(parsed.config.usageBudget, { maxTokens: 1000, hardGraceMs: 60000 });
+  assert.ok(parsed.errors.some((e) => e.includes("routing.bad.model")));
+  assert.ok(parsed.errors.some((e) => e.includes("routing.bad.thinkingLevel")));
+  assert.ok(parsed.errors.some((e) => e.includes("routing.bad.usageBudget")));
+  const badShape = parseCoordinatorConfig({ routing: [] });
+  assert.equal(badShape.config.routing, undefined);
+  assert.ok(badShape.errors.some((e) => e.includes("routing 必须是")));
+  const reserved = parseCoordinatorConfig({ routing: { __proto__: { model: "x" } } });
+  assert.equal(reserved.config.routing, undefined);
+});
+
+test("routing：默认不写任何路由配置，未配置时解析形状逐字节不变", () => {
+  const parsed = parseCoordinatorConfig("{}");
+  assert.deepEqual(parsed.config, DEFAULT_COORDINATOR_CONFIG);
+  assert.deepEqual(parsed.errors, []);
+  assert.equal("routing" in parsed.config, false);
+  assert.equal("model" in parsed.config, false);
+  assert.equal("usageBudget" in parsed.config, false);
+});
+
+test("routing 解析序：per-task 显式 > routing[category] > 桶级默认 > 会话默认/模型最低档", () => {
+  const flash = {
+    provider: "deepseek",
+    id: "deepseek-flash",
+    reasoning: true,
+    thinkingLevelMap: {
+      high: "high",
+      low: "low",
+      max: "max",
+      medium: null,
+      minimal: null,
+      off: "none",
+      xhigh: null,
+    },
+  };
+  const config = {
+    ...DEFAULT_COORDINATOR_CONFIG,
+    model: "bucket-model",
+    executorThinking: "medium",
+    usageBudget: { maxUsd: 5 },
+    routing: {
+      code: { model: "route-model", thinkingLevel: "high", usageBudget: { maxTokens: 100 } },
+      review: { thinkingLevel: "low" },
+    },
+  };
+  assert.deepEqual(
+    resolveTaskRouting({
+      perTask: { model: "task-model", thinkingLevel: "max", usageBudget: { maxUsd: 1 } },
+      config,
+      category: "code",
+    }),
+    { model: "task-model", thinkingLevel: "max", usageBudget: { maxUsd: 1 } },
+    "per-task 显式压过 routing 与桶级",
+  );
+  assert.deepEqual(
+    resolveTaskRouting({ config, category: "code" }),
+    { model: "route-model", thinkingLevel: "high", usageBudget: { maxTokens: 100 } },
+    "routing[category] 覆盖桶级默认",
+  );
+  assert.deepEqual(
+    resolveTaskRouting({ config, category: "review" }),
+    { model: "bucket-model", thinkingLevel: "low", usageBudget: { maxUsd: 5 } },
+    "routing 条目缺字段 ⇒ 逐字段回落桶级默认",
+  );
+  assert.deepEqual(
+    resolveTaskRouting({ config, category: "docs" }),
+    { model: "bucket-model", thinkingLevel: "medium", usageBudget: { maxUsd: 5 } },
+    "未命中 category ⇒ 桶级默认",
+  );
+  assert.deepEqual(
+    resolveTaskRouting({
+      perTask: { thinkingLevel: "high" },
+      config: DEFAULT_COORDINATOR_CONFIG,
+      category: "code",
+      sessionModel: "deepseek/deepseek-flash",
+      catalog: [flash],
+    }),
+    { model: "deepseek/deepseek-flash", thinkingLevel: "high" },
+    "未配置 routing 时 per-task 档位不被最低档覆盖",
+  );
+  assert.deepEqual(
+    resolveTaskRouting({
+      config: DEFAULT_COORDINATOR_CONFIG,
+      category: "code",
+      sessionModel: "deepseek/deepseek-flash",
+      catalog: [flash],
+    }),
+    { model: "deepseek/deepseek-flash", thinkingLevel: "low" },
+    "全未配置 ⇒ 会话默认模型 + 模型最低思考档（C1 不破）",
+  );
+  assert.deepEqual(
+    resolveTaskRouting({ config, category: "toString" }),
+    { model: "bucket-model", thinkingLevel: "medium", usageBudget: { maxUsd: 5 } },
+    "原型键不当 routing 命中",
+  );
 });
 
 const planEvent = (seq: number) => ({
