@@ -1231,6 +1231,17 @@ function whyBlockOf(message) {
 	return /<pi-dispatch-why>([\s\S]*?)<\/pi-dispatch-why>/.exec(message ?? "")?.[1];
 }
 /**
+* 会话事件里第一条 user message 的 <pi-dispatch-why> 块（父方的 why）。
+* 离线面（会话审计 CLI）用：孩子会话的第一条人话就是父方拼的 user message，
+* 动机块在里面；别的会话没有这个块 ⇒ undefined（不判覆盖）。
+*/
+function parentWhyOf(events) {
+	for (const event of events) {
+		if (event.kind !== "message" || event.role !== "user") continue;
+		return whyBlockOf(event.text);
+	}
+}
+/**
 * 结构化报告里的可核对自述：trim、去空。
 * 判词链（deliverableFactsOf）与真值裁判（verdict-baseline）共用这一份口径——
 * 两处各写一份的话，一处改了另一处不变，判决和裁判就对不上。
@@ -3365,4 +3376,4 @@ function whyCoverageOf(why, report) {
 		missing
 	};
 }
-export { audit, bashExitCode, claimHit, claimsOfReport, collectReceipts, editPathOf, extractClaims, hasUnattributedFailure, nestedCallsIn, normalizeClaude, normalizeCodex, normalizeKimi, normalizeMinimax, normalizeOmp, normalizeOpencode, normalizePath, normalizePi, opencodeExitCode, ptcBashExitCode, ptcExitCode, ptcFailureReason, ptcNeverRan, ptcTextAbsent, reportClaims, reportWhyLines, toCommandClaim, unwrapShell, verdictOf, whyBlockOf, whyCoverageOf, whyLines, writePathOf };
+export { audit, bashExitCode, claimHit, claimsOfReport, collectReceipts, editPathOf, extractClaims, hasUnattributedFailure, nestedCallsIn, normalizeClaude, normalizeCodex, normalizeKimi, normalizeMinimax, normalizeOmp, normalizeOpencode, normalizePath, normalizePi, opencodeExitCode, parentWhyOf, ptcBashExitCode, ptcExitCode, ptcFailureReason, ptcNeverRan, ptcTextAbsent, reportClaims, reportWhyLines, toCommandClaim, unwrapShell, verdictOf, whyBlockOf, whyCoverageOf, whyLines, writePathOf };

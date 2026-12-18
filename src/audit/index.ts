@@ -3,6 +3,7 @@ export { audit, claimHit, collectReceipts, verdictOf } from "./verdict.ts";
 export { extractClaims, normalizePath } from "./claims.ts";
 export {
   claimsOfReport,
+  parentWhyOf,
   reportClaims,
   reportWhyLines,
   toCommandClaim,

@@ -1381,6 +1381,15 @@ const CASES: Breakpoint[] = [
     why: "why 开关两世界的覆盖句没了，关缝隙下孩子的 why 失去校准指令",
   },
   {
+    feature: "离线面：会话第一条 user message 里的 why 块要抠得到",
+    file: "src/audit/report-claims.ts",
+    from: "    return whyBlockOf(event.text);",
+    to: "    return undefined;",
+    test: "test/why-coverage.test.ts",
+    red: "离线面（会话审计 CLI 这条路）：第一条 user message 里的 why 块 → 同一个覆盖判定",
+    why: "父方的 why 抠不出来 ⇒ 离线面永远算不出覆盖，问漏答没漏答看不见",
+  },
+  {
     feature: "why 覆盖：抽取按行拆，空行不算",
     file: "src/audit/report-claims.ts",
     from: "    .filter((line) => line.length > 0);",

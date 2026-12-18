@@ -629,3 +629,31 @@ test("CLI：PTC 全部拿到退出码（uncheckedPtc=0）⇒ 不报「无可核�
     assert.ok(!parsed.notes.some((n) => n.includes("无可核对")), "全部拿到退出码时不该报未核对");
   });
 });
+
+test("CLI：孩子会话带 why 块 ⇒ 报 why 覆盖（问了几条、答了几条、未答第几条）", () => {
+  const lines = [
+    JSON.stringify({
+      type: "message",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: "干活\n<pi-dispatch-why>问一\n问二</pi-dispatch-why>" }],
+      },
+    }),
+    JSON.stringify({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "text",
+            text: '结论\n```json\n{"summary":"结论","why":"答一","assessment":"有一条限制"}\n```',
+          },
+        ],
+      },
+    }),
+  ];
+  withFixture(lines, (path) => {
+    const result = run([path, "--format", "pi-session"]);
+    assert.match(result.stdout, /why 覆盖：2 问，答了 1 问（未答第 2 条）/);
+  });
+});

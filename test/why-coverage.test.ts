@@ -10,9 +10,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { normalizePiSession } from "../src/audit/normalize-pi-session.ts";
-import { reportWhyLines, whyBlockOf, whyLines } from "../src/audit/report-claims.ts";
+import { parentWhyOf, reportWhyLines, whyBlockOf, whyLines } from "../src/audit/report-claims.ts";
+import type { SessionEvent } from "../src/audit/types.ts";
 import { duplicateCriteria, whyCoverageOf } from "../src/audit/verdict-core.ts";
+import { extractReportFromText } from "../src/core/child-contract.ts";
 import type { ChildReport } from "../src/core/delivery-types.ts";
 import { dupCriteriaHint, whyCoverageHint } from "../src/index.ts";
 
@@ -78,38 +79,26 @@ test("回执文案：覆盖与判据重复都点给父方看", () => {
   assert.match(dupCriteriaHint(["门禁全绿"]), /只留一处/);
 });
 
-test("离线面：从孩子会话的第一条 user message 里抠出父方的 why 并算覆盖", () => {
-  const lines = [
-    JSON.stringify({
-      type: "message",
-      message: {
-        role: "user",
-        content: [
-          {
-            type: "text",
-            text: "干活\n<pi-dispatch-why>问一\n问二</pi-dispatch-why>",
-          },
-        ],
-      },
-    }),
-    JSON.stringify({
-      type: "message",
-      message: {
-        role: "assistant",
-        content: [
-          {
-            type: "text",
-            text: '结论\n```json\n{"summary":"结论","why":"答一","assessment":"有一条限制"}\n```',
-          },
-        ],
-      },
-    }),
+test("离线面（会话审计 CLI 这条路）：第一条 user message 里的 why 块 → 同一个覆盖判定", () => {
+  // 离线面走归一化事件：父方的 why 在第一条 user message 里，
+  // 孩子的报告走共享的 extractReportFromText（不另写解析）。
+  const events: SessionEvent[] = [
+    {
+      kind: "message",
+      role: "user",
+      text: "干活\n<pi-dispatch-why>问一\n问二</pi-dispatch-why>",
+    },
   ];
-  const normalized = normalizePiSession(lines);
-  assert.equal(normalized.parentWhy, "问一\n问二");
-  assert.deepEqual(whyCoverageOf(normalized.parentWhy, normalized.claimsReport), {
+  const parentWhy = parentWhyOf(events);
+  assert.equal(parentWhy, "问一\n问二");
+  const child = extractReportFromText(
+    '结论\n```json\n{"summary":"结论","why":"答一","assessment":"有一条限制"}\n```',
+  ).report;
+  assert.deepEqual(whyCoverageOf(parentWhy, child), {
     questions: 2,
     answers: 1,
     missing: [2],
   });
+  // 没有 why 块（别的会话）⇒ 不判覆盖。
+  assert.equal(parentWhyOf([{ kind: "message", role: "user", text: "干活" }]), undefined);
 });

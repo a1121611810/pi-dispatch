@@ -17,10 +17,12 @@ import {
   normalizeOmp,
   normalizeOpencode,
   normalizePi,
+  parentWhyOf,
   whyCoverageOf,
 } from "../audit/index.ts";
 import type { AuditResult, ExtractedClaims, SessionEvent } from "../audit/index.ts";
 import { normalizePiSession } from "../audit/normalize-pi-session.ts";
+import { extractReportFromText } from "../core/child-contract.ts";
 import { childFailureOf, failureNote } from "../core/child-failure.ts";
 import type { ChildReport } from "../core/delivery-types.ts";
 import { readOpencodeSource } from "./opencode-source.ts";
@@ -303,10 +305,14 @@ async function main(argv: string[]): Promise<number> {
   }
 
   // why 覆盖判定：父方按行问了几个、孩子按行答了几条——与在线面同一份判定。
-  // 只有抠得到父方的 why、也抽得到孩子的结构化报告时才判：否则没有可对质的面。
-  const parentWhy = (normalized as { parentWhy?: string }).parentWhy;
-  if (parentWhy !== undefined && structured.claimsReport != null) {
-    const coverage = whyCoverageOf(parentWhy, structured.claimsReport);
+  // 父方的 why 从会话第一条 user message 里抠（孩子会话才有这个块）；
+  // 孩子的报告走共享的 extractReportFromText（不另写解析）。
+  // 两者缺一个就不判：没有可对质的面，不造结论。
+  const parentWhy = parentWhyOf(normalized.events);
+  const childReport =
+    structured.claimsReport ?? extractReportFromText(normalized.report ?? "").report;
+  if (parentWhy !== undefined && childReport != null) {
+    const coverage = whyCoverageOf(parentWhy, childReport);
     if (coverage) {
       const missing =
         coverage.missing.length > 0 ? `（未答第 ${coverage.missing.join("、")} 条）` : "";

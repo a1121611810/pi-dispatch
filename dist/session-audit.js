@@ -1236,6 +1236,17 @@ function whyBlockOf(message) {
 	return /<pi-dispatch-why>([\s\S]*?)<\/pi-dispatch-why>/.exec(message ?? "")?.[1];
 }
 /**
+* 会话事件里第一条 user message 的 <pi-dispatch-why> 块（父方的 why）。
+* 离线面（会话审计 CLI）用：孩子会话的第一条人话就是父方拼的 user message，
+* 动机块在里面；别的会话没有这个块 ⇒ undefined（不判覆盖）。
+*/
+function parentWhyOf(events) {
+	for (const event of events) {
+		if (event.kind !== "message" || event.role !== "user") continue;
+		return whyBlockOf(event.text);
+	}
+}
+/**
 * 结构化报告里的可核对自述：trim、去空。
 * 判词链（deliverableFactsOf）与真值裁判（verdict-baseline）共用这一份口径——
 * 两处各写一份的话，一处改了另一处不变，判决和裁判就对不上。
@@ -3489,7 +3500,6 @@ function normalizePiSession(lines) {
 	let cwd;
 	let seenUser = false;
 	let report = null;
-	let parentWhy;
 	for (const line of lines) {
 		if (line.trim() === "") continue;
 		let record;
@@ -3528,14 +3538,11 @@ function normalizePiSession(lines) {
 				text,
 				steer: true
 			});
-			else {
-				events.push({
-					kind: "message",
-					role: "user",
-					text
-				});
-				parentWhy = whyBlockOf(text);
-			}
+			else events.push({
+				kind: "message",
+				role: "user",
+				text
+			});
 			seenUser = true;
 			continue;
 		}
@@ -3615,9 +3622,7 @@ function normalizePiSession(lines) {
 		events,
 		trajectory,
 		report,
-		...parentWhy !== void 0 ? { parentWhy } : {},
 		claims: structuredReport === null ? null : claimsOfReport(structuredReport),
-		claimsReport: structuredReport,
 		parallelism: sawTurn ? {
 			dispatches: counts.dispatches,
 			soloWhileIdle: counts.soloWhileIdle,
@@ -4186,9 +4191,10 @@ async function main(argv) {
 		});
 		if (failure) result.notes.push(failureNote(failure));
 	}
-	const parentWhy = normalized.parentWhy;
-	if (parentWhy !== void 0 && structured.claimsReport != null) {
-		const coverage = whyCoverageOf(parentWhy, structured.claimsReport);
+	const parentWhy = parentWhyOf(normalized.events);
+	const childReport = structured.claimsReport ?? extractReportFromText(normalized.report ?? "").report;
+	if (parentWhy !== void 0 && childReport != null) {
+		const coverage = whyCoverageOf(parentWhy, childReport);
 		if (coverage) {
 			const missing = coverage.missing.length > 0 ? `（未答第 ${coverage.missing.join("、")} 条）` : "";
 			result.notes.push(`why 覆盖：${coverage.questions} 问，答了 ${coverage.answers} 问${missing}`);

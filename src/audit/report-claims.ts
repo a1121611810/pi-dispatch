@@ -10,7 +10,7 @@
 // 就被拒掉了——到这里的 ChildReport 已经过结构闸（summary 必须是非空字符串），
 // 拿不到结构化自述时 claimsOfReport 返回 null，调用方退回散文层并标低置信。
 import type { ChildReport } from "../core/delivery-types.ts";
-import type { CommandClaim, ExtractedClaims } from "./types.ts";
+import type { CommandClaim, ExtractedClaims, SessionEvent } from "./types.ts";
 
 /**
  * why 按行拆：空行不算。一行 = 父方的一个问题 / 孩子的一条回应。
@@ -37,6 +37,19 @@ export function reportWhyLines(report: ChildReport | null | undefined): string[]
 export function whyBlockOf(message: string | undefined): string | undefined {
   const match = /<pi-dispatch-why>([\s\S]*?)<\/pi-dispatch-why>/.exec(message ?? "");
   return match?.[1];
+}
+
+/**
+ * 会话事件里第一条 user message 的 <pi-dispatch-why> 块（父方的 why）。
+ * 离线面（会话审计 CLI）用：孩子会话的第一条人话就是父方拼的 user message，
+ * 动机块在里面；别的会话没有这个块 ⇒ undefined（不判覆盖）。
+ */
+export function parentWhyOf(events: readonly SessionEvent[]): string | undefined {
+  for (const event of events) {
+    if (event.kind !== "message" || event.role !== "user") continue;
+    return whyBlockOf(event.text);
+  }
+  return undefined;
 }
 
 /**

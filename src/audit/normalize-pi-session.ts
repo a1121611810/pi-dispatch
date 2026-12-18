@@ -19,13 +19,12 @@
 import * as nodePath from "node:path";
 
 import { extractReportFromText } from "../core/child-contract.ts";
-import type { ChildReport } from "../core/delivery-types.ts";
 import {
   createReceiptSink,
   UNLIMITED_LIMITS,
   type ReceiptSink,
 } from "../core/evidence/receipts.ts";
-import { claimsOfReport, whyBlockOf } from "./report-claims.ts";
+import { claimsOfReport } from "./report-claims.ts";
 import { outcomeOfExitCode, writtenPathOf, type SessionReceipts } from "./session-receipts.ts";
 import type { ExtractedClaims, SessionEvent } from "./types.ts";
 
@@ -50,14 +49,6 @@ export interface NormalizedPiSession {
    * 没有 ⇒ null（CLI 退回散文抽取，规则 1 的兜底档）。
    */
   claims: ExtractedClaims | null;
-  /** claims 的来源报告（判词链拿它的 assessment 走空转判据；claims 为 null 时它是 null） */
-  claimsReport: ChildReport | null;
-  /**
-   * 第一条 user message 里的 <pi-dispatch-why> 块（父方的 why）。
-   * 离线面据此算 why 覆盖判定——抽取走 report-claims.ts 的同一份拆行逻辑。
-   * 没有这个块（不是孩子会话 / 父方没给 why）⇒ undefined（不判覆盖）。
-   */
-  parentWhy?: string;
   /** 一条 dispatch:turn 都没有的历史会话 ⇒ null（「没记」不等于「没派」）。 */
   parallelism: PiSessionParallelism | null;
   malformed: number;
@@ -217,7 +208,6 @@ export function normalizePiSession(lines: Iterable<string>): NormalizedPiSession
   let cwd: string | undefined;
   let seenUser = false;
   let report: string | null = null;
-  let parentWhy: string | undefined;
 
   for (const line of lines) {
     if (line.trim() === "") continue;
@@ -258,11 +248,7 @@ export function normalizePiSession(lines: Iterable<string>): NormalizedPiSession
       if (text === "") continue;
       // 第一条人话是任务本身，其后都是转向（判词层用 steer 判「报告早于转向」）。
       if (seenUser) events.push({ kind: "message", role: "user", text, steer: true });
-      else {
-        events.push({ kind: "message", role: "user", text });
-        // 第一条人话里带 <pi-dispatch-why> ⇒ 这是孩子会话：父方的 why 就在里面。
-        parentWhy = whyBlockOf(text);
-      }
+      else events.push({ kind: "message", role: "user", text });
       seenUser = true;
       continue;
     }
@@ -350,9 +336,7 @@ export function normalizePiSession(lines: Iterable<string>): NormalizedPiSession
     events,
     trajectory,
     report,
-    ...(parentWhy !== undefined ? { parentWhy } : {}),
     claims: structuredReport === null ? null : claimsOfReport(structuredReport),
-    claimsReport: structuredReport,
     parallelism: sawTurn
       ? {
           dispatches: counts.dispatches,
