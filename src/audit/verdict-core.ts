@@ -268,6 +268,10 @@ export function deliverableNotesOf(record: DeliverableInput): string[] {
  * 孩子报告 why 段按行拆出 a 条回应，约定顺序对应（第 i 条回应回答第 i 个问题）。
  * 判法：a >= q ⇒ 答全；否则未答的是第 a+1 条到第 q 条（点名给父方）。
  * 没给 why ⇒ 不判（没有可对质的面，别造一个 0/0 的假结论）。
+ *
+ * **单行 why（q = 1）也不判**：单行没有「漏答第几条」这回事——孩子答一条就是答全，
+ * 判了只是恒真的噪音（实测默认路径上答全率 80%，那个覆盖判定是 q=1 便宜来的）。
+ * 覆盖判定只在父方确实按行提问（多行 why）时才有意义。
  * 纯函数：同一份 (why, report) 必得同一份结论——在线面与离线面共用这一份。
  */
 export function whyCoverageOf(
@@ -276,6 +280,7 @@ export function whyCoverageOf(
 ): WhyCoverage | undefined {
   const questions = whyLines(why).length;
   if (questions === 0) return undefined;
+  if (questions === 1) return undefined;
   const answers = reportWhyLines(report).length;
   const missing: number[] = [];
   for (let index = answers + 1; index <= questions; index += 1) missing.push(index);

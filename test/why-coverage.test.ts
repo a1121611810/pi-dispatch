@@ -2,7 +2,8 @@
 //
 // 这一份用例钉三件事：
 //   1 抽取只有一份（src/audit/report-claims.ts）：按行拆，空行不算，转义不改条数；
-//   2 判定只有一份（src/audit/verdict-core.ts 的 whyCoverageOf）：顺序对应 ⇒ 未答点名第几条；
+//   2 判定只有一份（src/audit/verdict-core.ts 的 whyCoverageOf）：**多行 why 才判覆盖**
+//     （单行 why 没有「漏答第几条」这回事 ⇒ 不判）；顺序对应 ⇒ 未答点名第几条；
 //   3 判据重复只记一笔、不拒单（verdict-core.ts 的 duplicateCriteria）。
 //
 // 离线面（会话审计 CLI）走同一份抽取与判定：这里用 normalizePiSession 钉住
@@ -46,11 +47,19 @@ test("覆盖判定：回应条数够（或多）就是答全", () => {
     answers: 2,
     missing: [],
   });
-  assert.deepEqual(whyCoverageOf("问一", report("答一\n答二\n答三")), {
-    questions: 1,
+  assert.deepEqual(whyCoverageOf("问一\n问二", report("答一\n答二\n答三")), {
+    questions: 2,
     answers: 3,
     missing: [],
   });
+});
+
+test("覆盖判定：单行 why 不判覆盖（q=1 没有「漏答第几条」）", () => {
+  // 甲方案：默认写法是一段 why ⇒ 覆盖判定只在父方确实按行提问时才有意义。
+  // 单行判了只是恒真的噪音（实测默认路径上答全率 80%，那是 q=1 便宜来的）。
+  assert.equal(whyCoverageOf("问一", report("答一")), undefined);
+  assert.equal(whyCoverageOf("问一", report("答一\n答二\n答三")), undefined);
+  assert.equal(whyCoverageOf("问一", report("")), undefined);
 });
 
 test("覆盖判定：没给 why 就不判（不造 0/0 的假结论）", () => {

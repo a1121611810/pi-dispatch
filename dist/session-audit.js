@@ -2785,9 +2785,9 @@ const SUBAGENT_CONTEXT_BLOCK = [
 const REPORT_CONTRACT_BLOCK = [
 	"<child-report-contract>",
 	`Prefer calling the child_report tool; else fenced JSON block at end:`,
-	"{\"summary\":\"\",\"why\":\"\",\"assessment\":\"\"} + optional \"findings\",\"files_touched\",\"verified\",\"usage\"; omit empty.",
+	"{\"summary\":\"\",\"why\":\"\",\"assessment\":\"\"} + optional \"findings\",\"files_touched\",\"verified\",\"usage\".",
 	"The report is a SUMMARY, NOT the deliverable; never hide the deliverable in JSON.",
-	"In three sections: summary=one sentence conclusion; why=why you conclude so (given <pi-dispatch-why> block, take it as input, one answer per line, same order; else task text); assessment=how it went (quality/problems/deviations/unverified).",
+	"In three sections: summary=one sentence; why=why you conclude (given <pi-dispatch-why> block, take it as input: multi-line => one per line in order; one paragraph => one paragraph of tradeoffs; else task text); assessment=how it went (quality/problems/deviations/unverified).",
 	"Goodhart: assessment names >=1 concrete problem/risk/limitation/recheck; uniformly positive = not delivered.",
 	"findings/files_touched/verified/usage: exact receipts, not prose. No .md reports.",
 	"</child-report-contract>"
@@ -3367,11 +3367,16 @@ function normalizePi(lines) {
 * 孩子报告 why 段按行拆出 a 条回应，约定顺序对应（第 i 条回应回答第 i 个问题）。
 * 判法：a >= q ⇒ 答全；否则未答的是第 a+1 条到第 q 条（点名给父方）。
 * 没给 why ⇒ 不判（没有可对质的面，别造一个 0/0 的假结论）。
+*
+* **单行 why（q = 1）也不判**：单行没有「漏答第几条」这回事——孩子答一条就是答全，
+* 判了只是恒真的噪音（实测默认路径上答全率 80%，那个覆盖判定是 q=1 便宜来的）。
+* 覆盖判定只在父方确实按行提问（多行 why）时才有意义。
 * 纯函数：同一份 (why, report) 必得同一份结论——在线面与离线面共用这一份。
 */
 function whyCoverageOf(why, report) {
 	const questions = whyLines(why).length;
 	if (questions === 0) return void 0;
+	if (questions === 1) return void 0;
 	const answers = reportWhyLines(report).length;
 	const missing = [];
 	for (let index = answers + 1; index <= questions; index += 1) missing.push(index);

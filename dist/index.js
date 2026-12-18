@@ -1284,19 +1284,20 @@ const CHILD_REPORT_TOOL_NAME = "child_report";
 const REPORT_CONTRACT_BLOCK = [
 	"<child-report-contract>",
 	`Prefer calling the ${CHILD_REPORT_TOOL_NAME} tool; else fenced JSON block at end:`,
-	"{\"summary\":\"\",\"why\":\"\",\"assessment\":\"\"} + optional \"findings\",\"files_touched\",\"verified\",\"usage\"; omit empty.",
+	"{\"summary\":\"\",\"why\":\"\",\"assessment\":\"\"} + optional \"findings\",\"files_touched\",\"verified\",\"usage\".",
 	"The report is a SUMMARY, NOT the deliverable; never hide the deliverable in JSON.",
-	"In three sections: summary=one sentence conclusion; why=why you conclude so (given <pi-dispatch-why> block, take it as input, one answer per line, same order; else task text); assessment=how it went (quality/problems/deviations/unverified).",
+	"In three sections: summary=one sentence; why=why you conclude (given <pi-dispatch-why> block, take it as input: multi-line => one per line in order; one paragraph => one paragraph of tradeoffs; else task text); assessment=how it went (quality/problems/deviations/unverified).",
 	"Goodhart: assessment names >=1 concrete problem/risk/limitation/recheck; uniformly positive = not delivered.",
 	"findings/files_touched/verified/usage: exact receipts, not prose. No .md reports.",
 	"</child-report-contract>"
 ].join("\n");
 /**
 * why 块前的说明（给孩子看）：说清两件事——why 是机器判不了的那一层，
-* 以及一行一条的对应约定（父方一行一个，孩子一行一条，顺序对应）。
+* 以及**默认写法是一段**：父方写了一段就按段作答（讲清取舍与被放弃的方案），
+* 别把一段拆成多行来凑；只有父方的 why 确实是多行时，才按行作答、一行一条、顺序对应。
 * 判据（机器能判的那一层）走 <pi-dispatch-done-when> 块，不塞进 why。
 */
-const WHY_BLOCK_HEADER = "父方按行提问（每行一个问题或一条判断），请按行作答、一行一条回应、顺序对应；why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。";
+const WHY_BLOCK_HEADER = "父方的 why 默认是一段：请讲清它真正想知道什么（通常是取舍：为什么按现在这样实现、放弃了哪些方案、理由是什么），别把一段拆成多行来凑；父方写了多行时才按行作答、一行一条回应、顺序对应。why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。";
 /** doneWhen 块的说明：这一块里的判据是机器能核对的（命令收据说了算）。 */
 const DONE_WHEN_BLOCK_HEADER = "以下判据可机器核对（逐条）：";
 /**
@@ -1578,11 +1579,16 @@ function deliverableVerdictOf(record) {
 * 孩子报告 why 段按行拆出 a 条回应，约定顺序对应（第 i 条回应回答第 i 个问题）。
 * 判法：a >= q ⇒ 答全；否则未答的是第 a+1 条到第 q 条（点名给父方）。
 * 没给 why ⇒ 不判（没有可对质的面，别造一个 0/0 的假结论）。
+*
+* **单行 why（q = 1）也不判**：单行没有「漏答第几条」这回事——孩子答一条就是答全，
+* 判了只是恒真的噪音（实测默认路径上答全率 80%，那个覆盖判定是 q=1 便宜来的）。
+* 覆盖判定只在父方确实按行提问（多行 why）时才有意义。
 * 纯函数：同一份 (why, report) 必得同一份结论——在线面与离线面共用这一份。
 */
 function whyCoverageOf(why, report) {
 	const questions = whyLines(why).length;
 	if (questions === 0) return void 0;
+	if (questions === 1) return void 0;
 	const answers = reportWhyLines(report).length;
 	const missing = [];
 	for (let index = answers + 1; index <= questions; index += 1) missing.push(index);
@@ -5313,15 +5319,15 @@ const CHILD_REPORT_SCHEMA = {
 	properties: {
 		summary: {
 			type: "string",
-			description: "one sentence conclusion"
+			description: "one sentence"
 		},
 		why: {
 			type: "string",
-			description: "why you conclude so"
+			description: "why you conclude"
 		},
 		assessment: {
 			type: "string",
-			description: "how it went; >=1 concrete issue"
+			description: "went; >=1 concrete issue"
 		},
 		findings: {
 			type: "array",
@@ -5342,7 +5348,7 @@ const CHILD_REPORT_SCHEMA = {
 		},
 		verified: {
 			type: "array",
-			description: "commands as run",
+			description: "commands run",
 			items: {
 				type: "object",
 				properties: {
@@ -6560,7 +6566,7 @@ const DISPATCH_TASK_SCHEMA = {
 		},
 		why: {
 			type: "string",
-			description: "为什么派它。**只写机器判不了的东西**：动机、意图、取舍空间、约束该落在哪一层。写法：一行一个（一个问题 / 一条判断），孩子按行答。能自动执行的规则别写这里——那该变成仓里的检查。会进子代理的提示词。不给 = 没给理由（不等于「理由被丢了」）。"
+			description: "为什么派它。**只写机器判不了的东西**：动机、意图、取舍空间、约束该落在哪一层。写法：**默认一段**——一段话讲清父方真正想知道什么（通常是取舍：为什么按现在这样实现、放弃了哪些方案、理由是什么）；只有确实要分项逐条回答时才按行写（每行一个问题 / 一条判断），孩子按行答。能自动执行的规则别写这里——那该变成仓里的检查。会进子代理的提示词。不给 = 没给理由（不等于「理由被丢了」）。"
 		},
 		doneWhen: {
 			type: "array",

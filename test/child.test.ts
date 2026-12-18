@@ -64,6 +64,7 @@ import {
   PLAYBOOK_BLOCK_HEADER,
   REPORT_CONTRACT_BLOCK,
   SUBAGENT_CONTEXT_BLOCK,
+  WHY_BLOCK_HEADER,
   WORKTREE_CONTRACT_BLOCK,
 } from "../src/core/child-contract.ts";
 import { pathMatches, scanCommand, spawnChild } from "../src/core/child.ts";
@@ -336,6 +337,27 @@ test("报告契约：三段分工 + 反话钉 + why 条件句", () => {
   assert.match(REPORT_CONTRACT_BLOCK, /not delivered/);
   assert.match(REPORT_CONTRACT_BLOCK, />=1 concrete problem\/risk\/limitation\/recheck/);
   assert.match(REPORT_CONTRACT_BLOCK, /<pi-dispatch-why> block, take it as input/);
+});
+
+test("报告契约：why 条件句写清「多行才逐行，一段讲一段」", () => {
+  // 甲方案：默认写法是一段 ⇒ 一段讲清取舍；只有父方写了多行才逐行对应。
+  assert.match(REPORT_CONTRACT_BLOCK, /multi-line => one per line in order/);
+  assert.match(REPORT_CONTRACT_BLOCK, /one paragraph => one paragraph of tradeoffs/);
+  // 旧口径（无条件逐行）不许留在契约里。
+  assert.doesNotMatch(REPORT_CONTRACT_BLOCK, /one answer per line/);
+});
+
+test("why 块说明：默认一段，多行才按行答", () => {
+  assert.match(WHY_BLOCK_HEADER, /默认是一段/);
+  assert.match(WHY_BLOCK_HEADER, /多行/);
+  assert.match(WHY_BLOCK_HEADER, /别把一段拆成多行/);
+  // 旧口径（无条件「父方按行提问」）不许留在说明里。
+  assert.doesNotMatch(WHY_BLOCK_HEADER, /父方按行提问/);
+});
+
+test("报告 schema：assessment 的说明要带 concrete（>=1 concrete issue）", () => {
+  const description = CHILD_REPORT_SCHEMA.properties.assessment.description;
+  assert.match(description, /concrete/);
 });
 
 test("契约预算：契约块 + 报告 schema JSON 不超过 1700 字符", () => {
@@ -2779,17 +2801,17 @@ const FROZEN_CONTEXT_BLOCK = [
 const FROZEN_REPORT_CONTRACT_BLOCK = [
   "<child-report-contract>",
   "Prefer calling the child_report tool; else fenced JSON block at end:",
-  '{"summary":"","why":"","assessment":""} + optional "findings","files_touched","verified","usage"; omit empty.',
+  '{"summary":"","why":"","assessment":""} + optional "findings","files_touched","verified","usage".',
   "The report is a SUMMARY, NOT the deliverable; never hide the deliverable in JSON.",
-  "In three sections: summary=one sentence conclusion; why=why you conclude so (given <pi-dispatch-why> block, take it as input, one answer per line, same order; else task text); assessment=how it went (quality/problems/deviations/unverified).",
+  "In three sections: summary=one sentence; why=why you conclude (given <pi-dispatch-why> block, take it as input: multi-line => one per line in order; one paragraph => one paragraph of tradeoffs; else task text); assessment=how it went (quality/problems/deviations/unverified).",
   "Goodhart: assessment names >=1 concrete problem/risk/limitation/recheck; uniformly positive = not delivered.",
   "findings/files_touched/verified/usage: exact receipts, not prose. No .md reports.",
   "</child-report-contract>",
 ].join("\n");
 
-/** 冻结：why 块前的说明（逐字节）——why 只装机器判不了的 + 一行一条的对应约定。 */
+/** 冻结：why 块前的说明（逐字节）——why 只装机器判不了的 + 默认一段、多行才逐行的对应约定。 */
 const FROZEN_WHY_BLOCK_HEADER =
-  "父方按行提问（每行一个问题或一条判断），请按行作答、一行一条回应、顺序对应；why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。";
+  "父方的 why 默认是一段：请讲清它真正想知道什么（通常是取舍：为什么按现在这样实现、放弃了哪些方案、理由是什么），别把一段拆成多行来凑；父方写了多行时才按行作答、一行一条回应、顺序对应。why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。";
 
 /** 冻结：恒定契约块（上下文 + 报告契约；中间没有理由段）。 */
 const FROZEN_APPEND_BLOCK = [FROZEN_CONTEXT_BLOCK, FROZEN_REPORT_CONTRACT_BLOCK].join("\n");

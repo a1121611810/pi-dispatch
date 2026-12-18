@@ -1531,7 +1531,7 @@ test("适配层：dispatch_task 的 execute 把 doneWhen 透传到孩子 user me
       message,
       [
         "干活",
-        "父方按行提问（每行一个问题或一条判断），请按行作答、一行一条回应、顺序对应；why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。\n<pi-dispatch-why>为什么</pi-dispatch-why>",
+        "父方的 why 默认是一段：请讲清它真正想知道什么（通常是取舍：为什么按现在这样实现、放弃了哪些方案、理由是什么），别把一段拆成多行来凑；父方写了多行时才按行作答、一行一条回应、顺序对应。why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。\n<pi-dispatch-why>为什么</pi-dispatch-why>",
         "<pi-dispatch-done-when>\n以下判据可机器核对（逐条）：\n- 门禁全绿｜验证：跑 pnpm test\n</pi-dispatch-done-when>",
       ].join("\n\n"),
       "execute 透传的 doneWhen 落到孩子 user message",
