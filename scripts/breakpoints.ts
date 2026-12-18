@@ -5211,6 +5211,15 @@ const CASES: Breakpoint[] = [
     why: "破坏点没长也不判红 ⇒ 纪律检查自己退化成建议",
   },
   {
+    feature: "纪律检查：测试按新增条目计，不按全量净差",
+    file: "scripts/discipline.ts",
+    from: '      .reduce((sum, f) => sum + countTestCases(addedLines(f.before, f.after).join("\\n")), 0);',
+    to: "      .reduce((sum, f) => sum + (countTestCases(f.after) - countTestCases(f.before)), 0);",
+    test: "test/discipline.test.ts",
+    red: "纪律检查：移除型改动删了旧测试与旧破坏点但新增了 ⇒ 0 error",
+    why: "改回全量净差 ⇒ 移除功能的提交删多增少，新增的测试被净差抵消而误报「测试没长」",
+  },
+  {
     feature: "纪律检查：纯注释差异不算行为变更",
     file: "scripts/discipline.ts",
     from: '    return { text: stripComments(out).replaceAll(/^[ \\t]*\\n/gm, ""), ok: true };',

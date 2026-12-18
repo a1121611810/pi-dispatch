@@ -86,6 +86,45 @@ test("纪律检查：src 行为变了 + 只加破坏点 ⇒ error（测试没长
   assert.match(errors[0]?.message ?? "", /测试没长/);
 });
 
+test("纪律检查：移除型改动删了旧测试与旧破坏点但新增了 ⇒ 0 error", () => {
+  const cs: ChangeSet = {
+    base: "HEAD",
+    files: [
+      change("src/core/x.ts", SRC_BEFORE, SRC_AFTER),
+      change(
+        "scripts/breakpoints.ts",
+        'const CASES = [\n  {\n    feature: "旧一",\n  },\n  {\n    feature: "旧二",\n  },\n];\n',
+        BP_AFTER,
+      ),
+      change("test/x.test.ts", 'test("旧一", () => {});\ntest("旧二", () => {});\n', TEST_AFTER),
+    ],
+  };
+  assert.deepEqual(errorsOf(cs), []);
+});
+
+test("纪律检查：纯删测试与破坏点没有新增 ⇒ 仍判 error", () => {
+  const cs: ChangeSet = {
+    base: "HEAD",
+    files: [
+      change("src/core/x.ts", SRC_BEFORE, SRC_AFTER),
+      change(
+        "scripts/breakpoints.ts",
+        'const CASES = [\n  {\n    feature: "旧一",\n  },\n  {\n    feature: "旧二",\n  },\n];\n',
+        'const CASES = [\n  {\n    feature: "旧一",\n  },\n];\n',
+      ),
+      change(
+        "test/x.test.ts",
+        'test("旧一", () => {});\ntest("旧二", () => {});\n',
+        'test("旧一", () => {});\n',
+      ),
+    ],
+  };
+  const errors = errorsOf(cs);
+  assert.equal(errors.length, 2);
+  assert.match(errors[0]?.message ?? "", /破坏点表没长/);
+  assert.match(errors[1]?.message ?? "", /测试没长/);
+});
+
 test("纪律检查：只有格式化差异 ⇒ 不算行为变更（pnpm fmt 不该逼人补测试）", () => {
   const cs: ChangeSet = {
     base: "HEAD",

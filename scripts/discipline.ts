@@ -158,18 +158,14 @@ export function checkDiscipline(
     if (before.text !== after.text) semantic = true;
   }
   if (semantic) {
-    const newBreakpoints = cs.files.reduce(
-      (sum, f) =>
-        sum +
-        (f.path === "scripts/breakpoints.ts"
-          ? countBreakpointEntries(f.after) - countBreakpointEntries(f.before)
-          : 0),
-      0,
-    );
+    const bpChange = cs.files.find((f) => f.path === "scripts/breakpoints.ts");
+    // 按新增条目计，不按全量净差：移除功能时删掉的旧条目远多于新增，净差会变负而误报。
+    const newBreakpoints = bpChange
+      ? countBreakpointEntries(addedLines(bpChange.before, bpChange.after).join("\n"))
+      : 0;
     const newTests = cs.files
       .filter((f) => f.path.startsWith("test/") && f.path.endsWith(".test.ts"))
-      .reduce((sum, f) => sum + (countTestCases(f.after) - countTestCases(f.before)), 0);
-    const bpChange = cs.files.find((f) => f.path === "scripts/breakpoints.ts");
+      .reduce((sum, f) => sum + countTestCases(addedLines(f.before, f.after).join("\n")), 0);
     const covered = bpChange
       ? uncoveredFilesFromDiff(addedLines(bpChange.before, bpChange.after))
       : [];
