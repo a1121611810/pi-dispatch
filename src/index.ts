@@ -231,7 +231,10 @@ const DISPATCH_TASK_SCHEMA = {
         "strict = 只给读工具（read/grep/find/ls），挡「改」不挡「读」——不是沙箱；lenient = 不收窄。默认 lenient。写错值会被拒（不会悄悄变宽松）。",
     },
     model: { type: "string", description: "覆盖子代理跑的模型。缺省继承会话模型。" },
-    thinkingLevel: { type: "string", description: "覆盖子代理的思考深度。" },
+    thinkingLevel: {
+      type: "string",
+      description: "覆盖子代理的思考深度。缺省取模型支持的最低思考档（模型不在目录里就不设档）。",
+    },
     timeoutMs: {
       type: "number",
       description: "最多跑多久（毫秒），超了收掉。缺省不设限（只靠卡住判定）。",

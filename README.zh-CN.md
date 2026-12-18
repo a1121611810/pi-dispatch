@@ -205,6 +205,8 @@ _包描述是 2026-11-26 对着上游文档核的。上游动得快，用之前�
 `timeoutMs`、`projectContext`、`allowScripts`、`isolation`、`blackboard`、`category`、
 `playbook`、`doneWhen`、`usageBudget`。
 
+`thinkingLevel` 覆盖子代理的思考深度。不传时引擎取该模型支持的最低思考档（例如 deepseek-flash 取 `low`）；模型不在目录里就不强加档位，沿用会话默认。显式传值时仍按目录校验，只降不升。
+
 ## 验收标准（`doneWhen`）
 
 `doneWhen` 传的是这一单「什么算做完」：逐条判据，每条可带一条验证它的命令。

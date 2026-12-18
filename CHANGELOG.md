@@ -11,6 +11,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and 
 - `dispatch_task` accepts `doneWhen`: a list of acceptance criteria, each with an optional `verify` command. The criteria are rendered into the child's user message as a `<pi-dispatch-done-when>` block, and the child's terminal notification reports each criterion's outcome, checked against the real command receipts the parent observed (exit codes, never the child's own summary): passed (`hit`), ran and failed (`failed`), never ran (`missing`), undecidable because receipts were truncated (`unknown`), or `manual` when no verify command was given. It reports facts only — no pass/fail ruling, no re-run, no review loop.
 - Terminal notifications wake an idle parent session: `deliver` sends with `triggerTurn` + `followUp` (queued behind the current turn when the parent is busy), and a 0 ms timer coalesces notifications raised in the same tick. `turn_end` stays as a fallback; a session cleanup marks the delivery closed so a late notification from a stopping engine no longer wakes the old session.
 
+#### Changed
+
+- `dispatch_task` without `thinkingLevel` now defaults to the lowest thinking level the child model supports (deepseek-flash ⇒ `low`) instead of leaving the session default, which pi clamped up to `high`. The receipt records `requested`/`effective` and says the level was picked by default; a model missing from the catalog still gets no suffix. An explicit `thinkingLevel` behaves as before.
+
 #### Removed
 
 - Coordinator mode is withdrawn in full: the coordinator protocol and state machine, workflow tree, review tools, the `/coordinator` command, the review bucket in the task list, and the coordinator-only TUI panel and caches are gone. Only the non-coordinator improvements from that line of work are kept: the `restore` command for restart recovery (0.8.3), the comment-only discipline fix (0.8.3), and terminal-notification wake-up (above).

@@ -34,6 +34,7 @@ import { effectiveModel } from "../src/core/model.ts";
 import {
   COST_ORDER,
   findThinkingModel,
+  lowestThinkingLevel,
   resolveThinkingLevel,
   supportedThinkingLevels,
   type ThinkingModelInfo,
@@ -68,6 +69,22 @@ const NO_REASONING: ThinkingModelInfo = {
   provider: "acme",
   id: "plain",
   reasoning: false,
+};
+
+/** 只支持 high 一档思考的模型。 */
+const ONLY_HIGH: ThinkingModelInfo = {
+  provider: "acme",
+  id: "only-high",
+  reasoning: true,
+  thinkingLevelMap: {
+    off: "none",
+    minimal: null,
+    low: null,
+    medium: null,
+    high: "high",
+    xhigh: null,
+    max: null,
+  },
 };
 
 test("思考档位：模型支持该档 ⇒ 原样发（不降级）", () => {
@@ -268,13 +285,30 @@ test("思考档位：只发 supported 里的档位 ⇒ pi 的 clamp 不会再改
   }
 });
 
-test("思考档位：没给档位 ⇒ 沿用会话默认（不擅自替父方降档）", () => {
+test("思考档位：默认档 = 模型最低支持思考档（lowestThinkingLevel）", () => {
+  assert.equal(lowestThinkingLevel(MAGPIE), "low", "deepseek-flash 类模型 ⇒ low（不是 off）");
+  assert.equal(lowestThinkingLevel(ONLY_HIGH), "high", "只支持 high ⇒ high");
+  assert.equal(lowestThinkingLevel(NO_REASONING), "off", "不支持思考 ⇒ off");
+  assert.equal(lowestThinkingLevel(undefined), undefined, "模型不在目录里 ⇒ 不猜");
+});
+
+test("思考档位：没给档位 ⇒ 默认取模型最低支持档并写进回执", () => {
   const result = resolveThinkingLevel({ model: MAGPIE });
-  assert.equal(result.effective, undefined);
-  assert.equal(result.adjusted, false);
-  assert.equal(result.requested, undefined);
+  assert.equal(result.requested, "low", "回执 requested = 默认生效档");
+  assert.equal(result.effective, "low", "默认档是模型最低支持思考档");
+  assert.equal(result.adjusted, false, "默认取档不算降级");
   assert.equal(result.modelKnown, true, "给了模型（已命中目录）⇒ 回执要说已认出来");
-  assert.equal(resolveThinkingLevel({}).modelKnown, false, "连模型都没给 ⇒ 不许自称已认出来");
+  assert.match(result.reason ?? "", /默认.*最低/);
+  const onlyHigh = resolveThinkingLevel({ model: ONLY_HIGH });
+  assert.equal(onlyHigh.effective, "high");
+  const plain = resolveThinkingLevel({ model: NO_REASONING });
+  assert.equal(plain.requested, "off");
+  assert.equal(plain.effective, "off");
+  const unknown = resolveThinkingLevel({});
+  assert.equal(unknown.effective, undefined, "连模型都没给 ⇒ 不强加后缀（不猜）");
+  assert.equal(unknown.requested, undefined);
+  assert.equal(unknown.adjusted, false);
+  assert.equal(unknown.modelKnown, false, "连模型都没给 ⇒ 不许自称已认出来");
 });
 
 test("思考档位：没给 model 时用会话模型查目录", () => {
@@ -286,10 +320,10 @@ test("思考档位：没给 model 时用会话模型查目录", () => {
   assert.equal(result.effective, "low", "查到了才能校验出 medium 不支持");
 });
 
-test("思考档位：空串当没给（不拼后缀）", () => {
+test("思考档位：空串当没给（走默认最低支持档）", () => {
   const result = resolveThinkingLevel({ requested: "  ", model: MAGPIE });
-  assert.equal(result.effective, undefined);
-  assert.equal(result.requested, undefined);
+  assert.equal(result.effective, "low");
+  assert.equal(result.requested, "low");
 });
 
 test("思考档位：supportedThinkingLevels 与 pi 口径一致（reasoning 假 ⇒ 只有 off）", () => {

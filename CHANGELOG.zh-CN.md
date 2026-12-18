@@ -12,6 +12,10 @@
 - `dispatch_task` 支持 `doneWhen`：逐条验收判据，每条可带一条 `verify` 验证命令。判据进孩子的 user message（`<pi-dispatch-done-when>` 块）；孩子交回来后，逐条核验结果随终态通知回报，拿**父方观测到的真实命令收据**（退出码）核对，不看孩子的自述：跑通（`hit`）、跑了但挂（`failed`）、没跑（`missing`）、收据被截断没法核（`unknown`），没给验证命令的判据报 `manual`。只报事实——不判 pass/fail，不重跑，不设审核循环。
 - 终态通知主动唤醒空闲父会话：`deliver` 用 `triggerTurn` + `followUp` 投递（父会话忙时排在当前回合之后），同拍推送用 0ms 定时器合并。`turn_end` 保留兜底；会话 cleanup 后把投递标记为已关，旧引擎关停期的迟到通知不再唤醒旧会话。
 
+#### 变更
+
+- `dispatch_task` 不传 `thinkingLevel` 时，默认取子代理模型支持的最低思考档（deepseek-flash ⇒ `low`），不再沿用会话默认（pi 会把它往上夹到 `high`）。回执照写 `requested`/`effective`，并说明这是默认取最低档；模型不在目录里仍不强加后缀。显式传 `thinkingLevel` 的行为不变。
+
 #### 移除
 
 - 协调者模式整体移除：协调者协议与状态机、workflow 树、复核工具、`/coordinator` 命令、任务列表里的待审分桶、协调者专用的 TUI 面板与缓存全部去掉。那条线上只保留与协调者无关的改进：重启恢复用的 `restore` 命令（0.8.3）、纪律检查忽略纯注释差异（0.8.3），以及上面的终态通知主动唤醒。

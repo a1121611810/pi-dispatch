@@ -38,6 +38,18 @@ export function supportedThinkingLevels(model: ThinkingModelInfo): string[] {
 }
 
 /**
+ * 模型最低支持思考档（未传 thinkingLevel 时的默认档）。
+ * 规则：支持的档位里过滤掉 off，取成本序最便宜的一档；没有非 off 档就取最低档
+ * （非思考模型 ⇒ off）；模型不在目录里 ⇒ undefined（不猜）。
+ */
+export function lowestThinkingLevel(model: ThinkingModelInfo | undefined): string | undefined {
+  if (!model) return undefined;
+  const supported = supportedThinkingLevels(model);
+  const thinking = supported.find((level) => level !== "off");
+  return thinking ?? supported[0] ?? undefined;
+}
+
+/**
  * 在目录里找模型：provider/id 精确命中；裸 id 唯一命中也算。
  * 命中不了（或裸 id 撞多个）⇒ undefined ⇒ 不校验、原样透传。
  */
@@ -77,7 +89,7 @@ function downgradeTarget(supported: readonly string[], requested: string): strin
 
 /**
  * 解析思考档位。
- * 请求档位没给 ⇒ 不拼后缀（沿用会话默认），不擅自替父方降档。
+ * 请求档位没给 ⇒ 默认取模型最低支持思考档（模型不在目录里 ⇒ 不猜、不强加后缀）。
  * 模型不在目录里 ⇒ 原样透传（modelKnown: false）。
  */
 export function resolveThinkingLevel(args: {
@@ -86,10 +98,27 @@ export function resolveThinkingLevel(args: {
 }): ThinkingReceipt {
   const requested = args.requested?.trim() || undefined;
   if (!requested) {
+    if (!args.model) {
+      return {
+        adjusted: false,
+        modelKnown: false,
+        reason: "模型不在目录里 ⇒ 不设默认档，沿用会话默认",
+      };
+    }
+    const effective = lowestThinkingLevel(args.model);
+    if (effective === undefined) {
+      return {
+        adjusted: false,
+        modelKnown: true,
+        reason: "该模型没有任何可用思考档 ⇒ 不设默认档",
+      };
+    }
     return {
+      requested: effective,
+      effective,
       adjusted: false,
-      modelKnown: args.model !== undefined,
-      reason: "没给档位 ⇒ 沿用会话默认",
+      modelKnown: true,
+      reason: `没给档位 ⇒ 默认取模型最低支持思考档 ${effective}`,
     };
   }
   const model = args.model;

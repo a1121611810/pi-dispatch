@@ -1055,7 +1055,8 @@ export class TaskEngine {
         suffix: string | undefined;
       }
     | undefined {
-    if (!input.thinkingLevel) return undefined;
+    // 没传 thinkingLevel：resolveThinkingLevel 按模型目录取最低支持思考档；
+    // 模型不在目录里 ⇒ effective undefined ⇒ 不拼后缀（不猜）。
     const model = effectiveModel({
       model: input.model,
       sessionModel: this.#sessionModel?.(),

@@ -3813,16 +3813,66 @@ test("引擎：thinking 降级进 argv（medium ⇒ --model test-vendor/group/ma
   await engine.shutdown();
 });
 
-test("引擎：不给档位 ⇒ argv 不带档位后缀", async () => {
+test("引擎：不给档位 ⇒ 默认取模型最低支持思考档（low）并写回执", async () => {
   const capture = captureSpawn({});
   const { engine } = freshEngine({
     spawn: capture.spawn,
     hostMode: "one-shot",
     thinkingCatalog: () => [MAGPIE],
   });
-  await engine.dispatch({ task: "干活", model: "test-vendor/group/main" });
+  const outcome = await engine.dispatch({ task: "干活", model: "test-vendor/group/main" });
   const argv = capture.argvs[0]!;
-  assert.equal(argv[argv.indexOf("--model") + 1], "test-vendor/group/main");
+  assert.equal(
+    argv[argv.indexOf("--model") + 1],
+    "test-vendor/group/main:low",
+    "未给档位 ⇒ 用模型最低支持思考档拼后缀",
+  );
+  const thinking = (
+    outcome as {
+      thinking?: { requested?: string; effective?: string; modelKnown?: boolean; reason?: string };
+    }
+  ).thinking;
+  assert.equal(thinking?.requested, "low");
+  assert.equal(thinking?.effective, "low");
+  assert.equal(thinking?.modelKnown, true);
+  assert.match(thinking?.reason ?? "", /默认.*最低/);
+  await engine.shutdown();
+});
+
+test("引擎：不给档位且模型不在目录里 ⇒ 不拼后缀（不猜）", async () => {
+  const capture = captureSpawn({});
+  const { engine } = freshEngine({
+    spawn: capture.spawn,
+    hostMode: "one-shot",
+    thinkingCatalog: () => [],
+  });
+  const outcome = await engine.dispatch({ task: "干活", model: "unknown/model" });
+  const argv = capture.argvs[0]!;
+  assert.equal(argv[argv.indexOf("--model") + 1], "unknown/model", "查不到模型 ⇒ 不强加默认档");
+  const thinking = (
+    outcome as { thinking?: { requested?: string; effective?: string; modelKnown?: boolean } }
+  ).thinking;
+  assert.equal(thinking?.effective, undefined);
+  assert.equal(thinking?.requested, undefined);
+  assert.equal(thinking?.modelKnown, false);
+  await engine.shutdown();
+});
+
+test("引擎：不给档位且模型不支持思考 ⇒ 不拼后缀（默认 off）", async () => {
+  const capture = captureSpawn({});
+  const { engine } = freshEngine({
+    spawn: capture.spawn,
+    hostMode: "one-shot",
+    thinkingCatalog: () => [PLAIN],
+  });
+  const outcome = await engine.dispatch({ task: "干活", model: "acme/plain" });
+  assert.equal(
+    (outcome as { thinking?: { requested?: string; effective?: string } }).thinking?.requested,
+    "off",
+  );
+  assert.equal((outcome as { thinking?: { effective?: string } }).thinking?.effective, "off");
+  const argv = capture.argvs[0]!;
+  assert.equal(argv[argv.indexOf("--model") + 1], "acme/plain", "非思考模型不拼 :off");
   await engine.shutdown();
 });
 

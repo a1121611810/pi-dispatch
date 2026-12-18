@@ -3153,8 +3153,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "模型不在目录里 ⇒ 未校验（resolveThinkingLevel）",
     file: "src/core/thinking.ts",
-    from: "      modelKnown: false,",
-    to: "      modelKnown: true,",
+    from: "      effective: requested,\n      adjusted: false,\n      modelKnown: false,",
+    to: "      effective: requested,\n      adjusted: false,\n      modelKnown: true,",
     test: "test/thinking.test.ts",
     red: "思考档位：模型不在目录里 ⇒ 原样透传并说明未校验",
     why: "没校验却报「已认出来」，父方误信实际档位",
@@ -3308,6 +3308,53 @@ const CASES: Breakpoint[] = [
     test: "test/thinking.test.ts",
     red: "思考档位：没给 model 时用会话模型查目录",
     why: "继承会话模型时查不到目录 ⇒ 不校验",
+  },
+  {
+    feature: "默认档取模型最低支持思考档（lowestThinkingLevel）",
+    file: "src/core/thinking.ts",
+    from: '  const thinking = supported.find((level) => level !== "off");\n  return thinking ?? supported[0] ?? undefined;',
+    to: '  const thinking = supported.find((level) => level !== "off");\n  return supported[0] ?? undefined;',
+    test: "test/thinking.test.ts",
+    red: "思考档位：默认档 = 模型最低支持思考档（lowestThinkingLevel）",
+    why: "默认档被 off 截胡，deepseek-flash 默认落回 off",
+  },
+  {
+    feature: "默认档写进回执（requested/effective/reason）",
+    file: "src/core/thinking.ts",
+    from:
+      "      requested: effective,\n" +
+      "      effective,\n" +
+      "      adjusted: false,\n" +
+      "      modelKnown: true,\n" +
+      "      reason: `没给档位 ⇒ 默认取模型最低支持思考档 ${effective}`,",
+    to:
+      "      effective,\n" +
+      "      adjusted: false,\n" +
+      "      modelKnown: true,\n" +
+      '      reason: "默认",',
+    test: "test/thinking.test.ts",
+    red: "思考档位：没给档位 ⇒ 默认取模型最低支持档并写进回执",
+    why: "默认档的回执缺 requested 或理由说不清是默认取最低档",
+  },
+  {
+    feature: "引擎未给档位也走默认档（#resolveThinking）",
+    file: "src/core/engine.ts",
+    from: "    const receipt = resolveThinkingLevel({ requested: input.thinkingLevel, model: found });",
+    to:
+      "    if (!input.thinkingLevel) return undefined;\n" +
+      "    const receipt = resolveThinkingLevel({ requested: input.thinkingLevel, model: found });",
+    test: "test/engine.test.ts",
+    red: "引擎：不给档位 ⇒ 默认取模型最低支持思考档（low）并写回执",
+    why: "旧早退回来了：未传档位不解析，默认档既不进 argv 也不写回执",
+  },
+  {
+    feature: "模型不在目录里 ⇒ 默认档不猜（lowestThinkingLevel）",
+    file: "src/core/thinking.ts",
+    from: "  if (!model) return undefined;",
+    to: '  if (!model) return "low";',
+    test: "test/thinking.test.ts",
+    red: "思考档位：默认档 = 模型最低支持思考档（lowestThinkingLevel）",
+    why: "查不到模型也猜 low，给不认识的模型强加后缀",
   },
   // ── 成本控制：前缀稳定化（§2.3） ────────────────────────────────────────
   {

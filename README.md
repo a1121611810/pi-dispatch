@@ -237,6 +237,11 @@ Optional `dispatch_task` parameters include `readOnly` (`strict` or `lenient`), 
 `thinkingLevel`, `timeoutMs`, `projectContext`, `allowScripts`, `isolation`, `blackboard`,
 `category`, `playbook`, `doneWhen`, and `usageBudget`.
 
+`thinkingLevel` sets the child's thinking depth. When omitted, the engine picks the lowest
+thinking level the child model supports (for example `low` on deepseek-flash); if the model is not
+in the catalog, no level is forced and the session default applies. An explicit `thinkingLevel`
+is still validated against the catalog and only downgraded, never upgraded.
+
 ## Acceptance criteria (`doneWhen`)
 
 `doneWhen` carries what "done" means for one dispatch: a list of criteria, each with an optional

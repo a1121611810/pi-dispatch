@@ -2891,6 +2891,16 @@ function supportedThinkingLevels(model) {
 	});
 }
 /**
+* 模型最低支持思考档（未传 thinkingLevel 时的默认档）。
+* 规则：支持的档位里过滤掉 off，取成本序最便宜的一档；没有非 off 档就取最低档
+* （非思考模型 ⇒ off）；模型不在目录里 ⇒ undefined（不猜）。
+*/
+function lowestThinkingLevel(model) {
+	if (!model) return void 0;
+	const supported = supportedThinkingLevels(model);
+	return supported.find((level) => level !== "off") ?? supported[0] ?? void 0;
+}
+/**
 * 在目录里找模型：provider/id 精确命中；裸 id 唯一命中也算。
 * 命中不了（或裸 id 撞多个）⇒ undefined ⇒ 不校验、原样透传。
 */
@@ -2922,16 +2932,31 @@ function downgradeTarget(supported, requested) {
 }
 /**
 * 解析思考档位。
-* 请求档位没给 ⇒ 不拼后缀（沿用会话默认），不擅自替父方降档。
+* 请求档位没给 ⇒ 默认取模型最低支持思考档（模型不在目录里 ⇒ 不猜、不强加后缀）。
 * 模型不在目录里 ⇒ 原样透传（modelKnown: false）。
 */
 function resolveThinkingLevel(args) {
 	const requested = args.requested?.trim() || void 0;
-	if (!requested) return {
-		adjusted: false,
-		modelKnown: args.model !== void 0,
-		reason: "没给档位 ⇒ 沿用会话默认"
-	};
+	if (!requested) {
+		if (!args.model) return {
+			adjusted: false,
+			modelKnown: false,
+			reason: "模型不在目录里 ⇒ 不设默认档，沿用会话默认"
+		};
+		const effective = lowestThinkingLevel(args.model);
+		if (effective === void 0) return {
+			adjusted: false,
+			modelKnown: true,
+			reason: "该模型没有任何可用思考档 ⇒ 不设默认档"
+		};
+		return {
+			requested: effective,
+			effective,
+			adjusted: false,
+			modelKnown: true,
+			reason: `没给档位 ⇒ 默认取模型最低支持思考档 ${effective}`
+		};
+	}
 	const model = args.model;
 	if (!model) return {
 		requested,
@@ -4268,7 +4293,6 @@ var TaskEngine = class {
 	* 返回两样：回执（给父方看）与 argv 后缀（真正发给孩子的档位）。
 	*/
 	#resolveThinking(input) {
-		if (!input.thinkingLevel) return void 0;
 		const model = effectiveModel({
 			model: input.model,
 			sessionModel: this.#sessionModel?.()
@@ -6503,7 +6527,7 @@ const DISPATCH_TASK_SCHEMA = {
 		},
 		thinkingLevel: {
 			type: "string",
-			description: "覆盖子代理的思考深度。"
+			description: "覆盖子代理的思考深度。缺省取模型支持的最低思考档（模型不在目录里就不设档）。"
 		},
 		timeoutMs: {
 			type: "number",
