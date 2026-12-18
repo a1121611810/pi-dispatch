@@ -13,6 +13,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and 
 
 #### Changed
 
+- The child contract block and the `child_report` tool schema descriptions are compressed to roughly half their former fixed prompt size (contract block + schema JSON: 3,270 → 1,699 characters). Every rule is preserved: the final message is the deliverable and the report is a summary, tool-first with a fenced JSON fallback, the three sections (`summary`/`why`/`assessment`) with the `<pi-dispatch-why>` anchor and the Goodhart pin, exact machine-checked receipts, and no report/summary `.md` files.
 - `dispatch_task` without `thinkingLevel` now defaults to the lowest thinking level the child model supports (deepseek-flash ⇒ `low`) instead of leaving the session default, which pi clamped up to `high`. The receipt records `requested`/`effective` and says the level was picked by default; a model missing from the catalog still gets no suffix. An explicit `thinkingLevel` behaves as before.
 
 #### Removed

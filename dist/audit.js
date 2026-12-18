@@ -2739,8 +2739,7 @@ function normalizeOpencode(lines) {
 /** 附加块：告诉子代理它是什么、交付物是什么。 */
 const SUBAGENT_CONTEXT_BLOCK = [
 	"<pi-dispatch-context>",
-	"你是被派出去的子代理：看不到父方的对话，你的最后一段话就是交付物。",
-	"你的最终消息就是父方读到的东西——把结论写在正文里，不要只放在 JSON 块里。",
+	"你是子代理，看不到父方对话；最后一条消息就是交付物。",
 	"</pi-dispatch-context>"
 ].join("\n");
 /**
@@ -2749,16 +2748,12 @@ const SUBAGENT_CONTEXT_BLOCK = [
 */
 const REPORT_CONTRACT_BLOCK = [
 	"<child-report-contract>",
-	`Before finishing, deliver a child report — preferably by calling the child_report tool (its schema fixes the shape); if that tool is not available, put a fenced JSON block at the very end of your final message:`,
-	"```json",
-	"{ \"summary\": \"one sentence conclusion\", \"why\": \"why you conclude so\", \"assessment\": \"how it actually went\", \"findings\": [{ \"what\": \"claim\", \"evidence\": \"where it comes from\" }], \"files_touched\": [\"relative/path\"], \"verified\": [{ \"command\": \"pnpm test\", \"exitCode\": 0 }], \"usage\": { \"input\": 0, \"output\": 0, \"cost\": 0, \"turns\": 0 } }",
-	"```",
-	"Rules: the report is a SUMMARY — it is NOT the deliverable. The deliverable is your prose answer, in exactly the format the task asked for; never hide the deliverable inside the JSON block.",
-	"The report judges in three sections. \"summary\" = what you concluded (one sentence). \"why\" = why you conclude so — if your instructions contained a <pi-dispatch-why> block, take it as input (answer the parent's actual motive); otherwise reason from the task text alone. \"assessment\" = how the work actually went — quality judgment, problems hit, deviations, what remains unverified; its main anchor is the same: the why block if you received one, else the task text.",
-	"Goodhart pin: \"assessment\" must name at least one concrete problem, risk, limitation, or thing to recheck. If it is uniformly positive, the parent treats the whole report as not delivered.",
-	"\"files_touched\", \"verified\" and \"usage\" are a receipt for the parent's machine cross-check, not prose — keep them exact: files you actually touched, checks you actually ran (commands exactly as run).",
-	"Do NOT write report/summary .md files — your final message is what the parent reads.",
-	"findings/files_touched/verified/usage may be omitted when empty.",
+	`Prefer calling the child_report tool; else fenced JSON block at end:`,
+	"{\"summary\":\"\",\"why\":\"\",\"assessment\":\"\"} + optional \"findings\",\"files_touched\",\"verified\",\"usage\"; omit empty.",
+	"The report is a SUMMARY, NOT the deliverable; never hide the deliverable in the JSON block.",
+	"In three sections: summary=one sentence conclusion; why=why you conclude so (given <pi-dispatch-why> block, take it as input; else task text); assessment=how it went (quality/problems/deviations/unverified).",
+	"Goodhart: assessment names >=1 concrete problem/risk/limitation/recheck; uniformly positive = not delivered.",
+	"findings/files_touched/verified/usage: exact receipts (files/commands), not prose. No report/summary .md files.",
 	"</child-report-contract>"
 ].join("\n");
 [

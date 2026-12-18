@@ -36,19 +36,14 @@ export const CHILD_REPORT_SCHEMA = {
   type: "object",
   properties: {
     summary: { type: "string", description: "one sentence conclusion" },
-    why: {
-      type: "string",
-      description:
-        "why you conclude so — take the <pi-dispatch-why> block as input if you received one, else reason from the task text",
-    },
+    why: { type: "string", description: "why you conclude so" },
     assessment: {
       type: "string",
-      description:
-        "how it actually went: quality judgment, problems hit, deviations, what remains unverified; must name at least one concrete problem/risk/limitation/recheck — uniformly positive is treated as not delivered",
+      description: "how it went; >=1 concrete issue",
     },
     findings: {
       type: "array",
-      description: "load-bearing evidence only; omit this field when empty",
+      description: "evidence",
       items: {
         type: "object",
         properties: { what: { type: "string" }, evidence: { type: "string" } },
@@ -57,13 +52,12 @@ export const CHILD_REPORT_SCHEMA = {
     },
     files_touched: {
       type: "array",
-      description: "relative paths you touched; omit this field when empty",
+      description: "paths",
       items: { type: "string" },
     },
     verified: {
       type: "array",
-      description:
-        "self-checks you ran before delivering (tests, typecheck, build); commands exactly as run; omit when none",
+      description: "commands as run",
       items: {
         type: "object",
         properties: {
@@ -75,7 +69,7 @@ export const CHILD_REPORT_SCHEMA = {
     },
     usage: {
       type: "object",
-      description: "omit this field when empty",
+      description: "counts",
       properties: {
         input: { type: "number" },
         output: { type: "number" },
