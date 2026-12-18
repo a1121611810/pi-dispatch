@@ -1133,6 +1133,98 @@ test("报告：非对象的 JSON 块不算报告", () => {
   assert.equal(channel, "none");
 });
 
+// ── 裸 JSON 报告（孩子交了报告却没加围栏） ─────────────────────────────────
+
+/** 真机样本：孩子交了完整 JSON 但没加围栏 ⇒ 围栏那条路收不到，报告整份丢掉。 */
+const BARE_REPORT_FIXTURE = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "fixtures", "bare-report.jsonl"),
+  "utf8",
+)
+  .split("\n")
+  .filter((line) => line.trim())
+  .map((line) => JSON.parse(line) as { runId: string; kind: string; text: string });
+
+test("报告：裸 JSON（没围栏）也能抠出来——交了就别丢", () => {
+  const text = `改完了。\n\n{"summary":"一句话结论","why":"因为","assessment":"有问题：缺真机","files_touched":["src/a.ts"]}`;
+  const { report, channel } = extractReportFromText(text);
+  assert.equal(channel, "prompt-json-bare");
+  assert.equal(report?.summary, "一句话结论");
+  assert.deepEqual(report?.files_touched, ["src/a.ts"]);
+});
+
+test("报告：有围栏就用围栏的（裸 JSON 不抢）", () => {
+  const text = '```json\n{"summary":"围栏的"}\n```\n\n{"summary":"裸的"}';
+  const { report, channel } = extractReportFromText(text);
+  assert.equal(channel, "prompt-json");
+  assert.equal(report?.summary, "围栏的");
+});
+
+test("报告：围栏块在但里面没报告 ⇒ 退裸 JSON（代码块里的 JSON 由两道闸挡）", () => {
+  // 孩子写了代码围栏 + 末尾一段裸 JSON：报告要拿到，不能因为「有围栏」就整段丢。
+  const text = '```js\n{"command":"pnpm test"}\n```\n\n{"summary":"裸的"}';
+  const { report, channel } = extractReportFromText(text);
+  assert.equal(channel, "prompt-json-bare");
+  assert.equal(report?.summary, "裸的");
+});
+
+test("报告：围栏块在但里面没报告、也没有裸 JSON ⇒ none", () => {
+  const text = "```json\n{ 这不是 JSON\n```\n\n正文而已。";
+  assert.equal(extractReportFromText(text).channel, "none");
+});
+
+test("报告：裸 JSON 没有 summary ⇒ none（不猜）", () => {
+  assert.equal(extractReportFromText('正文 {"files_touched":["a.ts"]}').channel, "none");
+});
+
+test("报告：最后一个平衡块坏了 ⇒ none（不回头捡更早的块）", () => {
+  assert.equal(extractReportFromText('{"summary":"早的"}\n\n{"foo":}').channel, "none");
+});
+
+test("报告：末尾没配平的大括号不算块（最后那个平衡块仍是报告）", () => {
+  const { report, channel } = extractReportFromText('{"summary":"早的"}\n\n{"summary":');
+  assert.equal(channel, "prompt-json-bare");
+  assert.equal(report?.summary, "早的");
+});
+
+test("报告：裸 JSON 里字符串带大括号也认得出来", () => {
+  const text = '{"summary":"改了 {a.ts} 这个文件"}';
+  assert.equal(extractReportFromText(text).report?.summary, "改了 {a.ts} 这个文件");
+});
+
+test("报告：裸 JSON 里的嵌套对象不单独当报告", () => {
+  const report = extractReportFromText('{"summary":"s","usage":{"input":1}}').report;
+  assert.equal(report?.summary, "s");
+  assert.deepEqual(report?.usage, { input: 1 });
+});
+
+test("报告：散文与代码片段不当报告", () => {
+  assert.equal(extractReportFromText("做完了，改了 src/a.ts。").channel, "none");
+  assert.equal(
+    extractReportFromText('例子：\n```js\n{"command":"pnpm test"}\n```\n改完了。').channel,
+    "none",
+  );
+});
+
+test("报告：真机样本——4 条没围栏的完整 JSON 现在取得到", () => {
+  const bare = BARE_REPORT_FIXTURE.filter((row) => row.kind === "bare-json");
+  assert.equal(bare.length, 4, "4 条真机样本");
+  for (const row of bare) {
+    const { report, channel } = extractReportFromText(row.text);
+    assert.equal(channel, "prompt-json-bare", row.runId);
+    assert.ok(report !== null && report.summary.length > 0, row.runId);
+  }
+});
+
+test("报告：真机样本——散文与代码片段不会被误当报告", () => {
+  const others = BARE_REPORT_FIXTURE.filter((row) => row.kind !== "bare-json");
+  assert.ok(others.length > 0, "样本里得有散文/代码片段那两类");
+  for (const row of others) {
+    const { report, channel } = extractReportFromText(row.text);
+    assert.equal(channel, "none", row.runId);
+    assert.equal(report, null, row.runId);
+  }
+});
+
 // ── 卡住判定 ──────────────────────────────────────────────────────────────
 
 test("卡住：静默超过阈值且没有在飞工具 ⇒ 卡住", () => {
