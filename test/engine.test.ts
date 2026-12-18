@@ -75,6 +75,7 @@ import { Storage } from "../src/core/storage.ts";
 import { processStartMs } from "../src/core/storage/probe.ts";
 import type { ThinkingModelInfo } from "../src/core/thinking.ts";
 import type { GitRunner } from "../src/core/worktree.ts";
+import { deliver } from "../src/index.ts";
 import { fakeChildHost } from "./helpers/child-host.ts";
 
 const GiB = 1024 * 1024 * 1024;
@@ -541,6 +542,50 @@ test("引擎：定终态时算 why 覆盖（父方按行问了几个、孩子答
     { questions: 3, answers: 2, missing: [3] },
     "终态通知带着覆盖判定走",
   );
+});
+
+test("引擎：单行 why ⇒ 不产覆盖判定（记录与回执都没有那一行）", async () => {
+  // 甲方案：默认写法是一段 why ⇒ 覆盖判定只在父方按行提问（多行）时才有意义。
+  // q=1 时：记录里不落覆盖判定、终态通知不带它、父方看到的回执文本里没有「why 覆盖」那一行。
+  const stream = [
+    '{"type":"message_end","message":{"role":"toolResult","toolName":"child_report","details":{"report":{"summary":"结论","why":"答一","assessment":"有一条限制"}}}}',
+  ].join("\n");
+  const registry = new TaskRegistry();
+  const nc = new NotificationCenter();
+  const ncText = new NotificationCenter();
+  nc.attach(registry as never);
+  ncText.attach(registry as never);
+  const { engine } = freshEngine({ registry, spawn: fakeSpawn({ stdout: stream }) });
+  const outcome = await engine.dispatch({ task: "干活", why: "为什么按现在这样实现" });
+  const taskId = (outcome as { taskId: string }).taskId;
+  await waitForStatus(registry, taskId, "succeeded");
+  assert.equal(registry.get(taskId)?.whyCoverage, undefined, "单行 why 不落覆盖判定");
+  assert.equal(nc.drain()[0]?.[0]?.whyCoverage, undefined, "终态通知也不带覆盖判定");
+  const sent: string[] = [];
+  deliver(
+    { sendMessage: (m: { content?: string }) => sent.push(m.content ?? "") } as never,
+    ncText,
+  );
+  assert.ok(!sent.join("\n").includes("why 覆盖"), "q=1 时回执不出现覆盖行");
+});
+
+test("引擎：多行 why ⇒ 回执里出现覆盖行（点名未答第几条）", async () => {
+  const stream = [
+    '{"type":"message_end","message":{"role":"toolResult","toolName":"child_report","details":{"report":{"summary":"结论","why":"答一\\n答二","assessment":"有一条限制"}}}}',
+  ].join("\n");
+  const registry = new TaskRegistry();
+  const ncText = new NotificationCenter();
+  ncText.attach(registry as never);
+  const { engine } = freshEngine({ registry, spawn: fakeSpawn({ stdout: stream }) });
+  const outcome = await engine.dispatch({ task: "干活", why: "问一\n问二\n问三" });
+  const taskId = (outcome as { taskId: string }).taskId;
+  await waitForStatus(registry, taskId, "succeeded");
+  const sent: string[] = [];
+  deliver(
+    { sendMessage: (m: { content?: string }) => sent.push(m.content ?? "") } as never,
+    ncText,
+  );
+  assert.match(sent.join("\n"), /why 覆盖：3 问，答了 2 问（未答第 3 条）/);
 });
 
 test("引擎：判据重复只记一笔，不拒单", async () => {

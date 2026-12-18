@@ -1417,6 +1417,15 @@ const CASES: Breakpoint[] = [
     why: "单行 why 也判覆盖 ⇒ 默认路径上恒真的噪音（实测答全率 80% 是 q=1 便宜来的）",
   },
   {
+    feature: "回执：q=1 时不出现「why 覆盖」那一行",
+    file: "src/index.ts",
+    from: '          n.whyCoverage ? whyCoverageHint(n.whyCoverage) : "",',
+    to: "          n.whyCoverage ? whyCoverageHint(n.whyCoverage) : whyCoverageHint({ questions: 1, answers: 1, missing: [] }),",
+    test: "test/engine.test.ts",
+    red: "引擎：单行 why ⇒ 不产覆盖判定（记录与回执都没有那一行）",
+    why: "单行 why 也被点名 ⇒ 父方收到恒真的覆盖行，以为「答全」是核对出来的结论",
+  },
+  {
     feature: "离线面：会话第一条 user message 里的 why 块要抠得到",
     file: "src/audit/report-claims.ts",
     from: "    return whyBlockOf(event.text);",
