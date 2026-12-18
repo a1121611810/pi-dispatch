@@ -231,7 +231,8 @@ pnpm baseline:verdict --compare <合并前 rows.jsonl> --compare <合并后 rows
   合并前 core 与基线工具各有一份本地拷贝（trim/去空/三态映射写得到处都是），现收敛为一。
 - **离线抽取**（normalizePi）：从 pi 的 JSONL 里抽 child_report，通道优先序与在线引擎
   finalize 完全相同：tool 通道（structuredContent > details.report > details）→
-  prompt-json fenced 块（extractReportFromText）；都抽不出 = null。
+  prompt-json fenced 块 → 没有任何围栏块时退 prompt-json-bare（extractReportFromText
+  的最后那个平衡 JSON 块）；都抽不出 = null。
 - **失败即弃，不猜不编**：解析层过不了结构闸（summary 必须是非空字符串）就是抽不出；
   CLI 退回散文层（confidence=low）。报告在但清单为空 ⇒ 空清单——结构化来源的零自述就是
   零自述（规则 1：不回头抽散文）。

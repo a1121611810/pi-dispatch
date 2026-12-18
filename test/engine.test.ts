@@ -914,6 +914,31 @@ test("引擎：报告通道 tool > prompt-json > none", async () => {
   assert.equal(neither.report, undefined);
 });
 
+test("引擎：裸 JSON 报告的通道是 prompt-json-bare（父方看得见是哪条通道）", async () => {
+  // 孩子交了完整 JSON 却没加围栏：报告要拿到，通道也要说清是哪条。
+  const bareText = ["改完了。", '{"summary":"裸的结论","usage":{"input":3}}'].join("\n");
+  const assistant = JSON.stringify({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: bareText }],
+      usage: { input: 11, output: 1 },
+    },
+  });
+  const { engine } = freshEngine({
+    spawn: fakeSpawn({ stdout: assistant, exitCode: 0 }),
+    hostMode: "one-shot",
+  });
+  const outcome = await engine.dispatch({ task: "干活" });
+  const result = outcome as {
+    status: string;
+    reportChannel: string;
+    report?: { summary?: string };
+  };
+  assert.equal(result.reportChannel, "prompt-json-bare");
+  assert.equal(result.report?.summary, "裸的结论");
+});
+
 test("引擎：自述改了文件、收据一个都对不上 ⇒ 结果带 deliveryUnverified", async () => {
   const stream = JSON.stringify({
     type: "message_end",

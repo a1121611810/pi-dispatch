@@ -2539,7 +2539,7 @@
       </div>
 
       <div class="card">
-        <h3>报告通道有三种，不要合并</h3>
+        <h3>报告通道有四种，不要合并</h3>
         <table style="margin: 0">
           <thead>
             <tr>
@@ -2554,7 +2554,14 @@
             </tr>
             <tr>
               <td><code>prompt-json</code></td>
-              <td>没调工具，在正文末尾写了 JSON 块</td>
+              <td>没调工具，在正文末尾写了 JSON 块（围栏）</td>
+            </tr>
+            <tr>
+              <td><code>prompt-json-bare</code></td>
+              <td>
+                没调工具、也没围栏，但正文末尾有一段完整 JSON（最后那个平衡块，能解析且 summary
+                非空）
+              </td>
             </tr>
             <tr>
               <td><code>none</code></td>

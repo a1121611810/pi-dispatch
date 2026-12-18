@@ -2770,26 +2770,94 @@ const REPORT_CONTRACT_BLOCK = [
 ].join("\n");
 [SUBAGENT_CONTEXT_BLOCK, REPORT_CONTRACT_BLOCK].join("\n");
 /**
-* prompt 通道：从最终文本抠最后一个 fenced JSON 块；解析失败或没有 = none。
-* 三种通道：tool / prompt-json / none——不要合并。
+* prompt 通道：从最终文本抠报告。
+*
+* 顺序：fenced JSON 块（现状，优先）→ 围栏里没解析出报告时，退「最后一条裸 JSON 对象」。
+* 孩子交了完整 JSON 却没加围栏时，围栏那条路收不到——报告整份丢掉，父方只看到「没交」。
+*
+* 围栏优先不变：围栏里有报告就用围栏的。裸 JSON 那一路看的是全文里最后一个外层 {...}
+* 平衡块（代码块里的 JSON 对象也在这条路上）——靠「能 parse + summary 非空」两道闸挡住
+* 工具参数与代码片段，不猜、不宽松匹配。
+*
+* 四种通道：tool / prompt-json / prompt-json-bare / none——不要合并。
 */
 function extractReportFromText(text) {
 	const blocks = [...text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)```/g)];
 	for (let i = blocks.length - 1; i >= 0; i--) {
 		const raw = blocks[i][1].trim();
 		if (!raw.startsWith("{")) continue;
-		try {
-			const parsed = JSON.parse(raw);
-			if (typeof parsed.summary === "string" && parsed.summary.length > 0) return {
-				report: normalizeReport(parsed),
-				channel: "prompt-json"
-			};
-		} catch {}
+		const parsed = parseReportJson(raw);
+		if (parsed) return {
+			report: parsed,
+			channel: "prompt-json"
+		};
 	}
-	return {
+	const bare = parseReportJson(lastOuterJsonBlock(text) ?? "");
+	return bare ? {
+		report: bare,
+		channel: "prompt-json-bare"
+	} : {
 		report: null,
 		channel: "none"
 	};
+}
+/** 报告 JSON 的结构闸：能 JSON.parse，且 summary 是非空字符串。 */
+function parseReportJson(raw) {
+	try {
+		const parsed = JSON.parse(raw);
+		if (typeof parsed.summary === "string" && parsed.summary.length > 0) return normalizeReport(parsed);
+	} catch {}
+	return null;
+}
+/**
+* 文本里最后一个**外层** {...} 块（嵌套的不单独算）。
+* 字符串字面量里的括号不算；没配平的 '{' 跳过（不吞掉后面的内容）。
+*/
+function lastOuterJsonBlock(text) {
+	let last = null;
+	let i = 0;
+	while (i < text.length) {
+		if (text[i] !== "{") {
+			i += 1;
+			continue;
+		}
+		const end = balancedEnd(text, i);
+		if (end < 0) {
+			i += 1;
+			continue;
+		}
+		last = text.slice(i, end + 1);
+		i = end + 1;
+	}
+	return last;
+}
+/** 从 start 处的 '{' 找配对的 '}'：字符串里的括号不算。找不到返回 -1。 */
+function balancedEnd(text, start) {
+	let depth = 0;
+	let inString = false;
+	let escaped = false;
+	for (let i = start; i < text.length; i++) {
+		const ch = text[i];
+		if (escaped) {
+			escaped = false;
+			continue;
+		}
+		if (inString) {
+			if (ch === "\\") escaped = true;
+			else if (ch === "\"") inString = false;
+			continue;
+		}
+		if (ch === "\"") {
+			inString = true;
+			continue;
+		}
+		if (ch === "{") depth += 1;
+		else if (ch === "}") {
+			depth -= 1;
+			if (depth === 0) return i;
+		}
+	}
+	return -1;
 }
 /** 报告散文段的上限：summary/why/assessment 各 2KB——report 本身是限字摘要，这是「有回执优先」档的前提。 */
 const REPORT_PROSE_MAX_CHARS = 2048;

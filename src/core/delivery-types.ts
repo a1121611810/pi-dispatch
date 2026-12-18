@@ -65,8 +65,11 @@ export type ChildDelivery = {
   toolCallsTruncated?: true;
 };
 
-/** 报告的到达通道。none = 什么都没交，要说出来，不要装成交了。 */
-export type ReportChannel = "tool" | "prompt-json" | "none";
+/**
+ * 报告的到达通道。none = 什么都没交，要说出来，不要装成交了。
+ * prompt-json-bare = 孩子交了裸 JSON（没加围栏）——报告是真的，只是没按契约的形状交。
+ */
+export type ReportChannel = "tool" | "prompt-json" | "prompt-json-bare" | "none";
 
 /**
  * 交付判词。退出码只说进程怎么了；这一列说交付有没有实测支撑，两件事分开记。

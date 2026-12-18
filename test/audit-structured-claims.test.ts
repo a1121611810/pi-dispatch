@@ -105,6 +105,17 @@ test("normalizePi：tool 通道缺席 ⇒ 退 prompt-json fenced 块", () => {
   assert.deepEqual(normalized.claims!.paths, ["src/app.ts"]);
 });
 
+test("normalizePi：tool 通道缺席 ⇒ 退裸 JSON（孩子交了报告但没加围栏）", () => {
+  const report = childReport({ files_touched: ["src/app.ts"] });
+  const normalized = normalizePi([
+    ...bashLines("pnpm test", 0),
+    assistantLine(`做完了。\n${JSON.stringify(report)}`),
+  ]);
+  assert.notEqual(normalized.claims, null);
+  assert.deepEqual(normalized.claims!.paths, ["src/app.ts"]);
+  assert.equal(normalized.claimsReport?.summary, "做完了");
+});
+
 test("normalizePi：两种通道都没有 ⇒ null（失败即弃，退回散文层）", () => {
   const normalized = normalizePi([...bashLines("pnpm test", 0), assistantLine("做完了")]);
   assert.equal(normalized.claims, null);
