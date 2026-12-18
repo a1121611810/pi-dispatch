@@ -114,6 +114,20 @@ export interface DoneWhenReport {
   checks: DoneWhenCheckResult[];
 }
 
+/**
+ * why 覆盖判定的事实：父方按行提了几个问题、孩子按行答了几条、没答的是第几条。
+ * 约定顺序对应——第 i 条回应回答第 i 个问题。同一份 (why, report) 必得同一份结论
+ * （判定在 src/audit/verdict-core.ts，在线面与离线面共用）。
+ */
+export interface WhyCoverage {
+  /** 父方 why 按行拆出来的问题条数 */
+  questions: number;
+  /** 孩子报告 why 段按行拆出来的回应条数 */
+  answers: number;
+  /** 未答的问题序号（1 起；空 = 答全） */
+  missing: number[];
+}
+
 /** 孩子交回的结构化报告。三段式：summary=是什么，why=为什么，assessment=怎么样；后两段是判断，findings 是证据，files_touched/usage 是回执。 */
 export interface ChildReport {
   summary: string;

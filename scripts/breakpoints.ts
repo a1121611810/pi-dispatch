@@ -1381,10 +1381,109 @@ const CASES: Breakpoint[] = [
     why: "why 开关两世界的覆盖句没了，关缝隙下孩子的 why 失去校准指令",
   },
   {
+    feature: "报告契约：why 的条件句（多行才逐行；一段讲一段）",
+    file: "src/core/child-contract.ts",
+    from: "multi-line => one per line in order",
+    to: "always answer one paragraph",
+    test: "test/child.test.ts",
+    red: "报告契约：why 条件句写清「多行才逐行，一段讲一段」",
+    why: "条件句丢了 ⇒ 孩子把多行 why 也合并成一段，父方点名的漏答看不出来（实验臂 B/C 的教训）",
+  },
+  {
+    feature: "why 块说明：默认一段（多行才按行答）",
+    file: "src/core/child-contract.ts",
+    from: "父方的 why 默认是一段",
+    to: "父方的 why 写法不限",
+    test: "test/child.test.ts",
+    red: "why 块说明：默认一段，多行才按行答",
+    why: "默认写法不再是一段 ⇒ 孩子把一段 why 拆成多行来凑，覆盖判定被误启用（q>=2 才判）",
+  },
+  {
+    feature: "报告 schema：assessment 的说明要带 concrete",
+    file: "src/host/pi-protocol.ts",
+    from: '      description: "went; >=1 concrete issue",',
+    to: '      description: "went; >=1 issue",',
+    test: "test/child.test.ts",
+    red: "报告 schema：assessment 的说明要带 concrete（>=1 concrete issue）",
+    why: "schema 说明丢了 concrete ⇒ 空洞自评又被算成交付",
+  },
+  {
+    feature: "why 覆盖：单行 why 不判（q=1 没有「漏答第几条」）",
+    file: "src/audit/verdict-core.ts",
+    from: "  if (questions === 1) return undefined;",
+    to: "  if (questions === 1 && report === undefined) return undefined;",
+    test: "test/why-coverage.test.ts",
+    red: "覆盖判定：单行 why 不判覆盖（q=1 没有「漏答第几条」）",
+    why: "单行 why 也判覆盖 ⇒ 默认路径上恒真的噪音（实测答全率 80% 是 q=1 便宜来的）",
+  },
+  {
+    feature: "回执：q=1 时不出现「why 覆盖」那一行",
+    file: "src/index.ts",
+    from: '          n.whyCoverage ? whyCoverageHint(n.whyCoverage) : "",',
+    to: "          n.whyCoverage ? whyCoverageHint(n.whyCoverage) : whyCoverageHint({ questions: 1, answers: 1, missing: [] }),",
+    test: "test/engine.test.ts",
+    red: "引擎：单行 why ⇒ 不产覆盖判定（记录与回执都没有那一行）",
+    why: "单行 why 也被点名 ⇒ 父方收到恒真的覆盖行，以为「答全」是核对出来的结论",
+  },
+  {
+    feature: "离线面：会话第一条 user message 里的 why 块要抠得到",
+    file: "src/audit/report-claims.ts",
+    from: "    return whyBlockOf(event.text);",
+    to: "    return undefined;",
+    test: "test/why-coverage.test.ts",
+    red: "离线面（会话审计 CLI 这条路）：第一条 user message 里的 why 块 → 同一个覆盖判定",
+    why: "父方的 why 抠不出来 ⇒ 离线面永远算不出覆盖，问漏答没漏答看不见",
+  },
+  {
+    feature: "why 覆盖：抽取按行拆，空行不算",
+    file: "src/audit/report-claims.ts",
+    from: "    .filter((line) => line.length > 0);",
+    to: "    .filter(() => true);",
+    test: "test/why-coverage.test.ts",
+    red: "抽取：why 按行拆，空行不算",
+    why: "空行被当成一行 ⇒ 问题条数虚高，未答的点名全错",
+  },
+  {
+    feature: "why 覆盖：回应少于问题时点名缺的是第几条",
+    file: "src/audit/verdict-core.ts",
+    from: "  for (let index = answers + 1; index <= questions; index += 1) missing.push(index);",
+    to: "  for (let index = answers + 1; index <= 0; index += 1) missing.push(index);",
+    test: "test/why-coverage.test.ts",
+    red: "覆盖判定：回应少于问题时点名缺的是第几条",
+    why: "未答的问题不被点名 ⇒ 父方看不出孩子漏答了哪一条",
+  },
+  {
+    feature: "判据重复：既在 why 又在 done_when 的判据要记一笔",
+    file: "src/audit/verdict-core.ts",
+    from: "    if (lines.some((line) => line.includes(key))) out.push(check.criterion);",
+    to: "    if (lines.some(() => false)) out.push(check.criterion);",
+    test: "test/why-coverage.test.ts",
+    red: "判据重复：既在 why 又在 done_when 的判据要记一笔（不拒单）",
+    why: "重复判据不再提示 ⇒ 父方两边都写，判据还是被当两遍",
+  },
+  {
+    feature: "引擎：定终态时把 why 覆盖判定落进记录",
+    file: "src/core/engine.ts",
+    from: "    const whyCoverage = whyCoverageOf(input.why, report);",
+    to: "    const whyCoverage = undefined;",
+    test: "test/engine.test.ts",
+    red: "引擎：定终态时算 why 覆盖（父方按行问了几个、孩子答了几条）",
+    why: "覆盖判定没算 ⇒ 父方看不出孩子漏答了哪一条",
+  },
+  {
+    feature: "引擎：受理时记下判据重复（不拒单）",
+    file: "src/core/engine.ts",
+    from: "    const dupCriteria = duplicateCriteria(input.why, input.doneWhen ?? []);",
+    to: "    const dupCriteria: string[] = [];",
+    test: "test/engine.test.ts",
+    red: "引擎：判据重复只记一笔，不拒单",
+    why: "判据重复不再提示 ⇒ 父方两边都写，判据还是被当两遍",
+  },
+  {
     feature: "契约块 + 报告 schema JSON 预算（<=1700 字符）",
     file: "src/host/pi-protocol.ts",
-    from: '    summary: { type: "string", description: "one sentence conclusion" },',
-    to: '    summary: { type: "string", description: "one sentence conclusion" + " x".repeat(100) },',
+    from: '    summary: { type: "string", description: "one sentence" },',
+    to: '    summary: { type: "string", description: "one sentence" + " x".repeat(100) },',
     test: "test/child.test.ts",
     red: "契约预算：契约块 + 报告 schema JSON 不超过 1700 字符",
     redKeyword: "超过 1700 字符预算",
@@ -3379,7 +3478,10 @@ const CASES: Breakpoint[] = [
   {
     feature: "why 进 user message（buildUserMessage）",
     file: "src/core/child-contract.ts",
-    from: '    options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",',
+    from:
+      "    options.why\n" +
+      "      ? `${WHY_BLOCK_HEADER}\\n<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>`\n" +
+      '      : "",',
     to: '    "",',
     test: "test/child.test.ts",
     red: "拼命令：why 进 user message",
@@ -3399,17 +3501,21 @@ const CASES: Breakpoint[] = [
     file: "src/core/child-contract.ts",
     from:
       "    options.task,\n" +
-      '    options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",\n' +
+      "    options.why\n" +
+      "      ? `${WHY_BLOCK_HEADER}\\n<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>`\n" +
+      '      : "",\n' +
       "    options.doneWhen && options.doneWhen.length > 0\n" +
-      '      ? `<pi-dispatch-done-when>\\n${options.doneWhen.map((check) => `- ${escapeXmlText(doneWhenLine(check))}`).join("\\n")}\\n</pi-dispatch-done-when>`\n' +
+      '      ? `<pi-dispatch-done-when>\\n${DONE_WHEN_BLOCK_HEADER}\\n${options.doneWhen.map((check) => `- ${escapeXmlText(doneWhenLine(check))}`).join("\\n")}\\n</pi-dispatch-done-when>`\n' +
       '      : "",\n' +
       '    options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : "",',
     to:
       "    options.task,\n" +
       '    options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : "",\n' +
-      '    options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",\n' +
+      "    options.why\n" +
+      "      ? `${WHY_BLOCK_HEADER}\\n<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>`\n" +
+      '      : "",\n' +
       "    options.doneWhen && options.doneWhen.length > 0\n" +
-      '      ? `<pi-dispatch-done-when>\\n${options.doneWhen.map((check) => `- ${escapeXmlText(doneWhenLine(check))}`).join("\\n")}\\n</pi-dispatch-done-when>`\n' +
+      '      ? `<pi-dispatch-done-when>\\n${DONE_WHEN_BLOCK_HEADER}\\n${options.doneWhen.map((check) => `- ${escapeXmlText(doneWhenLine(check))}`).join("\\n")}\\n</pi-dispatch-done-when>`\n' +
       '      : "",',
     test: "test/child.test.ts",
     red: "拼命令：user message 的顺序是 任务 → why → 隔离契约",
@@ -3445,8 +3551,14 @@ const CASES: Breakpoint[] = [
   {
     feature: "理由里的 XML 实体被转义（buildUserMessage）",
     file: "src/core/child-contract.ts",
-    from: '    options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",',
-    to: '    options.why ? `<pi-dispatch-why>${options.why}</pi-dispatch-why>` : "",',
+    from:
+      "    options.why\n" +
+      "      ? `${WHY_BLOCK_HEADER}\\n<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>`\n" +
+      '      : "",',
+    to:
+      "    options.why\n" +
+      "      ? `${WHY_BLOCK_HEADER}\\n<pi-dispatch-why>${options.why}</pi-dispatch-why>`\n" +
+      '      : "",',
     test: "test/child.test.ts",
     red: "拼命令：理由里的 XML 实体被转义（不会伪造标签）",
     why: "why 里的 </pi-dispatch-why> 能伪造块边界",

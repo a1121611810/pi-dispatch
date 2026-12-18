@@ -30,13 +30,25 @@ export const CHILD_REPORT_TOOL_NAME = "child_report";
 export const REPORT_CONTRACT_BLOCK = [
   "<child-report-contract>",
   `Prefer calling the ${CHILD_REPORT_TOOL_NAME} tool; else fenced JSON block at end:`,
-  '{"summary":"","why":"","assessment":""} + optional "findings","files_touched","verified","usage"; omit empty.',
-  "The report is a SUMMARY, NOT the deliverable; never hide the deliverable in the JSON block.",
-  "In three sections: summary=one sentence conclusion; why=why you conclude so (given <pi-dispatch-why> block, take it as input; else task text); assessment=how it went (quality/problems/deviations/unverified).",
+  '{"summary":"","why":"","assessment":""} + optional "findings","files_touched","verified","usage".',
+  "The report is a SUMMARY, NOT the deliverable; never hide the deliverable in JSON.",
+  "In three sections: summary=one sentence; why=why you conclude (given <pi-dispatch-why> block, take it as input: multi-line => one per line in order; one paragraph => one paragraph of tradeoffs; else task text); assessment=how it went (quality/problems/deviations/unverified).",
   "Goodhart: assessment names >=1 concrete problem/risk/limitation/recheck; uniformly positive = not delivered.",
-  "findings/files_touched/verified/usage: exact receipts (files/commands), not prose. No report/summary .md files.",
+  "findings/files_touched/verified/usage: exact receipts, not prose. No .md reports.",
   "</child-report-contract>",
 ].join("\n");
+
+/**
+ * why 块前的说明（给孩子看）：说清两件事——why 是机器判不了的那一层，
+ * 以及**默认写法是一段**：父方写了一段就按段作答（讲清取舍与被放弃的方案），
+ * 别把一段拆成多行来凑；只有父方的 why 确实是多行时，才按行作答、一行一条、顺序对应。
+ * 判据（机器能判的那一层）走 <pi-dispatch-done-when> 块，不塞进 why。
+ */
+export const WHY_BLOCK_HEADER =
+  "父方的 why 默认是一段：请讲清它真正想知道什么（通常是取舍：为什么按现在这样实现、放弃了哪些方案、理由是什么），别把一段拆成多行来凑；父方写了多行时才按行作答、一行一条回应、顺序对应。why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。";
+
+/** doneWhen 块的说明：这一块里的判据是机器能核对的（命令收据说了算）。 */
+export const DONE_WHEN_BLOCK_HEADER = "以下判据可机器核对（逐条）：";
 
 /**
  * 工具通道的入参形状——与契约块里的 JSON 例子一一对应。
@@ -85,9 +97,11 @@ export function buildUserMessage(options: {
       ? `<pi-dispatch-playbook>\n${PLAYBOOK_BLOCK_HEADER}\n${escapeXmlText(options.playbook)}\n</pi-dispatch-playbook>`
       : "",
     options.task,
-    options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",
+    options.why
+      ? `${WHY_BLOCK_HEADER}\n<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>`
+      : "",
     options.doneWhen && options.doneWhen.length > 0
-      ? `<pi-dispatch-done-when>\n${options.doneWhen.map((check) => `- ${escapeXmlText(doneWhenLine(check))}`).join("\n")}\n</pi-dispatch-done-when>`
+      ? `<pi-dispatch-done-when>\n${DONE_WHEN_BLOCK_HEADER}\n${options.doneWhen.map((check) => `- ${escapeXmlText(doneWhenLine(check))}`).join("\n")}\n</pi-dispatch-done-when>`
       : "",
     options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : "",
   ]

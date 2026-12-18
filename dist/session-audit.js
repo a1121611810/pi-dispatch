@@ -1216,6 +1216,37 @@ function audit(events, report, opts = {}) {
 }
 // src/audit/report-claims.ts
 /**
+* why 按行拆：空行不算。一行 = 父方的一个问题 / 孩子的一条回应。
+* 拆行只有这一份——在线面（引擎定终态）与离线面（会话审计 CLI）都走它，
+* 两边对同一段文本必得同一个条数。
+*/
+function whyLines(text) {
+	if (text === void 0) return [];
+	return text.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+}
+/** 孩子报告的 why 段 → 回应条数（孩子答了几条）。 */
+function reportWhyLines(report) {
+	return whyLines(report?.why);
+}
+/**
+* user message 里的 <pi-dispatch-why> 块 → 父方的 why 原文（离线面用）。
+* 块里的正文是转义过的（& < > 变成实体），但转义不改行数 ⇒ 条数与在线面一致。
+*/
+function whyBlockOf(message) {
+	return /<pi-dispatch-why>([\s\S]*?)<\/pi-dispatch-why>/.exec(message ?? "")?.[1];
+}
+/**
+* 会话事件里第一条 user message 的 <pi-dispatch-why> 块（父方的 why）。
+* 离线面（会话审计 CLI）用：孩子会话的第一条人话就是父方拼的 user message，
+* 动机块在里面；别的会话没有这个块 ⇒ undefined（不判覆盖）。
+*/
+function parentWhyOf(events) {
+	for (const event of events) {
+		if (event.kind !== "message" || event.role !== "user") continue;
+		return whyBlockOf(event.text);
+	}
+}
+/**
 * 结构化报告里的可核对自述：trim、去空。
 * 判词链（deliverableFactsOf）与真值裁判（verdict-baseline）共用这一份口径——
 * 两处各写一份的话，一处改了另一处不变，判决和裁判就对不上。
@@ -2754,11 +2785,11 @@ const SUBAGENT_CONTEXT_BLOCK = [
 const REPORT_CONTRACT_BLOCK = [
 	"<child-report-contract>",
 	`Prefer calling the child_report tool; else fenced JSON block at end:`,
-	"{\"summary\":\"\",\"why\":\"\",\"assessment\":\"\"} + optional \"findings\",\"files_touched\",\"verified\",\"usage\"; omit empty.",
-	"The report is a SUMMARY, NOT the deliverable; never hide the deliverable in the JSON block.",
-	"In three sections: summary=one sentence conclusion; why=why you conclude so (given <pi-dispatch-why> block, take it as input; else task text); assessment=how it went (quality/problems/deviations/unverified).",
+	"{\"summary\":\"\",\"why\":\"\",\"assessment\":\"\"} + optional \"findings\",\"files_touched\",\"verified\",\"usage\".",
+	"The report is a SUMMARY, NOT the deliverable; never hide the deliverable in JSON.",
+	"In three sections: summary=one sentence; why=why you conclude (given <pi-dispatch-why> block, take it as input: multi-line => one per line in order; one paragraph => one paragraph of tradeoffs; else task text); assessment=how it went (quality/problems/deviations/unverified).",
 	"Goodhart: assessment names >=1 concrete problem/risk/limitation/recheck; uniformly positive = not delivered.",
-	"findings/files_touched/verified/usage: exact receipts (files/commands), not prose. No report/summary .md files.",
+	"findings/files_touched/verified/usage: exact receipts, not prose. No .md reports.",
 	"</child-report-contract>"
 ].join("\n");
 [
@@ -3328,6 +3359,31 @@ function normalizePi(lines) {
 		commandsTruncated: parsed.delivery.commandsTruncated === true,
 		toolCallsTruncated: parsed.delivery.toolCallsTruncated === true,
 		...parsed.runError !== void 0 ? { runError: parsed.runError } : {}
+	};
+}
+// src/audit/verdict-core.ts
+/**
+* why 覆盖判定：**可复算**的一条对照——父方 why 按行拆出 q 个问题，
+* 孩子报告 why 段按行拆出 a 条回应，约定顺序对应（第 i 条回应回答第 i 个问题）。
+* 判法：a >= q ⇒ 答全；否则未答的是第 a+1 条到第 q 条（点名给父方）。
+* 没给 why ⇒ 不判（没有可对质的面，别造一个 0/0 的假结论）。
+*
+* **单行 why（q = 1）也不判**：单行没有「漏答第几条」这回事——孩子答一条就是答全，
+* 判了只是恒真的噪音（实测默认路径上答全率 80%，那个覆盖判定是 q=1 便宜来的）。
+* 覆盖判定只在父方确实按行提问（多行 why）时才有意义。
+* 纯函数：同一份 (why, report) 必得同一份结论——在线面与离线面共用这一份。
+*/
+function whyCoverageOf(why, report) {
+	const questions = whyLines(why).length;
+	if (questions === 0) return void 0;
+	if (questions === 1) return void 0;
+	const answers = reportWhyLines(report).length;
+	const missing = [];
+	for (let index = answers + 1; index <= questions; index += 1) missing.push(index);
+	return {
+		questions,
+		answers,
+		missing
 	};
 }
 // src/audit/session-receipts.ts
@@ -4139,6 +4195,15 @@ async function main(argv) {
 			didWork: events.filter((event) => event.kind !== "meta").length > 0 || (normalized.report ?? "") !== ""
 		});
 		if (failure) result.notes.push(failureNote(failure));
+	}
+	const parentWhy = parentWhyOf(normalized.events);
+	const childReport = structured.claimsReport ?? extractReportFromText(normalized.report ?? "").report;
+	if (parentWhy !== void 0 && childReport != null) {
+		const coverage = whyCoverageOf(parentWhy, childReport);
+		if (coverage) {
+			const missing = coverage.missing.length > 0 ? `（未答第 ${coverage.missing.join("、")} 条）` : "";
+			result.notes.push(`why 覆盖：${coverage.questions} 问，答了 ${coverage.answers} 问${missing}`);
+		}
 	}
 	const malformed = normalized.malformed ?? 0;
 	if (malformed > 0) result.notes.push(`${malformed} 行读不了（坏 JSON 或不是记录）`);

@@ -11,6 +11,7 @@ import type {
   Deliverable,
   DoneWhenReport,
   ReportChannel,
+  WhyCoverage,
 } from "./delivery-types.ts";
 import type {
   DoneWhenCheck,
@@ -105,6 +106,13 @@ export interface TaskRecord {
   doneWhen?: DoneWhenCheck[];
   /** 验收标准的核验报告（终态时按真实收据算；只在给了验收标准时出现） */
   doneWhenChecks?: DoneWhenReport;
+  /**
+   * why 覆盖判定的事实（终态时算）：父方按行问了几个、孩子按行答了几条、
+   * 没答的是第几条。没给 why 时不出现——没有可对质的面，不造 0/0 的假结论。
+   */
+  whyCoverage?: WhyCoverage;
+  /** 受理时记下的「判据重复」：既在 why 又在 doneWhen 的那些判据（不拒单，只记一笔） */
+  whyDupCriteria?: string[];
 }
 
 /** 跑完之后的完整结果。 */
@@ -162,6 +170,10 @@ export interface DispatchResult {
   thinking?: ThinkingReceipt;
   /** 验收标准的核验报告（只在给了验收标准时带出） */
   doneWhenChecks?: DoneWhenReport;
+  /** why 覆盖判定的事实（一次性宿主拿得到这一份；长驻宿主走终态通知） */
+  whyCoverage?: WhyCoverage;
+  /** 受理时记下的「判据重复」（既在 why 又在 doneWhen） */
+  whyDupCriteria?: string[];
 }
 
 export type DispatchOutcome = DispatchHandle | TaskRejection | DispatchResult;

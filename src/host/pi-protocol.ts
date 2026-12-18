@@ -35,11 +35,11 @@ import type { ChildUsage, TurnUsage } from "../core/usage-types.ts";
 export const CHILD_REPORT_SCHEMA = {
   type: "object",
   properties: {
-    summary: { type: "string", description: "one sentence conclusion" },
-    why: { type: "string", description: "why you conclude so" },
+    summary: { type: "string", description: "one sentence" },
+    why: { type: "string", description: "why you conclude" },
     assessment: {
       type: "string",
-      description: "how it went; >=1 concrete issue",
+      description: "went; >=1 concrete issue",
     },
     findings: {
       type: "array",
@@ -57,7 +57,7 @@ export const CHILD_REPORT_SCHEMA = {
     },
     verified: {
       type: "array",
-      description: "commands as run",
+      description: "commands run",
       items: {
         type: "object",
         properties: {

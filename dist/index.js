@@ -1284,13 +1284,22 @@ const CHILD_REPORT_TOOL_NAME = "child_report";
 const REPORT_CONTRACT_BLOCK = [
 	"<child-report-contract>",
 	`Prefer calling the ${CHILD_REPORT_TOOL_NAME} tool; else fenced JSON block at end:`,
-	"{\"summary\":\"\",\"why\":\"\",\"assessment\":\"\"} + optional \"findings\",\"files_touched\",\"verified\",\"usage\"; omit empty.",
-	"The report is a SUMMARY, NOT the deliverable; never hide the deliverable in the JSON block.",
-	"In three sections: summary=one sentence conclusion; why=why you conclude so (given <pi-dispatch-why> block, take it as input; else task text); assessment=how it went (quality/problems/deviations/unverified).",
+	"{\"summary\":\"\",\"why\":\"\",\"assessment\":\"\"} + optional \"findings\",\"files_touched\",\"verified\",\"usage\".",
+	"The report is a SUMMARY, NOT the deliverable; never hide the deliverable in JSON.",
+	"In three sections: summary=one sentence; why=why you conclude (given <pi-dispatch-why> block, take it as input: multi-line => one per line in order; one paragraph => one paragraph of tradeoffs; else task text); assessment=how it went (quality/problems/deviations/unverified).",
 	"Goodhart: assessment names >=1 concrete problem/risk/limitation/recheck; uniformly positive = not delivered.",
-	"findings/files_touched/verified/usage: exact receipts (files/commands), not prose. No report/summary .md files.",
+	"findings/files_touched/verified/usage: exact receipts, not prose. No .md reports.",
 	"</child-report-contract>"
 ].join("\n");
+/**
+* why 块前的说明（给孩子看）：说清两件事——why 是机器判不了的那一层，
+* 以及**默认写法是一段**：父方写了一段就按段作答（讲清取舍与被放弃的方案），
+* 别把一段拆成多行来凑；只有父方的 why 确实是多行时，才按行作答、一行一条、顺序对应。
+* 判据（机器能判的那一层）走 <pi-dispatch-done-when> 块，不塞进 why。
+*/
+const WHY_BLOCK_HEADER = "父方的 why 默认是一段：请讲清它真正想知道什么（通常是取舍：为什么按现在这样实现、放弃了哪些方案、理由是什么），别把一段拆成多行来凑；父方写了多行时才按行作答、一行一条回应、顺序对应。why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。";
+/** doneWhen 块的说明：这一块里的判据是机器能核对的（命令收据说了算）。 */
+const DONE_WHEN_BLOCK_HEADER = "以下判据可机器核对（逐条）：";
 /**
 * 工具通道的入参形状——与契约块里的 JSON 例子一一对应。
 * pi 按它校验孩子的调用；父方从 toolResult 的 details.report 读回。
@@ -1327,8 +1336,8 @@ function buildUserMessage(options) {
 	return [
 		options.playbook ? `<pi-dispatch-playbook>\n${PLAYBOOK_BLOCK_HEADER}\n${escapeXmlText(options.playbook)}\n</pi-dispatch-playbook>` : "",
 		options.task,
-		options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",
-		options.doneWhen && options.doneWhen.length > 0 ? `<pi-dispatch-done-when>\n${options.doneWhen.map((check) => `- ${escapeXmlText(doneWhenLine(check))}`).join("\n")}\n</pi-dispatch-done-when>` : "",
+		options.why ? `${WHY_BLOCK_HEADER}\n<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",
+		options.doneWhen && options.doneWhen.length > 0 ? `<pi-dispatch-done-when>\n${DONE_WHEN_BLOCK_HEADER}\n${options.doneWhen.map((check) => `- ${escapeXmlText(doneWhenLine(check))}`).join("\n")}\n</pi-dispatch-done-when>` : "",
 		options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : ""
 	].filter(Boolean).join("\n\n");
 }
@@ -1393,6 +1402,19 @@ function normalizeUsage(usage) {
 	return Object.keys(out).length > 0 ? out : void 0;
 }
 // src/audit/report-claims.ts
+/**
+* why 按行拆：空行不算。一行 = 父方的一个问题 / 孩子的一条回应。
+* 拆行只有这一份——在线面（引擎定终态）与离线面（会话审计 CLI）都走它，
+* 两边对同一段文本必得同一个条数。
+*/
+function whyLines(text) {
+	if (text === void 0) return [];
+	return text.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+}
+/** 孩子报告的 why 段 → 回应条数（孩子答了几条）。 */
+function reportWhyLines(report) {
+	return whyLines(report?.why);
+}
 /**
 * 结构化报告里的可核对自述：trim、去空。
 * 判词链（deliverableFactsOf）与真值裁判（verdict-baseline）共用这一份口径——
@@ -1551,6 +1573,50 @@ function deliverableVerdictOf(record) {
 		deliverable: verdictOf(facts),
 		notes: facts.notes
 	};
+}
+/**
+* why 覆盖判定：**可复算**的一条对照——父方 why 按行拆出 q 个问题，
+* 孩子报告 why 段按行拆出 a 条回应，约定顺序对应（第 i 条回应回答第 i 个问题）。
+* 判法：a >= q ⇒ 答全；否则未答的是第 a+1 条到第 q 条（点名给父方）。
+* 没给 why ⇒ 不判（没有可对质的面，别造一个 0/0 的假结论）。
+*
+* **单行 why（q = 1）也不判**：单行没有「漏答第几条」这回事——孩子答一条就是答全，
+* 判了只是恒真的噪音（实测默认路径上答全率 80%，那个覆盖判定是 q=1 便宜来的）。
+* 覆盖判定只在父方确实按行提问（多行 why）时才有意义。
+* 纯函数：同一份 (why, report) 必得同一份结论——在线面与离线面共用这一份。
+*/
+function whyCoverageOf(why, report) {
+	const questions = whyLines(why).length;
+	if (questions === 0) return void 0;
+	if (questions === 1) return void 0;
+	const answers = reportWhyLines(report).length;
+	const missing = [];
+	for (let index = answers + 1; index <= questions; index += 1) missing.push(index);
+	return {
+		questions,
+		answers,
+		missing
+	};
+}
+/**
+* 判据重复：同一条判据既写进 why 又写进 doneWhen ⇒ **记一笔，不拒单**
+* （父方模型一次手误不该变成派发失败）。判据：把两侧的空白与标点抹掉后，
+* 判据文本被某条 why 行包住 ⇒ 同一条（why 行是带动机的长句，判据是机器能判的那句）。
+* 规范化后不足 3 个字符的判据不比——太短，谁都能撞上。
+*/
+function duplicateCriteria(why, checks) {
+	const lines = whyLines(why).map(normalizeForCompare);
+	const out = [];
+	for (const check of checks) {
+		const key = normalizeForCompare(check.criterion);
+		if (key.length < 3) continue;
+		if (lines.some((line) => line.includes(key))) out.push(check.criterion);
+	}
+	return out;
+}
+/** 比较口径：抹掉空白与标点，只留文字本身（中英文一样）。 */
+function normalizeForCompare(text) {
+	return text.toLowerCase().replaceAll(/[\s\p{P}\p{S}]/gu, "");
 }
 /**
 * 验收标准的核验报告：**只看真实收据**（孩子交回来的命令结局），不看模型自述。
@@ -4049,6 +4115,7 @@ var TaskEngine = class {
 			spentUsd: 0,
 			spentTokens: 0
 		} : void 0;
+		const dupCriteria = duplicateCriteria(input.why, input.doneWhen ?? []);
 		const record = {
 			id: taskId,
 			status: "queued",
@@ -4071,7 +4138,8 @@ var TaskEngine = class {
 			...acceptedModel !== void 0 ? { model: acceptedModel } : {},
 			...input.category !== void 0 ? { category: input.category } : {},
 			...playbook ? { playbook: playbook.receipt } : {},
-			...input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {}
+			...input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {},
+			...dupCriteria.length > 0 ? { whyDupCriteria: dupCriteria } : {}
 		};
 		await this.#registry.submit({
 			kind: "spawn",
@@ -4479,6 +4547,7 @@ var TaskEngine = class {
 		const deliveryPartial = deliveryCoverage(report, parsed.delivery);
 		const verifyPartial = verifyCoverage(report, parsed.delivery);
 		const doneWhenChecks = input.doneWhen && input.doneWhen.length > 0 ? doneWhenReport(input.doneWhen, parsed.delivery) : void 0;
+		const whyCoverage = whyCoverageOf(input.why, report);
 		const failure = childFailureOf({
 			runError: parsed.runError,
 			didWork: childDidWork({
@@ -4513,7 +4582,8 @@ var TaskEngine = class {
 			}),
 			deliveryPartial,
 			verifyPartial,
-			doneWhenChecks
+			doneWhenChecks,
+			whyCoverage
 		});
 		await this.#registry.submit({
 			kind: "attach-output",
@@ -4560,6 +4630,8 @@ var TaskEngine = class {
 			deliveryPartial: record.deliveryPartial,
 			verifyPartial: record.verifyPartial,
 			...record.doneWhenChecks ? { doneWhenChecks: record.doneWhenChecks } : {},
+			...record.whyCoverage ? { whyCoverage: record.whyCoverage } : {},
+			...record.whyDupCriteria ? { whyDupCriteria: record.whyDupCriteria } : {},
 			outputTruncated: record.outputTruncated ?? false,
 			...record.isolation ? { isolation: record.isolation } : {},
 			...worktreeReceipt(record.worktree),
@@ -4833,7 +4905,9 @@ var NotificationCenter = class {
 				...next.steers && next.steers.length > 0 ? { steers: tallySteers(next.steers) } : {},
 				...next.budgetExhausted ? { budgetExhausted: true } : {},
 				...next.thinking ? { thinking: next.thinking } : {},
-				...next.doneWhenChecks ? { doneWhenChecks: next.doneWhenChecks } : {}
+				...next.doneWhenChecks ? { doneWhenChecks: next.doneWhenChecks } : {},
+				...next.whyCoverage ? { whyCoverage: next.whyCoverage } : {},
+				...next.whyDupCriteria && next.whyDupCriteria.length > 0 ? { dupCriteria: next.whyDupCriteria } : {}
 			});
 			while (this.#pending.length > NOTIFICATION_PENDING_MAX) {
 				this.#pending.shift();
@@ -5116,7 +5190,8 @@ var TaskRegistry = class {
 					...command.vacuous ? { assessmentVacuous: true } : {},
 					...command.deliveryPartial ? { deliveryPartial: command.deliveryPartial } : {},
 					...command.verifyPartial ? { verifyPartial: command.verifyPartial } : {},
-					...command.doneWhenChecks ? { doneWhenChecks: command.doneWhenChecks } : {}
+					...command.doneWhenChecks ? { doneWhenChecks: command.doneWhenChecks } : {},
+					...command.whyCoverage ? { whyCoverage: command.whyCoverage } : {}
 				};
 				this.#records.set(command.id, next);
 				this.#emit(next, current);
@@ -5244,15 +5319,15 @@ const CHILD_REPORT_SCHEMA = {
 	properties: {
 		summary: {
 			type: "string",
-			description: "one sentence conclusion"
+			description: "one sentence"
 		},
 		why: {
 			type: "string",
-			description: "why you conclude so"
+			description: "why you conclude"
 		},
 		assessment: {
 			type: "string",
-			description: "how it went; >=1 concrete issue"
+			description: "went; >=1 concrete issue"
 		},
 		findings: {
 			type: "array",
@@ -5273,7 +5348,7 @@ const CHILD_REPORT_SCHEMA = {
 		},
 		verified: {
 			type: "array",
-			description: "commands as run",
+			description: "commands run",
 			items: {
 				type: "object",
 				properties: {
@@ -6491,11 +6566,11 @@ const DISPATCH_TASK_SCHEMA = {
 		},
 		why: {
 			type: "string",
-			description: "为什么派它。会进子代理的提示词。不给 = 没给理由（不等于「理由被丢了」）。"
+			description: "为什么派它。**只写机器判不了的东西**：动机、意图、取舍空间、约束该落在哪一层。写法：**默认一段**——一段话讲清父方真正想知道什么（通常是取舍：为什么按现在这样实现、放弃了哪些方案、理由是什么）；只有确实要分项逐条回答时才按行写（每行一个问题 / 一条判断），孩子按行答。能自动执行的规则别写这里——那该变成仓里的检查。会进子代理的提示词。不给 = 没给理由（不等于「理由被丢了」）。"
 		},
 		doneWhen: {
 			type: "array",
-			description: "验收标准：逐条判据（criterion）+ 可选的验证命令（verify）。会写进孩子 user message 的 <pi-dispatch-done-when> 块；孩子交回来后，拿它跑过的命令收据回报命中情况（跑通/跑挂/没跑）。只报事实——本仓不判 pass/fail、不重跑、不复核。",
+			description: "验收标准：**只放机器能判的判据**——一条判据（criterion）+ 可选的验证命令（verify）。会写进孩子 user message 的 <pi-dispatch-done-when> 块；孩子交回来后，拿它跑过的命令收据回报命中情况（跑通/跑挂/没跑）。只报事实——本仓不判 pass/fail、不重跑、不复核。机器判不了的判断别写这里（那是 why 的活）；能自动执行的规则也别写这里（那该变成仓里的检查）。",
 			items: {
 				type: "object",
 				properties: {
@@ -6807,6 +6882,8 @@ function deliver(pi, notifications) {
 				n.steers ? steerHint(n.steers) : "",
 				n.budgetExhausted ? "｜预算到点（降级交付）" : "",
 				n.doneWhenChecks ? doneWhenHint(n.doneWhenChecks) : "",
+				n.whyCoverage ? whyCoverageHint(n.whyCoverage) : "",
+				n.dupCriteria && n.dupCriteria.length > 0 ? dupCriteriaHint(n.dupCriteria) : "",
 				n.thinking?.adjusted && n.thinking.requested && n.thinking.effective ? `｜思考档位 ${n.thinking.requested}→${n.thinking.effective}` : "",
 				n.droppedNotifications ? `｜队列上限挤掉了 ${n.droppedNotifications} 条更早的终态通知（那些任务没收到通知，查 dispatch_list 复核）` : ""
 			].join("");
@@ -6849,6 +6926,15 @@ function doneWhenHint(report) {
 		return `${check.verify ?? check.criterion} ${doneWhenOutcomeText(check.outcome)}`;
 	});
 	return `｜验收 ${report.hit}/${report.total} 命中：${parts.join("；")}`;
+}
+/** why 覆盖判定（一行）：父方问了几个、孩子答了几条；没答的点名第几条。 */
+function whyCoverageHint(coverage) {
+	const missing = coverage.missing.length > 0 ? `（未答第 ${coverage.missing.join("、")} 条）` : "";
+	return `|why 覆盖：${coverage.questions} 问，答了 ${coverage.answers} 问${missing}`;
+}
+/** 判据重复（既在 why 又在 doneWhen）：只提醒，请只留一处。 */
+function dupCriteriaHint(criteria) {
+	return `|判据重复：${criteria.join("、")} 既在 why 又在 doneWhen 里，请只留一处`;
 }
 /** 一条验收结论的说法。 */
 function doneWhenOutcomeText(outcome) {
@@ -6976,6 +7062,8 @@ function registerTools(pi, current, projectRoot, hostMode) {
 				playbook: r.playbook,
 				...r.doneWhen && r.doneWhen.length > 0 ? { doneWhen: r.doneWhen } : {},
 				...r.doneWhenChecks ? { doneWhenChecks: r.doneWhenChecks } : {},
+				...r.whyCoverage ? { whyCoverage: r.whyCoverage } : {},
+				...r.whyDupCriteria && r.whyDupCriteria.length > 0 ? { whyDupCriteria: r.whyDupCriteria } : {},
 				...r.reportStale ? { reportStale: r.reportStale } : {}
 			}));
 			const skipped = current().skippedRecords;
@@ -7312,4 +7400,4 @@ function safe(fn) {
 		return;
 	}
 }
-export { anchoredRead, piDispatchEntry as default, deliver, doneWhenHint, excerptDeliverable, isGitRepoAt, lineHash, registerSteerCommand, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode };
+export { anchoredRead, piDispatchEntry as default, deliver, doneWhenHint, dupCriteriaHint, excerptDeliverable, isGitRepoAt, lineHash, registerSteerCommand, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode, whyCoverageHint };

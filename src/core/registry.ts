@@ -1,6 +1,6 @@
 import { deliverableVerdictOf } from "../audit/verdict-core.ts";
 import { failureNote, type ChildFailure } from "./child-failure.ts";
-import type { ClaimCoverage, DoneWhenReport } from "./delivery-types.ts";
+import type { ClaimCoverage, DoneWhenReport, WhyCoverage } from "./delivery-types.ts";
 import type { TaskRecord } from "./record-types.ts";
 import { isTerminal, type SteerState, type TaskStatus } from "./task-types.ts";
 import type { WorktreeInfo } from "./worktree-types.ts";
@@ -87,6 +87,8 @@ export type TaskCommand =
       verifyPartial?: ClaimCoverage;
       /** 验收标准的核验报告（只看真实收据；没给验收标准时不出现） */
       doneWhenChecks?: DoneWhenReport;
+      /** why 覆盖判定的事实（父方问了几个、孩子答了几条；没给 why 时不出现） */
+      whyCoverage?: WhyCoverage;
     }
   | {
       kind: "attach-steer";
@@ -373,6 +375,7 @@ export class TaskRegistry {
           ...(command.deliveryPartial ? { deliveryPartial: command.deliveryPartial } : {}),
           ...(command.verifyPartial ? { verifyPartial: command.verifyPartial } : {}),
           ...(command.doneWhenChecks ? { doneWhenChecks: command.doneWhenChecks } : {}),
+          ...(command.whyCoverage ? { whyCoverage: command.whyCoverage } : {}),
         };
         this.#records.set(command.id, next);
         this.#emit(next, current);
