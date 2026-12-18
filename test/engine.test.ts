@@ -519,6 +519,47 @@ test("引擎：验收核验按真实命令收据回报（跑通/跑挂/没跑）
   );
 });
 
+test("引擎：定终态时算 why 覆盖（父方按行问了几个、孩子答了几条）", async () => {
+  // 父方一行一个问题问了三个；孩子的报告只答了两条 ⇒ 第 3 条没答。
+  const stream = [
+    '{"type":"message_end","message":{"role":"toolResult","toolName":"child_report","details":{"report":{"summary":"结论","why":"答一\\n答二","assessment":"有一条限制"}}}}',
+  ].join("\n");
+  const registry = new TaskRegistry();
+  const nc = new NotificationCenter();
+  nc.attach(registry as never);
+  const { engine } = freshEngine({ registry, spawn: fakeSpawn({ stdout: stream }) });
+  const outcome = await engine.dispatch({ task: "干活", why: "问一\n问二\n问三" });
+  const taskId = (outcome as { taskId: string }).taskId;
+  await waitForStatus(registry, taskId, "succeeded");
+  assert.deepEqual(
+    registry.get(taskId)?.whyCoverage,
+    { questions: 3, answers: 2, missing: [3] },
+    "覆盖判定落在记录上（问题条数 / 回应条数 / 未答第几条）",
+  );
+  assert.deepEqual(
+    nc.drain()[0]?.[0]?.whyCoverage,
+    { questions: 3, answers: 2, missing: [3] },
+    "终态通知带着覆盖判定走",
+  );
+});
+
+test("引擎：判据重复只记一笔，不拒单", async () => {
+  const registry = new TaskRegistry();
+  const nc = new NotificationCenter();
+  nc.attach(registry as never);
+  const { engine } = freshEngine({ registry, spawn: fakeSpawn({ stdout: "" }) });
+  const outcome = await engine.dispatch({
+    task: "干活",
+    why: "先确保门禁全绿，再看别的",
+    doneWhen: [{ criterion: "门禁全绿", verify: "pnpm test" }],
+  });
+  const taskId = (outcome as { taskId: string }).taskId;
+  assert.ok(taskId, "受理照常：不因一次手误拒单");
+  assert.deepEqual(registry.get(taskId)?.whyDupCriteria, ["门禁全绿"], "判据重复记在记录上");
+  await waitForStatus(registry, taskId, "succeeded");
+  assert.deepEqual(nc.drain()[0]?.[0]?.dupCriteria, ["门禁全绿"], "终态通知点出判据重复");
+});
+
 test("引擎：任务以横线开头要拒，不留记录", async () => {
   const { registry, engine } = freshEngine();
   const rejected = await engine.dispatch({ task: "--help" });

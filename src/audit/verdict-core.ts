@@ -7,6 +7,7 @@ import type {
   DoneWhenCheckResult,
   DoneWhenOutcome,
   DoneWhenReport,
+  WhyCoverage,
 } from "../core/delivery-types.ts";
 // core 侧的判词适配器：把 TaskRecord 的证据形状映射成 VerdictFacts，
 // 判词本身只在 src/audit/verdict.ts（唯一实现）。这里没有第二份判词链——
@@ -19,7 +20,7 @@ import type {
 import { pathMatches } from "../core/match.ts";
 import type { DoneWhenCheck } from "../core/task-types.ts";
 import { toolClaimHit } from "../core/tool-calls.ts";
-import { reportClaims, toCommandClaim } from "./report-claims.ts";
+import { reportClaims, reportWhyLines, toCommandClaim, whyLines } from "./report-claims.ts";
 import type { CommandReceipt, Receipts } from "./types.ts";
 import {
   assessmentVacuous,
@@ -258,6 +259,52 @@ export function deliverableOf(record: DeliverableInput): Deliverable {
 /** 判词链给出的 note 清单（父方可见的那一份）。与 deliverableOf 同源同算。 */
 export function deliverableNotesOf(record: DeliverableInput): string[] {
   return deliverableVerdictOf(record).notes;
+}
+
+// ── why 覆盖判定：父方问了几个，孩子答了几条 ──────────────────────────────────
+
+/**
+ * why 覆盖判定：**可复算**的一条对照——父方 why 按行拆出 q 个问题，
+ * 孩子报告 why 段按行拆出 a 条回应，约定顺序对应（第 i 条回应回答第 i 个问题）。
+ * 判法：a >= q ⇒ 答全；否则未答的是第 a+1 条到第 q 条（点名给父方）。
+ * 没给 why ⇒ 不判（没有可对质的面，别造一个 0/0 的假结论）。
+ * 纯函数：同一份 (why, report) 必得同一份结论——在线面与离线面共用这一份。
+ */
+export function whyCoverageOf(
+  why: string | undefined,
+  report: ChildReport | null | undefined,
+): WhyCoverage | undefined {
+  const questions = whyLines(why).length;
+  if (questions === 0) return undefined;
+  const answers = reportWhyLines(report).length;
+  const missing: number[] = [];
+  for (let index = answers + 1; index <= questions; index += 1) missing.push(index);
+  return { questions, answers, missing };
+}
+
+/**
+ * 判据重复：同一条判据既写进 why 又写进 doneWhen ⇒ **记一笔，不拒单**
+ * （父方模型一次手误不该变成派发失败）。判据：把两侧的空白与标点抹掉后，
+ * 判据文本被某条 why 行包住 ⇒ 同一条（why 行是带动机的长句，判据是机器能判的那句）。
+ * 规范化后不足 3 个字符的判据不比——太短，谁都能撞上。
+ */
+export function duplicateCriteria(
+  why: string | undefined,
+  checks: readonly { criterion: string }[],
+): string[] {
+  const lines = whyLines(why).map(normalizeForCompare);
+  const out: string[] = [];
+  for (const check of checks) {
+    const key = normalizeForCompare(check.criterion);
+    if (key.length < 3) continue;
+    if (lines.some((line) => line.includes(key))) out.push(check.criterion);
+  }
+  return out;
+}
+
+/** 比较口径：抹掉空白与标点，只留文字本身（中英文一样）。 */
+function normalizeForCompare(text: string): string {
+  return text.toLowerCase().replaceAll(/[\s\p{P}\p{S}]/gu, "");
 }
 
 // ── 验收标准（doneWhen）：按真实收据核，只报事实 ──────────────────────────

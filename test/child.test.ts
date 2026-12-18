@@ -2780,12 +2780,16 @@ const FROZEN_REPORT_CONTRACT_BLOCK = [
   "<child-report-contract>",
   "Prefer calling the child_report tool; else fenced JSON block at end:",
   '{"summary":"","why":"","assessment":""} + optional "findings","files_touched","verified","usage"; omit empty.',
-  "The report is a SUMMARY, NOT the deliverable; never hide the deliverable in the JSON block.",
-  "In three sections: summary=one sentence conclusion; why=why you conclude so (given <pi-dispatch-why> block, take it as input; else task text); assessment=how it went (quality/problems/deviations/unverified).",
+  "The report is a SUMMARY, NOT the deliverable; never hide the deliverable in JSON.",
+  "In three sections: summary=one sentence conclusion; why=why you conclude so (given <pi-dispatch-why> block, take it as input, one answer per line, same order; else task text); assessment=how it went (quality/problems/deviations/unverified).",
   "Goodhart: assessment names >=1 concrete problem/risk/limitation/recheck; uniformly positive = not delivered.",
-  "findings/files_touched/verified/usage: exact receipts (files/commands), not prose. No report/summary .md files.",
+  "findings/files_touched/verified/usage: exact receipts, not prose. No .md reports.",
   "</child-report-contract>",
 ].join("\n");
+
+/** 冻结：why 块前的说明（逐字节）——why 只装机器判不了的 + 一行一条的对应约定。 */
+const FROZEN_WHY_BLOCK_HEADER =
+  "父方按行提问（每行一个问题或一条判断），请按行作答、一行一条回应、顺序对应；why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。";
 
 /** 冻结：恒定契约块（上下文 + 报告契约；中间没有理由段）。 */
 const FROZEN_APPEND_BLOCK = [FROZEN_CONTEXT_BLOCK, FROZEN_REPORT_CONTRACT_BLOCK].join("\n");
@@ -2802,7 +2806,7 @@ const FROZEN_WORKTREE_BLOCK = [
 /** 冻结：user message（任务 + 理由 + 隔离契约；分隔符是空行）。 */
 const FROZEN_USER_MESSAGE = [
   "干活",
-  "<pi-dispatch-why>为什么</pi-dispatch-why>",
+  `${FROZEN_WHY_BLOCK_HEADER}\n<pi-dispatch-why>为什么</pi-dispatch-why>`,
   FROZEN_WORKTREE_BLOCK,
 ].join("\n\n");
 
@@ -3520,7 +3524,7 @@ test("拼命令：playbook 未给时 user message 与基线逐字节相同（回
   assert.equal(buildUserMessage({ task: "干活" }), "干活");
   assert.equal(
     buildUserMessage({ task: "干活", why: "为什么" }),
-    "干活\n\n<pi-dispatch-why>为什么</pi-dispatch-why>",
+    `干活\n\n${FROZEN_WHY_BLOCK_HEADER}\n<pi-dispatch-why>为什么</pi-dispatch-why>`,
   );
   assert.equal(
     buildUserMessage({ task: "干活", isolation: "worktree" }),
@@ -3528,7 +3532,7 @@ test("拼命令：playbook 未给时 user message 与基线逐字节相同（回
   );
   assert.equal(
     buildUserMessage({ task: "干活", why: "为什么", isolation: "worktree" }),
-    `干活\n\n<pi-dispatch-why>为什么</pi-dispatch-why>\n\n${WORKTREE_CONTRACT_BLOCK}`,
+    `干活\n\n${FROZEN_WHY_BLOCK_HEADER}\n<pi-dispatch-why>为什么</pi-dispatch-why>\n\n${WORKTREE_CONTRACT_BLOCK}`,
   );
   // 空串按没给处理（不渲染空块）
   assert.equal(buildUserMessage({ task: "干活", playbook: "" }), "干活");

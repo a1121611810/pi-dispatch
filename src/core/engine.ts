@@ -5,9 +5,11 @@ import {
   deliveryCoverage,
   deliveryUnverified,
   doneWhenReport,
+  duplicateCriteria,
   verifyCoverage,
   receiptGap,
   verifyUnverified,
+  whyCoverageOf,
 } from "../audit/verdict-core.ts";
 import { assessmentVacuous } from "../audit/verdict.ts";
 import { ChildActivityTracker, DEFAULT_STALL_MS, STALL_CHECK_INTERVAL_MS } from "./activity.ts";
@@ -753,6 +755,8 @@ export class TaskEngine {
           spentTokens: 0,
         }
       : undefined;
+    // 判据重复（既在 why 又在 doneWhen）：受理时记一笔，不拒单。
+    const dupCriteria = duplicateCriteria(input.why, input.doneWhen ?? []);
     const record: TaskRecord = {
       id: taskId,
       status: "queued",
@@ -784,6 +788,8 @@ export class TaskEngine {
       ...(playbook ? { playbook: playbook.receipt } : {}),
       // 验收标准进记录（父方事后能查回自己给了什么判据）
       ...(input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {}),
+      // 判据重复：记一笔（父方在终态回执里看得见），不拒单。
+      ...(dupCriteria.length > 0 ? { whyDupCriteria: dupCriteria } : {}),
     };
     await this.#registry.submit({ kind: "spawn", record });
     this.#inputs.set(taskId, input);
@@ -1309,6 +1315,8 @@ export class TaskEngine {
       input.doneWhen && input.doneWhen.length > 0
         ? doneWhenReport(input.doneWhen, parsed.delivery)
         : undefined;
+    // why 覆盖判定：父方按行问了几个、孩子按行答了几条（可复算；判定只有一份）。
+    const whyCoverage = whyCoverageOf(input.why, report);
     // 宿主报的错：这一轮没跑成。干过活 = runtime（跑挂了），没干 = startup（没能开工）。
     const failure = childFailureOf({
       runError: parsed.runError,
@@ -1345,6 +1353,7 @@ export class TaskEngine {
       deliveryPartial,
       verifyPartial,
       doneWhenChecks,
+      whyCoverage,
     });
     await this.#registry.submit({
       kind: "attach-output",
@@ -1417,6 +1426,9 @@ export class TaskEngine {
       verifyPartial: record.verifyPartial,
       // 验收标准的核验报告（一次性宿主拿得到这一份；长驻宿主走终态通知）。
       ...(record.doneWhenChecks ? { doneWhenChecks: record.doneWhenChecks } : {}),
+      // why 覆盖判定的事实：父方问了几个、孩子答了几条。
+      ...(record.whyCoverage ? { whyCoverage: record.whyCoverage } : {}),
+      ...(record.whyDupCriteria ? { whyDupCriteria: record.whyDupCriteria } : {}),
       outputTruncated: record.outputTruncated ?? false,
       // 隔离的键只在开启时出现（默认关时 Object.keys 不变）
       ...(record.isolation ? { isolation: record.isolation } : {}),

@@ -13,6 +13,33 @@ import type { ChildReport } from "../core/delivery-types.ts";
 import type { CommandClaim, ExtractedClaims } from "./types.ts";
 
 /**
+ * why 按行拆：空行不算。一行 = 父方的一个问题 / 孩子的一条回应。
+ * 拆行只有这一份——在线面（引擎定终态）与离线面（会话审计 CLI）都走它，
+ * 两边对同一段文本必得同一个条数。
+ */
+export function whyLines(text: string | undefined): string[] {
+  if (text === undefined) return [];
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+/** 孩子报告的 why 段 → 回应条数（孩子答了几条）。 */
+export function reportWhyLines(report: ChildReport | null | undefined): string[] {
+  return whyLines(report?.why);
+}
+
+/**
+ * user message 里的 <pi-dispatch-why> 块 → 父方的 why 原文（离线面用）。
+ * 块里的正文是转义过的（& < > 变成实体），但转义不改行数 ⇒ 条数与在线面一致。
+ */
+export function whyBlockOf(message: string | undefined): string | undefined {
+  const match = /<pi-dispatch-why>([\s\S]*?)<\/pi-dispatch-why>/.exec(message ?? "");
+  return match?.[1];
+}
+
+/**
  * 结构化报告里的可核对自述：trim、去空。
  * 判词链（deliverableFactsOf）与真值裁判（verdict-baseline）共用这一份口径——
  * 两处各写一份的话，一处改了另一处不变，判决和裁判就对不上。

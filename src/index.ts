@@ -12,7 +12,7 @@ import { changelogTransformer } from "./changelog.ts";
 import { BLACKBOARD_READ, BLACKBOARD_WRITE, BlackboardStore } from "./core/blackboard.ts";
 import { cacheWarmingDecision } from "./core/cache-warming.ts";
 import { CHILD_REPORT_TOOL_NAME } from "./core/child-contract.ts";
-import type { DoneWhenOutcome, DoneWhenReport } from "./core/delivery-types.ts";
+import type { DoneWhenOutcome, DoneWhenReport, WhyCoverage } from "./core/delivery-types.ts";
 import { TaskEngine } from "./core/engine.ts";
 import { parseDepth } from "./core/gates.ts";
 import { NotificationCenter } from "./core/notifications.ts";
@@ -205,12 +205,13 @@ const DISPATCH_TASK_SCHEMA = {
     },
     why: {
       type: "string",
-      description: "为什么派它。会进子代理的提示词。不给 = 没给理由（不等于「理由被丢了」）。",
+      description:
+        "为什么派它。**只写机器判不了的东西**：动机、意图、取舍空间、约束该落在哪一层。写法：一行一个（一个问题 / 一条判断），孩子按行答。能自动执行的规则别写这里——那该变成仓里的检查。会进子代理的提示词。不给 = 没给理由（不等于「理由被丢了」）。",
     },
     doneWhen: {
       type: "array",
       description:
-        "验收标准：逐条判据（criterion）+ 可选的验证命令（verify）。会写进孩子 user message 的 <pi-dispatch-done-when> 块；孩子交回来后，拿它跑过的命令收据回报命中情况（跑通/跑挂/没跑）。只报事实——本仓不判 pass/fail、不重跑、不复核。",
+        "验收标准：**只放机器能判的判据**——一条判据（criterion）+ 可选的验证命令（verify）。会写进孩子 user message 的 <pi-dispatch-done-when> 块；孩子交回来后，拿它跑过的命令收据回报命中情况（跑通/跑挂/没跑）。只报事实——本仓不判 pass/fail、不重跑、不复核。机器判不了的判断别写这里（那是 why 的活）；能自动执行的规则也别写这里（那该变成仓里的检查）。",
       items: {
         type: "object",
         properties: {
@@ -592,6 +593,10 @@ export function deliver(pi: ExtensionAPI, notifications: NotificationCenter): vo
           n.budgetExhausted ? "｜预算到点（降级交付）" : "",
           // 验收标准的核验结果：只报事实，父方自己决定怎么办。
           n.doneWhenChecks ? doneWhenHint(n.doneWhenChecks) : "",
+          // why 覆盖：父方问了几个、孩子答了几条；没答的点名第几条。
+          n.whyCoverage ? whyCoverageHint(n.whyCoverage) : "",
+          // 判据重复：既在 why 又在 doneWhen——只提醒，不拒单。
+          n.dupCriteria && n.dupCriteria.length > 0 ? dupCriteriaHint(n.dupCriteria) : "",
           n.thinking?.adjusted && n.thinking.requested && n.thinking.effective
             ? `｜思考档位 ${n.thinking.requested}→${n.thinking.effective}`
             : "",
@@ -646,6 +651,17 @@ export function doneWhenHint(report: DoneWhenReport): string {
     return `${label} ${doneWhenOutcomeText(check.outcome)}`;
   });
   return `｜验收 ${report.hit}/${report.total} 命中：${parts.join("；")}`;
+}
+
+/** why 覆盖判定（一行）：父方问了几个、孩子答了几条；没答的点名第几条。 */
+export function whyCoverageHint(coverage: WhyCoverage): string {
+  const missing = coverage.missing.length > 0 ? `（未答第 ${coverage.missing.join("、")} 条）` : "";
+  return `|why 覆盖：${coverage.questions} 问，答了 ${coverage.answers} 问${missing}`;
+}
+
+/** 判据重复（既在 why 又在 doneWhen）：只提醒，请只留一处。 */
+export function dupCriteriaHint(criteria: readonly string[]): string {
+  return `|判据重复：${criteria.join("、")} 既在 why 又在 doneWhen 里，请只留一处`;
 }
 
 /** 一条验收结论的说法。 */
@@ -811,6 +827,10 @@ function registerTools(
           playbook: r.playbook,
           ...(r.doneWhen && r.doneWhen.length > 0 ? { doneWhen: r.doneWhen } : {}),
           ...(r.doneWhenChecks ? { doneWhenChecks: r.doneWhenChecks } : {}),
+          ...(r.whyCoverage ? { whyCoverage: r.whyCoverage } : {}),
+          ...(r.whyDupCriteria && r.whyDupCriteria.length > 0
+            ? { whyDupCriteria: r.whyDupCriteria }
+            : {}),
           ...(r.reportStale ? { reportStale: r.reportStale } : {}),
         }));
       // 坏记录被跳过时明说条数：父方要知道账上少了几笔

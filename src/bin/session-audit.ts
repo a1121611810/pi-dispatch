@@ -17,6 +17,7 @@ import {
   normalizeOmp,
   normalizeOpencode,
   normalizePi,
+  whyCoverageOf,
 } from "../audit/index.ts";
 import type { AuditResult, ExtractedClaims, SessionEvent } from "../audit/index.ts";
 import { normalizePiSession } from "../audit/normalize-pi-session.ts";
@@ -299,6 +300,20 @@ async function main(argv: string[]): Promise<number> {
         (normalized.report ?? "") !== "",
     });
     if (failure) result.notes.push(failureNote(failure));
+  }
+
+  // why 覆盖判定：父方按行问了几个、孩子按行答了几条——与在线面同一份判定。
+  // 只有抠得到父方的 why、也抽得到孩子的结构化报告时才判：否则没有可对质的面。
+  const parentWhy = (normalized as { parentWhy?: string }).parentWhy;
+  if (parentWhy !== undefined && structured.claimsReport != null) {
+    const coverage = whyCoverageOf(parentWhy, structured.claimsReport);
+    if (coverage) {
+      const missing =
+        coverage.missing.length > 0 ? `（未答第 ${coverage.missing.join("、")} 条）` : "";
+      result.notes.push(
+        `why 覆盖：${coverage.questions} 问，答了 ${coverage.answers} 问${missing}`,
+      );
+    }
   }
 
   // 坏行数要看得见：归一化器数出了 `malformed`，但判词层不认这个字段（它是归一化层的账）。
