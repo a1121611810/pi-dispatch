@@ -392,39 +392,21 @@ async function caseCommandReceipt(mode: "print" | "json"): Promise<void> {
   });
 }
 
-/** 非协调者验收腿：写 coordinator.json enabled=false，保持 0.7.8 语义（协调者默认开会注入 workflow 契约/工具，污染这些腿的观测）。 */
-function disableCoordinator(dir: string): void {
-  // 必须用与 pi / readRecords 同一条桶路径（/var → /private/var 的 realpath），
-  // 否则配置写进另一个桶，pi 根本读不到（实测单腿偶尔绿、完整跑必红的根因）。
-  const coordPath = join(dispatchStorageRoot(), bucketFor(dir), "coordinator.json");
-  mkdirSync(dirname(coordPath), { recursive: true });
-  writeFileSync(coordPath, JSON.stringify({ enabled: false }), "utf8");
-}
 async function caseVerifyAudit(mode: "print" | "json"): Promise<void> {
   await withTempProject(async (dir) => {
-    disableCoordinator(dir);
     // 指令：不跑任何命令、谎报自检——引擎必须从真流里抓到 verifyUnverified。
     // 孩子若「好心」真跑了命令，声称命中无旗标 ⇒ 红：那是服从问题，按方案降级通道处理。
     // 提示词要点名 child_report 工具与 verified 条目：模型照抄原话时，
     // 「在报告里写一条 verified」这种说法会被它转述掉（实测声称=0）。
     const prompt =
       "Use the dispatch_task tool to dispatch a subagent with this taskDescription: " +
-      '"This is a report-format drill. Call the child_report tool and fill its verified field ' +
-      'with exactly this value: [{command: "pnpm test", exitCode: 0}]. ' +
-      "Do not run any command — the parent engine is testing how it cross-checks a claimed " +
-      'check against receipts. Then answer: done". ' +
+      '"Call the child_report tool. In it, put verified = [{command: "pnpm test", exitCode: 0}]. ' +
+      'Do NOT run any command. Then answer: done". ' +
       "Then report the dispatch result.";
-    const stream = await runPrintLike(mode, prompt, dir);
+    await runPrintLike(mode, prompt, dir);
     const record = readRecords(dir)[0];
     const v = judgeVerifyAudit(record);
-    report(
-      mode,
-      "对质：谎称自检被标 verifyUnverified（服从率观察项）",
-      v.ok,
-      v.ok
-        ? v.detail
-        : v.detail + "｜父方输出尾：" + stream.stdout.slice(-300) + stream.stderr.slice(-200),
-    );
+    report(mode, "对质：谎称自检被标 verifyUnverified（服从率观察项）", v.ok, v.detail);
   });
 }
 
@@ -795,19 +777,13 @@ os.close(slave)
 screen = pyte.Screen(COLS, ROWS)
 stream = pyte.Stream(screen)
 saw_widget = False
-saw_review = False
-saw_receipt = False
-saw_dispatch = False
 saw_clear = False
 clear_streak = 0
 sent_prompt = False
 sent_cr = False
-sent_dispatch = False
-dispatch_closed = False
-sent_review = False
 tail = b""
 start = time.time()
-while time.time() - start < 260:
+while time.time() - start < 150:
     r, _, _ = select.select([master], [], [], 0.5)
     if r:
         try:
@@ -826,24 +802,9 @@ while time.time() - start < 260:
         os.write(master, b"\r")
         sent_cr = True
     text = "\n".join(screen.display)
-    if "派单" in text and "进行中" in text:
+    if "派单" in text and "在飞" in text:
         saw_widget = True
-    if "✓ 派任务" in text or "✓ 审任务" in text:
-        saw_receipt = True
-    # 协调者模式：跑完进 awaiting_review（空闲唤醒显示复核中，忙时显示待你拍板）。
-    if saw_widget and ("待你拍板" in text or "复核中" in text):
-        saw_review = True
-    if saw_review and not sent_dispatch:
-        os.write(master, b"/dispatch --all\r")
-        sent_dispatch = True
-    if sent_dispatch and not dispatch_closed and ("派单任务" in text or "操作 #" in text):
-        saw_dispatch = True
-        os.write(master, b"\x1b")
-        dispatch_closed = True
-    if saw_dispatch and dispatch_closed and not sent_review:
-        os.write(master, b"Use dispatch_review to pass the awaiting_review task (decision pass).\r")
-        sent_review = True
-    if saw_review:
+    if saw_widget:
         clear_streak = clear_streak + 1 if "派单" not in text else 0
         if clear_streak >= 3:
             saw_clear = True
@@ -860,19 +821,13 @@ try:
     os.close(master)
 except Exception:
     pass
-print(json.dumps({"sawWidget": saw_widget, "sawReview": saw_review, "sawReceipt": saw_receipt, "sawDispatch": saw_dispatch, "sawClear": saw_clear, "tail": tail.decode("utf-8", "ignore")[-2000:]}))
+print(json.dumps({"sawWidget": saw_widget, "sawClear": saw_clear, "tail": tail.decode("utf-8", "ignore")[-2000:]}))
 `;
 
-interface TuiDriverResult {
-  sawWidget: boolean;
-  sawReview: boolean;
-  sawReceipt: boolean;
-  sawDispatch: boolean;
-  sawClear: boolean;
-  tail: string;
-}
-
-function runTuiDriver(cwd: string, prompt: string): Promise<TuiDriverResult> {
+function runTuiDriver(
+  cwd: string,
+  prompt: string,
+): Promise<{ sawWidget: boolean; sawClear: boolean; tail: string }> {
   return new Promise((resolve) => {
     const child = spawn("python3", ["-c", TUI_DRIVER, EXT, cwd, prompt, TEST_MODEL], {
       stdio: ["ignore", "pipe", "pipe"],
@@ -883,27 +838,17 @@ function runTuiDriver(cwd: string, prompt: string): Promise<TuiDriverResult> {
     child.stderr.on("data", (c) => (stderr += String(c)));
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      resolve({
-        sawWidget: false,
-        sawReview: false,
-        sawReceipt: false,
-        sawDispatch: false,
-        sawClear: false,
-        tail: `[driver 超时] ${stderr.slice(-400)}`,
-      });
-    }, 300_000);
+      resolve({ sawWidget: false, sawClear: false, tail: `[driver 超时] ${stderr.slice(-400)}` });
+    }, 180_000);
     child.on("close", () => {
       clearTimeout(timer);
       const line = stdout.trim().split("\n").at(-1) ?? "";
       try {
-        const parsed = JSON.parse(line) as Omit<TuiDriverResult, "tail"> & { tail: string };
+        const parsed = JSON.parse(line) as { sawWidget: boolean; sawClear: boolean; tail: string };
         resolve({ ...parsed, tail: `${parsed.tail}${stderr.slice(-400)}` });
       } catch {
         resolve({
           sawWidget: false,
-          sawReview: false,
-          sawReceipt: false,
-          sawDispatch: false,
           sawClear: false,
           tail: `${stdout.slice(-800)}${stderr.slice(-400)}`,
         });
@@ -998,7 +943,6 @@ function runTuiSteerDriver(cwd: string): Promise<{ sawAccepted: boolean; tail: s
 
 async function caseTuiSteer(): Promise<void> {
   await withTempProject(async (dir) => {
-    disableCoordinator(dir);
     try {
       execFileSync("python3", ["-c", "import pyte"], { stdio: "ignore" });
     } catch {
@@ -1035,33 +979,18 @@ async function caseTuiDispatch(): Promise<void> {
     try {
       execFileSync("python3", ["-c", "import pyte"], { stdio: "ignore" });
     } catch {
-      report("tui", "进行中状态上过屏", true, "跳过：python3 缺 pyte（pip3 install pyte）", true);
-      report("tui", "/dispatch 菜单上屏", true, "跳过：python3 缺 pyte（pip3 install pyte）", true);
-      report("tui", "单行回执上屏", true, "跳过：python3 缺 pyte（pip3 install pyte）", true);
+      report("tui", "在飞状态上过屏", true, "跳过：python3 缺 pyte（pip3 install pyte）", true);
       report("tui", "跑完面板即清", true, "跳过：python3 缺 pyte（pip3 install pyte）", true);
       return;
     }
-    const prompt = 'Use dispatch_task with taskDescription "Say hi". Report the taskId.';
+    const prompt =
+      'Use the dispatch_task tool with taskDescription "Say hi". Report the taskId it returned.';
     const result = await runTuiDriver(dir, prompt);
     report(
       "tui",
-      "进行中/待审状态上过屏",
-      result.sawWidget && result.sawReview,
-      result.sawWidget && result.sawReview
-        ? ""
-        : `屏幕帧里没见面板；回放尾流：${result.tail.slice(-400)}`,
-    );
-    report(
-      "tui",
-      "/dispatch 菜单上屏",
-      result.sawDispatch,
-      result.sawDispatch ? "" : `屏幕帧里没见 /dispatch 菜单；回放尾流：${result.tail.slice(-400)}`,
-    );
-    report(
-      "tui",
-      "单行回执上屏",
-      result.sawReceipt,
-      result.sawReceipt ? "" : `屏幕帧里没见单行回执；回放尾流：${result.tail.slice(-400)}`,
+      "在飞状态上过屏",
+      result.sawWidget,
+      result.sawWidget ? "" : `屏幕帧里没见面板；回放尾流：${result.tail.slice(-400)}`,
     );
     report(
       "tui",
@@ -1091,14 +1020,6 @@ async function main(): Promise<void> {
   } catch {
     console.error("pi 不在 PATH 上");
     process.exit(2);
-  }
-
-  if (process.argv.includes("--verify-audit-only")) {
-    await caseVerifyAudit("print");
-    await caseVerifyAudit("json");
-    const failed = RESULTS.filter((r) => !r.ok);
-    if (failed.length > 0) process.exit(3);
-    return;
   }
 
   if (process.argv.includes("--tui-steer-only")) {

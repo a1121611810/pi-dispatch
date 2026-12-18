@@ -1,44 +1,23 @@
 import assert from "node:assert/strict";
-// TUI 常驻面门面：看板投影细节在 test/tui-board.test.ts，键盘动作在 test/tui-actions.test.ts，
-// 工具回执在 test/tui-receipts.test.ts。这里守门面兼容、attach 接线、去 footer 双写与 /steer 状态机。
+// TUI 常驻面：渲染纯函数 + registry 订阅接线。
 //
-// 等价变异（mutator 杀不掉，也不该杀）——2026-12-16 定向清零后登记（mutate-tui3 快照 27 条）：
-//   renderWidgetLines/renderBoardLines 行数下探 `lines.length > 0` 的 0 -> 1（85/337 行）：
-//   有活动项时看板最小 2 行（表头 + 正文）⇒ length >= 1 与 length > 0 在可达输出上
-//   不可区分（恒 ≥ 2）；0 行已在 0 分支返回 undefined ⇒ 等价。
-//   renderStatusText 的 `flying + queued + review + paused === 0` 的 + -> -（98 行）：
-//   求和的四个计数同向（非负），-1 只在两项同减时出现——负和与 0 的比较结果同为
-//   !== 0 ⇒ 走正常路径；任何单项非 0 时和 != 0 ⇒ 与变异后语义一致 ⇒ 等价。
-//   currentOwner 的 `processStartMs(process.pid) ?? 0` 的 ?? → || 与 0 -> 1（107 行）：
-//   startMs 是进程启动毫秒（引擎与 restore 同依赖），0/1 不可达 ⇒ 等价。
-//   runningSteerTargets 排序的 `startedAt ?? 0` 四处 ?? → || 与 0 -> 1（114 行）：
-//   startedAt 由引擎写 Date.now() ⇒ 0/1 不可达 ⇒ 等价（同 tui-board 登记口径）。
-//   steerChoiceLabel 的 `split(...)[0]?.trim() ?? ""` 的 ?. → . 与 ?? → ||（118 行）：
-//   split 至少返回一个元素 ⇒ ?. 永不触发；?? 分歧在空串（"" || "" === ""）⇒ 等价。
-//   ReviewingTracker 构造的 `opts.timeoutMs ?? 120_000` / `opts.onChange ?? noop`
-//   的 ?? → ||（210/211 行）：timeoutMs 传入 0 时 || 会取 120_000——0 不是可达
-//   配置（超时兜底最小秒级）⇒ 等价；onChange 传函数恒真 ⇒ 等价。
-//   activatePending 的 `let changed = false` 的 false -> true（242 行）：空 pending
-//   提前 return false；非空时循环必置 changed=true ⇒ 初始值不可观测 ⇒ 等价。
-//   clearAll 的 `this.#ids.size > 0` 的 > -> >=（274 行）：空集时 notify 多一次——
-//   notify 是内部 #onChange（默认 noop / 订阅者幂等刷新）⇒ 无行为契约 ⇒ 等价。
-//   attachTuiSurface 的 `opts.owner ?? currentOwner()` / `opts.now ?? Date.now` /
-//   `opts.workflow ?? new WorkflowCache()` 的 ?? → ||（303-305 行）：owner/now 传
-//   undefined 时 || 同得兜底；传假值（0/空串）不可达（TuiOwner 是对象、now 是函数）
-//   ⇒ 等价。
-//   syncTimer 的 `r.bucket === "running"` === → !==、`needsTick && timer === undefined`
-//   的 && → || / === → !== / delete ! / && → || / !== → ===（320-324 行）：
-//   timer 挂载/清除是内部 1s 心跳，行为契约是「有 running 行才挂、没有就清」——
-//   变异把挂载条件反转会造出永远挂或永不清的 timer，但 timer.unref() 下不阻塞
-//   退出且 widget 内容不受 timer 影响 ⇒ 单测（无真实事件循环时长依赖）不可区分；
-//   定时器生命周期属宿主 pty 集成行为，由 scripts/verify-modes.ts 的 pty 腿守
-//   （挂 1s 定时器刷新净工作），此处登记等价。
-//   rpc setWidget 的 `lines.length > 0` 0 -> 1 与 > -> >=（337 行）：同 85 行，
-//   rpc 行最小 2 ⇒ 等价。
-//   cleanup 的 `disposed = true` 的 true -> false 与 `timer !== undefined` 的
-//   !== → ===（368/369 行）：disposed=false 只影响 cleanup 之后的 update 触发——
-//   cleanup 后无订阅源再触发 update（subscribe 回调已在 off 里 detach）⇒ 不可达；
-//   timer === undefined 时 clearInterval(undefined) 是 no-op ⇒ 等价。
+// 等价变异（mutator 杀不掉，且在可达输入上确实等价）：
+//   src/tui.ts 剩 14 个 ?? / ?. / 兜底字面量变异点：
+//   · snippet（41 行）：split("\n", 1) 恒有 [0]（?. 无意义）；trim() 只回 string，
+//     "" 时 ?? 与 || 都得 ""（?? -> || 等价）。
+//   · byAge 排序（67 行）：(startedAt ?? 0) 对数字 ?? 与 || 等价；?? 1 只在 startedAt
+//     缺失时有别，而排序集（running/stopping）经 registry 转 running 必盖 startedAt——
+//     缺失输入只存在于手搓测试夹具，不经 registry 的可达路径。
+//   · ACTIVE_TEXT（69 行）：值全非空串；未知 status 时 undefined ?? r.status
+//     与 undefined || r.status 同值。
+//   · currentOwner（100 行）：processStartMs 对活进程返回毫秒时间戳（非 0），
+//     ?? 与 || 同值；兜底 0 -> 1 只在 ps 失败时可达，要 mock 模块导入，非可达路径。
+//   · attachTuiSurface（204 行）：opts.owner 类型上无 null（?? 与 || 等价）；
+//     processStartMs 的 ps 失败兜底同上，非可达路径。
+//   其余变异点全部被杀（74 个里 14 个存活；runSteerCommand 13/13，见 mutator 输出）。
+//   · costHint（49 行）：**全部杀掉**（`?.` → `.`、`&&` → `||`、`> 0` → `>= 0`、
+//     `> 0` → `> 1`）——由「tui：行内带预算到点与档位降级提示」守：它同时覆盖
+//     「thinking 键不存在」（`?.` 那条）、「只降档没到点」与「什么都没发生」两种输入。
 import { test } from "node:test";
 
 import type { TaskRecord } from "../src/core/record-types.ts";
@@ -47,20 +26,16 @@ import type { SteerOutcome, TaskStatus } from "../src/core/task-types.ts";
 import {
   attachTuiSurface,
   isSessionRecord,
-  ReviewingTracker,
   renderStatusText,
   renderSteerOptions,
   renderWidgetLines,
   runSteerCommand,
   runningSteerTargets,
-  steerChoiceLabel,
   steerReceipt,
   TUI_STATUS_KEY,
   TUI_WIDGET_KEY,
-  type BoardComponent,
   type SteerDeps,
   type TuiOwner,
-  type WidgetContent,
 } from "../src/tui.ts";
 
 const OWNER: TuiOwner = { pid: 4242, startMs: 1000 };
@@ -71,20 +46,14 @@ function rec(partial: Partial<TaskRecord> & { id: string; status: TaskStatus; ta
 
 /** 假 ui：记录调用序列（op 区分 widget/status——生产里两个槽同 key），可选全抛。 */
 function fakeUi(throwing = false) {
-  const calls: Array<{ op: string; key: string; value: WidgetContent | string }> = [];
+  const calls: Array<{ op: string; key: string; value: string[] | string | undefined }> = [];
   const make =
     (op: string) =>
-    (key: string, value: WidgetContent | string): void => {
+    (key: string, value: string[] | string | undefined): void => {
       if (throwing) throw new Error("ui gone");
       calls.push({ op, key, value });
     };
   return { calls, ui: { setWidget: make("widget"), setStatus: make("status") } };
-}
-
-function renderFactory(value: WidgetContent | string, width = 100): string[] | undefined {
-  if (value === undefined || typeof value === "string") return undefined;
-  if (Array.isArray(value)) return value;
-  return value({} as never, {} as never).render(width);
 }
 
 test("tui：无记录不挂面板", () => {
@@ -93,6 +62,7 @@ test("tui：无记录不挂面板", () => {
 });
 
 test("tui：别家会话的记录不混进来", () => {
+  // 模拟 restore 装回的别家记录：owner 戳对不上（或根本没有）
   const others: TaskRecord[] = [
     rec({ id: "aaaaaaaa", status: "running", task: "别家的活", ownerPid: 1, ownerStartMs: 2 }),
     rec({ id: "bbbbbbbb", status: "succeeded", task: "别家的历史", ownerPid: undefined }),
@@ -114,7 +84,7 @@ test("tui：isSessionRecord 两个戳都要对", () => {
   );
 });
 
-test("tui：进行中与排队给出汇总行和逐条行，已完成折叠一行", () => {
+test("tui：在飞与排队给出汇总行和逐条行", () => {
   const records = [
     rec({ id: "1111aaaa", status: "running", task: "读日志", startedAt: 20 }),
     rec({ id: "2222bbbb", status: "stopping", task: "收一半的活", startedAt: 10 }),
@@ -123,13 +93,22 @@ test("tui：进行中与排队给出汇总行和逐条行，已完成折叠一�
   ];
   const lines = renderWidgetLines(records, OWNER);
   assert.ok(lines);
-  assert.equal(lines.length, 5); // 汇总 1 + 2 进行中 + 1 排队 + 1 已完成折叠
-  assert.equal(lines[0], "派单 · 2 项进行中 · 1 项排队");
-  assert.match(lines[1]!, /● 进行中 #2222bbbb/);
-  assert.match(lines[2]!, /● 进行中 #1111aaaa · 净工作 .* · 读日志/);
-  assert.match(lines[3]!, /· 排队 #3333cccc · 写报告/);
-  assert.match(lines[4]!, /^✓ 已完成 1 项（最近 #4444dddd · 总耗时 0s） ▸$/);
-  assert.equal(renderStatusText(records, OWNER), "派单 进行中2 · 排队1");
+  assert.equal(lines.length, 4);
+  // 在飞 = running + stopping，两个都要在场（差一个总数就错）
+  assert.match(lines[0]!, /在飞 2 · 排队 1/);
+  assert.match(lines[0]!, /跑完 1 · 失败 0 · 取消 0 · 丢失 0/);
+  // 在飞按开始时刻升序：先派的在上
+  assert.match(lines[1]!, /#2222bbbb 收队 收一半的活/);
+  assert.match(lines[2]!, /#1111aaaa 在飞 读日志/);
+  assert.match(lines[3]!, /#3333cccc 排队 写报告/);
+  // 没有败/丢时 footer 是干净形态（不带败/丢后缀）
+  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队1");
+  // 在飞 == 排队 时：和为 2（非零要显示），差为 0（漏了就当空闲清掉）
+  const oneEach = [
+    rec({ id: "5555eeee", status: "running", task: "一个", startedAt: 30 }),
+    rec({ id: "6666ffff", status: "queued", task: "一个" }),
+  ];
+  assert.equal(renderStatusText(oneEach, OWNER), "派单 在飞1 · 排队1");
 });
 
 test("tui：行内带预算到点与档位降级提示", () => {
@@ -142,130 +121,160 @@ test("tui：行内带预算到点与档位降级提示", () => {
       budgetExhausted: true,
       thinking: { requested: "high", effective: "low", adjusted: true, modelKnown: true },
     }),
-    rec({ id: "2222bbbb", status: "running", task: "普通的活", startedAt: 20 }),
+    rec({
+      id: "2222bbbb",
+      status: "running",
+      task: "普通的活",
+      startedAt: 20,
+      thinking: { requested: "low", effective: "low", adjusted: false, modelKnown: true },
+    }),
+    // 只降了档、没到预算 ⇒ 只有一条提示（不许把两条都挂上）
+    rec({
+      id: "3333cccc",
+      status: "running",
+      task: "降过档的活",
+      startedAt: 30,
+      thinking: { requested: "medium", effective: "low", adjusted: true, modelKnown: true },
+    }),
+    // 压根没解析过档位（没给 thinkingLevel）⇒ thinking 键不存在
+    rec({ id: "4444dddd", status: "running", task: "没档位的活", startedAt: 40 }),
   ];
   const lines = renderWidgetLines(records, OWNER);
   assert.ok(lines);
-  assert.match(lines[1]!, /烧钱的活｜预算到点｜档位 high→low/);
-  assert.ok(!lines[2]!.includes("｜"));
+  // 在飞按开始时刻升序
+  assert.match(lines[1]!, /#1111aaaa 在飞 烧钱的活｜预算到点｜档位 high→low/);
+  // 没到点、也没降档 ⇒ 不占位（提示只在真发生时出现）
+  assert.equal(lines[2], "#2222bbbb 在飞 普通的活");
+  // 只有档位提示 ⇒ 一条，不多不少
+  assert.equal(lines[3], "#3333cccc 在飞 降过档的活｜档位 medium→low");
+  // 没有 thinking 回执 ⇒ 不崩、不出提示
+  assert.equal(lines[4], "#4444dddd 在飞 没档位的活");
+});
+
+test("tui：任务描述取首行并截断", () => {
+  const long = "一".repeat(60);
+  const records = [
+    rec({ id: "1111aaaa", status: "running", task: `${long}\n第二行`, startedAt: 10 }),
+  ];
+  const lines = renderWidgetLines(records, OWNER);
+  assert.ok(lines);
+  // 整行等值：首行取第一行、36 字处截断砍尾不砍头
+  assert.equal(lines[1], `#1111aaaa 在飞 ${"一".repeat(36)}…`);
+  // # + 8 位 id + 空格 + 状态两字 + 空格 + 截断片段（36 字 + …）
+  assert.ok(lines[1].length <= 1 + 8 + 1 + 2 + 1 + 36 + 1);
+  // 边界：恰好 36 字不加省略号，37 字才截（> 不是 >=）
+  assert.equal(
+    renderWidgetLines(
+      [rec({ id: "1111aaaa", status: "running", task: "二".repeat(36) })],
+      OWNER,
+    )?.[1],
+    `#1111aaaa 在飞 ${"二".repeat(36)}`,
+  );
+  assert.equal(
+    renderWidgetLines(
+      [rec({ id: "1111aaaa", status: "running", task: "二".repeat(37) })],
+      OWNER,
+    )?.[1],
+    `#1111aaaa 在飞 ${"二".repeat(36)}…`,
+  );
+});
+
+test("tui：1 在飞 + 1 排队仍在场（相加不是相减）", () => {
+  const lines = renderWidgetLines(
+    [
+      rec({ id: "1111aaaa", status: "running", task: "飞", startedAt: 1 }),
+      rec({ id: "2222bbbb", status: "queued", task: "排" }),
+    ],
+    OWNER,
+  );
+  assert.ok(lines, "active+queued 相减会让面板整体消失");
+  assert.equal(lines.length, 3);
+});
+
+test("tui：行预算 10 行——超了汇总打头、尾行报还有几个", () => {
+  const records = Array.from({ length: 13 }, (_, i) =>
+    rec({ id: `${i}`.repeat(8), status: "running", task: `任务${i}`, startedAt: i }),
+  );
+  const lines = renderWidgetLines(records, OWNER);
+  assert.ok(lines);
+  assert.equal(lines.length, 10);
+  assert.match(lines[9]!, /还有 5 个/);
+  assert.match(lines[0]!, /在飞 13/);
+});
+
+test("tui：行预算边界——9 个任务不触发还有行", () => {
+  const records = Array.from({ length: 9 }, (_, i) =>
+    rec({ id: `${i}`.repeat(8), status: "running", task: `任务${i}`, startedAt: i }),
+  );
+  const lines = renderWidgetLines(records, OWNER);
+  assert.ok(lines);
+  assert.equal(lines.length, 10); // 汇总 1 + 任务 9
+  assert.ok(!lines.at(-1)?.includes("还有"));
+  assert.match(lines.at(-1) ?? "", /#88888888 在飞 任务8/);
 });
 
 test("tui：全部终态即清", () => {
   const records = [
     rec({ id: "1111aaaa", status: "failed", task: "翻车的活", startedAt: 5, finishedAt: 8 }),
-    rec({ id: "2222bbbb", status: "succeeded", task: "干完的活", startedAt: 1, finishedAt: 2 }),
   ];
   assert.equal(renderWidgetLines(records, OWNER), undefined);
   assert.equal(renderStatusText(records, OWNER), undefined);
 });
 
-test("tui：待审/暂停不计入清空——面板还在场且带计数", () => {
+test("tui：footer 报败/丢合计", () => {
   const records = [
-    rec({ id: "aaaa1111", status: "awaiting_review", task: "待审的活" }),
-    rec({ id: "bbbb2222", status: "paused", task: "暂停的活" }),
+    rec({ id: "1111aaaa", status: "running", task: "在飞", startedAt: 10 }),
+    rec({ id: "2222bbbb", status: "stopping", task: "收", startedAt: 12 }),
+    rec({ id: "3333cccc", status: "failed", task: "翻", startedAt: 5, finishedAt: 8 }),
   ];
-  const lines = renderWidgetLines(records, OWNER);
-  assert.ok(lines, "有待审/暂停任务时面板不清空");
-  assert.match(lines[0]!, /1 项待你拍板 · 1 项已暂停/);
-  assert.ok(lines.some((l) => l.includes("待审的活")));
-  assert.ok(lines.some((l) => l.includes("暂停的活")));
-  assert.match(renderStatusText(records, OWNER) ?? "", /待审1 · 暂停1/);
+  // 1 running + 1 stopping = 在飞2；单个 failed 也要报（>0 不是 >1）
+  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队0 · 败/丢1");
+  // 败与丢是相加不是相减：各有 1 个时合计 2
+  records.push(rec({ id: "4444dddd", status: "lost", task: "丢", startedAt: 6, finishedAt: 9 }));
+  assert.equal(renderStatusText(records, OWNER), "派单 在飞2 · 排队0 · 败/丢2");
 });
 
-test("tui：ReviewingTracker 空闲 custom 唤醒才标复核中，离开待审即清，agent_settled 兜底清", async () => {
-  const registry = new TaskRegistry();
-  await registry.submit({
-    kind: "spawn",
-    record: rec({
-      id: "rev00001",
-      status: "awaiting_review",
-      task: "待审",
-      coordinator: { enabled: true, strictAudit: false, steerMode: "immediate", maxConcurrent: 3 },
-    }),
-  });
-  const tracker = new ReviewingTracker({ timeoutMs: 60_000 });
-  const batch = [{ taskId: "rev00001", status: "awaiting_review", at: 1, kind: "review" as const }];
-  tracker.stage(batch);
-  assert.equal(tracker.has("rev00001"), false, "仅 stage（忙时 followUp）不标复核中");
-  assert.equal(tracker.activatePending(), true);
-  assert.equal(tracker.has("rev00001"), true);
-  assert.equal(tracker.activatePending(), false, "重复 before_agent_start 幂等");
-  // 离开 awaiting_review 立即清除
-  await registry.submit({ kind: "review", id: "rev00001", decision: "pass", at: 2 });
-  assert.equal(tracker.clearOnTransition(registry.get("rev00001")!), true);
-  assert.equal(tracker.has("rev00001"), false);
-  // agent_settled 兜底清除
-  tracker.stage(batch);
-  tracker.activatePending();
-  tracker.clearAll();
-  assert.equal(tracker.ids.size, 0);
-  // 超时兜底清除
-  const expiring = new ReviewingTracker({ timeoutMs: 5 });
-  expiring.stage(batch);
-  expiring.activatePending();
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(expiring.has("rev00001"), false, "超时兜底清除残留");
-});
-
-test("tui：attach 挂载推 Component 工厂，同拍事件微任务合并，常态不写 footer，全终态清屏", async () => {
+test("tui：attach 订阅 registry——spawn 上面板，终态清面板", async () => {
   const registry = new TaskRegistry();
   const { calls, ui } = fakeUi();
-  const tracker = new ReviewingTracker();
-  const detach = attachTuiSurface({ registry, ui, owner: OWNER, reviewing: tracker });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0]!.op, "widget");
-  assert.equal(calls[0]!.value, undefined, "无活跃任务不挂空组件");
+  attachTuiSurface({ registry, ui, owner: OWNER });
 
-  calls.length = 0;
-  tracker.stage([{ taskId: "rev00001", status: "awaiting_review", at: 1, kind: "review" }]);
-  tracker.activatePending(); // 同步两次通知同拍合并
-  tracker.clearAll();
-  await Promise.resolve();
-  assert.equal(calls.filter((c) => c.op === "widget").length, 1, "同拍两次通知只触发一次重绘");
-  calls.length = 0;
   await registry.submit({
     kind: "spawn",
     record: rec({ id: "1111aaaa", status: "queued", task: "排着的活" }),
   });
-  await Promise.resolve();
-  await registry.submit({
-    kind: "spawn",
-    record: rec({ id: "2222bbbb", status: "queued", task: "第二个" }),
-  });
-  await Promise.resolve();
-  const widgetCalls = calls.filter((c) => c.op === "widget");
-  assert.equal(widgetCalls.length, 2, "两次 registry 事件各触发一次重绘");
-  const lines = renderFactory(widgetCalls.at(-1)!.value);
-  assert.ok(lines && lines.some((l) => l.includes("#1111aaaa") && l.includes("2 项等座位/依赖")));
-  assert.equal(calls.filter((c) => c.op === "status").length, 0, "常态不再双写 footer");
+  const widgetAfter = calls.filter((c) => c.op === "widget").at(-1);
+  assert.ok(Array.isArray(widgetAfter?.value));
 
   await registry.submit({ kind: "transition", id: "1111aaaa", to: "running" });
-  await Promise.resolve();
-  const runningComp = calls.findLast((c) => c.op === "widget")!.value as (
-    t: unknown,
-    th: unknown,
-  ) => BoardComponent;
-  assert.ok(runningComp({} as never, {} as never).render(40).length <= 9);
-
   await registry.submit({ kind: "resolve-exit", id: "1111aaaa", exitCode: 0 });
-  await registry.submit({ kind: "cancel-queued", id: "2222bbbb", reason: "done" });
-  await Promise.resolve();
-  assert.equal(calls.findLast((c) => c.op === "widget")!.value, undefined);
-  detach();
+  const widgetFinal = calls.filter((c) => c.op === "widget").at(-1);
+  assert.equal(widgetFinal?.value, undefined);
+  const statusFinal = calls.filter((c) => c.op === "status").at(-1);
+  assert.equal(statusFinal?.value, undefined);
 });
 
-test("tui：rpc 模式回退 string[] 看板，cleanup 清面板与旧 footer 残留", async () => {
+test("tui：attach 挂载即推一次当前状态", async () => {
   const registry = new TaskRegistry();
   const { calls, ui } = fakeUi();
-  const detach = attachTuiSurface({ registry, ui, owner: OWNER, mode: "rpc" });
   await registry.submit({
     kind: "spawn",
-    record: rec({ id: "1111aaaa", status: "running", task: "在跑", startedAt: 10 }),
+    record: rec({ id: "1111aaaa", status: "running", task: "在飞", startedAt: 10 }),
   });
-  await Promise.resolve();
-  const last = calls.findLast((c) => c.op === "widget")?.value;
-  assert.ok(Array.isArray(last));
-  assert.match(last[1]!, /● 进行中 #1111aaaa/);
+  calls.length = 0;
+  attachTuiSurface({ registry, ui, owner: OWNER });
+  assert.equal(calls.length, 2); // widget + status 各一
+  assert.ok(Array.isArray(calls.find((c) => c.op === "widget")?.value));
+});
+
+test("tui：cleanup 清面板", async () => {
+  const registry = new TaskRegistry();
+  const { calls, ui } = fakeUi();
+  const detach = attachTuiSurface({ registry, ui, owner: OWNER });
+  await registry.submit({
+    kind: "spawn",
+    record: rec({ id: "1111aaaa", status: "running", task: "在飞", startedAt: 10 }),
+  });
   calls.length = 0;
   detach();
   assert.deepEqual(
@@ -280,12 +289,11 @@ test("tui：rpc 模式回退 string[] 看板，cleanup 清面板与旧 footer �
 test("tui：ui 抛错不冒泡（best-effort）", async () => {
   const registry = new TaskRegistry();
   const { ui } = fakeUi(true);
-  attachTuiSurface({ registry, ui, owner: OWNER });
+  attachTuiSurface({ registry, ui, owner: OWNER }); // 挂载时的首次推送就抛
   await registry.submit({
     kind: "spawn",
-    record: rec({ id: "1111aaaa", status: "running", task: "在跑", startedAt: 10 }),
+    record: rec({ id: "1111aaaa", status: "running", task: "在飞", startedAt: 10 }),
   });
-  await Promise.resolve();
 });
 
 // ── /steer 人入口 ─────────────────────────────────────────────────────────
@@ -629,7 +637,7 @@ test("steer：别 pid/缺戳/restore 的在飞任务都不列出", async () => {
     calls.some((c) => c.startsWith("select")),
     false,
   );
-  assert.deepEqual(calls, ["notify:warning:没有进行中任务（排队中的先 dispatch_stop 再重派）"]);
+  assert.deepEqual(calls, ["notify:warning:没有在飞任务（排队中的先 dispatch_stop 再重派）"]);
 });
 
 test("steer：单任务 args 非空跳过 input，原文直达引擎", async () => {
@@ -705,119 +713,4 @@ test("steer：重复 label 仍按序号映射到第二项", async () => {
     }),
   );
   assert.deepEqual(seen, ["abcdef120002"]);
-});
-test("tui：renderStatusText 的计数边界——恰 1 条败/丢、review+paused 各 1、flying 含 stopping", () => {
-  const mkrec = (id: string, status: TaskStatus) =>
-    ({ ownerPid: OWNER.pid, ownerStartMs: OWNER.startMs, id, status, task: id }) as TaskRecord;
-  // 只有 failed/lost：无活动项 ⇒ undefined（footer 只在有活动项时显示）
-  assert.ok(!renderStatusText([mkrec("f1", "failed")], OWNER), "仅败/丢无活动项 ⇒ undefined");
-  // 败/丢作附加段：failed + running
-  const one = renderStatusText([mkrec("f1", "failed"), mkrec("r1", "running")], OWNER);
-  assert.match(one ?? "", /败\/丢1/);
-  assert.ok(!renderStatusText([mkrec("s1", "succeeded")], OWNER), "全终态 ⇒ undefined");
-  const onlyPaused = renderStatusText([mkrec("p1", "paused")], OWNER);
-  assert.match(onlyPaused ?? "", /待审0 · 暂停1/);
-  const onlyReview = renderStatusText([mkrec("d1", "awaiting_review")], OWNER);
-  assert.match(onlyReview ?? "", /待审1 · 暂停0/);
-  const stopping = renderStatusText([mkrec("s1", "stopping")], OWNER);
-  assert.match(stopping ?? "", /进行中1/);
-  const lost = renderStatusText([mkrec("l1", "lost"), mkrec("r2", "queued")], OWNER);
-  assert.match(lost ?? "", /败\/丢1/);
-});
-
-test("tui：runningSteerTargets 的 startedAt 兜底与 steerChoiceLabel 的 36 截断", () => {
-  const mkrec = (id: string, startedAt?: number, task?: string) =>
-    ({
-      ownerPid: OWNER.pid,
-      ownerStartMs: OWNER.startMs,
-      id,
-      status: "running",
-      task: task ?? id,
-      startedAt,
-    }) as TaskRecord;
-  const targets = runningSteerTargets([mkrec("b", 100), mkrec("a"), mkrec("c", 50)], OWNER);
-  assert.deepEqual(
-    targets.map((t) => t.id),
-    ["a", "c", "b"],
-  );
-  const long36 = "字".repeat(36);
-  assert.equal(steerChoiceLabel(mkrec("abcdefgh", undefined, long36)), `#abcdefgh ${long36}`);
-  const long37 = "字".repeat(37);
-  assert.equal(
-    steerChoiceLabel(mkrec("abcdefgh", undefined, long37)),
-    `#abcdefgh ${"字".repeat(36)}…`,
-  );
-  assert.equal(
-    steerChoiceLabel(mkrec("abcdefgh", undefined, "第一行\n第二行")),
-    "#abcdefgh 第一行",
-  );
-  assert.equal(steerChoiceLabel(mkrec("abcdefgh", undefined, "")), "#abcdefgh ");
-});
-
-test("tui：ReviewingTracker 的 activatePending/clearOnTransition/clearAll 边界", () => {
-  const tracker = new ReviewingTracker();
-  assert.equal(tracker.activatePending(), false, "空 pending ⇒ false");
-  tracker.stage([{ kind: "review" as const, taskId: "t1" } as never]);
-  assert.equal(tracker.activatePending(), true, "首条激活 true");
-  assert.equal(tracker.activatePending(), false, "重复激活 false");
-  assert.ok(tracker.ids.has("t1"));
-  tracker.stage([{ kind: "review" as const, taskId: "t2" } as never]);
-  tracker.activatePending();
-  assert.equal(
-    tracker.clearOnTransition({ id: "t1", status: "awaiting_review" } as TaskRecord),
-    false,
-  );
-  assert.ok(tracker.ids.has("t1"), "awaiting_review 不清");
-  assert.equal(tracker.clearOnTransition({ id: "t1", status: "running" } as TaskRecord), true);
-  assert.ok(!tracker.ids.has("t1"), "非复核态清除");
-  const tracker2 = new ReviewingTracker();
-  tracker2.clearAll();
-  tracker2.stage([{ kind: "review" as const, taskId: "x" } as never]);
-  tracker2.activatePending();
-  tracker2.clearAll();
-  assert.equal(tracker2.ids.size, 0);
-  // clearAll 空集不 notify 的排他：size > 0 的 > 排他——空集时再 clearAll 不炸且无变化
-  tracker2.clearAll();
-  assert.equal(tracker2.ids.size, 0);
-});
-
-test("tui：attachTuiSurface 的 rpc widget 与 timer 卸载（syncTimer 的 === 边界）", () => {
-  const mkrec = (id: string, status: TaskStatus) =>
-    ({ ownerPid: OWNER.pid, ownerStartMs: OWNER.startMs, id, status, task: id }) as TaskRecord;
-  const listings: TaskRecord[] = [mkrec("r1", "running")];
-  const widgets: Array<[string, unknown]> = [];
-  const statuses: Array<[string, unknown]> = [];
-  const ui = {
-    setWidget: (key: string, value: unknown) => widgets.push([key, value]),
-    setStatus: (key: string, value: unknown) => statuses.push([key, value]),
-  };
-  const registry = { list: () => listings, subscribe: () => undefined };
-  const off = attachTuiSurface({
-    registry,
-    ui,
-    owner: OWNER,
-    mode: "rpc",
-    now: () => 1000,
-  } as never);
-  assert.equal(widgets.length, 1);
-  const rpcLines = widgets[0]![1] as string[];
-  assert.ok(Array.isArray(rpcLines) && rpcLines.length > 0, "rpc 模式 widget 是行数组");
-  assert.match(rpcLines[0]!, /派单/);
-  // 卸载：widget 与 status 都清（368 disposed / 369 clearInterval / 372-373 set undefined）
-  off();
-  assert.equal(widgets[widgets.length - 1]![1], undefined, "卸载清 widget");
-  assert.equal(statuses[statuses.length - 1]![1], undefined, "卸载清 status");
-  // 卸载后二次 off：best-effort 清理照做（try/catch），widget 再推一次 undefined 也无害——
-  // 不锁 off 幂等次数（清理路径无契约），只锁清理效果：
-  off();
-  assert.equal(widgets[widgets.length - 1]![1], undefined);
-});
-
-test("tui：renderWidgetLines 的 0 行 ⇒ undefined（85 行 0 -> 1 可区分）", () => {
-  // 全终态模型 ⇒ renderBoardLines 返回 [] ⇒ renderWidgetLines 返回 undefined
-  const mkrec = (id: string, status: TaskStatus) =>
-    ({ ownerPid: OWNER.pid, ownerStartMs: OWNER.startMs, id, status, task: id }) as TaskRecord;
-  assert.equal(renderWidgetLines([mkrec("d1", "succeeded")], OWNER), undefined);
-  const lines = renderWidgetLines([mkrec("r1", "running")], OWNER);
-  assert.ok(lines && lines.length > 0, "有活动项 ⇒ 行数组");
 });

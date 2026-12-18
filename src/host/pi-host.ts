@@ -53,6 +53,7 @@ export function piChildHost(options: PiHostOptions = {}): ChildHost {
         task: request.task,
         why: request.why,
         playbook: request.playbook,
+        doneWhen: request.doneWhen,
         model: request.model,
         thinkingLevel: request.thinkingLevel,
         readOnly: request.readOnly,
@@ -60,10 +61,6 @@ export function piChildHost(options: PiHostOptions = {}): ChildHost {
         allowScripts: request.allowScripts,
         isolation: request.isolation,
         blackboard: request.blackboard,
-        sessionDir: request.sessionDir,
-        resumeSessionFile: request.resumeSessionFile,
-        workflowEnabled: request.workflowEnabled,
-        doneWhen: request.doneWhen,
         // 版本门按**跑着的那个二进制**判；探不到就退回宿主给的版本（旧行为）。
         piVersion: piBinaryVersion(options.piPath) ?? options.piVersion,
         piPath: options.piPath,

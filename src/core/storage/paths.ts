@@ -65,7 +65,6 @@ export function isRestorableRecord(value: unknown): value is TaskRecord {
     "startedAt",
     "finishedAt",
     "exitCode",
-    "round",
   ] as const) {
     const number = record[field];
     if (number !== undefined && !Number.isFinite(number)) return false;

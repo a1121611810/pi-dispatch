@@ -12,8 +12,7 @@ export const DISPATCH_TASK_DESCRIPTION =
   "反过来，有依赖先后、要改同一个文件或同一 worktree、需要先看上一条结果再决定的，不要并行——" +
   "用 dependsOn 声明依赖让引擎排队，或自己串行并写明理由。" +
   "派完结束回合等终态通知下一回合到，不要轮询；写任务并行时各给 isolation:worktree（只读任务可给 readOnly:strict）。" +
-  "长驻宿主（rpc/tui）默认开协调者模式：验收标准用 doneWhen 传，孩子进 awaiting_review 后用 dispatch_review 判 pass 或 redo（redo 原 session 续跑）闭环。" +
-  "doneWhen 每项可写字符串，或 { id, text, verify?: { command, expectExit? } }（expectExit 默认 0）；verify 只在确实会用对应命令验证时写，不写 verify 就不必填，旧字符串写法继续可用。";
+  "验收标准用 doneWhen 传（逐条判据 + 该跑的验证命令）：它进孩子的提示词，孩子跑完后按真实命令收据回报命中情况。";
 
 /** dependsOn 参数的说明（方案 H2：未知 id 拒单，失败则下游取消）。 */
 export const DEPENDS_ON_DESCRIPTION =

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,20 +12,17 @@ import { changelogTransformer } from "./changelog.ts";
 import { BLACKBOARD_READ, BLACKBOARD_WRITE, BlackboardStore } from "./core/blackboard.ts";
 import { cacheWarmingDecision } from "./core/cache-warming.ts";
 import { CHILD_REPORT_TOOL_NAME } from "./core/child-contract.ts";
-import { parseCoordinatorConfig } from "./core/coordinator-policy.ts";
-import type { CoordinatorConfig } from "./core/coordinator-types.ts";
+import type { DoneWhenOutcome, DoneWhenReport } from "./core/delivery-types.ts";
 import { TaskEngine } from "./core/engine.ts";
 import { parseDepth } from "./core/gates.ts";
 import { NotificationCenter } from "./core/notifications.ts";
-import { isPiCliLaunch } from "./core/pi-launch.ts";
-import type { DispatchResult, TaskRecord } from "./core/record-types.ts";
+import type { DispatchResult } from "./core/record-types.ts";
 import { TaskRegistry } from "./core/registry.ts";
 import { parseSteerLines, steerWire, type SteerTally } from "./core/steer.ts";
 import { Storage } from "./core/storage.ts";
 import { findProjectRoot } from "./core/storage/paths.ts";
-import type { DispatchInput, DoneWhenItem, HostMode, SteerRecord } from "./core/task-types.ts";
+import type { DispatchInput, HostMode, SteerRecord } from "./core/task-types.ts";
 import type { ThinkingModelInfo } from "./core/thinking.ts";
-import { parseWorkflowLine } from "./core/workflow.ts";
 import {
   countParallelism,
   DEPENDS_ON_DESCRIPTION,
@@ -43,14 +40,7 @@ import {
   prunePlaybook,
   refreshPlaybook,
 } from "./playbook/refresh.ts";
-import {
-  attachTuiSurface,
-  currentOwner,
-  dispatchToolRenderers,
-  ReviewingTracker,
-  runDispatchCommand,
-  runSteerCommand,
-} from "./tui.ts";
+import { attachTuiSurface, currentOwner, runSteerCommand } from "./tui.ts";
 
 // pi 适配层：注册工具、装事件、投递通知。
 // 不写任何业务规则——业务规则全在 src/core/。
@@ -62,32 +52,13 @@ export function toHostMode(mode: string): HostMode {
 }
 
 /** text 必须是字符串：JSON.stringify(undefined) 是 undefined ⇒ pi 下一轮读 .length 会崩。 */
-export function textResult(
-  value: unknown,
-  details?: unknown,
-): {
+export function textResult(value: unknown): {
   content: Array<{ type: "text"; text: string }>;
-  details: unknown;
+  details: undefined;
 } {
   return {
     content: [{ type: "text", text: JSON.stringify(value ?? null, null, 2) ?? "null" }],
-    details,
-  };
-}
-
-/** dispatch_list 的协调者增量字段：只在协调者受理快照存在时出现，默认关路径保持 G14 逐字节不变。 */
-export function projectCoordinatorListFields(r: TaskRecord): Record<string, unknown> {
-  if (r.coordinator?.enabled !== true) return {};
-  return {
-    round: r.round ?? 1,
-    doneWhen: r.doneWhen ?? [],
-    reviewHistory: (r.reviewHistory ?? []).slice(-5).map((h) => ({
-      ...h,
-      ...(h.feedback && h.feedback.length > 500
-        ? { feedback: `${h.feedback.slice(0, 500)}…` }
-        : {}),
-    })),
-    ...(r.sessionId ? { sessionId: r.sessionId } : {}),
+    details: undefined,
   };
 }
 
@@ -238,34 +209,20 @@ const DISPATCH_TASK_SCHEMA = {
     },
     doneWhen: {
       type: "array",
-      items: {
-        anyOf: [
-          { type: "string" },
-          {
-            type: "object",
-            properties: {
-              id: { type: "string", description: "条目标识（回指用）。" },
-              text: { type: "string", description: "可检查的验收判据。" },
-              verify: {
-                type: "object",
-                description:
-                  "可执行校验：命令须与真实工具收据精确匹配且退出码等于 expectExit（默认 0）。只在确实会用对应命令验证时写；不写 verify 就不必填。",
-                properties: {
-                  command: {
-                    type: "string",
-                    description: "要执行的验证命令（与工具调用的命令精确一致）。",
-                  },
-                  expectExit: { type: "number", description: "期望退出码（默认 0）。" },
-                },
-                required: ["command"],
-              },
-            },
-            required: ["id", "text"],
-          },
-        ],
-      },
       description:
-        "协调者模式的验收标准（逐条列可检查的判据）。每项可写字符串，或 { id, text, verify?: { command, expectExit? } }（expectExit 默认 0）；verify 只在确实会用对应命令验证时写，不写 verify 就不必填，旧字符串写法继续可用。会写进孩子 user message 的 <pi-dispatch-done-when> 块，并随待审通知回传；孩子进 awaiting_review 后按它逐条对质。",
+        "验收标准：逐条判据（criterion）+ 可选的验证命令（verify）。会写进孩子 user message 的 <pi-dispatch-done-when> 块；孩子交回来后，拿它跑过的命令收据回报命中情况（跑通/跑挂/没跑）。只报事实——本仓不判 pass/fail、不重跑、不复核。",
+      items: {
+        type: "object",
+        properties: {
+          criterion: { type: "string", description: "一条可检查的判据。" },
+          verify: {
+            type: "string",
+            description:
+              "验证这条判据的命令（如 pnpm test）。孩子该真跑它——父方拿命令收据（真实退出码）核对，不看孩子的自述。",
+          },
+        },
+        required: ["criterion"],
+      },
     },
     readOnly: {
       type: "string",
@@ -357,11 +314,7 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
   };
 
   // 命令在工厂层注册一次；放 session_start 会随 /new/resume 重复注册。
-  if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) {
-    registerSteerCommand(pi, current);
-    registerDispatchCommand(pi, current);
-    registerCoordinatorCommand(pi);
-  }
+  if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) registerSteerCommand(pi, current);
 
   // 更新面板按语言显示。只读 changelog 面；旧 pi 忽略 options ⇒ ctx 守卫让它原样返回。
   // 中文文件读不到时 transformer 内部静默降级留英文，不抛 ⇒ 照常注册。
@@ -389,11 +342,6 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
     if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
       registerChildReportTool(pi);
       registerBlackboardTools(pi);
-      // 协调者执行者：注册 workflow 工具 + 轻量拦截 bash 起 pi（单层边界）。
-      if (process.env.PI_DISPATCH_COORDINATOR === "1") {
-        registerWorkflowTools(pi);
-        registerPiLaunchGuard(pi);
-      }
       offSteerInbox?.();
       offSteerInbox = registerSteerInbox(pi, steerCursor);
       return;
@@ -479,41 +427,24 @@ export function startSession(
     },
     // 模型目录快照：只取 core 认识的几个字段（摊成纯数据，core 不 import pi）。
     thinkingCatalog: () => thinkingCatalogOf(ctx),
-    // 协调者桶级配置：带 mtime 缓存，避免每单同步读盘。
-    coordinatorConfig: () => parseCoordinatorConfig(storage.readCoordinatorConfig() ?? "{}").config,
   });
-  // 子代理进待审/终态时父会话可能正空闲（没有 turn_end）：0ms 定时器合并同拍推送，主动唤醒投递；
+  // 子代理进终态时父会话可能正空闲（没有 turn_end）：0ms 定时器合并同拍推送，主动唤醒投递；
   // turn_end 仍保留兜底。cleanup 置 closed 并取消定时器，旧引擎关停期的迟到通知不再唤醒。
   let closed = false;
   let flushTimer: ReturnType<typeof setTimeout> | undefined;
-  const reviewing = new ReviewingTracker();
-  const stageBatch = (batch: readonly import("./core/notifications.ts").TaskNotification[]): void =>
-    reviewing.stage(batch);
   const scheduleFlush = (): void => {
     if (closed || flushTimer !== undefined) return;
     flushTimer = setTimeout(() => {
       flushTimer = undefined;
       if (closed) return;
-      deliver(pi, notifications, stageBatch);
+      deliver(pi, notifications);
     }, 0);
   };
   notifications.attach(engine.registry, scheduleFlush);
-  engine.registry.subscribe((next) => {
-    if (!closed) reviewing.clearOnTransition(next);
-  });
 
-  // TUI 常驻面：进行中/待审/复核中给人看（模型面终态通知走 deliver 主动唤醒）
+  // TUI 常驻面：在飞/排队给人看（模型面终态通知走 deliver 主动唤醒）
   const detachTui =
-    ctx.ui && (ctx.mode === "tui" || ctx.mode === "rpc")
-      ? attachTuiSurface({ registry: engine.registry, ui: ctx.ui, mode: ctx.mode, reviewing })
-      : undefined;
-  const offBeforeAgentStart = pi.on("before_agent_start", (event) => {
-    if (event.messageType === "custom" && event.message.customType === "dispatch-notifications") {
-      reviewing.activatePending();
-    }
-    return undefined;
-  });
-  const offAgentSettled = pi.on("agent_settled", () => reviewing.clearAll());
+    ctx.mode === "tui" ? attachTuiSurface({ registry: engine.registry, ui: ctx.ui }) : undefined;
 
   // 一回合的审计态：end 事件不带 args，按 toolCallId 配 start.args；本回合派发读数另存一份。
   // 按 engine 存 WeakMap：registerTools 每次读 current() 拿当前会话的引擎，
@@ -535,7 +466,7 @@ export function startSession(
 
   // turn 边界兜底投递（按 100 KB 分批）；同一钩子里落本回合收据。
   const offTurn = pi.on("turn_end", () => {
-    deliver(pi, notifications, stageBatch);
+    deliver(pi, notifications);
     try {
       flushTurnReceipt(pi, turnState, ctx.cwd);
     } catch {
@@ -557,9 +488,6 @@ export function startSession(
       offToolStart();
       offToolEnd();
       offShutdown();
-      offBeforeAgentStart();
-      offAgentSettled();
-      reviewing.clearAll();
       detachTui?.();
       turnStates.delete(engine);
     },
@@ -623,13 +551,8 @@ export function isGitRepoAt(repoRoot: string | undefined): boolean {
 }
 
 /** 把待投递的通知按批发出。best-effort：失败不阻塞 turn。 */
-export function deliver(
-  pi: ExtensionAPI,
-  notifications: NotificationCenter,
-  onBatch?: (batch: readonly import("./core/notifications.ts").TaskNotification[]) => void,
-): void {
+export function deliver(pi: ExtensionAPI, notifications: NotificationCenter): void {
   for (const batch of notifications.drain()) {
-    onBatch?.(batch);
     const text = batch
       .map((n) => {
         const partial = n.deliveryPartial ?? n.verifyPartial;
@@ -664,21 +587,14 @@ export function deliver(
           rest.length > 0 ? `｜判词备注：${rest.join("、")}` : "",
           n.steers ? steerHint(n.steers) : "",
           n.budgetExhausted ? "｜预算到点（降级交付）" : "",
+          // 验收标准的核验结果：只报事实，父方自己决定怎么办。
+          n.doneWhenChecks ? doneWhenHint(n.doneWhenChecks) : "",
           n.thinking?.adjusted && n.thinking.requested && n.thinking.effective
             ? `｜思考档位 ${n.thinking.requested}→${n.thinking.effective}`
             : "",
           // 被队列上限挤掉的终态通知要说出来：不说 ⇒ 父方以为那些任务都收到了通知。
           n.droppedNotifications
             ? `｜队列上限挤掉了 ${n.droppedNotifications} 条更早的终态通知（那些任务没收到通知，查 dispatch_list 复核）`
-            : "",
-          n.doneWhenVerify
-            ? `｜验收 verify 命中 ${n.doneWhenVerify.filter((c) => c.matched).length}/${n.doneWhenVerify.length}` +
-              (n.doneWhenVerify.some((c) => !c.matched)
-                ? `（未命中：${n.doneWhenVerify
-                    .filter((c) => !c.matched)
-                    .map((c) => c.id)
-                    .join("、")}）`
-                : "")
             : "",
         ].join("");
         return `· 任务 ${n.taskId.slice(0, 8)}… ${n.status}（${new Date(n.at).toLocaleTimeString()}）${hint}`;
@@ -720,79 +636,32 @@ export function steerHint(tally: SteerTally): string {
   return `｜转向 ${tally.total} 条：送达 ${tally.delivered} / 生效 ${tally.seen}（未送达 ${tally.undelivered}）`;
 }
 
+/** 验收标准的核验结果（一行）：命中几条、逐条什么结论。只报事实，不判 pass/fail。 */
+export function doneWhenHint(report: DoneWhenReport): string {
+  const parts = report.checks.map((check) => {
+    const label = check.verify ?? check.criterion;
+    return `${label} ${doneWhenOutcomeText(check.outcome)}`;
+  });
+  return `｜验收 ${report.hit}/${report.total} 命中：${parts.join("；")}`;
+}
+
+/** 一条验收结论的说法。 */
+function doneWhenOutcomeText(outcome: DoneWhenOutcome): string {
+  switch (outcome) {
+    case "hit":
+      return "跑通";
+    case "failed":
+      return "跑挂";
+    case "missing":
+      return "没跑";
+    case "unknown":
+      return "不可知（收据不全）";
+    case "manual":
+      return "无验证命令（人工看）";
+  }
+}
+
 /** 父方的三个工具。与会话生命周期分开：注册一次，闭包读 current()。 */
-/** /coordinator status|on|off：改桶级开关（只影响之后新开的派发）。 */
-export function registerCoordinatorCommand(pi: ExtensionAPI): void {
-  pi.registerCommand("coordinator", {
-    description: "协调者模式开关：/coordinator status | on | off（只影响之后新开的派发）",
-    handler: (args, ctx): Promise<void> => {
-      if (!ctx.hasUI) return Promise.resolve();
-      const storage = new Storage(defaultRootDir(), findProjectRoot(ctx.cwd));
-      const path = storage.coordinatorConfigPath();
-      const read = (): CoordinatorConfig =>
-        parseCoordinatorConfig(storage.readCoordinatorConfig() ?? "{}").config;
-      const arg = (args ?? "").trim().toLowerCase();
-      if (arg === "status" || arg === "") {
-        const c = read();
-        ctx.ui.notify(
-          "协调者模式 " +
-            (c.enabled ? "on" : "off") +
-            " · maxConcurrent=" +
-            c.maxConcurrent +
-            " · strictAudit=" +
-            c.strictAudit,
-          "info",
-        );
-        return Promise.resolve();
-      }
-      if (arg !== "on" && arg !== "off") {
-        ctx.ui.notify("用法：/coordinator status | on | off", "warning");
-        return Promise.resolve();
-      }
-      try {
-        mkdirSync(dirname(path), { recursive: true });
-        const config = { ...read(), enabled: arg === "on" };
-        writeFileSync(path, JSON.stringify(config, null, 2) + "\n", "utf8");
-        ctx.ui.notify("协调者模式已设为 " + arg + "（只影响之后新开的派发）", "info");
-      } catch (error) {
-        ctx.ui.notify(
-          "写配置失败：" + (error instanceof Error ? error.message : String(error)),
-          "error",
-        );
-      }
-      return Promise.resolve();
-    },
-  });
-}
-
-/** /dispatch [短码]：键盘优先的任务动作菜单（审核/打回/插话/暂停/恢复/取消/明细）。 */
-export function registerDispatchCommand(pi: ExtensionAPI, current: () => TaskEngine): void {
-  pi.registerCommand("dispatch", {
-    description: "派单动作菜单：/dispatch [短码] [--all]",
-    handler: async (args, ctx) => {
-      if (!ctx.hasUI) return;
-      let engine: TaskEngine;
-      try {
-        engine = current();
-      } catch {
-        ctx.ui.notify("派单引擎未就绪", "error");
-        return;
-      }
-      await runDispatchCommand({
-        hasUI: ctx.hasUI,
-        args,
-        owner: currentOwner(),
-        records: engine.registry.list(),
-        ui: ctx.ui,
-        review: (taskId, decision, feedback) => engine.review(taskId, decision, feedback),
-        resume: (taskId) => engine.resume(taskId),
-        stop: (taskId, reason, intent) => engine.stop(taskId, reason, intent),
-        steer: (taskId, text) => engine.steer(taskId, text),
-      });
-    },
-  });
-}
-
 /** 人类在 TUI/RPC 里直接转向；只做交互，校验全交给 engine.steer / planSteer。 */
 export function registerSteerCommand(pi: ExtensionAPI, current: () => TaskEngine): void {
   pi.registerCommand("steer", {
@@ -829,9 +698,7 @@ function registerTools(
   projectRoot: string,
   hostMode: HostMode,
 ): void {
-  const renderers = dispatchToolRenderers();
   pi.registerTool({
-    ...renderers.dispatch_task,
     name: "dispatch_task",
     label: "派任务",
     description: DISPATCH_TASK_DESCRIPTION,
@@ -840,7 +707,7 @@ function registerTools(
       const a = args as {
         taskDescription: string;
         why?: string;
-        doneWhen?: DoneWhenItem[];
+        doneWhen?: unknown;
         readOnly?: "strict" | "lenient";
         model?: string;
         thinkingLevel?: string;
@@ -862,7 +729,8 @@ function registerTools(
       const input: DispatchInput = {
         task: a.taskDescription,
         why: a.why,
-        doneWhen: a.doneWhen,
+        // 形状不可信 ⇒ 引擎受理时查一次（parseDoneWhen）；这里只负责把原样送过去。
+        doneWhen: a.doneWhen as DispatchInput["doneWhen"],
         readOnly: a.readOnly,
         model: a.model,
         thinkingLevel: a.thinkingLevel,
@@ -902,7 +770,6 @@ function registerTools(
   });
 
   pi.registerTool({
-    ...renderers.dispatch_list,
     name: "dispatch_list",
     label: "查任务",
     description: "查派发记录：状态、时长、用量、报告通道、收据。",
@@ -939,8 +806,9 @@ function registerTools(
           model: r.model,
           category: r.category,
           playbook: r.playbook,
+          ...(r.doneWhen && r.doneWhen.length > 0 ? { doneWhen: r.doneWhen } : {}),
+          ...(r.doneWhenChecks ? { doneWhenChecks: r.doneWhenChecks } : {}),
           ...(r.reportStale ? { reportStale: r.reportStale } : {}),
-          ...projectCoordinatorListFields(r),
         }));
       // 坏记录被跳过时明说条数：父方要知道账上少了几笔
       const skipped = current().skippedRecords;
@@ -955,7 +823,6 @@ function registerTools(
   });
 
   pi.registerTool({
-    ...renderers.dispatch_playbook,
     name: "dispatch_playbook",
     label: "经验手册",
     description:
@@ -1006,7 +873,6 @@ function registerTools(
   });
 
   pi.registerTool({
-    ...renderers.dispatch_blackboard,
     name: "dispatch_blackboard",
     label: "读黑板",
     description:
@@ -1031,7 +897,6 @@ function registerTools(
   });
 
   pi.registerTool({
-    ...renderers.dispatch_read,
     name: "dispatch_read",
     label: "读产出",
     description:
@@ -1079,7 +944,6 @@ function registerTools(
   });
 
   pi.registerTool({
-    ...renderers.dispatch_steer,
     name: "dispatch_steer",
     label: "转向",
     description:
@@ -1099,84 +963,19 @@ function registerTools(
   });
 
   pi.registerTool({
-    ...renderers.dispatch_review,
-    name: "dispatch_review",
-    label: "审任务",
-    description:
-      "协调者审核待审任务：pass = 通过交付；redo = 打回原 session 续跑（附具体原因）。只有 awaiting_review 的任务可审。",
-    parameters: {
-      type: "object",
-      properties: {
-        taskId: { type: "string", description: "任务编号" },
-        decision: { type: "string", enum: ["pass", "redo"], description: "通过或打回" },
-        feedback: { type: "string", description: "打回原因（redo 时必填，写清要补什么）" },
-      },
-      required: ["taskId", "decision"],
-    } as never,
-    execute: async (_id, args) => {
-      const a = args as { taskId?: unknown; decision?: unknown; feedback?: unknown };
-      if (typeof a.taskId !== "string" || a.taskId === "")
-        return textResult({ ok: false, error: "taskId 必须是非空字符串" });
-      if (a.decision !== "pass" && a.decision !== "redo")
-        return textResult({ ok: false, error: "decision 必须是 pass 或 redo" });
-      if (a.decision === "redo" && (typeof a.feedback !== "string" || a.feedback.trim() === ""))
-        return textResult({ ok: false, error: "redo 必须给 feedback（写清要补什么）" });
-      const engine = current();
-      const before = engine.registry.get(a.taskId);
-      const reviewed = await engine.review(
-        a.taskId,
-        a.decision,
-        typeof a.feedback === "string" ? a.feedback : undefined,
-      );
-      return textResult(reviewed, {
-        deliverable: before?.deliverable,
-        round: (before?.round ?? 1) + (a.decision === "redo" && reviewed.ok ? 1 : 0),
-      });
-    },
-  });
-
-  pi.registerTool({
-    ...renderers.dispatch_resume,
-    name: "dispatch_resume",
-    label: "恢复任务",
-    description:
-      "恢复被暂停的协调者任务：原 session 续跑（round+1，重新排队）。只有 paused 的任务可恢复。",
-    parameters: {
-      type: "object",
-      properties: { taskId: { type: "string", description: "任务编号" } },
-      required: ["taskId"],
-    } as never,
-    execute: async (_id, args) => {
-      const a = args as { taskId?: unknown };
-      if (typeof a.taskId !== "string" || a.taskId === "")
-        return textResult({ ok: false, error: "taskId 必须是非空字符串" });
-      return textResult(await current().resume(a.taskId));
-    },
-  });
-
-  pi.registerTool({
-    ...renderers.dispatch_stop,
     name: "dispatch_stop",
     label: "停任务",
-    description:
-      "停一个任务：排队中的抽掉；在跑的 SIGTERM→SIGKILL。intent=pause 只暂停（保留 session 可恢复），默认 cancel 是取消。",
+    description: "停一个任务：排队中的抽掉；在跑的 SIGTERM→SIGKILL。",
     parameters: {
       type: "object",
       properties: {
         taskId: { type: "string", description: "任务编号" },
         reason: { type: "string", description: "停的原因" },
-        intent: {
-          type: "string",
-          enum: ["pause", "cancel"],
-          description: "pause = 先停一下（可 resume 续跑）；cancel = 取消（默认）。",
-        },
       },
       required: ["taskId"],
     } as never,
     execute: async (_id, args) => {
-      const a = args as { taskId?: unknown; reason?: unknown; intent?: unknown };
-      if (a.intent !== undefined && a.intent !== "pause" && a.intent !== "cancel")
-        return textResult({ taskId: a.taskId, error: "intent 必须是 pause 或 cancel" });
+      const a = args as { taskId?: unknown; reason?: unknown };
       if (typeof a.taskId !== "string" || a.taskId === "")
         return textResult({ taskId: a.taskId, error: "taskId 必须是非空字符串" });
       // 理由必须是非字符串或没给：不是字符串就是坏值，拒掉（写进 stopReason 的是父方的原话）
@@ -1186,104 +985,13 @@ function registerTools(
       const raw = typeof a.reason === "string" && a.reason.trim() !== "" ? a.reason : "user stop";
       // 理由随每条记录在每次 dispatch_list 里重发：超长截断（不拒——stop 不能被一句注脚挡住）
       const reason = raw.length > MAX_STOP_REASON_CHARS ? raw.slice(0, MAX_STOP_REASON_CHARS) : raw;
-      await current().stop(a.taskId, reason, a.intent === "pause" ? "pause" : undefined);
+      await current().stop(a.taskId, reason);
       // 停完要回一句话（pi 的 details 是必填；text 不能是 undefined）
       return textResult({
         taskId: a.taskId,
         reason,
         status: current().registry.get(a.taskId)?.status,
       });
-    },
-  });
-}
-
-/** 协调者执行者：拦截 bash 起 pi（轻量，不是沙箱——写脚本可绕过，如实标注）。 */
-function registerPiLaunchGuard(pi: ExtensionAPI): void {
-  try {
-    pi.on("tool_call", (event, _ctx) => {
-      if (event.toolName !== "bash") return undefined;
-      const command = (event.input as { command?: unknown })?.command;
-      if (typeof command !== "string" || !isPiCliLaunch(command)) return undefined;
-      return {
-        block: true,
-        reason: "单层执行者不得用 bash 另起 pi；用你自己的工具直接完成工作。",
-      };
-    });
-  } catch {
-    // 老版本 pi 不认这个事件 ⇒ 不炸（拦截降级为无，契约块里仍有文字约定）。
-  }
-}
-
-/** 协调者执行者：workflow_plan / workflow_step 写 workflow.jsonl（追加不覆盖）。 */
-function registerWorkflowTools(pi: ExtensionAPI): void {
-  const file = process.env.PI_DISPATCH_WORKFLOW_FILE;
-  const taskId = process.env.PI_DISPATCH_TASK_ID ?? "unknown";
-  if (!file) return;
-  // 跨轮续跑：接着已有 workflow.jsonl 的最大 seq 写，并带上真实 round（否则 R2 事件会被去重丢弃）。
-  let seq = 0;
-  if (existsSync(file)) {
-    try {
-      for (const line of readFileSync(file, "utf8").split("\n")) {
-        const prev = parseWorkflowLine(line);
-        if (prev && prev.seq > seq) seq = prev.seq;
-      }
-    } catch {
-      // 读不到旧文件就从 0 起写，追加不覆盖。
-    }
-  }
-  const envRound = Number(process.env.PI_DISPATCH_ROUND);
-  const round = Number.isInteger(envRound) && envRound >= 1 ? envRound : 1;
-  const append = (event: Record<string, unknown>): void => {
-    try {
-      mkdirSync(dirname(file), { recursive: true });
-      appendFileSync(
-        file,
-        JSON.stringify({ v: 1, seq: ++seq, at: Date.now(), taskId, ...event }) + "\n",
-        "utf8",
-      );
-    } catch {
-      // 落盘失败不阻断执行者干活。
-    }
-  };
-  pi.registerTool({
-    name: "workflow_plan",
-    label: "写执行计划",
-    description:
-      "写下本轮 Workflow 步骤树（root 数组：每步 id/title/doneWhen/status）。开工前调一次。",
-    parameters: {
-      type: "object",
-      properties: { root: { type: "array", items: { type: "object" } }, note: { type: "string" } },
-      required: ["root", "note"],
-    } as never,
-    execute: (_id, args) => {
-      const a = args as { root?: unknown; note?: unknown };
-      append({
-        kind: "plan",
-        round,
-        root: Array.isArray(a.root) ? a.root : [],
-        note: typeof a.note === "string" ? a.note : "",
-      });
-      return Promise.resolve(textResult({ ok: true }));
-    },
-  });
-  pi.registerTool({
-    name: "workflow_step",
-    label: "记步骤变化",
-    description: "记一步状态变化（id/status/note 必填；note 写清为什么变）。",
-    parameters: {
-      type: "object",
-      properties: { id: { type: "string" }, status: { type: "string" }, note: { type: "string" } },
-      required: ["id", "status", "note"],
-    } as never,
-    execute: (_id, args) => {
-      const a = args as { id?: unknown; status?: unknown; note?: unknown };
-      append({
-        kind: "revise",
-        round,
-        patches: [{ id: a.id, status: a.status, note: a.note }],
-        note: typeof a.note === "string" ? a.note : "",
-      });
-      return Promise.resolve(textResult({ ok: true }));
     },
   });
 }

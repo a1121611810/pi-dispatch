@@ -3,15 +3,12 @@
 // 依赖方向：只用 budget-types 这一个叶子，不依赖任何实现模块。
 
 import type { UsageBudget } from "./budget-types.ts";
-import type { CoordinatorSnapshot } from "./coordinator-types.ts";
 
 /** 任务状态。四个终态哪儿也去不了。 */
 export type TaskStatus =
   | "queued"
   | "running"
   | "stopping"
-  | "awaiting_review"
-  | "paused"
   | "succeeded"
   | "failed"
   | "canceled"
@@ -29,8 +26,6 @@ export const TASK_STATUSES = [
   "queued",
   "running",
   "stopping",
-  "awaiting_review",
-  "paused",
   "succeeded",
   "failed",
   "canceled",
@@ -53,24 +48,20 @@ export type ReadOnlyTier = "strict" | "lenient";
 /** 项目上下文加载方式。 */
 export type ProjectContext = "auto" | "none";
 
-/** 结构化 doneWhen 的可执行校验：命令精确匹配工具收据，真实退出码等于 expectExit（默认 0）。 */
-export interface DoneWhenVerify {
-  command: string;
-  expectExit?: number;
-}
-
-/** 结构化 doneWhen 条目：id 用于回指，text 是判据，verify 可选。 */
-export interface DoneWhenEntry {
-  id: string;
-  text: string;
-  verify?: DoneWhenVerify;
-}
-
-/** doneWhen 兼容形状：旧字符串写法继续可用，结构化条目可带 verify。 */
-export type DoneWhenItem = string | DoneWhenEntry;
-
 /** 隔离档位。v1 只有一种：独立 git 工作区。 */
 export type Isolation = "worktree";
+
+/**
+ * 验收标准的一条：判据原文 + 可选的验证命令。
+ * 判据进孩子提示词；验证命令是「孩子该跑的那条」——跑没跑、跑成没跑成，
+ * 事后拿孩子交回来的真实收据核（不看模型自述）。
+ */
+export interface DoneWhenCheck {
+  /** 判据原文。 */
+  criterion: string;
+  /** 可执行验证：孩子该跑的命令。 */
+  verify?: string;
+}
 
 /** 父方递给核心的派发参数。 */
 export interface DispatchInput {
@@ -78,6 +69,8 @@ export interface DispatchInput {
   task: string;
   /** 为什么派它。会进子代理的提示词。 */
   why?: string;
+  /** 验收标准（逐条判据 + 可选的验证命令）。进孩子提示词，终态时按真实收据回报命中情况。 */
+  doneWhen?: DoneWhenCheck[];
   readOnly?: ReadOnlyTier;
   /** 覆盖子代理跑的模型。 */
   model?: string;
@@ -103,10 +96,6 @@ export interface DispatchInput {
    * 未知 id 受理时拒单；依赖失败 / 取消 / lost ⇒ 本任务转 canceled 并写明 stopReason。
    */
   dependsOn?: string[];
-  /** 协调者给的验收标准清单（执行者自拆步骤，父方只给目标与 done_when）。 */
-  doneWhen?: DoneWhenItem[];
-  /** 受理时钉死的协调者配置快照；没有 = 走 0.7.8 直接终态。 */
-  coordinator?: CoordinatorSnapshot;
 }
 
 /** 安检不过时的理由。 */

@@ -1477,6 +1477,15 @@
             <td>不给理由（这不等于「理由被丢了」）</td>
           </tr>
           <tr>
+            <td><b>验收标准</b><br /><code>doneWhen</code></td>
+            <td>
+              逐条判据（<code>criterion</code>）+
+              可选的验证命令（<code>verify</code>）。判据进孩子的 user
+              message；孩子交回来后按真实命令收据回报命中情况。
+            </td>
+            <td>不核验收（记录里不留这个键）</td>
+          </tr>
+          <tr>
             <td><b>只读档位</b><br /><code>readOnly</code></td>
             <td>
               <code>strict</code> =
@@ -1530,6 +1539,23 @@
           </tr>
         </tbody>
       </table>
+
+      <h3>验收标准（doneWhen）：判据进提示词，命中情况按真实收据回报</h3>
+
+      <p>
+        <code>doneWhen</code>
+        是逐条判据（<code>criterion</code>）加一条可选的验证命令（<code>verify</code>）。
+        判据进孩子的 user message（<code>&lt;pi-dispatch-done-when&gt;</code>
+        块），孩子因此知道该跑哪条验证
+        命令。孩子交回来后，每条 <code>verify</code> 拿<b>真实命令收据</b>核——父方观测到的退出码，
+        <b>不看孩子的自述</b>：跑通 <code>hit</code>、跑了但挂 <code>failed</code>、没跑
+        <code>missing</code>、收据被截断没法核 <code>unknown</code>；没给验证命令的判据报
+        <code>manual</code>（机器核不了，人工看）。
+      </p>
+      <p>
+        只报事实：不判 pass/fail、不重跑、不复核——没命中的判据怎么办由父方决定。结果随终态通知回报，
+        记录里也留同一份 <code>doneWhenChecks</code>（<code>dispatch_list</code> 查得到）。
+      </p>
 
       <div class="card warn">
         <h3>两个参数这次不做：标签、预设</h3>
@@ -3609,54 +3635,6 @@
         <code>## [x.y.z]</code> 之后的行，文件前言在面板上不显示；pi 又只读
         <code>CHANGELOG.md</code>，0.7.0 之前的记录只在中文文件里。指针不写进 0.7.0
         正文，跳版本升级的用户就永远看不到旧记录。
-      </p>
-      <h2><span class="n">21</span>协调者–执行者模式 <span class="pill new">这次新写</span></h2>
-
-      <p>
-        默认开启的桶级模式：<code>&lt;bucket&gt;/coordinator.json</code> 的
-        <code>enabled</code> （默认 true）。受理时把配置快照钉进记录，之后
-        <code>/coordinator on|off</code> 只影响新派发；
-        关闭时记录与 <code>dispatch_list</code> 序列化与 0.7.8 逐字节一致（G14 冻结基线）。
-      </p>
-
-      <div class="card">
-        <ul>
-          <li>
-            <b>单轮进程 + 原 session 续跑</b>：执行者（depth 1）跑完即退，不常驻；正常退出进
-            <code>awaiting_review</code>（座位释放）。协调者 <code>dispatch_review</code> 判 pass
-            则终态； redo 则 round+1 用 <code>pi --session &lt;file&gt;</code> 恢复同一
-            session，上下文不丢。 session 文件须落在受管目录内（C2 路径校验）；worktree 跨轮复用不重
-            add（坑 4）。
-          </li>
-          <li>
-            <b>软证据 + 人裁量</b>：<code>deliverable</code>/<code>mismatch</code>
-            只作输入，协调者对照 <code>doneWhen</code> 判断；<code>strictAudit: true</code> 才硬拦非
-            verified 的 pass。
-          </li>
-          <li>
-            <b>暂停与取消分开</b>：只有 <code>dispatch_stop(intent:"pause")</code> 让 stopping →
-            paused，
-            可 <code>dispatch_resume</code> 原 session 恢复；超时、停滞、预算硬门一律
-            canceled/failed（坑 3）。
-          </li>
-          <li>
-            <b>最低思考档</b>：执行者默认取模型支持的最低思考档（deepseek-flash 落 low，不被 off
-            截胡，坑 5）， <code>coordinator.executorThinking</code> 与单张
-            <code>thinkingLevel</code> 可覆盖。
-          </li>
-          <li>
-            <b>单层边界与并发</b>：执行者用 <code>workflow_plan</code>/<code>workflow_step</code>
-            自拆 Workflow 写 <code>workflow.jsonl</code>；轻量拦截 bash 起
-            pi（非沙箱）。多事项并行取座位池与 <code>maxConcurrent</code>（默认 3）的较小值。TUI
-            面板把待审/暂停计入在场，不清屏（坑 2）。
-          </li>
-        </ul>
-      </div>
-
-      <p>
-        破坏点账本为每条机制留了单行变异验红：默认关逐字节、C1 思考档、session 解析、workflow 降
-        paused、
-        审核分流、预算硬门不暂停、跨轮用量、worktree 复用、TUI 清屏条件等，改坏任一处指名用例必红。
       </p>
     </div>
 

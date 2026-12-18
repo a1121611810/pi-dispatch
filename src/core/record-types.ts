@@ -4,17 +4,17 @@
 
 import type { BudgetReceipt } from "./budget-types.ts";
 import type { CacheObservation } from "./cache-metrics.ts";
-import type { CoordinatorSnapshot, ReviewRecord } from "./coordinator-types.ts";
 import type {
   ChildDelivery,
   ChildReport,
   ClaimCoverage,
   Deliverable,
+  DoneWhenReport,
   ReportChannel,
 } from "./delivery-types.ts";
 import type {
+  DoneWhenCheck,
   DispatchHandle,
-  DoneWhenItem,
   Isolation,
   ReadOnlyTier,
   SteerRecord,
@@ -101,18 +101,10 @@ export interface TaskRecord {
   category?: string;
   /** playbook 注入回执（只在实际注入了 playbook 时出现） */
   playbook?: PlaybookReceipt;
-  // ── 协调者模式（只在受理快照存在时出现，默认关时 Object.keys 不变）──
-  coordinator?: CoordinatorSnapshot;
-  doneWhen?: DoneWhenItem[];
-  /** 当前轮次：每打回 / 恢复一次 +1。 */
-  round?: number;
-  sessionId?: string;
-  /** 续跑用的 session 文件（限受管目录内）。 */
-  sessionFile?: string;
-  workflowPath?: string;
-  reviewHistory?: ReviewRecord[];
-  /** 用户显式暂停意图（只有它让 stopping → paused；预算硬门等一律不写）。 */
-  stopIntent?: "pause";
+  /** 验收标准（受理时钉死；只在给了时出现） */
+  doneWhen?: DoneWhenCheck[];
+  /** 验收标准的核验报告（终态时按真实收据算；只在给了验收标准时出现） */
+  doneWhenChecks?: DoneWhenReport;
 }
 
 /** 跑完之后的完整结果。 */
@@ -168,6 +160,8 @@ export interface DispatchResult {
   budgetExhausted?: true;
   /** 思考档位回执（只在解析过档位时带出） */
   thinking?: ThinkingReceipt;
+  /** 验收标准的核验报告（只在给了验收标准时带出） */
+  doneWhenChecks?: DoneWhenReport;
 }
 
 export type DispatchOutcome = DispatchHandle | TaskRejection | DispatchResult;

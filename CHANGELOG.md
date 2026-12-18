@@ -4,19 +4,16 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
-## [0.9.0] - 2026-12-16
+### Unreleased
 
-### Added
+#### Added
 
-- `dispatch_task` accepts `doneWhen`: acceptance criteria are pinned into the record, injected into the child contract, and echoed back to the coordinator in the awaiting-review notification.
-- Awaiting-review and terminal child states proactively wake an idle parent session (coalesced push + `turn_end` fallback) instead of waiting for the parent's next action.
-- Coordinator TUI board: priority-bucketed ordering (decision needed > failed > paused > reviewing > running > queued, with done collapsed), CJK display-width truncation and narrow-terminal degradation; single-line receipts for all 9 parent tools (expand with `ctrl+o`); a `/dispatch [id]` keyboard action menu.
-- `dispatch_list` incrementally returns `round`, `doneWhen`, the last 5 `reviewHistory` entries, and `sessionId` for coordinator tasks (default-off output stays byte-for-byte unchanged).
+- `dispatch_task` accepts `doneWhen`: a list of acceptance criteria, each with an optional `verify` command. The criteria are rendered into the child's user message as a `<pi-dispatch-done-when>` block, and the child's terminal notification reports each criterion's outcome, checked against the real command receipts the parent observed (exit codes, never the child's own summary): passed (`hit`), ran and failed (`failed`), never ran (`missing`), undecidable because receipts were truncated (`unknown`), or `manual` when no verify command was given. It reports facts only — no pass/fail ruling, no re-run, no review loop.
+- Terminal notifications wake an idle parent session: `deliver` sends with `triggerTurn` + `followUp` (queued behind the current turn when the parent is busy), and a 0 ms timer coalesces notifications raised in the same tick. `turn_end` stays as a fallback; a session cleanup marks the delivery closed so a late notification from a stopping engine no longer wakes the old session.
 
-### Fixed
+#### Removed
 
-- Redo continuation rounds (R2+) append `workflow.jsonl` events with sequence numbers continuing from the previous maximum and the real round (`PI_DISPATCH_ROUND`), so the projection no longer drops them as duplicates.
-- The TUI no longer mirrors dispatch counters into the footer on every update; the footer keeps only native host info.
+- Coordinator mode is withdrawn in full: the coordinator protocol and state machine, workflow tree, review tools, the `/coordinator` command, the review bucket in the task list, and the coordinator-only TUI panel and caches are gone. Only the non-coordinator improvements from that line of work are kept: the `restore` command for restart recovery (0.8.3), the comment-only discipline fix (0.8.3), and terminal-notification wake-up (above).
 
 ## [0.8.3] - 2026-12-16
 

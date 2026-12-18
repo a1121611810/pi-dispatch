@@ -1,8 +1,6 @@
-import type { ClaimCoverage, Deliverable } from "./delivery-types.ts";
-import { cloneDoneWhen, verifyChecks, type DoneWhenVerifyCheck } from "./done-when.ts";
+import type { ClaimCoverage, Deliverable, DoneWhenReport } from "./delivery-types.ts";
 import type { TaskRegistry } from "./registry.ts";
 import { tallySteers, type SteerTally } from "./steer.ts";
-import type { DoneWhenItem } from "./task-types.ts";
 import type { ThinkingReceipt } from "./thinking-types.ts";
 
 // 通知：后台任务完成的消息按批发给父方。
@@ -41,21 +39,12 @@ export interface TaskNotification {
   budgetExhausted?: true;
   /** 思考档位回执（只在解析过档位时出现） */
   thinking?: ThinkingReceipt;
+  /** 验收标准的核验报告（只在给了验收标准时出现） */
+  doneWhenChecks?: DoneWhenReport;
   /**
    * 被队列上限挤掉的更早通知条数（丢通知 = 父方永远不知道某个任务终态，不能静默丢）。
    */
   droppedNotifications?: number;
-  /** 待审通知（协调者）：轮次、判词证据、验收标准。 */
-  kind?: "review";
-  round?: number;
-  doneWhen?: DoneWhenItem[];
-  /** 结构化 doneWhen 带 verify 时的逐条对质情况（只在有 verify 条目时出现） */
-  doneWhenVerify?: DoneWhenVerifyCheck[];
-  deliverableOfReview?: string;
-  deliveryUnverifiedOfReview?: boolean;
-  verifyUnverifiedOfReview?: boolean;
-  deliveryPartialOfReview?: ClaimCoverage;
-  verifyPartialOfReview?: ClaimCoverage;
 }
 
 export const NOTIFICATION_BATCH_MAX_BYTES = 100 * 1024;
@@ -95,22 +84,11 @@ export class NotificationCenter {
   attach(registry: TaskRegistry, onNotify?: () => void): void {
     registry.subscribe((next, prev) => {
       if (prev?.status === next.status) return;
-      const isReview = next.status === "awaiting_review";
-      if (!isTerminalStatus(next.status) && !isReview) return;
-      const verifyStatus = verifyChecks(next.doneWhen, next.delivery?.commandOutcomes);
+      if (!isTerminalStatus(next.status)) return;
       this.#pending.push({
         taskId: next.id,
         status: next.status,
         at: next.finishedAt ?? Date.now(),
-        ...(isReview
-          ? {
-              kind: "review" as const,
-              round: next.round,
-              doneWhen: next.doneWhen ? cloneDoneWhen(next.doneWhen) : undefined,
-              ...(verifyStatus.length > 0 ? { doneWhenVerify: verifyStatus } : {}),
-            }
-          : {}),
-        ...(!isReview && verifyStatus.length > 0 ? { doneWhenVerify: verifyStatus } : {}),
         ...(next.deliverable ? { deliverable: next.deliverable } : {}),
         ...(next.notes && next.notes.length > 0 ? { notes: [...next.notes] } : {}),
         ...(next.deliveryPartial ? { deliveryPartial: next.deliveryPartial } : {}),
@@ -122,6 +100,7 @@ export class NotificationCenter {
         ...(next.steers && next.steers.length > 0 ? { steers: tallySteers(next.steers) } : {}),
         ...(next.budgetExhausted ? { budgetExhausted: true as const } : {}),
         ...(next.thinking ? { thinking: next.thinking } : {}),
+        ...(next.doneWhenChecks ? { doneWhenChecks: next.doneWhenChecks } : {}),
       });
       // 队列满了就丢最旧的：无限长会把父方的上下文撑爆。
       while (this.#pending.length > NOTIFICATION_PENDING_MAX) {

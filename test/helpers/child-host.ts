@@ -24,6 +24,7 @@ export function fakeChildHost(
       task: request.task,
       why: request.why,
       playbook: request.playbook,
+      doneWhen: request.doneWhen,
       model: request.model,
       thinkingLevel: request.thinkingLevel,
       readOnly: request.readOnly,

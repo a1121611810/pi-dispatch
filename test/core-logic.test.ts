@@ -21,7 +21,6 @@ import {
   allowScriptsGate,
   blackboardGate,
   depthGate,
-  doneWhenGate,
   isolationGate,
   readOnlyGate,
   rejection,
@@ -270,7 +269,7 @@ test("安检 10：默认闸序含隔离/黑板两道值闸", () => {
     maxDepth: 3,
   });
   // 既有 11 道位置一个字不动（既有用例按索引断言 gates[1]）
-  assert.equal(gates.length, 15);
+  assert.equal(gates.length, 14);
   assert.equal(gates[0], readOnlyGate);
   assert.equal(gates[1], taskTextGate);
   assert.equal(gates[2], timeoutGate);
@@ -289,7 +288,6 @@ test("安检 10：默认闸序含隔离/黑板两道值闸", () => {
   assert.equal(gates[11], usageBudgetGate, "预算闸接在末尾");
   assert.equal(gates[12], messageBytesGate, "user message 体积闸接在最后");
   assert.equal(gates[13], playbookGate, "playbook 开关闸接在最后");
-  assert.equal(gates[14], doneWhenGate, "doneWhen 形状闸接在最后");
 });
 
 test("安检 14：playbook 开关写错值要拒，不 coerce", () => {

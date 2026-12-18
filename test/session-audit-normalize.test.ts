@@ -3806,14 +3806,14 @@ test("omp：Orca 注入不产 steer，`──── From:` 与 `<file` 保留", 
     OMP.user("Orca restarted. Continue."),
     // 合成消息：在消息顶层判，user / assistant 都要跳
     OMP.user("synthetic 的注入", { synthetic: true }),
-    OMP.user("──── From: coordinator\nSTOP: use emulator"),
+    OMP.user("──── From: lead\nSTOP: use emulator"),
     OMP.user("<file name=a.txt>内容</file>"),
     OMP.developer("rule_violation: ts-promise-with-resolvers"),
   ]);
   const users = messageOf(result.events).filter((e) => e.kind === "message" && e.role === "user");
   assert.deepEqual(
     users.map((e) => (e as { text: string }).text.split("\n")[0]),
-    ["做这件事", "──── From: coordinator", "<file name=a.txt>内容</file>"],
+    ["做这件事", "──── From: lead", "<file name=a.txt>内容</file>"],
   );
   assert.equal(
     users.filter((e) => (e as { steer?: true }).steer === true).length,

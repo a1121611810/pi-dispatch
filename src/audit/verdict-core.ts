@@ -4,6 +4,9 @@ import type {
   ClaimCoverage,
   CommandOutcome,
   Deliverable,
+  DoneWhenCheckResult,
+  DoneWhenOutcome,
+  DoneWhenReport,
 } from "../core/delivery-types.ts";
 // core 侧的判词适配器：把 TaskRecord 的证据形状映射成 VerdictFacts，
 // 判词本身只在 src/audit/verdict.ts（唯一实现）。这里没有第二份判词链——
@@ -14,9 +17,10 @@ import type {
 // 服务通知与结果面（同一组原语算的，同一证据必同值）；老记录读时惰性重算，
 // 两套结论不并存。记录另标 verdictVersion（registry 落账时写），口径再变时按版本重放。
 import { pathMatches } from "../core/match.ts";
+import type { DoneWhenCheck } from "../core/task-types.ts";
 import { toolClaimHit } from "../core/tool-calls.ts";
 import { reportClaims, toCommandClaim } from "./report-claims.ts";
-import type { Receipts } from "./types.ts";
+import type { CommandReceipt, Receipts } from "./types.ts";
 import {
   assessmentVacuous,
   claimHit,
@@ -254,4 +258,49 @@ export function deliverableOf(record: DeliverableInput): Deliverable {
 /** 判词链给出的 note 清单（父方可见的那一份）。与 deliverableOf 同源同算。 */
 export function deliverableNotesOf(record: DeliverableInput): string[] {
   return deliverableVerdictOf(record).notes;
+}
+
+// ── 验收标准（doneWhen）：按真实收据核，只报事实 ──────────────────────────
+
+/**
+ * 验收标准的核验报告：**只看真实收据**（孩子交回来的命令结局），不看模型自述。
+ * 口径与判词链同一把尺（claimHit）：命令跑没跑、退出码多少才算兑现。
+ *
+ * 只报事实，不判 pass/fail：命中与否摆出来，怎么办由父方决定。
+ * 不重跑、不审核——没有审核循环。
+ */
+export function doneWhenReport(
+  checks: readonly DoneWhenCheck[],
+  delivery: ChildDelivery | undefined,
+): DoneWhenReport {
+  const receipts = receiptsOf(delivery).commands;
+  const truncated = delivery?.commandsTruncated === true;
+  const results: DoneWhenCheckResult[] = [];
+  let total = 0;
+  let hit = 0;
+  for (const check of checks) {
+    if (check.verify === undefined || check.verify === "") {
+      results.push({ criterion: check.criterion, outcome: "manual" });
+      continue;
+    }
+    total += 1;
+    const outcome = doneWhenOutcomeOf(check.verify, receipts, truncated);
+    if (outcome === "hit") hit += 1;
+    results.push({ criterion: check.criterion, verify: check.verify, outcome });
+  }
+  return { total, hit, checks: results };
+}
+
+/** 一条验证命令的结论：命中 / 跑挂 / 没跑 / 不可知。 */
+function doneWhenOutcomeOf(
+  command: string,
+  receipts: readonly CommandReceipt[],
+  truncated: boolean,
+): DoneWhenOutcome {
+  if (claimHit({ command, outcome: "ok" }, [...receipts])) return "hit";
+  if (claimHit({ command, outcome: "failed" }, [...receipts])) return "failed";
+  // 跑过但结局不可知（没退出码）：不是跑挂，是没法核。
+  if (claimHit({ command, outcome: "ran" }, [...receipts])) return "unknown";
+  // 收据里没有这条命令：要么没跑，要么收据被截断把它切掉了。
+  return truncated ? "unknown" : "missing";
 }

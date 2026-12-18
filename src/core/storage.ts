@@ -203,35 +203,6 @@ export class Storage {
     return join(this.#base, "playbook.md");
   }
 
-  /** 协调者桶级配置：<桶>/coordinator.json。 */
-  coordinatorConfigPath(): string {
-    return join(this.#base, "coordinator.json");
-  }
-
-  /** 协调者 session 目录：<桶>/sessions/<taskId>/。 */
-  sessionDirFor(taskId: string): string {
-    if (!isSafeTaskId(taskId)) throw new Error(`invalid task id: ${taskId}`);
-    return join(this.#base, "sessions", taskId);
-  }
-
-  /** workflow 落点：<桶>/tasks/<taskId>/workflow.jsonl。 */
-  workflowPath(taskId: string): string {
-    if (!isSafeTaskId(taskId)) throw new Error(`invalid task id: ${taskId}`);
-    return join(this.#paths.tasksDir, taskId, "workflow.jsonl");
-  }
-
-  /** 读协调者配置：不存在/坏文件返回 undefined，交给 coordinator-policy 解析默认。 */
-  readCoordinatorConfig(): string | undefined {
-    try {
-      if (!existsSync(this.coordinatorConfigPath())) return undefined;
-      const info = lstatSync(this.coordinatorConfigPath());
-      if (!info.isFile() || info.size > MAX_PLAYBOOK_BYTES) return undefined;
-      return readFileSync(this.coordinatorConfigPath(), "utf8");
-    } catch {
-      return undefined;
-    }
-  }
-
   /**
    * 读 playbook 文本。core 对 playbook 的全部认知就是这个文件：
    * 只读文本、不解析内容（封顶 / 筛选 / 格式校验全在蒸馏侧 src/playbook/）。

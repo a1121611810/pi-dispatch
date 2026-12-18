@@ -11,7 +11,6 @@ import { BLACKBOARD_READ, BLACKBOARD_WRITE } from "../core/blackboard.ts";
 import {
   CHILD_REPORT_TOOL_NAME,
   CONTRACT_BLOCK,
-  WORKFLOW_CONTRACT_BLOCK,
   buildUserMessage,
   normalizeReport,
 } from "../core/child-contract.ts";
@@ -26,7 +25,7 @@ import {
 import { attributableRedirectTargets } from "../core/match.ts";
 import { effectiveModel, nonEmpty } from "../core/model.ts";
 import { steerSeqFromText, textOfContent, type SteerEvidence } from "../core/steer.ts";
-import type { DoneWhenItem, Isolation } from "../core/task-types.ts";
+import type { DoneWhenCheck, Isolation } from "../core/task-types.ts";
 import { isToolReceiptTool, toolCallArgsOf } from "../core/tool-calls.ts";
 import type { ChildUsage, TurnUsage } from "../core/usage-types.ts";
 /**
@@ -119,20 +118,14 @@ export interface BuildArgvOptions {
   childExtensionPath?: string;
   /** playbook 文本（<桶>/playbook.md 的原样内容）。给了就在 user message 领头加经验块。 */
   playbook?: string;
+  /** 验收标准（逐条判据 + 可选的验证命令）。给了就在 user message 里加验收标准块。 */
+  doneWhen?: readonly DoneWhenCheck[];
   /** 会话当前模型（调用没给时的回落）。 */
   sessionModel?: string;
   /** pi 版本——--no-mcp 只在 1.1.0 之后有。 */
   piVersion?: string;
   /** pi 可执行文件。默认走 PATH 里的 pi。 */
   piPath?: string;
-  /** 协调者首轮：把 session 落在这个目录（省略 --no-session）。 */
-  sessionDir?: string;
-  /** 协调者续跑轮：恢复这个 session 文件（与 sessionDir 互斥）。 */
-  resumeSessionFile?: string;
-  /** 协调者模式：追加 workflow 契约块。 */
-  workflowEnabled?: boolean;
-  /** 协调者模式：验收标准清单，进 user message 的 doneWhen 块。 */
-  doneWhen?: readonly DoneWhenItem[];
 }
 
 /**
@@ -176,25 +169,11 @@ function versionAtLeast(piVersion: string | undefined, major: number, minor: num
  *   -e builtin:codemode          allowScripts 时把写程序的能力显式带进来
  *   --tools 名单                 只读档位收窄；带 codemode 才不会被名单砍掉
  *   --tools +codemode            非 strict + allowScripts：激活 codemode（增量语义）
- *   user message 放最后          playbook + 任务 + why + doneWhen + 隔离契约（变的内容不进系统提示词）
+ *   user message 放最后          playbook + 任务 + why + 隔离契约（变的内容不进系统提示词）
  */
 export function buildPiArgv(options: BuildArgvOptions): string[] {
-  // 默认关路径逐字节不变：-p --no-session --mode json。
-  // 协调者首轮用 --session-dir；续跑轮用 --session <file>；两者都不带 --no-session。
-  const pi = nonEmpty(options.piPath) ?? "pi";
-  const resume = nonEmpty(options.resumeSessionFile);
-  const sessionDir = nonEmpty(options.sessionDir);
-  let argv: string[];
-  if (resume) argv = [pi, "--session", resume, "-p", "--mode", "json"];
-  else if (sessionDir) argv = [pi, "-p", "--mode", "json", "--session-dir", sessionDir];
-  else argv = [pi, "-p", "--no-session", "--mode", "json"];
-  argv.push(
-    "--append-system-prompt",
-    options.workflowEnabled
-      ? `${CONTRACT_BLOCK}
-${WORKFLOW_CONTRACT_BLOCK}`
-      : CONTRACT_BLOCK,
-  );
+  const argv = [nonEmpty(options.piPath) ?? "pi", "-p", "--no-session", "--mode", "json"];
+  argv.push("--append-system-prompt", CONTRACT_BLOCK);
   // 减量：砍自动发现带进孩子的宿主面散文与技能
   argv.push("--no-extensions", "--no-skills");
   // 回执工具：把本扩展自己装进孩子（显式 -e 不受 --no-extensions 影响）
@@ -279,9 +258,6 @@ interface StreamAcc {
   toolOpen: number;
   /** pi 给孩子声明的工具名（system 消息的 sections.tools） */
   declaredTools: string[];
-  /** session 头事件（协调者续跑要用）：id + cwd。 */
-  sessionId: string | undefined;
-  sessionCwd: string | undefined;
   queuedSteers: Array<{ seq: number; line: number }>;
   deliveredSteers: Array<{ seq: number; line: number }>;
   seenSteers: Array<{ seq: number; line: number }>;
@@ -334,9 +310,6 @@ interface StreamEvent {
   /** 工具调用 id：start 与 end 带同一个值，用来把「发起」和「成败」配成一对 */
   toolCallId?: string;
   steering?: unknown;
-  /** session 头事件：{type:"session",id,cwd}。 */
-  id?: string;
-  cwd?: string;
 }
 
 function emptyStreamAcc(limits: ReceiptLimits): StreamAcc {
@@ -358,8 +331,6 @@ function emptyStreamAcc(limits: ReceiptLimits): StreamAcc {
     malformed: 0,
     toolOpen: 0,
     declaredTools: [],
-    sessionId: undefined,
-    sessionCwd: undefined,
     queuedSteers: [],
     deliveredSteers: [],
     seenSteers: [],
@@ -748,12 +719,6 @@ function parseLine(line: string): StreamEvent | undefined {
  */
 /** 一个事件怎么进累积器：分支与顺序照旧，只是从循环里挪出来给增量解析器复用。 */
 function consumeEvent(event: StreamEvent, acc: StreamAcc, lineNo: number): void {
-  if (event.type === "session") {
-    // session 头事件：协调者据此认出 session id 与 cwd（用于落账与续跑校验）。
-    if (typeof event.id === "string" && event.id !== "") acc.sessionId = event.id;
-    if (typeof event.cwd === "string" && event.cwd !== "") acc.sessionCwd = event.cwd;
-    return;
-  }
   if (event.type === "queue_update") {
     takeSteerEvent(event, acc, lineNo);
     return;
@@ -831,8 +796,6 @@ function finishAcc(acc: StreamAcc): ParsedChildStream {
         : {}),
     },
     declaredTools: acc.declaredTools,
-    ...(acc.sessionId !== undefined ? { sessionId: acc.sessionId } : {}),
-    ...(acc.sessionCwd !== undefined ? { sessionCwd: acc.sessionCwd } : {}),
     steerEvidence: evidenceOf(acc),
   };
 }

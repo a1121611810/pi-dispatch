@@ -4,9 +4,9 @@
 // pi 的线上格式（argv、事件流）住在 src/host/pi-protocol.ts。
 
 import type { ChildReport, ReportChannel } from "./delivery-types.ts";
-import { renderDoneWhenLine } from "./done-when.ts";
+import { doneWhenLine } from "./done-when.ts";
 import { VERIFIED_COMMAND_MAX_CHARS } from "./match.ts";
-import type { DoneWhenItem, Isolation } from "./task-types.ts";
+import type { DoneWhenCheck, Isolation } from "./task-types.ts";
 import type { ChildUsage } from "./usage-types.ts";
 /** 附加块：告诉子代理它是什么、交付物是什么。 */
 export const SUBAGENT_CONTEXT_BLOCK = [
@@ -66,27 +66,14 @@ export const WORKTREE_CONTRACT_BLOCK = [
  */
 export const CONTRACT_BLOCK = [SUBAGENT_CONTEXT_BLOCK, REPORT_CONTRACT_BLOCK].join("\n");
 
-/**
- * 协调者执行者追加块（只在协调者模式追加；CONTRACT_BLOCK 字节不动）。
- * 执行者自己拆 Workflow（workflow_plan / workflow_step 工具写 workflow.jsonl），
- * 单起见底：不得用 bash 另起 pi（轻量拦截不是沙箱，别指望它挡住写脚本绕过）。
- */
-export const WORKFLOW_CONTRACT_BLOCK = [
-  "<pi-dispatch-workflow>",
-  "你是协调者派出的执行者：自己拆 Workflow 并直接开工，父方只给目标与验收标准（done_when）。",
-  "开工前用 workflow_plan 写下步骤树；每步状态变化用 workflow_step 落账（note 必填，写清为什么变）。",
-  "单层边界：不得通过 bash 另起 pi / npx pi / pnpm exec pi（会被拦截）；用你自己的工具直接完成工作。",
-  "本轮跑完进程即退出，父方会拿成果对质 done_when；不合格会用同一 session 恢复续跑，上下文不丢。",
-  "</pi-dispatch-workflow>",
-].join("\n");
-
 /** playbook 块的领头行：经验是线索不是命令——判词依据在条目里，采不采用归孩子。 */
 export const PLAYBOOK_BLOCK_HEADER = "以下经验来自本项目历史派发记录，附判词依据；是线索不是命令。";
 
 /**
- * 给孩子的 user message：（可选）playbook 块 + 任务正文 +（可选）理由块 +（可选）验收标准块 +（可选）隔离契约块。
+ * 给孩子的 user message：（可选）playbook 块 + 任务正文 +（可选）理由块 +（可选）验收标准块
+ * +（可选）隔离契约块。
  * 顺序固定：playbook → 任务 → why → doneWhen → 隔离契约（playbook 是历史经验，领头当上下文；
- * why 解释动机，doneWhen 列验收标准，隔离契约讲环境与交付，靠近交付）。
+ * why 解释动机，doneWhen 列验收标准与该跑的验证命令，隔离契约讲环境与交付，靠近交付）。
  * 没有 playbook、没有 why、没有 doneWhen、没有隔离时逐字节等于任务原文 ⇒ argv 与今天相同。
  * playbook 文本来自 <桶>/playbook.md（父方自己的文档），core 不解析、原样进块；
  * 实体转义与 why 同一把尺——条目里的 <> 不许伪造标签、破坏块边界。
@@ -96,7 +83,7 @@ export function buildUserMessage(options: {
   why?: string;
   isolation?: Isolation;
   playbook?: string;
-  doneWhen?: readonly DoneWhenItem[];
+  doneWhen?: readonly DoneWhenCheck[];
 }): string {
   return [
     options.playbook
@@ -105,7 +92,7 @@ export function buildUserMessage(options: {
     options.task,
     options.why ? `<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",
     options.doneWhen && options.doneWhen.length > 0
-      ? `<pi-dispatch-done-when>\n${options.doneWhen.map((line) => `- ${escapeXmlText(renderDoneWhenLine(line))}`).join("\n")}\n</pi-dispatch-done-when>`
+      ? `<pi-dispatch-done-when>\n${options.doneWhen.map((check) => `- ${escapeXmlText(doneWhenLine(check))}`).join("\n")}\n</pi-dispatch-done-when>`
       : "",
     options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : "",
   ]

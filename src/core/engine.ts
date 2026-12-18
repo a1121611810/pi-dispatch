@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import {
   deliveryCoverage,
   deliveryUnverified,
+  doneWhenReport,
   verifyCoverage,
   receiptGap,
   verifyUnverified,
@@ -30,9 +31,7 @@ import {
   type ChildLaunchRequest,
   type ChildSpec,
 } from "./child.ts";
-import { resolveExecutorThinking, resolveTaskRouting, snapshotOf } from "./coordinator-policy.ts";
-import type { CoordinatorConfig, CoordinatorSnapshot } from "./coordinator-types.ts";
-import { cloneDoneWhen, unmetVerifyChecks } from "./done-when.ts";
+import { parseDoneWhen } from "./done-when.ts";
 import { defaultGates, parseDepth, type Gate, rejection } from "./gates.ts";
 import { effectiveModel } from "./model.ts";
 import {
@@ -51,7 +50,7 @@ import { isReportStale, parseSteerLines, planSteer, reconcileSteerReceipts } fro
 import { Storage } from "./storage.ts";
 import { isSafeTaskId } from "./storage/paths.ts";
 import { isPidAlive, processStartMs } from "./storage/probe.ts";
-import type { DispatchInput, HostMode, SteerOutcome, TaskStatus } from "./task-types.ts";
+import type { DispatchInput, HostMode, SteerOutcome } from "./task-types.ts";
 import { isTerminal } from "./task-types.ts";
 import type { ThinkingReceipt } from "./thinking-types.ts";
 import { findThinkingModel, resolveThinkingLevel, type ThinkingModelInfo } from "./thinking.ts";
@@ -129,8 +128,6 @@ export interface EngineDeps {
    * 它是**数据**不是机器读：适配层从 ctx.modelRegistry 摊成纯数据传进来。
    */
   thinkingCatalog?: () => readonly ThinkingModelInfo[];
-  /** 协调者桶级配置读取（缺省 = 默认配置 = 开启）。 */
-  coordinatorConfig?: () => CoordinatorConfig;
 }
 
 const DEFAULT_STOP_GRACE_MS = 5_000;
@@ -257,13 +254,6 @@ export async function prepareIsolationFor(
   if (record?.isolation !== "worktree") return { ok: true };
   const base = record.worktree;
   if (!base) return { ok: false, error: "记录里没有 worktree 基线" };
-  // 坑 4：跨轮续跑时目录还在 ⇒ 复用，不重新 worktree add（同名 add 必失败）。
-  if (shouldReuseWorktree(base, record.round, existsSync)) {
-    return {
-      ok: true,
-      worktree: { path: base.path, branch: base.branch, baseCommit: base.baseCommit },
-    };
-  }
   const created = await createWorktree(git, {
     repoRoot,
     path: base.path,
@@ -277,35 +267,6 @@ export async function prepareIsolationFor(
     ok: true,
     worktree: { path: base.path, branch: base.branch, baseCommit: base.baseCommit },
   };
-}
-
-/** 跨轮用量累加：逐字段相加（每轮是增量，不是累计值）。 */
-export function addChildUsage(
-  prev: NonNullable<TaskRecord["usage"]> | undefined,
-  next: NonNullable<TaskRecord["usage"]>,
-): NonNullable<TaskRecord["usage"]> {
-  const sum = (a: number | undefined, b: number | undefined): number => (a ?? 0) + (b ?? 0);
-  return {
-    input: sum(prev?.input, next.input),
-    output: sum(prev?.output, next.output),
-    cacheRead: sum(prev?.cacheRead, next.cacheRead),
-    cacheWrite: sum(prev?.cacheWrite, next.cacheWrite),
-    cost: sum(prev?.cost, next.cost),
-  };
-}
-
-/** C2：session 文件必须在受管目录内（防同 UID 孩子伪造路径）。 */
-export function isWithinManagedDir(file: string, dir: string): boolean {
-  return file.startsWith(dir.endsWith("/") ? dir : dir + "/");
-}
-
-/** 坑 4：worktree 跨轮复用——round≥2 且目录已存在就不再 git worktree add。 */
-export function shouldReuseWorktree(
-  worktree: { path: string } | undefined,
-  round: number | undefined,
-  exists: (path: string) => boolean,
-): boolean {
-  return Boolean(worktree) && (round ?? 1) >= 2 && exists(worktree!.path);
 }
 
 /** 深度 + 编号：孩子知道自己 depth 与父任务 id；继承来的黑板 env 一律擦掉（G5）。 */
@@ -446,16 +407,6 @@ export class TaskEngine {
   readonly #repoRoot?: string;
   readonly #owner: { pid: number; startMs: number };
   readonly #thinkingCatalog?: () => readonly ThinkingModelInfo[];
-  readonly #coordinatorConfig?: () => CoordinatorConfig;
-  /** 协调者续跑状态：taskId → { sessionFile, sessionId, cwd }（跨轮保留）。 */
-  readonly #resumeStates = new Map<
-    string,
-    { sessionFile: string; sessionId: string; cwd: string }
-  >();
-  /** 跨轮 usage 累计：taskId → 已花（redo/resume 时不清零）。 */
-  readonly #usageTotals = new Map<string, NonNullable<TaskRecord["usage"]>>();
-  /** 协调者 input 留存：redo/resume 时重建排队输入。 */
-  readonly #coordinatorInputs = new Map<string, DispatchInput>();
   /** 受理时解析出的思考档位后缀（拼进 --model 的 :<档位>）。key = taskId。 */
   readonly #thinkingSuffixes = new Map<string, string | undefined>();
   /** 受理时读到的 playbook 文本（任务终态即清）。记录里只留回执，文本只为拼 argv。 */
@@ -506,7 +457,6 @@ export class TaskEngine {
     this.#allowScriptsDefault = cfg.allowScriptsDefault;
     this.#hostMode = cfg.hostMode;
     this.#thinkingCatalog = deps.thinkingCatalog;
-    this.#coordinatorConfig = deps.coordinatorConfig;
     this.#sessionModel = deps.sessionModel;
     this.#childHasExtension = deps.childHasExtension === true;
     this.#now = cfg.now;
@@ -563,29 +513,7 @@ export class TaskEngine {
     // #claimed 就是「已占用」：先进 claimed，起了之后同时也在 children 里，结束时一起删。
     // 把两个相加会把每个在跑的任务数两次——错峰时座位空着也不放行。
     if (this.#claimed.size >= this.#seatCap) return false;
-    // 协调者逻辑并发上限：在飞协调者（含刚认领、状态尚未落盘 running 的 queued）>= maxConcurrent 时不再起新的。
-    // 与座位池取小——座位够也不越过逻辑上限。非协调者任务不受此限。
-    const cap = this.#coordinatorMaxConcurrent();
-    if (cap !== undefined) {
-      const runningCoord = this.#registry
-        .list()
-        .filter(
-          (r) =>
-            r.coordinator !== undefined &&
-            this.#claimed.has(r.id) &&
-            (r.status === "queued" || r.status === "running" || r.status === "stopping"),
-        ).length;
-      if (runningCoord >= cap) return false;
-    }
     return canOpenAnother(this.#machine.readAvailable(), this.#claimed.size, this.#spec);
-  }
-
-  /** 当前桶的协调者逻辑并发上限；非协调者模式返回 undefined（不设闸）。 */
-  #coordinatorMaxConcurrent(): number | undefined {
-    // 只数协调者在飞：配置来自 injector；没注入就没这个闸。
-    const config = this.#coordinatorConfig?.();
-    if (!config?.enabled) return undefined;
-    return config.maxConcurrent;
   }
 
   /**
@@ -766,43 +694,19 @@ export class TaskEngine {
       const unknown = unknownDependsOn(deps, (id) => this.#registry.get(id) !== undefined);
       if (unknown.length > 0) return rejection(`dependsOn 含未知任务 id：${unknown.join(", ")}`);
     }
-    // 协调者：只有注入了配置 provider + 长驻宿主 + enabled 时才启用。
-    // 没注入（既有测试/嵌入式用法）⇒ 0.7.8 行为逐字节不变。
-    const coordConfig = this.#coordinatorConfig?.();
-    const coordinatorEnabled =
-      coordConfig !== undefined && coordConfig.enabled && this.#hostMode === "long-lived";
-    const coordinator: CoordinatorSnapshot | undefined = coordinatorEnabled
-      ? snapshotOf(coordConfig!)
-      : undefined;
-    // 桶级 routing：per-task 显式 → routing[category] → 桶级默认 → 会话默认/模型最低档。
-    // 只在协调者启用时解析；未配置 routing/model/usageBudget 时结果与旧行为逐字节一致。
-    const routed = coordinator
-      ? resolveTaskRouting({
-          perTask: {
-            model: rawInput.model,
-            thinkingLevel: rawInput.thinkingLevel,
-            usageBudget: rawInput.usageBudget,
-          },
-          config: coordConfig!,
-          category: rawInput.category,
-          sessionModel: this.#sessionModel?.(),
-          catalog: this.#thinkingCatalog?.() ?? [],
-        })
-      : undefined;
-    const routedBudget = routed?.usageBudget ?? rawInput.usageBudget;
+    // doneWhen：形状在受理时查一次（工具参数不可信）。错形状拒单——不留记录不占座位。
+    const parsedDoneWhen = parseDoneWhen(rawInput.doneWhen);
+    if ("error" in parsedDoneWhen) return rejection(parsedDoneWhen.error);
     const input: DispatchInput = {
       ...rawInput,
       why: whyEnabled ? rawInput.why : undefined,
+      // 验收标准在受理时钉死（克隆一份）：排队期间调用方改数组不影响这一单。
+      doneWhen: parsedDoneWhen.checks.length > 0 ? parsedDoneWhen.checks : undefined,
       allowScripts,
-      ...(routed?.model !== undefined ? { model: routed.model } : {}),
-      ...(routed?.thinkingLevel !== undefined ? { thinkingLevel: routed.thinkingLevel } : {}),
       // 预算在受理时钉死：克隆一份，排队期间调用方改参数不影响这一单。
-      ...(routedBudget ? { usageBudget: { ...routedBudget } } : {}),
+      ...(rawInput.usageBudget ? { usageBudget: { ...rawInput.usageBudget } } : {}),
       // 依赖也在受理时钉死（去重 + 克隆）：排队期间调用方改数组不影响这一单。
       ...(rawInput.dependsOn ? { dependsOn: [...new Set(rawInput.dependsOn)] } : {}),
-      // 协调者快照在受理时钉死：之后 /coordinator 切换不追溯这一单。
-      ...(coordinator ? { coordinator } : {}),
-      ...(coordinator && rawInput.doneWhen ? { doneWhen: cloneDoneWhen(rawInput.doneWhen) } : {}),
     };
     // 闸后、铸 id 前：钉死 base（受理时的 HEAD）——排队期间父仓 HEAD 前进也不漂移。
     // 钉不住就退回：闸在铸 id 前，不留记录不占座位。
@@ -835,21 +739,6 @@ export class TaskEngine {
     // 文本在受理时读一次钉死——排队期间 playbook.md 被刷新，不影响这一单的 argv 与回执。
     const playbook = this.#readPlaybook(input);
     if (playbook) this.#playbookTexts.set(taskId, playbook.text);
-    // 协调者默认思考档：单张覆盖 > 桶配置 > 模型最低支持档（不写死 off/minimal）。
-    // 只在协调者模式、且调用方没显式给档位时注入——非协调者路径逐字节不变。
-    if (coordinator) {
-      const effectiveModelForThinking = effectiveModel({
-        model: input.model,
-        sessionModel: this.#sessionModel?.(),
-      });
-      const found = findThinkingModel(this.#thinkingCatalog?.() ?? [], effectiveModelForThinking);
-      const level = resolveExecutorThinking({
-        perTask: input.thinkingLevel,
-        config: coordConfig!,
-        model: found,
-      });
-      if (level) input.thinkingLevel = level;
-    }
     // 思考档位：受理时解析并钉死（跟预算一样是受理时的入参，排队期间改不动）。
     const thinking = this.#resolveThinking(input);
     if (thinking) this.#thinkingSuffixes.set(taskId, thinking.suffix);
@@ -893,20 +782,10 @@ export class TaskEngine {
       ...(acceptedModel !== undefined ? { model: acceptedModel } : {}),
       ...(input.category !== undefined ? { category: input.category } : {}),
       ...(playbook ? { playbook: playbook.receipt } : {}),
-      // 协调者字段只在启用时出现（默认关时 Object.keys 不变）。
-      ...(coordinator
-        ? {
-            coordinator,
-            round: 1,
-            workflowPath: this.#storage?.workflowPath(taskId),
-            ...(input.doneWhen && input.doneWhen.length > 0
-              ? { doneWhen: cloneDoneWhen(input.doneWhen) }
-              : {}),
-          }
-        : {}),
+      // 验收标准进记录（父方事后能查回自己给了什么判据）
+      ...(input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {}),
     };
     await this.#registry.submit({ kind: "spawn", record });
-    if (coordinator) this.#coordinatorInputs.set(taskId, input);
     this.#inputs.set(taskId, input);
     this.#startQueued(); // 座位够就起，不够就排队等
 
@@ -1140,16 +1019,8 @@ export class TaskEngine {
       allowScripts: input.allowScripts,
       isolation: input.isolation,
       blackboard: input.blackboard,
-      // 验收标准只在给了非空清单时带键（默认关时 request 形状不变）。
-      ...(input.doneWhen?.length ? { doneWhen: input.doneWhen } : {}),
-      ...(input.coordinator
-        ? {
-            workflowEnabled: true,
-            ...(this.#resumeStates.has(taskId)
-              ? { resumeSessionFile: this.#resumeStates.get(taskId)?.sessionFile }
-              : { sessionDir: this.#storage?.sessionDirFor(taskId) }),
-          }
-        : {}),
+      // 验收标准只在给了非空清单时带键（默认时 request 形状不变）。
+      ...(input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {}),
     };
     return this.#host.buildArgv(request);
   }
@@ -1297,20 +1168,12 @@ export class TaskEngine {
   /** 深度 + 编号：孩子知道自己 depth 与父任务 id。 */
   #childEnv(taskId: string, input: DispatchInput): NodeJS.ProcessEnv {
     const board = this.#registry.get(taskId)?.blackboard;
-    const env = childEnvFor(
+    return childEnvFor(
       process.env,
       taskId,
       input.blackboard === true ? board : undefined,
       this.#storage?.steerPath(taskId),
     );
-    // 协调者执行者：孩子侧据这个开关注册 workflow 工具与 bash 起 pi 拦截。
-    if (input.coordinator) {
-      env.PI_DISPATCH_COORDINATOR = "1";
-      env.PI_DISPATCH_ROUND = String(this.#registry.get(taskId)?.round ?? 1);
-      const wf = this.#storage?.workflowPath(taskId);
-      if (wf) env.PI_DISPATCH_WORKFLOW_FILE = wf;
-    }
-    return env;
   }
 
   /**
@@ -1439,6 +1302,12 @@ export class TaskEngine {
     // 部分命中：一条对上不能洗白整张表，但也不到「零命中」那种硬指控
     const deliveryPartial = deliveryCoverage(report, parsed.delivery);
     const verifyPartial = verifyCoverage(report, parsed.delivery);
+    // 验收标准的核验：**只看真实收据**（孩子交回来的命令结局），不看模型自述。
+    // 只报事实（命中与否），不判 pass/fail——怎么办由父方决定。
+    const doneWhenChecks =
+      input.doneWhen && input.doneWhen.length > 0
+        ? doneWhenReport(input.doneWhen, parsed.delivery)
+        : undefined;
     // 宿主报的错：这一轮没跑成。干过活 = runtime（跑挂了），没干 = startup（没能开工）。
     const failure = childFailureOf({
       runError: parsed.runError,
@@ -1474,6 +1343,7 @@ export class TaskEngine {
       }),
       deliveryPartial,
       verifyPartial,
+      doneWhenChecks,
     });
     await this.#registry.submit({
       kind: "attach-output",
@@ -1485,49 +1355,15 @@ export class TaskEngine {
     // 若那时还没放，一次性宿主会读到空正文（实测 race）。
     // 只有一次性宿主会读它；长驻模式不存，否则每个任务的正文会永久留在内存。
     if (this.#hostMode === "one-shot") this.#finalTexts.set(taskId, finalText);
-    // 协调者 + 长驻 + 正常退出(exit 0 且无 provider failure) ⇒ 进 awaiting_review。
-    // 预算硬门走 stop → stopping → canceled，不会到这里（坑 3）。
-    const recordNow = this.#registry.get(taskId);
-    const enterReview =
-      recordNow?.coordinator !== undefined &&
-      this.#hostMode === "long-lived" &&
-      exitCode === 0 &&
-      failure === undefined;
-    let result: import("./registry.ts").CommandResult;
-    if (enterReview) {
-      // 跨轮 usage 累加：本轮叠加到之前各轮，不被第二轮覆盖。
-      const prev = this.#usageTotals.get(taskId);
-      if (parsed.observedUsageTotal) {
-        this.#usageTotals.set(taskId, addChildUsage(prev, parsed.observedUsageTotal));
-      }
-      // session 头落账（C2：文件须在受管目录内）。
-      if (parsed.sessionId && this.#storage) {
-        const dir = this.#storage.sessionDirFor(taskId);
-        const candidate = dir + "/" + parsed.sessionId + ".jsonl";
-        if (existsSync(candidate) && isWithinManagedDir(candidate, dir)) {
-          this.#resumeStates.set(taskId, {
-            sessionFile: candidate,
-            sessionId: parsed.sessionId,
-            cwd: parsed.sessionCwd ?? "",
-          });
-          await this.#registry.submit({
-            kind: "attach-session",
-            id: taskId,
-            sessionId: parsed.sessionId,
-            sessionFile: candidate,
-          });
-        }
-      }
-      result = await this.#registry.submit({ kind: "review-ready", id: taskId, exitCode });
-    } else {
-      result = await this.#registry.submit({
-        kind: "resolve-exit",
-        id: taskId,
-        exitCode,
-        detail: exitDetail(exitCode, stderrTail),
-        ...(failure ? { failure } : {}),
-      });
-    }
+    const result = await this.#registry.submit({
+      kind: "resolve-exit",
+      id: taskId,
+      exitCode,
+      detail: exitDetail(exitCode, stderrTail),
+      // 宿主报的错（provider 错误码与消息）：pi 报错时进程仍以 0 退出——
+      // 没有这一项，「孩子没跑起来」会被记成 succeeded + absent（父方分不出来）。
+      ...(failure ? { failure } : {}),
+    });
     // 终态落库后才还座位（先定终态，后还座位——顺序不能反）
     this.#notifyTerminal(result.record);
     this.#evictAndPurge("runtime");
@@ -1578,6 +1414,8 @@ export class TaskEngine {
       ...(record.notes && record.notes.length > 0 ? { notes: record.notes } : {}),
       deliveryPartial: record.deliveryPartial,
       verifyPartial: record.verifyPartial,
+      // 验收标准的核验报告（一次性宿主拿得到这一份；长驻宿主走终态通知）。
+      ...(record.doneWhenChecks ? { doneWhenChecks: record.doneWhenChecks } : {}),
       outputTruncated: record.outputTruncated ?? false,
       // 隔离的键只在开启时出现（默认关时 Object.keys 不变）
       ...(record.isolation ? { isolation: record.isolation } : {}),
@@ -1609,86 +1447,8 @@ export class TaskEngine {
     if (next) next();
   }
 
-  /**
-   * 协调者审核：pass → 终态 succeeded；redo → queued（round+1，重新排队续跑）。
-   * 只有 awaiting_review 的任务可审；strictAudit 下非 verified 的 pass 被拒。
-   */
-  async review(
-    taskId: string,
-    decision: "pass" | "redo",
-    feedback?: string,
-  ): Promise<{ ok: boolean; status: TaskStatus; error?: string }> {
-    const record = this.#registry.get(taskId);
-    if (!record) return { ok: false, status: "lost", error: "unknown task id" };
-    if (record.status !== "awaiting_review")
-      return { ok: false, status: record.status, error: "task is not awaiting review" };
-    if (decision === "pass" && record.coordinator?.strictAudit) {
-      if (record.deliverable !== "verified") {
-        return {
-          ok: false,
-          status: record.status,
-          error:
-            "strictAudit: deliverable=" +
-            (record.deliverable ?? "unknown") +
-            "，请打回重做或显式确认覆盖",
-        };
-      }
-      // 结构化 doneWhen 带 verify 时也必须全部命中真实工具收据；旧字符串/无 verify 不变。
-      const unmet = unmetVerifyChecks(record.doneWhen, record.delivery?.commandOutcomes);
-      if (unmet.length > 0) {
-        return {
-          ok: false,
-          status: record.status,
-          error:
-            "strictAudit: doneWhen verify 未全部命中：" +
-            unmet
-              .map((check) => `${check.id}（${check.command} 期望退出码 ${check.expectExit}）`)
-              .join("、"),
-        };
-      }
-    }
-    const result = await this.#registry.submit({
-      kind: "review",
-      id: taskId,
-      decision,
-      feedback,
-      at: this.#now(),
-    });
-    if (!result.changed)
-      return { ok: false, status: result.record.status, error: "review 竞态：状态已变" };
-    if (decision === "redo") {
-      const input = this.#coordinatorInputs.get(taskId);
-      if (input) {
-        this.#inputs.set(taskId, input);
-        this.#startQueued();
-      }
-    } else {
-      this.#notifyTerminal(result.record);
-      this.#coordinatorInputs.delete(taskId);
-      this.#forgetTask(taskId);
-    }
-    return { ok: true, status: result.record.status };
-  }
-
-  /** 协调者恢复暂停任务：paused → queued（round+1，原 session 续跑）。 */
-  async resume(taskId: string): Promise<{ ok: boolean; status: TaskStatus; error?: string }> {
-    const record = this.#registry.get(taskId);
-    if (!record) return { ok: false, status: "lost", error: "unknown task id" };
-    if (record.status !== "paused")
-      return { ok: false, status: record.status, error: "task is not paused" };
-    const result = await this.#registry.submit({ kind: "resume", id: taskId, at: this.#now() });
-    if (!result.changed)
-      return { ok: false, status: result.record.status, error: "resume 竞态：状态已变" };
-    const input = this.#coordinatorInputs.get(taskId);
-    if (input) {
-      this.#inputs.set(taskId, input);
-      this.#startQueued();
-    }
-    return { ok: true, status: result.record.status };
-  }
-
-  /** 停一个任务：排队的抽掉；在跑的 SIGTERM → SIGKILL。intent=pause 才转 paused。 */
-  async stop(taskId: string, reason: string, intent?: "pause"): Promise<void> {
+  /** 停一个任务：排队的抽掉；在跑的 SIGTERM → SIGKILL。 */
+  async stop(taskId: string, reason: string): Promise<void> {
     // 不认识的编号：静静返回。给模型一个「没这条」的回答，不抛异常。
     if (!this.#registry.get(taskId)) return;
     const canceled = await this.#registry.submit({ kind: "cancel-queued", id: taskId, reason });
@@ -1700,9 +1460,7 @@ export class TaskEngine {
     if (canceled.record.status !== "running") return;
     // 第二次 stop（用户叫停与超时/停滞定时器撞车）会撞 stopping → stopping（非法转移）。
     // 那时另一条路已经在发 SIGTERM ⇒ 这里的拒绝是良性的，吞掉，不许把宿主带崩。
-    await this.#registry
-      .submit({ kind: "stop", id: taskId, reason, ...(intent ? { intent } : {}) })
-      .catch(() => undefined);
+    await this.#registry.submit({ kind: "stop", id: taskId, reason }).catch(() => undefined);
     const child = this.#children.get(taskId);
     if (!child) return;
     child.kill("SIGTERM");

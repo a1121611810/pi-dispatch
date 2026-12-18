@@ -132,9 +132,6 @@ test("测试环境：继承来的测试上下文与派发注入全套擦掉、lo
     PI_DISPATCH_BLACKBOARD_DIR: "/tmp/b",
     PI_DISPATCH_BLACKBOARD_ID: "b-1",
     PI_DISPATCH_STEER_FILE: "/tmp/steer.jsonl",
-    PI_DISPATCH_COORDINATOR: "1",
-    PI_DISPATCH_WORKFLOW_FILE: "/tmp/workflow.jsonl",
-    PI_DISPATCH_ROUND: "2",
   });
   assert.deepEqual(env, {
     PATH: "/usr/bin",
@@ -146,12 +143,9 @@ test("测试环境：继承来的测试上下文与派发注入全套擦掉、lo
   assert.deepEqual([...INHERITED_DISPATCH_VARS].sort(), [
     "PI_DISPATCH_BLACKBOARD_DIR",
     "PI_DISPATCH_BLACKBOARD_ID",
-    "PI_DISPATCH_COORDINATOR",
     "PI_DISPATCH_DEPTH",
-    "PI_DISPATCH_ROUND",
     "PI_DISPATCH_STEER_FILE",
     "PI_DISPATCH_TASK_ID",
-    "PI_DISPATCH_WORKFLOW_FILE",
   ]);
 
   // 不传 base 时读进程环境：擦口只有一个，不留旁路

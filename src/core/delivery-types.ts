@@ -87,6 +87,33 @@ export type Deliverable =
 /** 自述覆盖度：声称几条、对上了几条。只在 0 < matched < claimed 时记。 */
 export type ClaimCoverage = { claimed: number; matched: number };
 
+/**
+ * 一条验收标准的核验结论（只看真实收据，不看模型自述）。
+ * hit = 命令跑了且退出码 0；failed = 跑了但退出码非 0；missing = 收据里没有这条命令；
+ * unknown = 收据不全（截断）或结局不可知，没法核；manual = 没给验证命令，只能人工看。
+ */
+export type DoneWhenOutcome = "hit" | "failed" | "missing" | "unknown" | "manual";
+
+/** 逐条结论。 */
+export interface DoneWhenCheckResult {
+  criterion: string;
+  verify?: string;
+  outcome: DoneWhenOutcome;
+}
+
+/**
+ * 验收核验报告：随终态通知回报给父方。
+ * 只报事实（命中与否），不判 pass/fail——怎么办由父方决定。
+ */
+export interface DoneWhenReport {
+  /** 可核的条数（带验证命令的） */
+  total: number;
+  /** 命中的条数（命令跑了且退出码 0） */
+  hit: number;
+  /** 逐条结论（含没有验证命令、只能人工看的那几条） */
+  checks: DoneWhenCheckResult[];
+}
+
 /** 孩子交回的结构化报告。三段式：summary=是什么，why=为什么，assessment=怎么样；后两段是判断，findings 是证据，files_touched/usage 是回执。 */
 export interface ChildReport {
   summary: string;

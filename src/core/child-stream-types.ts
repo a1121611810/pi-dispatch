@@ -25,10 +25,6 @@ export interface ParsedChildStream {
   delivery: ChildDelivery;
   /** pi 在 system 消息里给孩子声明的工具名（父方事实，不是模型自述） */
   declaredTools: string[];
-  /** session 头事件里的 id（协调者续跑要用）。 */
-  sessionId?: string;
-  /** session 头事件里的 cwd（恢复前校验与首轮一致）。 */
-  sessionCwd?: string;
   /**
    * 这一轮以错误收尾时宿主给的失败原因（provider 错误码与消息）。
    * 空 = 没出错。pi 的 provider 报错时进程仍以 0 退出——只看退出码会把

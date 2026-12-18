@@ -453,6 +453,72 @@ test("引擎：安检不过要退回，且不留记录不占座位", async () =>
   assert.equal(existsSync(tasksDir) ? readdirSync(tasksDir).length : 0, 0, "盘上不许有 tasks/<id>");
 });
 
+test("引擎：验收标准写进记录，错形状拒单（不留记录不占座位）", async () => {
+  const { registry, engine } = freshEngine();
+  const rejected = await engine.dispatch({
+    task: "干活",
+    doneWhen: [{ criterion: "  " }],
+  });
+  assert.equal((rejected as { status: string }).status, "rejected", "空判据拒单");
+  assert.equal(registry.list().length, 0, "被拒不留记录");
+
+  const outcome = await engine.dispatch({
+    task: "干活",
+    doneWhen: [{ criterion: "门禁全绿", verify: "pnpm test" }, { criterion: "git status 干净" }],
+  });
+  const taskId = (outcome as { taskId: string }).taskId;
+  assert.deepEqual(
+    registry.get(taskId)?.doneWhen,
+    [{ criterion: "门禁全绿", verify: "pnpm test" }, { criterion: "git status 干净" }],
+    "验收标准钉在记录上（父方事后能查回自己给了什么）",
+  );
+});
+
+test("引擎：验收核验按真实命令收据回报（跑通/跑挂/没跑），不看模型自述", async () => {
+  // 孩子跑了两条命令：一条 exit 0，一条失败。第三条判据的验证命令它压根没跑。
+  const stream = [
+    '{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"pnpm test"}}',
+    '{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","isError":false,"result":{"structuredContent":{"exit_code":0}}}',
+    '{"type":"tool_execution_start","toolCallId":"c2","toolName":"bash","args":{"command":"pnpm lint"}}',
+    '{"type":"tool_execution_end","toolCallId":"c2","toolName":"bash","isError":true}',
+  ].join("\n");
+  const registry = new TaskRegistry();
+  const nc = new NotificationCenter();
+  nc.attach(registry as never);
+  const { engine } = freshEngine({ registry, spawn: fakeSpawn({ stdout: stream }) });
+  const outcome = await engine.dispatch({
+    task: "干活",
+    doneWhen: [
+      { criterion: "测试绿", verify: "pnpm test" },
+      { criterion: "lint 绿", verify: "pnpm lint" },
+      { criterion: "类型对", verify: "pnpm typecheck" },
+      { criterion: "人看一眼" },
+    ],
+  });
+  const taskId = (outcome as { taskId: string }).taskId;
+  await waitForStatus(registry, taskId, "succeeded");
+  const checks = registry.get(taskId)?.doneWhenChecks;
+  assert.equal(checks?.total, 3, "只有带验证命令的三条可核");
+  assert.equal(checks?.hit, 1, "只有 exit 0 的那条算命中");
+  assert.deepEqual(
+    checks?.checks.map((check) => [check.verify ?? check.criterion, check.outcome]),
+    [
+      ["pnpm test", "hit"],
+      ["pnpm lint", "failed"],
+      ["pnpm typecheck", "missing"],
+      ["人看一眼", "manual"],
+    ],
+    "逐条结论只来自真实命令收据",
+  );
+  // 终态通知带着这份报告走（父方在通知里就能看到命中情况）。
+  const notification = nc.drain()[0]?.[0];
+  assert.deepEqual(
+    notification?.doneWhenChecks?.checks.map((check) => check.outcome),
+    ["hit", "failed", "missing", "manual"],
+    "终态通知带验收核验结果",
+  );
+});
+
 test("引擎：任务以横线开头要拒，不留记录", async () => {
   const { registry, engine } = freshEngine();
   const rejected = await engine.dispatch({ task: "--help" });

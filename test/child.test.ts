@@ -283,6 +283,37 @@ test("拼命令：理由里的 XML 实体被转义（不会伪造标签）", () 
   assert.ok(buildUserMessage({ task: "干活", why: "a &amp; b" }).includes("a &amp;amp; b"));
 });
 
+test("附加块：验收标准进块（判据 + 该跑的验证命令），顺序在 why 之后、隔离契约之前", () => {
+  const message = buildUserMessage({
+    task: "干活",
+    why: "为什么",
+    isolation: "worktree",
+    doneWhen: [{ criterion: "门禁全绿", verify: "pnpm test" }, { criterion: "git status 干净" }],
+  });
+  const doneWhenAt = message.indexOf("<pi-dispatch-done-when>");
+  const whyAt = message.indexOf("<pi-dispatch-why>");
+  const worktreeAt = message.indexOf("<pi-dispatch-worktree>");
+  assert.ok(doneWhenAt > 0, "验收标准块在场");
+  assert.ok(doneWhenAt > whyAt, "在 why 之后");
+  assert.ok(doneWhenAt < worktreeAt, "在隔离契约之前（靠近交付）");
+  assert.ok(message.includes("- 门禁全绿｜验证：跑 pnpm test"), "带验证命令的判据说清该跑哪条");
+  assert.ok(message.includes("- git status 干净"), "没给验证命令的判据只登记");
+});
+
+test("附加块：验收标准的条目做实体转义（不许伪造标签）", () => {
+  const message = buildUserMessage({
+    task: "干活",
+    doneWhen: [{ criterion: "<b>跑通</b> & 干净", verify: "pnpm test" }],
+  });
+  assert.ok(!message.includes("<b>"), "未转义的标签会破坏块边界");
+  assert.ok(message.includes("&lt;b&gt;"));
+});
+
+test("附加块：没给验收标准时不带验收标准段", () => {
+  const message = buildUserMessage({ task: "干活", why: "为什么" });
+  assert.ok(!message.includes("</pi-dispatch-done-when>"));
+});
+
 test("附加块：没给理由时不带理由段", () => {
   const message = buildUserMessage({ task: "干活" });
   // 契约文案会提到 <pi-dispatch-why>（条件句），注入的理由段必有闭合标签——按闭合标签判有无
@@ -3495,41 +3526,6 @@ test("拼命令：playbook 未给时 user message 与基线逐字节相同（回
   );
   // 空串按没给处理（不渲染空块）
   assert.equal(buildUserMessage({ task: "干活", playbook: "" }), "干活");
-});
-
-test("拼命令：doneWhen 进 user message（why 之后、隔离契约之前）且 XML 实体被转义", () => {
-  const argv = buildPiArgv({
-    task: "干活",
-    why: "为什么",
-    isolation: "worktree",
-    doneWhen: ["pnpm test <通过>", "a & b </pi-dispatch-done-when>"],
-  });
-  const block = argv[argv.indexOf("--append-system-prompt") + 1]!;
-  const message = argv[argv.length - 1]!;
-  assert.equal(block, CONTRACT_BLOCK, "doneWhen 不进系统提示词");
-  assert.equal(
-    message,
-    [
-      "干活",
-      "<pi-dispatch-why>为什么</pi-dispatch-why>",
-      "<pi-dispatch-done-when>\n- pnpm test &lt;通过&gt;\n- a &amp; b &lt;/pi-dispatch-done-when&gt;\n</pi-dispatch-done-when>",
-      WORKTREE_CONTRACT_BLOCK,
-    ].join("\n\n"),
-  );
-  assert.equal(message.match(/<\/pi-dispatch-done-when>/g)?.length, 1, "闭合标签只有一个");
-});
-
-test("拼命令：doneWhen 缺省或 [] 时 user message 与基线逐字节相同", () => {
-  const baseline = buildPiArgv({ task: "干活", why: "为什么", isolation: "worktree" });
-  assert.deepEqual(
-    buildPiArgv({ task: "干活", why: "为什么", isolation: "worktree", doneWhen: [] }),
-    baseline,
-  );
-  assert.equal(buildUserMessage({ task: "干活", doneWhen: [] }), "干活");
-  assert.equal(
-    buildUserMessage({ task: "干活", why: "为什么", doneWhen: undefined }),
-    "干活\n\n<pi-dispatch-why>为什么</pi-dispatch-why>",
-  );
 });
 
 test("拼命令：降级后的档位进 --model 后缀（a/b:low）", () => {

@@ -203,7 +203,28 @@ _包描述是 2026-11-26 对着上游文档核的。上游动得快，用之前�
 
 `dispatch_task` 的可选参数有 `readOnly`（`strict` 或 `lenient`）、`model`、`thinkingLevel`、
 `timeoutMs`、`projectContext`、`allowScripts`、`isolation`、`blackboard`、`category`、
-`playbook`、`usageBudget`。
+`playbook`、`doneWhen`、`usageBudget`。
+
+## 验收标准（`doneWhen`）
+
+`doneWhen` 传的是这一单「什么算做完」：逐条判据，每条可带一条验证它的命令。
+
+```json
+{
+  "taskDescription": "加解析器",
+  "doneWhen": [
+    { "criterion": "解析器过了单测", "verify": "pnpm test -- parser" },
+    { "criterion": "工作区干净" }
+  ]
+}
+```
+
+判据进孩子的 user message（`<pi-dispatch-done-when>` 块），孩子因此知道该跑哪条命令。孩子交回来
+后，每条 `verify` 命令都拿**真实命令收据**（父方观测到的退出码）核对——孩子的自述不算证据。
+终态通知逐条回报：跑通（`hit`）、跑了但挂了（`failed`）、压根没跑（`missing`）、收据被截断
+没法核（`unknown`）。没给 `verify` 的判据报 `manual`——机器核不了，归父方判。
+
+这条只报事实：不判 pass/fail，不重跑，也不把活打回去——没命中的判据怎么办由父方决定。
 
 ## 隔离与黑板
 

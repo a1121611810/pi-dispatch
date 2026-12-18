@@ -18,8 +18,6 @@ const TASK_STATUSES = [
 	"queued",
 	"running",
 	"stopping",
-	"awaiting_review",
-	"paused",
 	"succeeded",
 	"failed",
 	"canceled",
@@ -70,8 +68,7 @@ function isRestorableRecord(value) {
 		"ownerStartMs",
 		"startedAt",
 		"finishedAt",
-		"exitCode",
-		"round"
+		"exitCode"
 	]) {
 		const number = record[field];
 		if (number !== void 0 && !Number.isFinite(number)) return false;

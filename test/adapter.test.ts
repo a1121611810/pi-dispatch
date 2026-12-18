@@ -34,20 +34,17 @@ import type { TaskRecord } from "../src/core/record-types.ts";
 import { TaskRegistry } from "../src/core/registry.ts";
 import { Storage } from "../src/core/storage.ts";
 import { encodeBucket, findProjectRoot } from "../src/core/storage/paths.ts";
-import { projectWorkflow, serializeWorkflowEvent } from "../src/core/workflow.ts";
 import entry, {
   anchoredRead,
   deliver,
   excerptDeliverable,
   isGitRepoAt,
   lineHash,
-  projectCoordinatorListFields,
   resolveRepoRoot,
   startSession,
   textResult,
   toHostMode,
 } from "../src/index.ts";
-import { PARENT_TOOL_NAMES, dispatchToolRenderers } from "../src/tui-receipts.ts";
 
 /** 最小假 pi：只实现本扩展用到的 API。 */
 function fakePi(
@@ -137,8 +134,6 @@ test("适配层：session_start 触发两次后，turn_end 只剩 1 个 handler"
       "dispatch_list",
       "dispatch_playbook",
       "dispatch_read",
-      "dispatch_resume",
-      "dispatch_review",
       "dispatch_steer",
       "dispatch_stop",
       "dispatch_task",
@@ -642,7 +637,7 @@ test("deliver：sendMessage 返回 rejected Promise 不产生未捕获异常", a
   }
 });
 
-test("适配层：空闲父会话不等 turn_end——待审与终态同拍合并自动投递一次", async () => {
+test("适配层：空闲父会话不等 turn_end——终态同拍合并自动投递一次", async () => {
   const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-idle-"));
   const oldHome = process.env.HOME;
   process.env.HOME = home;
@@ -650,15 +645,14 @@ test("适配层：空闲父会话不等 turn_end——待审与终态同拍合�
   const session = startSession(pi as never, fakeCtx(home) as never);
   try {
     // 不触发任何 turn_end：模拟父会话空闲时子代理跑完。
-    await session.engine.registry.submit({
-      kind: "spawn",
-      record: { id: "idle-rev-0001", status: "running", task: "t", startedAt: 1 },
-    });
     await Promise.all([
-      session.engine.registry.submit({ kind: "review-ready", id: "idle-rev-0001", exitCode: 0 }),
       session.engine.registry.submit({
         kind: "spawn",
-        record: { id: "idle-done-0001", status: "succeeded", task: "t", finishedAt: 1700000000000 },
+        record: { id: "idle-ok-0001", status: "succeeded", task: "t", finishedAt: 1700000000000 },
+      }),
+      session.engine.registry.submit({
+        kind: "spawn",
+        record: { id: "idle-bad-0001", status: "failed", task: "t", finishedAt: 1700000000001 },
       }),
     ]);
     assert.equal(customSent.length, 0, "同拍推送先合并，不在提交栈里立刻逐条发");
@@ -667,11 +661,10 @@ test("适配层：空闲父会话不等 turn_end——待审与终态同拍合�
     assert.equal(customSent.length, 1, "同拍两条变迁只唤醒投递一次");
     assert.deepEqual(customSent[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
     const content = (customSent[0]!.message as { content?: string }).content ?? "";
-    assert.match(content, /idle-rev/);
-    assert.match(content, /awaiting_review/);
-    assert.match(content, /idle-don/);
+    assert.match(content, /idle-ok/);
     assert.match(content, /succeeded/);
-    assert.equal(session.engine.registry.get("idle-rev-0001")?.status, "awaiting_review");
+    assert.match(content, /idle-bad/);
+    assert.match(content, /failed/);
   } finally {
     session.cleanup();
     await session.engine.shutdown();
@@ -715,6 +708,44 @@ test("适配层：cleanup 后已排定与迟到的通知都不再触发 sendMess
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
   }
+});
+
+test("deliver：终态通知文本回报验收命中情况（跑通/跑挂/没跑/人工）", async () => {
+  const registry = new TaskRegistry();
+  const notifications = new NotificationCenter();
+  notifications.attach(registry as never);
+  await registry.submit({
+    kind: "spawn",
+    record: {
+      id: "dw-hint-1",
+      status: "succeeded",
+      task: "t",
+      finishedAt: 1700000000000,
+      doneWhenChecks: {
+        total: 3,
+        hit: 1,
+        checks: [
+          { criterion: "测试绿", verify: "pnpm test", outcome: "hit" },
+          { criterion: "lint 绿", verify: "pnpm lint", outcome: "failed" },
+          { criterion: "类型对", verify: "pnpm typecheck", outcome: "missing" },
+          { criterion: "人看", outcome: "manual" },
+        ],
+      },
+    },
+  });
+  const sent: Array<{ content?: string }> = [];
+  deliver(
+    { sendMessage: (m: unknown) => sent.push(m as { content?: string }) } as never,
+    notifications,
+  );
+  assert.equal(sent.length, 1);
+  const text = sent[0]!.content ?? "";
+  assert.ok(
+    text.includes(
+      "｜验收 1/3 命中：pnpm test 跑通；pnpm lint 跑挂；pnpm typecheck 没跑；人看 无验证命令（人工看）",
+    ),
+    "通知文本逐条报出验收结论（父方在通知里就能看到命中情况）",
+  );
 });
 
 test("deliver：转向收据写进终态通知（送达 = 进了孩子 transcript）", async () => {
@@ -1417,33 +1448,7 @@ test("适配层：dispatch_list 只回转向收据字段，缺正文、不 stale
   }
 });
 
-test("适配层：dispatch_task 的 schema 有 category 与 playbook", async () => {
-  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-pb-schema-"));
-  const oldHome = process.env.HOME;
-  process.env.HOME = home;
-  try {
-    const { pi, handlers, tools } = fakePi();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    entry(pi as any);
-    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(home));
-    const def = tools.get("dispatch_task") as {
-      parameters: { properties: Record<string, { type: string; description: string }> };
-    };
-    const category = def.parameters.properties.category!;
-    assert.equal(category.type, "string");
-    assert.match(category.description, /类别/, "类别标签写清楚");
-    assert.match(category.description, /不做启发式归类/, "引擎不替调用方归类");
-    const playbook = def.parameters.properties.playbook!;
-    assert.equal(playbook.type, "boolean");
-    assert.match(playbook.description, /false/, "按单关闭写清楚");
-    assert.match(playbook.description, /缺省注入/, "默认开写清楚");
-  } finally {
-    if (oldHome === undefined) delete process.env.HOME;
-    else process.env.HOME = oldHome;
-  }
-});
-
-test("适配层：dispatch_task 的 schema 暴露 doneWhen，且描述带协调者闭环引导", async () => {
+test("适配层：dispatch_task 的 schema 暴露 doneWhen（判据 + 验证命令）", async () => {
   const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-dw-schema-"));
   const oldHome = process.env.HOME;
   process.env.HOME = home;
@@ -1460,43 +1465,19 @@ test("适配层：dispatch_task 的 schema 暴露 doneWhen，且描述带协调�
           {
             type: string;
             description: string;
-            items?: { type?: string; anyOf?: Array<Record<string, unknown>> };
+            items?: { type: string; properties?: Record<string, unknown> };
           }
         >;
       };
     };
     const doneWhen = def.parameters.properties.doneWhen!;
     assert.equal(doneWhen.type, "array");
-    const shapes = doneWhen.items?.anyOf ?? [];
-    assert.deepEqual(
-      shapes.map((shape) => shape.type),
-      ["string", "object"],
-      "doneWhen 接受旧字符串与新结构化对象两种形状",
-    );
-    const structured = shapes[1] as {
-      required?: string[];
-      properties?: Record<
-        string,
-        {
-          type?: string;
-          properties?: Record<string, { type?: string }>;
-          required?: string[];
-        }
-      >;
-    };
-    assert.deepEqual(structured.required, ["id", "text"]);
-    assert.equal(structured.properties?.verify?.properties?.command?.type, "string");
-    assert.equal(structured.properties?.verify?.properties?.expectExit?.type, "number");
-    assert.deepEqual(structured.properties?.verify?.required, ["command"]);
-    assert.match(doneWhen.description, /协调者/, "写明是协调者模式的验收标准");
-    assert.match(doneWhen.description, /待审通知/, "写明随待审通知回传");
-    assert.match(doneWhen.description, /verify/, "写明结构化 verify 形状");
-    assert.match(doneWhen.description, /不写 verify 就不必填/, "写明否定式引导");
-    assert.match(doneWhen.description, /旧字符串写法继续可用/, "写明旧格式兼容");
+    assert.equal(doneWhen.items?.type, "object");
+    assert.ok(doneWhen.items?.properties?.criterion, "每条要有判据");
+    assert.ok(doneWhen.items?.properties?.verify, "每条可带验证命令");
+    assert.match(doneWhen.description, /验收标准/, "写明这是验收标准");
+    assert.match(doneWhen.description, /不判 pass\/fail|不判/, "写明只报事实、不判 pass/fail");
     assert.match(def.description, /doneWhen/, "工具描述引导用 doneWhen 传验收标准");
-    assert.match(def.description, /awaiting_review/, "工具描述提到待审状态");
-    assert.match(def.description, /dispatch_review/, "工具描述引导用 dispatch_review 闭环");
-    assert.match(def.description, /redo/, "工具描述提到 redo 续跑");
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
@@ -1535,8 +1516,8 @@ test("适配层：dispatch_task 的 execute 把 doneWhen 透传到孩子 user me
       (
         await def.execute("call_1", {
           taskDescription: "干活",
-          why: "闭环",
-          doneWhen: ["pnpm test <通过>", "git status 干净"],
+          why: "为什么",
+          doneWhen: [{ criterion: "门禁全绿", verify: "pnpm test" }],
         })
       ).content[0]!.text,
     ) as { taskId?: string };
@@ -1550,8 +1531,8 @@ test("适配层：dispatch_task 的 execute 把 doneWhen 透传到孩子 user me
       message,
       [
         "干活",
-        "<pi-dispatch-why>闭环</pi-dispatch-why>",
-        "<pi-dispatch-done-when>\n- pnpm test &lt;通过&gt;\n- git status 干净\n</pi-dispatch-done-when>",
+        "<pi-dispatch-why>为什么</pi-dispatch-why>",
+        "<pi-dispatch-done-when>\n- 门禁全绿｜验证：跑 pnpm test\n</pi-dispatch-done-when>",
       ].join("\n\n"),
       "execute 透传的 doneWhen 落到孩子 user message",
     );
@@ -1563,6 +1544,32 @@ test("适配层：dispatch_task 的 execute 把 doneWhen 透传到孩子 user me
     else process.env.PATH = oldPath;
     if (oldArgvFile === undefined) delete process.env.PI_TEST_ARGV_FILE;
     else process.env.PI_TEST_ARGV_FILE = oldArgvFile;
+  }
+});
+
+test("适配层：dispatch_task 的 schema 有 category 与 playbook", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-pb-schema-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const { pi, handlers, tools } = fakePi();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    entry(pi as any);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(home));
+    const def = tools.get("dispatch_task") as {
+      parameters: { properties: Record<string, { type: string; description: string }> };
+    };
+    const category = def.parameters.properties.category!;
+    assert.equal(category.type, "string");
+    assert.match(category.description, /类别/, "类别标签写清楚");
+    assert.match(category.description, /不做启发式归类/, "引擎不替调用方归类");
+    const playbook = def.parameters.properties.playbook!;
+    assert.equal(playbook.type, "boolean");
+    assert.match(playbook.description, /false/, "按单关闭写清楚");
+    assert.match(playbook.description, /缺省注入/, "默认开写清楚");
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
   }
 });
 
@@ -1810,12 +1817,8 @@ test("steer 命令：工厂层只注册一次 /steer", async () => {
     const start = [...(handlers.get("session_start") ?? [])][0]!;
     await start(undefined, fakeCtx(home));
     await start(undefined, fakeCtx(home)); // /new / resume 再触发
-    assert.deepEqual([...commands.keys()], ["steer", "dispatch", "coordinator"]);
-    assert.deepEqual(
-      commandRegistrations,
-      ["steer", "dispatch", "coordinator"],
-      "注册调用只能 1 次；Map 覆盖会骗过 size",
-    );
+    assert.deepEqual([...commands.keys()], ["steer"]);
+    assert.deepEqual(commandRegistrations, ["steer"], "注册调用只能 1 次；Map 覆盖会骗过 size");
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
@@ -2044,7 +2047,7 @@ test("适配层：TUI 常驻面只在 mode=tui 时挂（rpc 不碰 UI）", async
       "tui 模式要挂常驻面板",
     );
 
-    // rpc：回退 string[] 看板（组件工厂不可跨 RPC 序列化），常态不写 footer
+    // rpc：同一套装配，但不许碰常驻面板
     const rpc = recorder();
     const rpcPi = fakePi();
     entry(rpcPi.pi as never);
@@ -2054,19 +2057,7 @@ test("适配层：TUI 常驻面只在 mode=tui 时挂（rpc 不碰 UI）", async
       model: undefined,
       ui: rpc.ui,
     });
-    assert.deepEqual(rpc.calls, ["widget:pi-dispatch"], "rpc 模式挂 string[] 看板且不双写 footer");
-
-    // print/json：无 UI 不挂看板
-    const print = recorder();
-    const printPi = fakePi();
-    entry(printPi.pi as never);
-    await [...(printPi.handlers.get("session_start") ?? [])][0]!(undefined, {
-      mode: "print",
-      cwd: home,
-      model: undefined,
-      ui: print.ui,
-    });
-    assert.deepEqual(print.calls, [], "print 模式不挂看板");
+    assert.deepEqual(rpc.calls, [], "rpc 模式不挂常驻面板");
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
@@ -2210,194 +2201,5 @@ test("适配层：dispatch_list 的行带 notes 列（无可核面那条要能�
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
-  }
-});
-
-test("适配层：9 个父方工具全部挂 renderCall/renderResult，/dispatch 仅父进程注册", async () => {
-  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-renderers-"));
-  const oldHome = process.env.HOME;
-  const oldDepth = process.env.PI_DISPATCH_DEPTH;
-  process.env.HOME = home;
-  process.env.PI_DISPATCH_DEPTH = "0";
-  try {
-    const { pi, handlers, tools, commands } = fakePi();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    entry(pi as any);
-    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(home));
-    assert.deepEqual(Object.keys(dispatchToolRenderers()).sort(), [...PARENT_TOOL_NAMES].sort());
-    for (const name of PARENT_TOOL_NAMES) {
-      const def = tools.get(name) as { renderCall?: unknown; renderResult?: unknown };
-      assert.equal(typeof def.renderCall, "function", `${name} 缺 renderCall`);
-      assert.equal(typeof def.renderResult, "function", `${name} 缺 renderResult`);
-    }
-    assert.equal(commands.has("dispatch"), true, "父进程注册 /dispatch");
-
-    process.env.PI_DISPATCH_DEPTH = "1";
-    const child = fakePi();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    entry(child.pi as any);
-    await [...(child.handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(home));
-    assert.equal(child.commands.has("dispatch"), false, "子进程不注册 /dispatch");
-  } finally {
-    if (oldHome === undefined) delete process.env.HOME;
-    else process.env.HOME = oldHome;
-    if (oldDepth === undefined) delete process.env.PI_DISPATCH_DEPTH;
-    else process.env.PI_DISPATCH_DEPTH = oldDepth;
-  }
-});
-
-test("适配层：textResult 附带 details 时 content 逐字节不变", () => {
-  const plain = textResult({ ok: true, n: 1 });
-  const withDetails = textResult({ ok: true, n: 1 }, { summary: "摘要" });
-  assert.deepEqual(withDetails.content, plain.content);
-  assert.deepEqual(withDetails.details, { summary: "摘要" });
-  assert.equal(plain.details, undefined);
-});
-
-test("适配层：dispatch_list 协调者投影补 round/doneWhen/最近 5 条 reviewHistory，默认关不带新键", async () => {
-  const history = Array.from({ length: 7 }, (_, i) => ({
-    round: i + 1,
-    decision: "redo" as const,
-    at: 100 + i,
-    feedback: i === 6 ? "改".repeat(600) : `第 ${i + 1} 轮反馈`,
-  }));
-  const coordFields = projectCoordinatorListFields({
-    id: "c1",
-    status: "awaiting_review",
-    task: "t",
-    coordinator: { enabled: true, strictAudit: false, steerMode: "immediate", maxConcurrent: 3 },
-    round: 3,
-    doneWhen: ["跑通测试", "无类型错误"],
-    reviewHistory: history,
-    sessionId: "sess-1",
-  } as TaskRecord);
-  assert.equal(coordFields.round, 3);
-  assert.deepEqual(coordFields.doneWhen, ["跑通测试", "无类型错误"]);
-  const reviews = coordFields.reviewHistory as Array<{ round: number; feedback?: string }>;
-  assert.equal(reviews.length, 5, "只保留最近 5 条审核历史");
-  assert.equal(reviews[0]!.round, 3);
-  assert.equal(reviews[4]!.round, 7);
-  assert.equal(reviews[4]!.feedback!.length, 501, "超长反馈截到 500 字加省略号");
-  assert.equal(coordFields.sessionId, "sess-1");
-  assert.deepEqual(
-    projectCoordinatorListFields({
-      id: "d1",
-      status: "succeeded",
-      task: "t",
-      doneWhen: ["x"],
-    } as TaskRecord),
-    {},
-    "默认关记录即使带 doneWhen 也不投影新键",
-  );
-
-  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-coord-list-"));
-  const project = mkdtempSync(join(tmpdir(), "dispatch-proj-coord-list-"));
-  mkdirSync(join(project, ".git"), { recursive: true });
-  const oldHome = process.env.HOME;
-  process.env.HOME = home;
-  try {
-    new Storage(`${home}/.pi/dispatch`, project).persistRecord({
-      id: "coord-0001",
-      status: "awaiting_review",
-      task: "干活",
-      coordinator: { enabled: true, strictAudit: false, steerMode: "immediate", maxConcurrent: 3 },
-      round: 2,
-      doneWhen: ["测试通过"],
-      reviewHistory: [{ round: 1, decision: "redo", at: 10, feedback: "补测试" }],
-    });
-    const { pi, handlers, tools } = fakePi();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    entry(pi as any);
-    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(project));
-    const def = tools.get("dispatch_list") as {
-      execute: () => Promise<{ content: Array<{ text: string }> }>;
-    };
-    let out = await def.execute();
-    for (let i = 0; i < 20 && JSON.parse(out.content[0]!.text).total === 0; i++) {
-      await new Promise((resolve) => setImmediate(resolve));
-      out = await def.execute();
-    }
-    const row = JSON.parse(out.content[0]!.text).records[0];
-    assert.equal(row.round, 2);
-    assert.deepEqual(row.doneWhen, ["测试通过"]);
-    assert.deepEqual(row.reviewHistory, [
-      { round: 1, decision: "redo", at: 10, feedback: "补测试" },
-    ]);
-  } finally {
-    if (oldHome === undefined) delete process.env.HOME;
-    else process.env.HOME = oldHome;
-  }
-});
-
-test("适配层：workflow R2 续跑接着旧 seq 写真实 round，projectWorkflow 不丢 R2 补丁", async () => {
-  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-wf-r2-"));
-  const wfFile = join(home, "workflow.jsonl");
-  writeFileSync(
-    wfFile,
-    [
-      serializeWorkflowEvent({
-        v: 1,
-        seq: 1,
-        at: 100,
-        taskId: "t-r2",
-        kind: "plan",
-        round: 1,
-        root: [{ id: "s1", title: "步骤一", status: "active", history: [] }],
-        note: "R1 plan",
-      }),
-      serializeWorkflowEvent({
-        v: 1,
-        seq: 2,
-        at: 200,
-        taskId: "t-r2",
-        kind: "lifecycle",
-        round: 1,
-        status: "exited",
-        note: "seat released",
-      }),
-    ].join("\n") + "\n",
-  );
-  const oldHome = process.env.HOME;
-  const oldDepth = process.env.PI_DISPATCH_DEPTH;
-  const oldCoord = process.env.PI_DISPATCH_COORDINATOR;
-  const oldWf = process.env.PI_DISPATCH_WORKFLOW_FILE;
-  const oldRound = process.env.PI_DISPATCH_ROUND;
-  const oldTask = process.env.PI_DISPATCH_TASK_ID;
-  process.env.HOME = home;
-  process.env.PI_DISPATCH_DEPTH = "1";
-  process.env.PI_DISPATCH_COORDINATOR = "1";
-  process.env.PI_DISPATCH_WORKFLOW_FILE = wfFile;
-  process.env.PI_DISPATCH_ROUND = "2";
-  process.env.PI_DISPATCH_TASK_ID = "t-r2";
-  try {
-    const { pi, handlers, tools } = fakePi();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    entry(pi as any);
-    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(home));
-    const step = tools.get("workflow_step") as {
-      execute: (id: string, args: unknown) => Promise<unknown>;
-    };
-    await step.execute("c1", { id: "s1", status: "done", note: "R2 补完" });
-    const lines = readFileSync(wfFile, "utf8").trim().split("\n");
-    assert.equal(lines.length, 3);
-    const appended = JSON.parse(lines[2]!);
-    assert.equal(appended.seq, 3, "seq 接着旧文件最大值 +1，不从 1 重计");
-    assert.equal(appended.round, 2, "写入真实 round=2");
-    const nodes = projectWorkflow(lines.map((l) => JSON.parse(l)));
-    assert.equal(nodes[0]!.status, "done", "R2 补丁未被去重丢弃");
-    assert.equal(nodes[0]!.history.at(-1)?.round, 2);
-  } finally {
-    if (oldHome === undefined) delete process.env.HOME;
-    else process.env.HOME = oldHome;
-    if (oldDepth === undefined) delete process.env.PI_DISPATCH_DEPTH;
-    else process.env.PI_DISPATCH_DEPTH = oldDepth;
-    if (oldCoord === undefined) delete process.env.PI_DISPATCH_COORDINATOR;
-    else process.env.PI_DISPATCH_COORDINATOR = oldCoord;
-    if (oldWf === undefined) delete process.env.PI_DISPATCH_WORKFLOW_FILE;
-    else process.env.PI_DISPATCH_WORKFLOW_FILE = oldWf;
-    if (oldRound === undefined) delete process.env.PI_DISPATCH_ROUND;
-    else process.env.PI_DISPATCH_ROUND = oldRound;
-    if (oldTask === undefined) delete process.env.PI_DISPATCH_TASK_ID;
-    else process.env.PI_DISPATCH_TASK_ID = oldTask;
   }
 });
