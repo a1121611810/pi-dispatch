@@ -16,13 +16,68 @@ import type { CommandClaim, ExtractedClaims, SessionEvent } from "./types.ts";
  * why 按行拆：空行不算。一行 = 父方的一个问题 / 孩子的一条回应。
  * 拆行只有这一份——在线面（引擎定终态）与离线面（会话审计 CLI）都走它，
  * 两边对同一段文本必得同一个条数。
+ *
+ * 字面 \n（反斜杠 + n）也当换行：模型常把换行写成两个字符。
+ * 代码片段里的字面 \n 是内容，不拆（围栏代码块与行内反引号 span）。
  */
 export function whyLines(text: string | undefined): string[] {
   if (text === undefined) return [];
-  return text
+  return whyBreaks(text)
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
+}
+
+/**
+ * 字面 \n（反斜杠 + n）当换行：代码区间外换成真换行，区间内原样留着。
+ * 只认 \n：\t、\r 与其它转义不碰。
+ */
+function whyBreaks(text: string): string {
+  const spans = whyCodeSpans(text);
+  let out = "";
+  let index = 0;
+  while (index < text.length) {
+    const char = text.charAt(index);
+    if (whyCodeAt(spans, index)) {
+      out += char;
+      index += 1;
+      continue;
+    }
+    if (char === "\\" && text.charAt(index + 1) === "n" && !whyCodeAt(spans, index + 1)) {
+      out += "\n";
+      index += 2;
+      continue;
+    }
+    out += char;
+    index += 1;
+  }
+  return out;
+}
+
+/**
+ * 代码区间：围栏代码块（三反引号）与行内反引号 span。
+ * 口径与 verdict-core 的 whyCommandLiterals 一致：先按围栏遮住（保持位置不变），
+ * 再在遮过的文本上找行内 span——未闭合的反引号不算代码片段。
+ */
+function whyCodeSpans(text: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  let masked = "";
+  let last = 0;
+  for (const match of text.matchAll(/```[\s\S]*?```/g)) {
+    spans.push([match.index, match.index + match[0]!.length]);
+    masked += text.slice(last, match.index) + " ".repeat(match[0]!.length);
+    last = match.index + match[0]!.length;
+  }
+  masked += text.slice(last);
+  for (const match of masked.matchAll(/`([^`\n]+)`/g)) {
+    spans.push([match.index + 1, match.index + match[0]!.length - 1]);
+  }
+  return spans;
+}
+
+/** 这个位置在不在代码区间里（区间是左闭右开的）。 */
+function whyCodeAt(spans: ReadonlyArray<readonly [number, number]>, at: number): boolean {
+  return spans.some(([start, end]) => at >= start && at < end);
 }
 
 /** 孩子报告的 why 段 → 回应条数（孩子答了几条）。 */

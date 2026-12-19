@@ -1589,7 +1589,8 @@
         <ul>
           <li>
             <b>why 覆盖（<code>whyCoverage</code>）</b>：父方的 why 按行拆（空行不算）得 q 个问题，
-            孩子报告的 <code>why</code> 段按行拆得 a 条回应，约定顺序对应。a ≥ q
+            孩子报告的 <code>why</code> 段按行拆得 a 条回应，约定顺序对应。按行拆时，字面
+            <code>\n</code>（反斜杠 + n）也当换行；行内代码与围栏代码块内不算。a ≥ q
             算答全；否则点名未答的第 a+1 … q 条。<b>q ≤ 1 不判</b>——单行 why
             没有「漏答第几条」这回事，此时
             <code>whyCoverage</code> 字段不出现。在线（引擎定终态）与离线（会话审计
