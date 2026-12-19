@@ -47,6 +47,7 @@ import { join, sep } from "node:path";
 // `now - freshest <= ttlMs` 的 `<` 变体**不是等价变异**（差在「恰好等于 TTL」的那一毫秒），
 // 它由「恰好到 TTL 边界 ⇒ 留（age == ttlMs 还没过期）」这条用例杀死（时钟从 `now` 缝注进去）。
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import {
   branchNameFor,
@@ -1210,34 +1211,46 @@ test("回收：空盘（除 .git 外没有文件）⇒ 强制清掉（半成品�
 
 // ── git runner：超时与残余进程 ───────────────────────────────────────────
 
-test("超时：git 挂住 ⇒ 整组杀掉（不留残余进程）", async () => {
+test("超时：git 挂住 ⇒ 整组杀掉（不留残余进程）", async (t) => {
   await withGitProject(async (dir) => {
     const pidFile = join(dir, "slow.pid");
     const script = join(dir, "slow.sh");
     writeFileSync(script, "#!/bin/sh\necho $$ > " + pidFile + "\nsleep 30\n");
     chmodSync(script, 0o755);
-    // 超时给 3s：机器负载高时 git 自己启动就要几百 ms，
-    // 超时太短 ⇒ 脚本还没写下 pid 就被整组杀掉（这条用例会假红）。
-    const call = execFileGit(["-c", "alias.hang=!" + script, "hang"], dir, 3000);
-    // 脚本起来了吗？（没起来就验不到「没留残余」）
-    let pid = 0;
-    for (let i = 0; i < 50 && pid === 0; i++) {
-      await new Promise((r) => setTimeout(r, 50));
-      pid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8").trim()) : 0;
-    }
-    assert.ok(pid > 0, "脚本起来了（否则这条用例验不到任何东西）");
-    // 超时到了 ⇒ git 拉起的这个孙进程不该还在（整组杀掉了）
-    await call;
-    let alive = true;
-    for (let i = 0; i < 20 && alive; i++) {
-      try {
-        process.kill(pid, 0);
-      } catch {
-        alive = false;
+    // 超时用 mock 时钟触发：真墙钟赛跑（超时 vs 脚本启动）机器一忙就假红。
+    // mock 只开 setTimeout（Date 不动），pid 与死亡等待走真实时钟。
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const call = execFileGit(["-c", "alias.hang=!" + script, "hang"], dir, 3000);
+      // 脚本起来了吗？（没起来就验不到「没留残余」）
+      let pid = 0;
+      const readyDeadline = Date.now() + 15_000;
+      while (pid === 0 && Date.now() < readyDeadline) {
+        await sleep(25);
+        if (!existsSync(pidFile)) continue;
+        const parsed = Number(readFileSync(pidFile, "utf8").trim());
+        if (Number.isInteger(parsed) && parsed > 0) pid = parsed;
       }
-      if (alive) await new Promise((r) => setTimeout(r, 50));
+      // 超时到了 ⇒ git 拉起的这个孙进程不该还在（整组杀掉了）
+      t.mock.timers.tick(3000);
+      const result = await call;
+      assert.ok(pid > 0, "脚本起来了（否则这条用例验不到任何东西）");
+      assert.equal(result.timedOut, true, "超时由测试时钟触发");
+      let alive = true;
+      const deathDeadline = Date.now() + 5_000;
+      while (alive && Date.now() < deathDeadline) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          alive = false;
+        }
+        if (alive) await sleep(25);
+      }
+      assert.equal(alive, false, "超时后没有残余的 git/hook 进程");
+    } finally {
+      // 复位必须在夹具回调内：夹具清理要真实时钟。
+      t.mock.timers.reset();
     }
-    assert.equal(alive, false, "超时后没有残余的 git/hook 进程");
   });
 });
 
