@@ -544,6 +544,30 @@ test("引擎：定终态时算 why 覆盖（父方按行问了几个、孩子答
   );
 });
 
+test("引擎：孩子的 why 用字面 \\n 分段 ⇒ 记录与终态通知都得 3/3", async () => {
+  // 孩子把三条回应写成字面 \n（反斜杠 + n）——拆行口径要认它，引擎路径不能漏接。
+  const stream = [
+    '{"type":"message_end","message":{"role":"toolResult","toolName":"child_report","details":{"report":{"summary":"结论","why":"答一\\\\n答二\\\\n答三","assessment":"有一条限制"}}}}',
+  ].join("\n");
+  const registry = new TaskRegistry();
+  const nc = new NotificationCenter();
+  nc.attach(registry as never);
+  const { engine } = freshEngine({ registry, spawn: fakeSpawn({ stdout: stream }) });
+  const outcome = await engine.dispatch({ task: "干活", why: "问一\n问二\n问三" });
+  const taskId = (outcome as { taskId: string }).taskId;
+  await waitForStatus(registry, taskId, "succeeded");
+  assert.deepEqual(
+    registry.get(taskId)?.whyCoverage,
+    { questions: 3, answers: 3, missing: [] },
+    "覆盖判定落在记录上（字面 \n 分的三段算三条回应）",
+  );
+  assert.deepEqual(
+    nc.drain()[0]?.[0]?.whyCoverage,
+    { questions: 3, answers: 3, missing: [] },
+    "终态通知带着覆盖判定走",
+  );
+});
+
 test("引擎：单行 why ⇒ 不产覆盖判定（记录与回执都没有那一行）", async () => {
   // 甲方案：默认写法是一段 why ⇒ 覆盖判定只在父方按行提问（多行）时才有意义。
   // q=1 时：记录里不落覆盖判定、终态通知不带它、父方看到的回执文本里没有「why 覆盖」那一行。

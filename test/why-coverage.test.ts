@@ -111,3 +111,36 @@ test("离线面（会话审计 CLI 这条路）：第一条 user message 里的 
   // 没有 why 块（别的会话）⇒ 不判覆盖。
   assert.equal(parentWhyOf([{ kind: "message", role: "user", text: "干活" }]), undefined);
 });
+
+test("抽取：why 里的字面 \\n 也算换行（空行不算）", () => {
+  // 模型常把换行写成两个字符（反斜杠 + n）——按换行算，与真换行同权。
+  assert.deepEqual(whyLines("问一\\n问二"), ["问一", "问二"], "字面 \\n 也算换行");
+  assert.deepEqual(
+    whyLines("问一\n问二\\n问三"),
+    ["问一", "问二", "问三"],
+    "真换行与字面 \\n 同权",
+  );
+  assert.deepEqual(whyLines("问一\\n\\n问二"), ["问一", "问二"], "连续字面 \\n 的空行照旧丢掉");
+  assert.deepEqual(whyLines(undefined), []);
+});
+
+test("抽取：代码片段里的字面 \\n 不算换行", () => {
+  // 行内反引号 span 里的字面 \\n 是内容，不拆。
+  assert.deepEqual(whyLines("改这里 `printf 'a\\nb'` 就行"), ["改这里 `printf 'a\\nb'` 就行"]);
+  // 围栏代码块里的同上。
+  assert.deepEqual(whyLines("说明\n```sh\nprintf 'a\\nb'\n```\n尾"), [
+    "说明",
+    "```sh",
+    "printf 'a\\nb'",
+    "```",
+    "尾",
+  ]);
+});
+
+test("覆盖判定：孩子用字面 \\n 分段也能算答全", () => {
+  assert.deepEqual(whyCoverageOf("问一\n问二\n问三", report("答一\\n答二\\n答三")), {
+    questions: 3,
+    answers: 3,
+    missing: [],
+  });
+});
