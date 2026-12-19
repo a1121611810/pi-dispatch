@@ -5,6 +5,12 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.1] - 2026-12-19
+
+### 修复
+
+- `why` 拆行（`whyLines`）现在把字面 `\n`（反斜杠 + `n`）也当换行，与真实换行同权。行内代码与围栏代码块里的字面 `\n` 仍是内容、不拆行；存进记录的 `why` 原文不变。`whyCoverage`、离线会话审计与 `whyDupCriteria` 继续共用这一份拆行实现。
+
 ## [0.9.0] - 2026-12-19
 
 ### 新增

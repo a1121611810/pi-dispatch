@@ -4,6 +4,12 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.1] - 2026-12-19
+
+### Fixed
+
+- `why` line splitting (`whyLines`) now treats a literal `\n` (a backslash followed by `n`) as a line break, the same as a real newline. A literal `\n` inside inline code or a fenced code block remains content and is not split. The stored `why` text is unchanged, and `whyCoverage`, offline session audit, and `whyDupCriteria` all share this one splitter.
+
 ## [0.9.0] - 2026-12-19
 
 ### Added
