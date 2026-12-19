@@ -1692,6 +1692,63 @@ function duplicateCriteria(why, checks) {
 	}
 	return out;
 }
+/**
+* why 里的可执行命令没登记到验收标准（doneWhen）的 verify：**记一笔，不拒单**。
+*
+* 层边界：只认**代码字面量**——行内反引号 span 与围栏代码块，且首 token 命中
+* RUNNERS 闭集。提示词措辞（「必须 / 应该 / 一定」）不在这一层。
+*
+* 已登记的判据：某条 verify 规范化后等于命令，或以「命令 + 一个空格」开头
+* （verify 更笼统 ⇒ 覆盖这条命令；verify 比命令更具体 ⇒ 不算登记）。
+*/
+function whyCommandsWithoutVerify(why, checks) {
+	if (!why) return [];
+	const verifies = checks.map((check) => normalizeVerify(check.verify)).filter((value) => value !== void 0);
+	return whyCommandLiterals(why).filter((cmd) => {
+		const key = normalizeVerify(cmd) ?? "";
+		return !verifies.some((v) => v === key || v.startsWith(`${key} `));
+	});
+}
+/** verify / 命令的规范化口径：trim + 连续空白折成一个空格 + 小写。 */
+function normalizeVerify(text) {
+	if (text === void 0) return void 0;
+	const norm = text.trim().replaceAll(/\s+/g, " ").toLowerCase();
+	return norm === "" ? void 0 : norm;
+}
+/**
+* why 里的命令字面量：行内反引号 span 与围栏代码块。
+* 行内 span 整串是一条候选；围栏逐行取，整行命中 runner 才算。
+*/
+function whyCommandLiterals(why) {
+	const found = [];
+	let masked = "";
+	let last = 0;
+	for (const m of why.matchAll(/```[\s\S]*?```/g)) {
+		masked += why.slice(last, m.index) + " ".repeat(m[0].length);
+		last = m.index + m[0].length;
+		for (const line of m[0].split("\n")) {
+			const text = line.trim();
+			if (text === "" || text.startsWith("```")) continue;
+			found.push({
+				at: m.index,
+				cmd: text
+			});
+		}
+	}
+	masked += why.slice(last);
+	for (const m of masked.matchAll(/`([^`\n]+)`/g)) found.push({
+		at: m.index,
+		cmd: (m[1] ?? "").trim()
+	});
+	const seen = /* @__PURE__ */ new Set();
+	return found.sort((a, b) => a.at - b.at).filter((f) => {
+		const head = f.cmd.split(/\s+/)[0] ?? "";
+		if (!RUNNERS.has(head)) return false;
+		if (seen.has(f.cmd)) return false;
+		seen.add(f.cmd);
+		return true;
+	}).map((f) => f.cmd);
+}
 /** 比较口径：抹掉空白与标点，只留文字本身（中英文一样）。 */
 function normalizeForCompare(text) {
 	return text.toLowerCase().replaceAll(/[\s\p{P}\p{S}]/gu, "");
@@ -4194,6 +4251,7 @@ var TaskEngine = class {
 			spentTokens: 0
 		} : void 0;
 		const dupCriteria = duplicateCriteria(input.why, input.doneWhen ?? []);
+		const unverifiedCommands = whyCommandsWithoutVerify(input.why, input.doneWhen ?? []);
 		const record = {
 			id: taskId,
 			status: "queued",
@@ -4217,7 +4275,8 @@ var TaskEngine = class {
 			...input.category !== void 0 ? { category: input.category } : {},
 			...playbook ? { playbook: playbook.receipt } : {},
 			...input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {},
-			...dupCriteria.length > 0 ? { whyDupCriteria: dupCriteria } : {}
+			...dupCriteria.length > 0 ? { whyDupCriteria: dupCriteria } : {},
+			...unverifiedCommands.length > 0 ? { whyUnverifiedCommands: unverifiedCommands } : {}
 		};
 		await this.#registry.submit({
 			kind: "spawn",
@@ -4710,6 +4769,7 @@ var TaskEngine = class {
 			...record.doneWhenChecks ? { doneWhenChecks: record.doneWhenChecks } : {},
 			...record.whyCoverage ? { whyCoverage: record.whyCoverage } : {},
 			...record.whyDupCriteria ? { whyDupCriteria: record.whyDupCriteria } : {},
+			...record.whyUnverifiedCommands ? { whyUnverifiedCommands: record.whyUnverifiedCommands } : {},
 			outputTruncated: record.outputTruncated ?? false,
 			...record.isolation ? { isolation: record.isolation } : {},
 			...worktreeReceipt(record.worktree),
@@ -4985,7 +5045,8 @@ var NotificationCenter = class {
 				...next.thinking ? { thinking: next.thinking } : {},
 				...next.doneWhenChecks ? { doneWhenChecks: next.doneWhenChecks } : {},
 				...next.whyCoverage ? { whyCoverage: next.whyCoverage } : {},
-				...next.whyDupCriteria && next.whyDupCriteria.length > 0 ? { dupCriteria: next.whyDupCriteria } : {}
+				...next.whyDupCriteria && next.whyDupCriteria.length > 0 ? { dupCriteria: next.whyDupCriteria } : {},
+				...next.whyUnverifiedCommands && next.whyUnverifiedCommands.length > 0 ? { whyUnverifiedCommands: next.whyUnverifiedCommands } : {}
 			});
 			while (this.#pending.length > NOTIFICATION_PENDING_MAX) {
 				this.#pending.shift();
@@ -6962,6 +7023,7 @@ function deliver(pi, notifications) {
 				n.doneWhenChecks ? doneWhenHint(n.doneWhenChecks) : "",
 				n.whyCoverage ? whyCoverageHint(n.whyCoverage) : "",
 				n.dupCriteria && n.dupCriteria.length > 0 ? dupCriteriaHint(n.dupCriteria) : "",
+				n.whyUnverifiedCommands && n.whyUnverifiedCommands.length > 0 ? whyUnverifiedHint(n.whyUnverifiedCommands) : "",
 				n.thinking?.adjusted && n.thinking.requested && n.thinking.effective ? `｜思考档位 ${n.thinking.requested}→${n.thinking.effective}` : "",
 				n.droppedNotifications ? `｜队列上限挤掉了 ${n.droppedNotifications} 条更早的终态通知（那些任务没收到通知，查 dispatch_list 复核）` : ""
 			].join("");
@@ -7013,6 +7075,10 @@ function whyCoverageHint(coverage) {
 /** 判据重复（既在 why 又在 doneWhen）：只提醒，请只留一处。 */
 function dupCriteriaHint(criteria) {
 	return `|判据重复：${criteria.join("、")} 既在 why 又在 doneWhen 里，请只留一处`;
+}
+/** why 里的命令没登记 verify：只提醒——要它是要求，就写进 doneWhen 或仓里的检查。 */
+function whyUnverifiedHint(commands) {
+	return `｜why 含未登记 verify 的命令：${commands.join("、")}（如果是要求，写进 doneWhen 或仓里的检查）`;
 }
 /** 一条验收结论的说法。 */
 function doneWhenOutcomeText(outcome) {
@@ -7142,6 +7208,7 @@ function registerTools(pi, current, projectRoot, hostMode) {
 				...r.doneWhenChecks ? { doneWhenChecks: r.doneWhenChecks } : {},
 				...r.whyCoverage ? { whyCoverage: r.whyCoverage } : {},
 				...r.whyDupCriteria && r.whyDupCriteria.length > 0 ? { whyDupCriteria: r.whyDupCriteria } : {},
+				...r.whyUnverifiedCommands && r.whyUnverifiedCommands.length > 0 ? { whyUnverifiedCommands: r.whyUnverifiedCommands } : {},
 				...r.reportStale ? { reportStale: r.reportStale } : {}
 			}));
 			const skipped = current().skippedRecords;
@@ -7478,4 +7545,4 @@ function safe(fn) {
 		return;
 	}
 }
-export { anchoredRead, piDispatchEntry as default, deliver, doneWhenHint, dupCriteriaHint, excerptDeliverable, isGitRepoAt, lineHash, registerSteerCommand, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode, whyCoverageHint };
+export { anchoredRead, piDispatchEntry as default, deliver, doneWhenHint, dupCriteriaHint, excerptDeliverable, isGitRepoAt, lineHash, registerSteerCommand, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode, whyCoverageHint, whyUnverifiedHint };

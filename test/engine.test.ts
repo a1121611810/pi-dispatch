@@ -605,6 +605,50 @@ test("引擎：判据重复只记一笔，不拒单", async () => {
   assert.deepEqual(nc.drain()[0]?.[0]?.dupCriteria, ["门禁全绿"], "终态通知点出判据重复");
 });
 
+test("引擎：why 里的命令没登记 verify ⇒ 记一笔提醒，不拒单", async () => {
+  const registry = new TaskRegistry();
+  const nc = new NotificationCenter();
+  const ncText = new NotificationCenter();
+  nc.attach(registry as never);
+  ncText.attach(registry as never);
+  const { engine } = freshEngine({ registry, spawn: fakeSpawn({ stdout: "" }) });
+  const outcome = await engine.dispatch({
+    task: "干活",
+    why: "先跑 `pnpm test` 看门禁",
+  });
+  const taskId = (outcome as { taskId: string }).taskId;
+  assert.ok(taskId, "受理照常：不因为命令没登记 verify 拒单");
+  assert.deepEqual(
+    registry.get(taskId)?.whyUnverifiedCommands,
+    ["pnpm test"],
+    "未登记的命令记在记录上",
+  );
+  await waitForStatus(registry, taskId, "succeeded");
+  assert.deepEqual(
+    nc.drain()[0]?.[0]?.whyUnverifiedCommands,
+    ["pnpm test"],
+    "终态通知点出未登记的命令",
+  );
+  const sent: string[] = [];
+  deliver(
+    { sendMessage: (m: { content?: string }) => sent.push(m.content ?? "") } as never,
+    ncText,
+  );
+  assert.match(sent.join("\n"), /why 含未登记 verify 的命令：pnpm test/);
+});
+
+test("引擎：命令登记了 verify ⇒ 记录里没有这条提醒", async () => {
+  const registry = new TaskRegistry();
+  const { engine } = freshEngine({ registry, spawn: fakeSpawn({ stdout: "" }) });
+  const outcome = await engine.dispatch({
+    task: "干活",
+    why: "先跑 `pnpm test` 看门禁",
+    doneWhen: [{ criterion: "门禁全绿", verify: "pnpm test" }],
+  });
+  const taskId = (outcome as { taskId: string }).taskId;
+  assert.equal(registry.get(taskId)?.whyUnverifiedCommands, undefined, "登记了就不提醒");
+});
+
 test("引擎：任务以横线开头要拒，不留记录", async () => {
   const { registry, engine } = freshEngine();
   const rejected = await engine.dispatch({ task: "--help" });

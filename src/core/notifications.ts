@@ -45,6 +45,8 @@ export interface TaskNotification {
   whyCoverage?: WhyCoverage;
   /** 受理时记下的「判据重复」（既在 why 又在 doneWhen） */
   dupCriteria?: string[];
+  /** 受理时记下的「why 里的命令没登记 verify」：那些命令原文 */
+  whyUnverifiedCommands?: string[];
   /**
    * 被队列上限挤掉的更早通知条数（丢通知 = 父方永远不知道某个任务终态，不能静默丢）。
    */
@@ -108,6 +110,9 @@ export class NotificationCenter {
         ...(next.whyCoverage ? { whyCoverage: next.whyCoverage } : {}),
         ...(next.whyDupCriteria && next.whyDupCriteria.length > 0
           ? { dupCriteria: next.whyDupCriteria }
+          : {}),
+        ...(next.whyUnverifiedCommands && next.whyUnverifiedCommands.length > 0
+          ? { whyUnverifiedCommands: next.whyUnverifiedCommands }
           : {}),
       });
       // 队列满了就丢最旧的：无限长会把父方的上下文撑爆。

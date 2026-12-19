@@ -597,6 +597,10 @@ export function deliver(pi: ExtensionAPI, notifications: NotificationCenter): vo
           n.whyCoverage ? whyCoverageHint(n.whyCoverage) : "",
           // 判据重复：既在 why 又在 doneWhen——只提醒，不拒单。
           n.dupCriteria && n.dupCriteria.length > 0 ? dupCriteriaHint(n.dupCriteria) : "",
+          // why 里的命令没登记 verify——只提醒，不拒单。
+          n.whyUnverifiedCommands && n.whyUnverifiedCommands.length > 0
+            ? whyUnverifiedHint(n.whyUnverifiedCommands)
+            : "",
           n.thinking?.adjusted && n.thinking.requested && n.thinking.effective
             ? `｜思考档位 ${n.thinking.requested}→${n.thinking.effective}`
             : "",
@@ -662,6 +666,11 @@ export function whyCoverageHint(coverage: WhyCoverage): string {
 /** 判据重复（既在 why 又在 doneWhen）：只提醒，请只留一处。 */
 export function dupCriteriaHint(criteria: readonly string[]): string {
   return `|判据重复：${criteria.join("、")} 既在 why 又在 doneWhen 里，请只留一处`;
+}
+
+/** why 里的命令没登记 verify：只提醒——要它是要求，就写进 doneWhen 或仓里的检查。 */
+export function whyUnverifiedHint(commands: readonly string[]): string {
+  return `｜why 含未登记 verify 的命令：${commands.join("、")}（如果是要求，写进 doneWhen 或仓里的检查）`;
 }
 
 /** 一条验收结论的说法。 */
@@ -830,6 +839,9 @@ function registerTools(
           ...(r.whyCoverage ? { whyCoverage: r.whyCoverage } : {}),
           ...(r.whyDupCriteria && r.whyDupCriteria.length > 0
             ? { whyDupCriteria: r.whyDupCriteria }
+            : {}),
+          ...(r.whyUnverifiedCommands && r.whyUnverifiedCommands.length > 0
+            ? { whyUnverifiedCommands: r.whyUnverifiedCommands }
             : {}),
           ...(r.reportStale ? { reportStale: r.reportStale } : {}),
         }));

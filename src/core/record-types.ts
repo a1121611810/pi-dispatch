@@ -113,6 +113,8 @@ export interface TaskRecord {
   whyCoverage?: WhyCoverage;
   /** 受理时记下的「判据重复」：既在 why 又在 doneWhen 的那些判据（不拒单，只记一笔） */
   whyDupCriteria?: string[];
+  /** 受理时记下的「why 里的命令没登记 verify」：那些命令原文（不拒单，只提醒） */
+  whyUnverifiedCommands?: string[];
 }
 
 /** 跑完之后的完整结果。 */
@@ -174,6 +176,8 @@ export interface DispatchResult {
   whyCoverage?: WhyCoverage;
   /** 受理时记下的「判据重复」（既在 why 又在 doneWhen） */
   whyDupCriteria?: string[];
+  /** 受理时记下的「why 里的命令没登记 verify」：那些命令原文 */
+  whyUnverifiedCommands?: string[];
 }
 
 export type DispatchOutcome = DispatchHandle | TaskRejection | DispatchResult;

@@ -9,6 +9,7 @@ import {
   verifyCoverage,
   receiptGap,
   verifyUnverified,
+  whyCommandsWithoutVerify,
   whyCoverageOf,
 } from "../audit/verdict-core.ts";
 import { assessmentVacuous } from "../audit/verdict.ts";
@@ -757,6 +758,8 @@ export class TaskEngine {
       : undefined;
     // 判据重复（既在 why 又在 doneWhen）：受理时记一笔，不拒单。
     const dupCriteria = duplicateCriteria(input.why, input.doneWhen ?? []);
+    // why 里的命令没登记 verify：记一笔提醒（父方看得见），不拒单。
+    const unverifiedCommands = whyCommandsWithoutVerify(input.why, input.doneWhen ?? []);
     const record: TaskRecord = {
       id: taskId,
       status: "queued",
@@ -790,6 +793,8 @@ export class TaskEngine {
       ...(input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {}),
       // 判据重复：记一笔（父方在终态回执里看得见），不拒单。
       ...(dupCriteria.length > 0 ? { whyDupCriteria: dupCriteria } : {}),
+      // why 里的命令没登记 verify：只提醒，不拒单。
+      ...(unverifiedCommands.length > 0 ? { whyUnverifiedCommands: unverifiedCommands } : {}),
     };
     await this.#registry.submit({ kind: "spawn", record });
     this.#inputs.set(taskId, input);
@@ -1429,6 +1434,9 @@ export class TaskEngine {
       // why 覆盖判定的事实：父方问了几个、孩子答了几条。
       ...(record.whyCoverage ? { whyCoverage: record.whyCoverage } : {}),
       ...(record.whyDupCriteria ? { whyDupCriteria: record.whyDupCriteria } : {}),
+      ...(record.whyUnverifiedCommands
+        ? { whyUnverifiedCommands: record.whyUnverifiedCommands }
+        : {}),
       outputTruncated: record.outputTruncated ?? false,
       // 隔离的键只在开启时出现（默认关时 Object.keys 不变）
       ...(record.isolation ? { isolation: record.isolation } : {}),
