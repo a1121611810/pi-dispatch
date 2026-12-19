@@ -42,7 +42,7 @@ pi install git:github.com/a1121611810/pi-dispatch
 Auditing needs neither: `npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex`
 runs straight from the package.
 
-The git form tracks `main`; append `@v0.1.1` to pin. The npm form takes `@0.1.1`.
+The git form tracks `main`; append `@v0.9.0` to pin. The npm form takes `@0.9.0`.
 
 Use the scoped name. `pi-dispatch` on npm is a different project by another author.
 
@@ -233,9 +233,9 @@ quickly; verify before relying on any claim here._
 | `dispatch_steer`      | Change a running child's direction. Running tasks only.                       |
 | `dispatch_stop`       | Stop a task: remove it from the queue, or signal it.                          |
 
-Optional `dispatch_task` parameters include `readOnly` (`strict` or `lenient`), `model`,
+Optional `dispatch_task` parameters include `why`, `readOnly` (`strict` or `lenient`), `model`,
 `thinkingLevel`, `timeoutMs`, `projectContext`, `allowScripts`, `isolation`, `blackboard`,
-`category`, `playbook`, `doneWhen`, and `usageBudget`.
+`category`, `playbook`, `dependsOn`, `doneWhen`, and `usageBudget`.
 
 `thinkingLevel` sets the child's thinking depth. When omitted, the engine picks the lowest
 thinking level the child model supports (for example `low` on deepseek-flash); if the model is not

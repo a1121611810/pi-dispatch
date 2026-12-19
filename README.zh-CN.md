@@ -43,7 +43,7 @@ pi install git:github.com/a1121611810/pi-dispatch
 只查日志的话不用装扩展：`npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex`
 直接跑。
 
-git 装法跟 `main` 走，末尾加 `@v0.1.1` 就钉住版本。npm 装法加 `@0.1.1`。
+git 装法跟 `main` 走，末尾加 `@v0.9.0` 就钉住版本。npm 装法加 `@0.9.0`。
 
 用带 scope 的名字。npm 上的裸名 `pi-dispatch` 是另一个作者的项目。
 
@@ -201,9 +201,9 @@ _包描述是 2026-11-26 对着上游文档核的。上游动得快，用之前�
 | `dispatch_steer`      | 改在跑孩子的方向。只受理 running。               |
 | `dispatch_stop`       | 停任务：排队中的抽掉，在跑的给信号。             |
 
-`dispatch_task` 的可选参数有 `readOnly`（`strict` 或 `lenient`）、`model`、`thinkingLevel`、
+`dispatch_task` 的可选参数有 `why`、`readOnly`（`strict` 或 `lenient`）、`model`、`thinkingLevel`、
 `timeoutMs`、`projectContext`、`allowScripts`、`isolation`、`blackboard`、`category`、
-`playbook`、`doneWhen`、`usageBudget`。
+`playbook`、`dependsOn`、`doneWhen`、`usageBudget`。
 
 `thinkingLevel` 覆盖子代理的思考深度。不传时引擎取该模型支持的最低思考档（例如 deepseek-flash 取 `low`）；模型不在目录里就不强加档位，沿用会话默认。显式传值时仍按目录校验，只降不升。
 

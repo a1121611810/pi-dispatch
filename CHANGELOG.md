@@ -4,19 +4,21 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
-### Unreleased
+## [0.9.0] - 2026-12-19
 
-#### Added
+### Added
 
 - `dispatch_task` accepts `doneWhen`: a list of acceptance criteria, each with an optional `verify` command. The criteria are rendered into the child's user message as a `<pi-dispatch-done-when>` block, and the child's terminal notification reports each criterion's outcome, checked against the real command receipts the parent observed (exit codes, never the child's own summary): passed (`hit`), ran and failed (`failed`), never ran (`missing`), undecidable because receipts were truncated (`unknown`), or `manual` when no verify command was given. It reports facts only — no pass/fail ruling, no re-run, no review loop.
 - Terminal notifications wake an idle parent session: `deliver` sends with `triggerTurn` + `followUp` (queued behind the current turn when the parent is busy), and a 0 ms timer coalesces notifications raised in the same tick. `turn_end` stays as a fallback; a session cleanup marks the delivery closed so a late notification from a stopping engine no longer wakes the old session.
+- `dispatch_task` now gives `why` one default shape: a single paragraph on the motive and trade-offs the parent wants to see; split it into lines only when each question needs its own answer. A multi-line `why` is answered line by line in order, and `whyCoverage` reports questions, answers, and missing line numbers in the record, terminal notification, `dispatch_list`, and offline session audit (single-line `why` gets no coverage field). Two reminders at acceptance time never reject a dispatch: `whyDupCriteria` when a criterion is also written in `why`, and `whyUnverifiedCommands` when a command written in inline code or a fenced block (first word is a known command runner) is not registered as a `verify` command. `why` is for what a machine cannot judge; `doneWhen` is for machine-checkable criteria, and rules a script can enforce belong in the repository's own checks.
+- Child reports delivered as plain JSON without a code fence are now read instead of dropped: when no fenced block yields a report, the message is scanned from the end for the first complete outer JSON object with a non-empty `summary`. The report channel records this path as `prompt-json-bare`, alongside `tool`, `prompt-json`, and `none`.
 
-#### Changed
+### Changed
 
 - The child contract block and the `child_report` tool schema descriptions are compressed to roughly half their former fixed prompt size (contract block + schema JSON: 3,270 → 1,699 characters). Every rule is preserved: the final message is the deliverable and the report is a summary, tool-first with a fenced JSON fallback, the three sections (`summary`/`why`/`assessment`) with the `<pi-dispatch-why>` anchor and the Goodhart pin, exact machine-checked receipts, and no report/summary `.md` files.
 - `dispatch_task` without `thinkingLevel` now defaults to the lowest thinking level the child model supports (deepseek-flash ⇒ `low`) instead of leaving the session default, which pi clamped up to `high`. The receipt records `requested`/`effective` and says the level was picked by default; a model missing from the catalog still gets no suffix. An explicit `thinkingLevel` behaves as before.
 
-#### Removed
+### Removed
 
 - Coordinator mode is withdrawn in full: the coordinator protocol and state machine, workflow tree, review tools, the `/coordinator` command, the review bucket in the task list, and the coordinator-only TUI panel and caches are gone. Only the non-coordinator improvements from that line of work are kept: the `restore` command for restart recovery (0.8.3), the comment-only discipline fix (0.8.3), and terminal-notification wake-up (above).
 
@@ -33,7 +35,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and 
 
 - Documentation only: the extension behaves exactly as in 0.8.1. The README now describes coordinator mode the way it actually works — on by default in `rpc` and `tui`, the main session reviews instead of implementing, a clean child exit waits for review, and `redo` or `dispatch_resume` continues the same session. The full tool list and the `/coordinator` and `/steer` commands are documented too.
 - The 0.8.0 notes promised a Workflow timeline in the TUI. No timeline view ships yet: the panel shows the task list and the `待审 N · 暂停 N` counters, and the `timelineWindow` setting is accepted and validated but no view reads it.
-- The goal and the acceptance criteria go in the task description — `doneWhen` was not yet a `dispatch_task` parameter in 0.8.2 (added later; see Unreleased). The `steerMode: "queue"` value is reserved: steering still arrives at the next turn boundary.
+- The goal and the acceptance criteria go in the task description — `doneWhen` was not yet a `dispatch_task` parameter in 0.8.2 (added later; see 0.9.0). The `steerMode: "queue"` value is reserved: steering still arrives at the next turn boundary.
 
 ### Fixed
 

@@ -5,18 +5,21 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-### 未发布
+## [0.9.0] - 2026-12-19
 
-#### 新增
+### 新增
 
 - `dispatch_task` 支持 `doneWhen`：逐条验收判据，每条可带一条 `verify` 验证命令。判据进孩子的 user message（`<pi-dispatch-done-when>` 块）；孩子交回来后，逐条核验结果随终态通知回报，拿**父方观测到的真实命令收据**（退出码）核对，不看孩子的自述：跑通（`hit`）、跑了但挂（`failed`）、没跑（`missing`）、收据被截断没法核（`unknown`），没给验证命令的判据报 `manual`。只报事实——不判 pass/fail，不重跑，不设审核循环。
 - 终态通知主动唤醒空闲父会话：`deliver` 用 `triggerTurn` + `followUp` 投递（父会话忙时排在当前回合之后），同拍推送用 0ms 定时器合并。`turn_end` 保留兜底；会话 cleanup 后把投递标记为已关，旧引擎关停期的迟到通知不再唤醒旧会话。
+- `dispatch_task` 现在给 `why` 一个默认写法：写一段，讲清父方想知道的动机与取舍；确实要逐项回答时再按行写。多行 `why` 由孩子按行、按顺序作答，记录、终态通知、`dispatch_list` 与离线会话审计会报 `whyCoverage`（几问、答了几条、漏了第几条；单行 `why` 不出这个字段）。受理时记两条只提醒、不拒单的项：`whyDupCriteria`（某条判据同时写进了 `why`）与 `whyUnverifiedCommands`（行内代码或围栏块里的命令，首词是已知命令运行器，却没登记为 `verify`）。`why` 只装机器判不了的；`doneWhen` 装机器能判的判据，脚本能执行的规则进仓里的检查。
+- 孩子交回的裸 JSON 报告（没加代码围栏）不再被丢掉：围栏里没有合格报告时，从消息末尾往前找第一个外层完整 JSON 对象，要求 `summary` 非空。报告通道记为 `prompt-json-bare`，与 `tool`、`prompt-json`、`none` 并列。
 
-#### 变更
+### 变更
 
+- 孩子契约块与 `child_report` 工具 schema 的说明压到原来固定提示词的大约一半（契约块 + schema JSON：3,270 → 1,699 字符）。每条规则都保留：最后一条消息是交付物、报告只是摘要；优先用工具，退路是围栏 JSON；三段（`summary`/`why`/`assessment`）以 `<pi-dispatch-why>` 块为锚，并保留 Goodhart 约束；命令收据要精确；不写报告/摘要 `.md` 文件。
 - `dispatch_task` 不传 `thinkingLevel` 时，默认取子代理模型支持的最低思考档（deepseek-flash ⇒ `low`），不再沿用会话默认（pi 会把它往上夹到 `high`）。回执照写 `requested`/`effective`，并说明这是默认取最低档；模型不在目录里仍不强加后缀。显式传 `thinkingLevel` 的行为不变。
 
-#### 移除
+### 移除
 
 - 协调者模式整体移除：协调者协议与状态机、workflow 树、复核工具、`/coordinator` 命令、任务列表里的待审分桶、协调者专用的 TUI 面板与缓存全部去掉。那条线上只保留与协调者无关的改进：重启恢复用的 `restore` 命令（0.8.3）、纪律检查忽略纯注释差异（0.8.3），以及上面的终态通知主动唤醒。
 
@@ -33,7 +36,7 @@
 
 - 只改文档：扩展的行为与 0.8.1 完全一致。README 现在按协调者模式的真实行为来写——默认在 `rpc` 与 `tui` 开启，主会话只审阅不做实现，孩子干净退出后进待审，`redo` 或 `dispatch_resume` 在原 session 续跑；工具清单与 `/coordinator`、`/steer` 两个命令也都写进去了。
 - 0.8.0 的条目说 TUI 会展示 Workflow 时间线。实际没有这个视图：面板显示任务列表与 `待审 N · 暂停 N` 计数，`timelineWindow` 配置被接受并校验，但还没有视图读它。
-- 目标与验收标准写在任务描述里——0.8.2 当时 `doneWhen` 还不是 `dispatch_task` 的参数（后续版本已补上，见 Unreleased）。`steerMode: "queue"` 是预留值：转向仍在下一个回合边界送达。
+- 目标与验收标准写在任务描述里——0.8.2 当时 `doneWhen` 还不是 `dispatch_task` 的参数（后续版本已补上，见 0.9.0）。`steerMode: "queue"` 是预留值：转向仍在下一个回合边界送达。
 
 ### 修复
 
