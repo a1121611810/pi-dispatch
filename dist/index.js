@@ -1293,11 +1293,12 @@ const REPORT_CONTRACT_BLOCK = [
 ].join("\n");
 /**
 * why 块前的说明（给孩子看）：说清两件事——why 是机器判不了的那一层，
-* 以及**默认写法是一段**：父方写了一段就按段作答（讲清取舍与被放弃的方案），
-* 别把一段拆成多行来凑；只有父方的 why 确实是多行时，才按行作答、一行一条、顺序对应。
+* 以及**有几行答几行**（硬条件）：why 块里写了几行就答几行，一行一条回应、顺序对应。
+* 「默认一段」是父方怎么写的事，不进孩子的说明——它会让孩子把多行 why 当段落答，
+* 逐行对齐塌掉（实测臂 B 答全率 50%→12.5%）。
 * 判据（机器能判的那一层）走 <pi-dispatch-done-when> 块，不塞进 why。
 */
-const WHY_BLOCK_HEADER = "父方的 why 默认是一段：请讲清它真正想知道什么（通常是取舍：为什么按现在这样实现、放弃了哪些方案、理由是什么），别把一段拆成多行来凑；父方写了多行时才按行作答、一行一条回应、顺序对应。why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。";
+const WHY_BLOCK_HEADER = "父方的 why 有几行就答几行，一行一条回应、顺序对应（写了一段就讲一段，写了多行就逐行答）；每行讲清父方真正想知道什么（通常是取舍：为什么按现在这样实现、放弃了哪些方案、理由是什么）。why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。";
 /** doneWhen 块的说明：这一块里的判据是机器能核对的（命令收据说了算）。 */
 const DONE_WHEN_BLOCK_HEADER = "以下判据可机器核对（逐条）：";
 /**
@@ -1344,12 +1345,17 @@ function buildUserMessage(options) {
 /**
 * prompt 通道：从最终文本抠报告。
 *
-* 顺序：fenced JSON 块（现状，优先）→ 围栏里没解析出报告时，退「最后一条裸 JSON 对象」。
+* 顺序：fenced JSON 块（现状，优先）→ 围栏里没解析出报告时，退「裸 JSON 对象」。
 * 孩子交了完整 JSON 却没加围栏时，围栏那条路收不到——报告整份丢掉，父方只看到「没交」。
 *
-* 围栏优先不变：围栏里有报告就用围栏的。裸 JSON 那一路看的是全文里最后一个外层 {...}
-* 平衡块（代码块里的 JSON 对象也在这条路上）——靠「能 parse + summary 非空」两道闸挡住
+* 围栏优先不变：围栏里有报告就用围栏的。裸 JSON 那一路看的是全文里的外层 {...} 平衡块
+* （代码块里的 JSON 对象也在这条路上）——靠「能 parse + summary 非空」两道闸挡住
 * 工具参数与代码片段，不猜、不宽松匹配。
+*
+* 裸 JSON 的顺序语义：**从后往前找第一个合格的**。不是「取最后一个且它必须合格」——
+* 孩子把 JSON 写坏时（报告对象中途提前闭合，后面接着 findings/files_touched 的尾巴），
+* 最后一个块往往只是 findings/verified 里的嵌套对象（没有 summary），
+* 只看最后一个 ⇒ 报告整份丢掉（实测 abc2-a-r1 SCI-49-nbody 就是这样判成 none 的）。
 *
 * 四种通道：tool / prompt-json / prompt-json-bare / none——不要合并。
 */
@@ -1364,11 +1370,15 @@ function extractReportFromText(text) {
 			channel: "prompt-json"
 		};
 	}
-	const bare = parseReportJson(lastOuterJsonBlock(text) ?? "");
-	return bare ? {
-		report: bare,
-		channel: "prompt-json-bare"
-	} : {
+	const candidates = outerJsonBlocks(text);
+	for (let i = candidates.length - 1; i >= 0; i--) {
+		const bare = parseReportJson(candidates[i]);
+		if (bare) return {
+			report: bare,
+			channel: "prompt-json-bare"
+		};
+	}
+	return {
 		report: null,
 		channel: "none"
 	};
@@ -1382,11 +1392,11 @@ function parseReportJson(raw) {
 	return null;
 }
 /**
-* 文本里最后一个**外层** {...} 块（嵌套的不单独算）。
+* 文本里所有**外层** {...} 块（嵌套的不单独算），按出现顺序。
 * 字符串字面量里的括号不算；没配平的 '{' 跳过（不吞掉后面的内容）。
 */
-function lastOuterJsonBlock(text) {
-	let last = null;
+function outerJsonBlocks(text) {
+	const blocks = [];
 	let i = 0;
 	while (i < text.length) {
 		if (text[i] !== "{") {
@@ -1398,10 +1408,10 @@ function lastOuterJsonBlock(text) {
 			i += 1;
 			continue;
 		}
-		last = text.slice(i, end + 1);
+		blocks.push(text.slice(i, end + 1));
 		i = end + 1;
 	}
-	return last;
+	return blocks;
 }
 /** 从 start 处的 '{' 找配对的 '}'：字符串里的括号不算。找不到返回 -1。 */
 function balancedEnd(text, start) {

@@ -1531,7 +1531,7 @@ test("适配层：dispatch_task 的 execute 把 doneWhen 透传到孩子 user me
       message,
       [
         "干活",
-        "父方的 why 默认是一段：请讲清它真正想知道什么（通常是取舍：为什么按现在这样实现、放弃了哪些方案、理由是什么），别把一段拆成多行来凑；父方写了多行时才按行作答、一行一条回应、顺序对应。why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。\n<pi-dispatch-why>为什么</pi-dispatch-why>",
+        "父方的 why 有几行就答几行，一行一条回应、顺序对应（写了一段就讲一段，写了多行就逐行答）；每行讲清父方真正想知道什么（通常是取舍：为什么按现在这样实现、放弃了哪些方案、理由是什么）。why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。\n<pi-dispatch-why>为什么</pi-dispatch-why>",
         "<pi-dispatch-done-when>\n以下判据可机器核对（逐条）：\n- 门禁全绿｜验证：跑 pnpm test\n</pi-dispatch-done-when>",
       ].join("\n\n"),
       "execute 透传的 doneWhen 落到孩子 user message",
@@ -1928,6 +1928,27 @@ test("适配层：dispatch_task 的 schema 带 usageBudget", async () => {
       "maxTokens",
       "maxUsd",
     ]);
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});
+
+test("适配层：dispatch_task 的 why 说明说清「默认一段，要分项逐条才按行写」", async () => {
+  // 「默认一段」是父方怎么写 why 的事——它留在父方侧的说明里，不进孩子的 why 块说明。
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-why-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const { pi, handlers, tools } = fakePi();
+    entry(pi as never);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(home));
+    const def = tools.get("dispatch_task") as {
+      parameters: { properties: Record<string, { type: string; description: string }> };
+    };
+    const why = def.parameters.properties.why!;
+    assert.match(why.description, /默认一段/, "父方侧说明保留「默认一段」");
+    assert.match(why.description, /按行写/, "确实要分项逐条回答时才按行写");
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
