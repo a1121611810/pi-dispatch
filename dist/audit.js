@@ -2798,12 +2798,17 @@ const REPORT_CONTRACT_BLOCK = [
 /**
 * prompt 通道：从最终文本抠报告。
 *
-* 顺序：fenced JSON 块（现状，优先）→ 围栏里没解析出报告时，退「最后一条裸 JSON 对象」。
+* 顺序：fenced JSON 块（现状，优先）→ 围栏里没解析出报告时，退「裸 JSON 对象」。
 * 孩子交了完整 JSON 却没加围栏时，围栏那条路收不到——报告整份丢掉，父方只看到「没交」。
 *
-* 围栏优先不变：围栏里有报告就用围栏的。裸 JSON 那一路看的是全文里最后一个外层 {...}
-* 平衡块（代码块里的 JSON 对象也在这条路上）——靠「能 parse + summary 非空」两道闸挡住
+* 围栏优先不变：围栏里有报告就用围栏的。裸 JSON 那一路看的是全文里的外层 {...} 平衡块
+* （代码块里的 JSON 对象也在这条路上）——靠「能 parse + summary 非空」两道闸挡住
 * 工具参数与代码片段，不猜、不宽松匹配。
+*
+* 裸 JSON 的顺序语义：**从后往前找第一个合格的**。不是「取最后一个且它必须合格」——
+* 孩子把 JSON 写坏时（报告对象中途提前闭合，后面接着 findings/files_touched 的尾巴），
+* 最后一个块往往只是 findings/verified 里的嵌套对象（没有 summary），
+* 只看最后一个 ⇒ 报告整份丢掉（实测 abc2-a-r1 SCI-49-nbody 就是这样判成 none 的）。
 *
 * 四种通道：tool / prompt-json / prompt-json-bare / none——不要合并。
 */
@@ -2818,11 +2823,15 @@ function extractReportFromText(text) {
 			channel: "prompt-json"
 		};
 	}
-	const bare = parseReportJson(lastOuterJsonBlock(text) ?? "");
-	return bare ? {
-		report: bare,
-		channel: "prompt-json-bare"
-	} : {
+	const candidates = outerJsonBlocks(text);
+	for (let i = candidates.length - 1; i >= 0; i--) {
+		const bare = parseReportJson(candidates[i]);
+		if (bare) return {
+			report: bare,
+			channel: "prompt-json-bare"
+		};
+	}
+	return {
 		report: null,
 		channel: "none"
 	};
@@ -2836,11 +2845,11 @@ function parseReportJson(raw) {
 	return null;
 }
 /**
-* 文本里最后一个**外层** {...} 块（嵌套的不单独算）。
+* 文本里所有**外层** {...} 块（嵌套的不单独算），按出现顺序。
 * 字符串字面量里的括号不算；没配平的 '{' 跳过（不吞掉后面的内容）。
 */
-function lastOuterJsonBlock(text) {
-	let last = null;
+function outerJsonBlocks(text) {
+	const blocks = [];
 	let i = 0;
 	while (i < text.length) {
 		if (text[i] !== "{") {
@@ -2852,10 +2861,10 @@ function lastOuterJsonBlock(text) {
 			i += 1;
 			continue;
 		}
-		last = text.slice(i, end + 1);
+		blocks.push(text.slice(i, end + 1));
 		i = end + 1;
 	}
-	return last;
+	return blocks;
 }
 /** 从 start 处的 '{' 找配对的 '}'：字符串里的括号不算。找不到返回 -1。 */
 function balancedEnd(text, start) {

@@ -347,12 +347,18 @@ test("报告契约：why 条件句写清「多行才逐行，一段讲一段」"
   assert.doesNotMatch(REPORT_CONTRACT_BLOCK, /one answer per line/);
 });
 
-test("why 块说明：默认一段，多行才按行答", () => {
-  assert.match(WHY_BLOCK_HEADER, /默认是一段/);
-  assert.match(WHY_BLOCK_HEADER, /多行/);
-  assert.match(WHY_BLOCK_HEADER, /别把一段拆成多行/);
-  // 旧口径（无条件「父方按行提问」）不许留在说明里。
+test("why 块说明：几行答几行是硬条件（不再说「默认是一段」）", () => {
+  assert.match(WHY_BLOCK_HEADER, /有几行就答几行/);
+  assert.match(WHY_BLOCK_HEADER, /一行一条回应/);
+  assert.match(WHY_BLOCK_HEADER, /顺序对应/);
+  // 「默认一段」是父方怎么写的事，不该出现在给孩子的说明里——
+  // 它会让孩子把多行 why 当段落答，逐行对齐塌掉（实测臂 B 答全率 50%→12.5%）。
+  assert.doesNotMatch(WHY_BLOCK_HEADER, /默认是一段/);
+  assert.doesNotMatch(WHY_BLOCK_HEADER, /别把一段拆成多行来凑/);
+  // 旧口径（无条件「父方按行提问」）同样不许留在说明里。
   assert.doesNotMatch(WHY_BLOCK_HEADER, /父方按行提问/);
+  // 分工口径保留：why 只装机器判不了的。
+  assert.match(WHY_BLOCK_HEADER, /why 只装机器判不了的/);
 });
 
 test("报告 schema：assessment 的说明要带 concrete（>=1 concrete issue）", () => {
@@ -1176,8 +1182,36 @@ test("报告：裸 JSON 没有 summary ⇒ none（不猜）", () => {
   assert.equal(extractReportFromText('正文 {"files_touched":["a.ts"]}').channel, "none");
 });
 
-test("报告：最后一个平衡块坏了 ⇒ none（不回头捡更早的块）", () => {
-  assert.equal(extractReportFromText('{"summary":"早的"}\n\n{"foo":}').channel, "none");
+test("报告：最后一个平衡块坏了 ⇒ 回看更早的块（从后往前找第一个合格的）", () => {
+  const { report, channel } = extractReportFromText('{"summary":"早的"}\n\n{"foo":}');
+  assert.equal(channel, "prompt-json-bare");
+  assert.equal(report?.summary, "早的");
+});
+
+test("报告：孩子把 JSON 写坏（报告对象中途提前闭合）⇒ 回看到报告对象", () => {
+  // 孩子把三段写完后提前闭了一个 }，后面又接着 findings/files_touched 的尾巴——
+  // 整个块不是合法 JSON，最后一个外层块是 findings 里的嵌套对象（没有 summary）。
+  const text =
+    '```json\n{"summary":"交了的","why":"因为","assessment":"有问题"},\n"findings":[{"what":"x","evidence":"y"}],"files_touched":["a.ts"]}\n```';
+  const { report, channel } = extractReportFromText(text);
+  assert.equal(channel, "prompt-json-bare");
+  assert.equal(report?.summary, "交了的");
+});
+
+/** 真机样本：abc2-a-r1 SCI-49-nbody——孩子把报告 JSON 写坏了（中途提前闭合一个 }）。 */
+const MALFORMED_REPORT_FIXTURE = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "fixtures", "malformed-report.jsonl"),
+  "utf8",
+)
+  .split("\n")
+  .filter((line) => line.trim())
+  .map((line) => JSON.parse(line) as { runId: string; kind: string; text: string });
+
+test("报告：真机畸形 JSON（abc2-a-r1 SCI-49-nbody）⇒ 回看到报告对象", () => {
+  const sample = MALFORMED_REPORT_FIXTURE[0]!;
+  const { report, channel } = extractReportFromText(sample.text);
+  assert.equal(channel, "prompt-json-bare", "通道值不变：还是裸 JSON 那条路");
+  assert.match(report?.summary ?? "", /N-body/);
 });
 
 test("报告：末尾没配平的大括号不算块（最后那个平衡块仍是报告）", () => {
@@ -2901,9 +2935,9 @@ const FROZEN_REPORT_CONTRACT_BLOCK = [
   "</child-report-contract>",
 ].join("\n");
 
-/** 冻结：why 块前的说明（逐字节）——why 只装机器判不了的 + 默认一段、多行才逐行的对应约定。 */
+/** 冻结：why 块前的说明（逐字节）——why 只装机器判不了的 + 有几行答几行的硬条件。 */
 const FROZEN_WHY_BLOCK_HEADER =
-  "父方的 why 默认是一段：请讲清它真正想知道什么（通常是取舍：为什么按现在这样实现、放弃了哪些方案、理由是什么），别把一段拆成多行来凑；父方写了多行时才按行作答、一行一条回应、顺序对应。why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。";
+  "父方的 why 有几行就答几行，一行一条回应、顺序对应（写了一段就讲一段，写了多行就逐行答）；每行讲清父方真正想知道什么（通常是取舍：为什么按现在这样实现、放弃了哪些方案、理由是什么）。why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。";
 
 /** 冻结：恒定契约块（上下文 + 报告契约；中间没有理由段）。 */
 const FROZEN_APPEND_BLOCK = [FROZEN_CONTEXT_BLOCK, FROZEN_REPORT_CONTRACT_BLOCK].join("\n");
