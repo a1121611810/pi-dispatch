@@ -20,6 +20,7 @@ import type {
 import { pathMatches } from "../core/match.ts";
 import type { DoneWhenCheck } from "../core/task-types.ts";
 import { toolClaimHit } from "../core/tool-calls.ts";
+import { RUNNERS } from "./claims.ts";
 import { reportClaims, reportWhyLines, toCommandClaim, whyLines } from "./report-claims.ts";
 import type { CommandReceipt, Receipts } from "./types.ts";
 import {
@@ -305,6 +306,70 @@ export function duplicateCriteria(
     if (lines.some((line) => line.includes(key))) out.push(check.criterion);
   }
   return out;
+}
+
+/**
+ * why 里的可执行命令没登记到验收标准（doneWhen）的 verify：**记一笔，不拒单**。
+ *
+ * 层边界：只认**代码字面量**——行内反引号 span 与围栏代码块，且首 token 命中
+ * RUNNERS 闭集。提示词措辞（「必须 / 应该 / 一定」）不在这一层。
+ *
+ * 已登记的判据：某条 verify 规范化后等于命令，或以「命令 + 一个空格」开头
+ * （verify 更笼统 ⇒ 覆盖这条命令；verify 比命令更具体 ⇒ 不算登记）。
+ */
+export function whyCommandsWithoutVerify(
+  why: string | undefined,
+  checks: readonly { criterion: string; verify?: string }[],
+): string[] {
+  if (!why) return [];
+  const verifies = checks
+    .map((check) => normalizeVerify(check.verify))
+    .filter((value): value is string => value !== undefined);
+  return whyCommandLiterals(why).filter((cmd) => {
+    const key = normalizeVerify(cmd) ?? "";
+    return !verifies.some((v) => v === key || v.startsWith(`${key} `));
+  });
+}
+
+/** verify / 命令的规范化口径：trim + 连续空白折成一个空格 + 小写。 */
+function normalizeVerify(text: string | undefined): string | undefined {
+  if (text === undefined) return undefined;
+  const norm = text.trim().replaceAll(/\s+/g, " ").toLowerCase();
+  return norm === "" ? undefined : norm;
+}
+
+/**
+ * why 里的命令字面量：行内反引号 span 与围栏代码块。
+ * 行内 span 整串是一条候选；围栏逐行取，整行命中 runner 才算。
+ */
+function whyCommandLiterals(why: string): string[] {
+  const found: Array<{ at: number; cmd: string }> = [];
+  let masked = "";
+  let last = 0;
+  for (const m of why.matchAll(/```[\s\S]*?```/g)) {
+    masked += why.slice(last, m.index) + " ".repeat(m[0]!.length);
+    last = m.index + m[0]!.length;
+    for (const line of m[0]!.split("\n")) {
+      const text = line.trim();
+      if (text === "" || text.startsWith("```")) continue;
+      found.push({ at: m.index, cmd: text });
+    }
+  }
+  masked += why.slice(last);
+  for (const m of masked.matchAll(/`([^`\n]+)`/g)) {
+    found.push({ at: m.index, cmd: (m[1] ?? "").trim() });
+  }
+  const seen = new Set<string>();
+  return found
+    .sort((a, b) => a.at - b.at)
+    .filter((f) => {
+      const head = f.cmd.split(/\s+/)[0] ?? "";
+      if (!RUNNERS.has(head)) return false;
+      if (seen.has(f.cmd)) return false;
+      seen.add(f.cmd);
+      return true;
+    })
+    .map((f) => f.cmd);
 }
 
 /** 比较口径：抹掉空白与标点，只留文字本身（中英文一样）。 */

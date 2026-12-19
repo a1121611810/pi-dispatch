@@ -5,7 +5,7 @@ import { posix } from "node:path";
 import type { CommandClaim, ExtractedClaims } from "./types.ts";
 
 /** 命令首 token 的闭集。不在里面的不当命令自述（`ls` / `cat` 这类也不认）。 */
-const RUNNERS = new Set([
+export const RUNNERS = new Set([
   "pnpm",
   "npm",
   "npx",
