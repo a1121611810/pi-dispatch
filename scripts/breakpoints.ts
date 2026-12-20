@@ -6815,6 +6815,25 @@ const CASES: Breakpoint[] = [
     red: "引擎：验收标准写进记录，错形状拒单（不留记录不占座位）",
     why: "不校验判据 ⇒ 空判据也受理 ⇒ 验收标准形同虚设",
   },
+  // ── 按环节分账的 token 量具（scripts/token-stages.ts） ─────────────────────
+  {
+    feature: "只读命令表：cat 掉了要掉进执行命令",
+    file: "scripts/token-stages.ts",
+    from: '  "cat",\n',
+    to: '  "zcat",\n',
+    test: "test/token-stages.test.ts",
+    red: "环节分类：bash 只读命令 → 读码检索，非只读 → 执行命令",
+    why: "只读表少一项 ⇒ 读文件的轮次被算成执行 ⇒ 「哪个环节最费」的结论整个错位",
+  },
+  {
+    feature: "存活轮数：tokenTurns 按后续重发轮数放大",
+    file: "scripts/token-stages.ts",
+    from: "    const survival = n - 1 - turn.index;",
+    to: "    const survival = n - turn.index;",
+    test: "test/token-stages.test.ts",
+    red: "归因：prompt 差值按字符比例分摊、tokenTurns 按存活轮数放大",
+    why: "存活轮数多算一轮 ⇒ 早进上下文的内容被虚增 ⇒ 越早的工具看起来越贵",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */
