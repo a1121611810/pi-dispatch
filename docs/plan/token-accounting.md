@@ -24,6 +24,15 @@
 而且因为 cacheRead 的存在，**越早塞进去的内容被重发得越多**——这就是 tokenTurns
 比「上下文token」大一个量级的原因（读码检索的上下文 token 只有 8.4 万，tokenTurns 却有 626 万）。
 
+后面三节把这个结论往外推了一层：
+
+- **全机汇总**（本机所有 pi 会话，不是 pi-dispatch 专属）：读码检索 45.1% + 执行命令 31.7%，
+  父方 3,642 轮扛了全机 **84.0%** 的 prompt token。
+- **父方替孩子读码的重复**：那一次跑里父子读的是同一批 12 个文件（父方唯一文件的 48%），
+  同一批内容付了两次钱。
+- **token 数 ≠ 钱**：cacheRead 占 token 数的 89.2%，却只占成本的 28.4%；
+  真正该盯的是 output（含 reasoning）和未命中的 input。
+
 ## 口径
 
 判定权在 `scripts/token-stages.ts`，这里只写清楚它算的是什么。
@@ -148,6 +157,194 @@ prompt 合计 3,270,283　output 22,725　reasoning 11,168　tokenTurns 合计 2
 它的总量用同一次跑的派发记录交叉核对：`input + cacheRead = 3,270,283`、`output = 22,725`，
 与会话解析出来的数一致。
 
+## 全机汇总（2026-12-01 起）
+
+> **口径警告，先看这段**：下面这一节统计的是**本机所有 pi 会话**，**不是 pi-dispatch 的派发**。
+> 父方取 `~/.pi/agent/sessions/**` 下的全部会话，孩子取 `~/.pi/dispatch/**/sessions/**` 下的全部会话——
+> 里面混着**别的项目、别的 agent** 的会话。凡是这里的跨会话结论，都不能当成「pi-dispatch 的开销」来读。
+
+复现（`--since` 按会话文件的 mtime 过滤，口径同上文）：
+
+```bash
+node scripts/token-stages.ts --since 2026-12-01 --json
+```
+
+这次扫到 **511 个会话**（父方 191 / 孩子 320）、**7,417 轮**（父方 3,642 / 孩子 3,775）：
+
+| 范围 | 会话 |  轮次 |      prompt |    output | reasoning |  tokenTurns |
+| ---- | ---: | ----: | ----------: | --------: | --------: | ----------: |
+| 父方 |  191 | 3,642 | 380,520,941 | 2,879,219 | 1,979,227 | 375,621,600 |
+| 孩子 |  320 | 3,775 |  72,444,464 | 1,955,395 |   910,576 |  55,451,365 |
+| 总计 |  511 | 7,417 | 452,965,405 | 4,834,614 | 2,889,803 | 431,072,965 |
+
+**父方 3,642 轮扛了全机 84.0% 的 prompt token**（380,520,941 / 452,965,405），孩子 3,775 轮只占 16.0%。
+轮次几乎对半，prompt 差 5.3 倍——父方每一轮的上下文都更大。
+
+按环节（511 个会话合计，与上文同一口径）：
+
+| 环节       |  轮次 | 上下文token |  tokenTurns | tokenTurns占比 |
+| ---------- | ----: | ----------: | ----------: | -------------: |
+| 读码检索   | 2,590 |   2,498,983 | 194,374,239 |          45.1% |
+| 执行命令   | 3,817 |   3,404,922 | 136,841,001 |          31.7% |
+| 改写       |   994 |     908,929 |  82,626,289 |          19.2% |
+| 其它       | 1,470 |     731,429 |  17,006,464 |           3.9% |
+| 派单       |     3 |       5,025 |     120,330 |           0.0% |
+| 观察验收   |     8 |       5,305 |     104,642 |           0.0% |
+| 纯文本输出 |   580 |           0 |           0 |           0.0% |
+
+两处别误读：
+
+- **「派单 0.0%」不能当成「派发不花钱」。** 这一栏只认 pi-dispatch 自己的 `dispatch_task` 工具；
+  别的 agent 的派单工具叫别的名字，落进「其它」（1,470 次调用、3.9%）。
+  单跑一次 pi-dispatch 的实测（上一节）里派单是 1.3%，那个数才是 pi-dispatch 自己的口径。
+- **全机合计里「改写 19.2%」远高于单跑那次的 5.0%**，因为全机混着大量写代码的会话。
+
+会话条数是**快照**：新会话、新派发会持续把它推高，复现时条数会不一样，量级与结构不变。
+
+## 父方替孩子读码的重复
+
+数据源是 2026-12-16 那次协调者跑的两个会话文件（路径见「实测数据」一节）。
+
+**方法**：解析 assistant 消息里 `name == "read"` 的 toolCall，取 `arguments.path`；
+把 worktree 前缀归一化（`.worktrees/<name>/` 与 `…/worktrees/<taskId>/` 都剥掉，只留仓库相对路径）；
+再取两边唯一文件集的交集。归一化是必须的——父方读的是 `.worktrees/assess-omp/src/index.ts`，
+孩子读的是 `src/index.ts`，不归一化就看不见这是同一个文件。
+
+|        | read 调用 |                             唯一文件 |
+| ------ | --------: | -----------------------------------: |
+| 父方   |        45 | 25（原始路径去重是 29，归一化后 25） |
+| 孩子 A |        50 |                                   24 |
+| 交集   |         — |                               **12** |
+
+交集 12 个 = 父方唯一文件的 **48%**、孩子唯一文件的 **50%**。
+
+| 交集文件                         | 父方读了几次 | 孩子读了几次 |
+| -------------------------------- | -----------: | -----------: |
+| `README.md`                      |            3 |            1 |
+| `scripts/breakpoints.ts`         |            2 |            6 |
+| `scripts/discipline.ts`          |            1 |            2 |
+| `src/core/child-contract.ts`     |            1 |            1 |
+| `src/core/child.ts`              |            1 |            1 |
+| `src/core/coordinator-policy.ts` |            2 |            1 |
+| `src/core/engine.ts`             |            5 |            6 |
+| `src/core/notifications.ts`      |            2 |            1 |
+| `src/host/pi-host.ts`            |            1 |            1 |
+| `src/host/pi-protocol.ts`        |            2 |            1 |
+| `src/index.ts`                   |            9 |            8 |
+| `test/adapter.test.ts`           |            1 |            4 |
+
+**这是同一批文件被读了两遍——付了两次钱。**
+
+- 父方那 45 次 read 里有 **30 次**落在共享文件上（占三分之二），
+  按上文的存活轮数口径折成 **2,679,245 tokenTurns**，占父方全部 read 开销（4,114,175）的 **65%**。
+- **其中一遍发生在更贵、更长的父方上下文里**：父方 113 轮、末轮 prompt 169,782；
+  孩子 A 84 轮、末轮 prompt 125,010（父方是 1.4 倍）。
+  存活轮数 = 总轮数 − 该轮序号，父方会话跑得更久 ⇒ 同样一份内容在父方那边被重发得更久。
+- 孩子那遍也不便宜：50 次 read 全算 **4,817,690 tokenTurns**。
+
+⇒ 能省的是**孩子那遍**：父方读过的文件，把要点连同路径一起交给孩子，孩子就不必从零再读一遍。
+反过来父方那遍省不掉（父方自己要做判断），所以「父方替孩子读码」不是白读，
+但**必须转述**，否则等于同一批文件读两次、付两次钱。
+
+## token 数 ≠ 钱
+
+**token 数不是钱。** 同一批 token，单价差 40 倍（output $0.6/M 对 cacheRead $0.015/M）。
+
+派发记录（`~/.pi/dispatch/<桶>/records/*.json`）里带用量的单，本次实测 **1,596 条**。
+口径：一份记录的用量可能记在 `report.usage` 或顶层 `usage` 两处，取**并集**、同一份单只算一次；
+（量具当前只读 `report.usage`，那一口径下是 1,396 条——差的 200 条是早期记录把用量记在顶层。）
+
+定价基准取 `docs/spec/cost-control.md` 的那一套：input $0.15/M、output $0.6/M、
+cacheRead $0.015/M、cacheWrite $0。
+
+token 绝对量：input 9,613,700 / output 5,530,101 / cacheRead 125,597,934 / cacheWrite 0。
+
+|           | token 数份额 | 成本份额（按基准价折算） |
+| --------- | -----------: | -----------------------: |
+| cacheRead |        89.2% |                    28.4% |
+| input     |         6.8% |                    21.7% |
+| output    |         3.9% |                **49.9%** |
+
+折算总成本 **$6.64**；记录里 `cost` 字段合计 **$6.63**——两者对得上（差 0.2%）。
+
+所以：
+
+1. **优化目标不是 cacheRead。** 它是 token 数的大头（89.2%），但单价最低，只占成本的 28.4%。
+   真要降成本，要动的是 **output（含 reasoning）** 和**未命中的 input**。
+2. **父方那部分没有实付金额。** 父方会话的 `usage.cost` 字段常常是 0（免费路由），
+   所以父方只有 token 数、没有钱。要谈父方的成本只能用同一基准价**折算**，
+   并且标明是**折算不是实付**——本节所有美元数都属这一类。
+3. **比「少读文件」更值钱的一条：把上下文变小。** 同一个 token 进上下文越早，
+   被重发的轮数越多（存活轮数 = 总轮数 − 该轮序号），所以早期读进来的一次性内容，
+   远比后期读进来的贵。这也是上一节「父方替孩子读码」那段里父方那遍更贵的原因。
+
+### 怎么复现这两节的数
+
+全机汇总（第一节）：
+
+```bash
+node scripts/token-stages.ts --since 2026-12-01 --json
+```
+
+重复读码（第二节）与成本份额（第三节）：
+
+```bash
+python3 - <<'PY'
+import json, os, re
+
+HOME = os.path.expanduser("~")
+PARENT = f"{HOME}/.pi/agent/sessions/<项目桶>/2026-12-16T05-24-47-925Z_01a27d4f-70b5-7041-9cd1-c781f37b6776.jsonl"
+CHILD = f"{HOME}/.pi/dispatch/<项目桶>/sessions/7fec3187-feb8-439f-a479-3a342b824d9f/2026-12-16T05-39-42-817Z_01a27d5d-1860-7326-9fc1-92532ed6c9aa.jsonl"
+
+# 重复读码：read 工具的 arguments.path，剥掉 worktree 前缀后取交集
+def norm(p):
+    p = re.sub(r"^.*/worktrees/[^/]+/", "", p)
+    return re.sub(r"^\.worktrees/[^/]+/", "", p)
+
+def reads(path):
+    out = []
+    for line in open(path):
+        row = json.loads(line)
+        if row.get("type") != "message":
+            continue
+        m = row["message"]
+        if m.get("role") != "assistant":
+            continue
+        for c in m.get("content") or []:
+            if c.get("type") == "toolCall" and c.get("name") == "read":
+                out.append(norm((c.get("arguments") or {}).get("path")))
+    return out
+
+p, c = reads(PARENT), reads(CHILD)
+print("父方", len(p), "次 /", len(set(p)), "个唯一文件")
+print("孩子", len(c), "次 /", len(set(c)), "个唯一文件")
+print("交集", len(set(p) & set(c)), "个")
+
+# 成本份额：派发记录里带用量的单，report.usage 与顶层 usage 取并集
+rows = []
+for bucket in os.listdir(f"{HOME}/.pi/dispatch"):
+    d = f"{HOME}/.pi/dispatch/{bucket}/records"
+    if not os.path.isdir(d):
+        continue
+    for n in os.listdir(d):
+        if not n.endswith(".json"):
+            continue
+        r = json.load(open(os.path.join(d, n)))
+        u = (r.get("report") or {}).get("usage") or r.get("usage")
+        if u and any(u.get(k) for k in ("input", "output", "cacheRead", "cacheWrite")):
+            rows.append(u)
+
+ti = sum(u.get("input", 0) for u in rows)
+to = sum(u.get("output", 0) for u in rows)
+tc = sum(u.get("cacheRead", 0) for u in rows)
+tt = ti + to + tc
+ci, co, cc = ti * 0.15 / 1e6, to * 0.6 / 1e6, tc * 0.015 / 1e6
+print(len(rows), "单")
+print("token 份额: input %.1f%% output %.1f%% cacheRead %.1f%%" % (ti / tt * 100, to / tt * 100, tc / tt * 100))
+print("成本份额: input %.1f%% output %.1f%% cacheRead %.1f%%  合计 $%.2f" % (ci / (ci + co + cc) * 100, co / (ci + co + cc) * 100, cc / (ci + co + cc) * 100, ci + co + cc))
+PY
+```
+
 ## 优化清单
 
 按 tokenTurns 的大小排序，每条都指向上面能复现的数。
@@ -164,6 +361,12 @@ prompt 合计 3,270,283　output 22,725　reasoning 11,168　tokenTurns 合计 2
    拆分成更多更小的子任务不会因为「派单本身」变贵；变贵的是每个子任务自己那几轮读码。
 5. **子代理账和父方账要一起看。** 孩子 A 的读码检索 75.9% 比父方还高——
    父方省下的读码，可能在孩子身上又付一遍。
+6. **派单时把「我已经读过的文件 + 要点」交给孩子。** 父子读的是同一批 12 个文件，
+   父方那 30 次共享文件上的 read 值 2,679,245 tokenTurns（父方 read 开销的 65%）。
+   父方那遍省不掉，孩子那遍可以省。
+7. **盯钱别盯 token 数。** cacheRead 占 token 数的 89.2%，只占成本的 28.4%；
+   output（含 reasoning）只占 token 数的 3.9%，却占成本的一半。
+   父方的 `usage.cost` 常年是 0，父方的钱只能按基准价**折算**，别当实付。
 
 ## 怎么跑
 
@@ -173,8 +376,8 @@ node scripts/token-stages.ts --since 2026-12-16
 
 # 指目录、输出 JSON
 node scripts/token-stages.ts \
-  --sessions ~/.pi/agent/sessions/--Users-lilianda-develop-pi-dispatch-- \
-  --dispatch ~/.pi/dispatch/--Users-lilianda-develop-pi-dispatch-- \
+  --sessions ~/.pi/agent/sessions/<项目桶> \
+  --dispatch ~/.pi/dispatch/<项目桶> \
   --since 2026-12-16 --json
 
 # 改代码后跑仓门禁（TMPDIR 必须钉死，否则 worktree 腿假红）
