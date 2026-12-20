@@ -6843,6 +6843,24 @@ const CASES: Breakpoint[] = [
     red: "记录用量：两处都有且不同时以引擎观察值为准",
     why: "改成自报优先 ⇒ 引擎逐轮累加的真实用量被孩子自述盖掉 ⇒ 量具算出来的账不是引擎记的账",
   },
+  {
+    feature: "零值环节不渲染（表格不出现空环节行）",
+    file: "scripts/token-stages.ts",
+    from: "    if (stage.turns === 0 && stage.tokenTurns === 0) continue;",
+    to: "",
+    test: "test/token-stages.test.ts",
+    red: "端到端：父方会话 + 孩子会话 + 派发记录跑出合计行与环节名",
+    why: "不过滤零值环节 ⇒ 表格里混进一排 0 的空行 ⇒ 读表的人看不出哪个环节真有开销",
+  },
+  {
+    feature: "工具级细分表渲染（同一口径，按工具名拆）",
+    file: "scripts/token-stages.ts",
+    from: '  lines.push("工具级细分（同一口径，按工具名拆）：");',
+    to: '  lines.push("按工具名拆的明细：");',
+    test: "test/token-stages.test.ts",
+    red: "端到端：父方会话 + 孩子会话 + 派发记录跑出合计行与环节名",
+    why: "工具级那张表没了 ⇒ 环节级看不出是哪个工具吃的 ⇒ 报告里复现锚点的那张表消失",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */

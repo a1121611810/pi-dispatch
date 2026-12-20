@@ -78,6 +78,28 @@ function stageOf(stages: StageStat[], name: string): StageStat {
   return found;
 }
 
+/** 工具级细分那张表的标题。 */
+const TOOL_TABLE_HEADING = "工具级细分（同一口径，按工具名拆）：";
+
+/**
+ * 把 markdown 按会话节切开，每节里再分出「环节表」与「工具级表」两段。
+ *
+ * 分开查是必须的：环节名与工具名会撞（「其它」「改写」是环节名，
+ * 「read」「dispatch_task」是工具名），混在一起查会互相误伤。
+ */
+function tableRegions(markdown: string): Array<{ stageTable: string; toolTable: string }> {
+  return markdown
+    .split(/^## /m)
+    .filter((section) => section.includes("| 环节 |"))
+    .map((section) => {
+      const at = section.indexOf(TOOL_TABLE_HEADING);
+      return {
+        stageTable: section.slice(0, at < 0 ? section.length : at),
+        toolTable: at < 0 ? "" : section.slice(at),
+      };
+    });
+}
+
 // ── 1. 环节分类器 ───────────────────────────────────────────────────────────
 
 test("环节分类：bash 只读命令 → 读码检索，非只读 → 执行命令", () => {
@@ -315,6 +337,30 @@ test("端到端：父方会话 + 孩子会话 + 派发记录跑出合计行与�
     assert.match(markdown, /读码检索/);
     assert.match(markdown, /派单/);
     assert.match(markdown, /## 合计/);
+
+    // 零值环节不渲染：合成夹具里父方只有「读码检索」「派单」「纯文本输出」有轮次，
+    // 「改写」「执行命令」「观察验收」「其它」是零值环节，表格里不该出现它们的行。
+    // 只查**环节表**的行首——工具级表里出现工具名是另一回事，不能混在一起查。
+    const regions = tableRegions(markdown);
+    assert.ok(regions.length >= 2, "父方与孩子各一节");
+    for (const { stageTable } of regions) {
+      for (const zeroStage of ["改写", "执行命令", "观察验收", "其它"]) {
+        assert.doesNotMatch(
+          stageTable,
+          new RegExp(`^\\| ${zeroStage} \\|`, "m"),
+          `零值环节「${zeroStage}」不该被渲染`,
+        );
+      }
+      // 有轮次的环节要渲染（「纯文本输出」tokenTurns 是 0 但有轮次，该出现）。
+      assert.match(stageTable, /^\| 读码检索 \|/m);
+      assert.match(stageTable, /^\| 纯文本输出 \|/m);
+    }
+
+    // 工具级细分表在：标题在，父方用过的两个工具（read / dispatch_task）都在。
+    assert.match(markdown, /工具级细分/);
+    const parentRegion = regions[0]!;
+    assert.match(parentRegion.toolTable, /^\| read \|/m, "父方工具表要有 read");
+    assert.match(parentRegion.toolTable, /^\| dispatch_task \|/m, "父方工具表要有 dispatch_task");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
