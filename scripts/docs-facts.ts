@@ -12,6 +12,8 @@
 //   F4 计数不漂移 —— 文档里写的破坏点条数必须等于破坏点表的真实条目数
 //   F5 术语机制存活 —— GLOSSARY 的机制词条，名字必须还在它声明的实现文件里
 //   F6 规则计数一致 —— 文档说纪律检查有「N 条规则」时，N 必须等于实现里的规则数
+//   F7 参数名一致 —— README 里 dispatch_task 的可选参数名集合必须与
+//                    src/index.ts 的 DISPATCH_TASK_SCHEMA 的可选属性名集合完全一致
 //
 // 口径与 scripts/privacy.ts / scripts/changelog.ts 同源：纯函数、不做 I/O、断言只落在
 // 输入输出上，自带夹具用例（test/docs-facts.test.ts），也进破坏点表。
@@ -25,7 +27,7 @@ import { isDirectInvocation } from "./test.ts";
 
 /** 一份问题：哪个文件、哪一行、缺什么、怎么修。 */
 export type Problem = {
-  kind: "path" | "command" | "identifier" | "count" | "term" | "rule-count";
+  kind: "path" | "command" | "identifier" | "count" | "term" | "rule-count" | "param";
   file: string;
   line: number;
   subject: string;
@@ -66,6 +68,25 @@ export type RepoFacts = {
   breakpointCount: number;
   /** 纪律检查实现的规则 id 集合——F6 比对它。 */
   disciplineRules: readonly string[];
+  /** dispatch_task 的参数表（从 schema 源码里读出来的）——F7 比对它。 */
+  dispatchTaskSchema: DispatchTaskSchema;
+};
+
+/**
+ * dispatch_task 的参数表事实。
+ *
+ * 从 src/index.ts 的 `DISPATCH_TASK_SCHEMA` 源码里读出来（不是 import——那个常量没导出，
+ * 而且这条检查是「文档对不对」的检查，不该给运行时加一条依赖）。
+ */
+export type DispatchTaskSchema = {
+  /** schema 声明的全部属性名（按声明顺序）。 */
+  properties: readonly string[];
+  /** required 里的属性名。 */
+  required: readonly string[];
+  /** 可选属性名——README 必须与它完全一致。 */
+  optionalNames: readonly string[];
+  /** schema 里出现过的枚举取值——它们是取值，不是参数名。 */
+  enumValues: readonly string[];
 };
 
 /** 反引号里的内容。行内代码是文档指认「某个具体东西」的地方。 */
@@ -436,7 +457,241 @@ export function checkRuleCounts(doc: Doc, facts: RepoFacts): Problem[] {
   return problems;
 }
 
-/** 一份文档跑全部六类检查。 */
+// ── F7：dispatch_task 的可选参数名 ─────────────────────────────────────────
+
+/** F7 判的两份文档。 */
+export const PARAM_DOCS = ["README.md", "README.zh-CN.md"];
+
+/** 参数名 token 的形状：首字母小写、后面只接字母数字。 */
+const PARAM_TOKEN_RE = /^[a-z][A-Za-z0-9]*$/;
+
+/** 参数清单那一段至少要有几个参数名才算「清单」（防止把普通段落当清单）。 */
+const PARAM_LIST_MIN_SCORE = 3;
+
+/** 读一个 JS 字符串字面量（引号已消费），返回内容与下一个位置。 */
+function readStringLiteral(text: string, start: number): { value: string; next: number } {
+  const quote = text[start];
+  let index = start + 1;
+  let value = "";
+  while (index < text.length) {
+    const char = text[index]!;
+    if (char === "\\") {
+      value += text[index + 1] ?? "";
+      index += 2;
+      continue;
+    }
+    if (char === quote) {
+      index += 1;
+      break;
+    }
+    value += char;
+    index += 1;
+  }
+  return { value, next: index };
+}
+
+/**
+ * 从 `DISPATCH_TASK_SCHEMA` 的源码里读出参数表。
+ *
+ * 口径：只看花括号的深度，不看缩进——格式化器改了排版也不影响结果。
+ *   深度 0 = schema 自己的键（type / properties / required）
+ *   深度 1 = properties 里的属性名（这就是参数名）
+ *   深度 2 及以下 = 属性值里的东西（enum 取值在深度 2，嵌套的 required 在深度 3）
+ */
+export function parseDispatchTaskSchema(source: string): DispatchTaskSchema {
+  const empty: DispatchTaskSchema = {
+    properties: [],
+    required: [],
+    optionalNames: [],
+    enumValues: [],
+  };
+  const anchor = source.indexOf("DISPATCH_TASK_SCHEMA");
+  if (anchor < 0) return empty;
+  const open = source.indexOf("{", anchor);
+  if (open < 0) return empty;
+  const body = source.slice(open + 1);
+  let depth = 0;
+  let index = 0;
+  let pendingKey: string | undefined;
+  let pendingDepth = -1;
+  const properties: string[] = [];
+  const required: string[] = [];
+  const enumValues: string[] = [];
+  while (index < body.length) {
+    const char = body[index]!;
+    if (char === '"' || char === "'" || char === "`") {
+      const literal = readStringLiteral(body, index);
+      index = literal.next;
+      if (pendingKey === "enum") enumValues.push(literal.value);
+      else if (pendingKey === "required" && pendingDepth === 0) required.push(literal.value);
+      continue;
+    }
+    if (char === "{") {
+      depth += 1;
+      index += 1;
+      continue;
+    }
+    if (char === "}") {
+      depth -= 1;
+      // 深度掉到 -1 = schema 自己的收尾花括号 ⇒ 扫到这里为止。
+      if (depth < 0) break;
+      index += 1;
+      continue;
+    }
+    const identifier = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(body.slice(index));
+    if (!identifier) {
+      index += 1;
+      continue;
+    }
+    const name = identifier[0];
+    let cursor = index + name.length;
+    while (cursor < body.length && /\s/.test(body[cursor]!)) cursor += 1;
+    if (body[cursor] === ":") {
+      pendingKey = name;
+      pendingDepth = depth;
+      if (depth === 1) properties.push(name);
+      index = cursor + 1;
+      continue;
+    }
+    index += name.length;
+  }
+  const optionalNames = properties.filter((name) => !required.includes(name));
+  return { properties, required, optionalNames, enumValues };
+}
+
+/** 一段文字——按空行切段，表格行各自成段，围栏代码块不算段。 */
+export type Paragraph = { text: string; line: number };
+
+/** 切段。行号是段首行（1 起）。 */
+export function paragraphs(text: string): Paragraph[] {
+  const out: Paragraph[] = [];
+  let current: string[] = [];
+  let startLine = 1;
+  let inFence = false;
+  const flush = (): void => {
+    if (current.length === 0) return;
+    out.push({ text: current.join("\n"), line: startLine });
+    current = [];
+  };
+  const lines = text.split("\n");
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? "";
+    const lineNumber = index + 1;
+    if (/^\s*```/.test(line)) {
+      flush();
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (line.trim() === "") {
+      flush();
+      continue;
+    }
+    if (/^\s*\|/.test(line)) {
+      flush();
+      out.push({ text: line, line: lineNumber });
+      continue;
+    }
+    if (current.length === 0) startLine = lineNumber;
+    current.push(line);
+  }
+  flush();
+  return out;
+}
+
+/** 一段里的行内代码 token。 */
+function inlineCodeTokens(text: string): string[] {
+  return [...text.matchAll(INLINE_CODE_RE)].map((match) => match[1] ?? "");
+}
+
+/**
+ * F7：README 里 dispatch_task 的可选参数名集合必须与 schema 的可选属性名集合完全一致。
+ *
+ * 怎么找到「那份清单」：段落里提到 `dispatch_task`、且行内代码 token 里落在可选参数名上的
+ * 数量够多（至少三个，且不少于可选参数数的一半）。这样只认真正的清单段，不会把
+ * 「讲某一个参数」的那几段也算进来。
+ *
+ * 判什么：清单段里的参数名 token（去掉枚举取值——`strict`/`lenient` 是取值不是参数名）
+ * 必须与 schema 的可选属性名集合**完全相等**：多一个（写了不存在的参数）、少一个
+ * （漏了新参数）、拼错一个（少一个又多一个），都判红。
+ */
+export function checkDispatchTaskParams(doc: Doc, schema: DispatchTaskSchema): Problem[] {
+  const problems: Problem[] = [];
+  if (!PARAM_DOCS.includes(doc.path)) return problems;
+  if (schema.optionalNames.length === 0) {
+    problems.push({
+      kind: "param",
+      file: doc.path,
+      line: 1,
+      subject: "DISPATCH_TASK_SCHEMA",
+      message:
+        "读不出 dispatch_task 的参数表：src/index.ts 里的 DISPATCH_TASK_SCHEMA 没解析到属性名",
+      fix: "改 src/index.ts 的 schema 写法，或改 scripts/docs-facts.ts 的 parseDispatchTaskSchema。",
+    });
+    return problems;
+  }
+  const optional = new Set(schema.optionalNames);
+  const enums = new Set(schema.enumValues);
+  const threshold = Math.max(PARAM_LIST_MIN_SCORE, Math.ceil(optional.size / 2));
+  const sections = paragraphs(doc.text).map((paragraph) => {
+    const tokens = inlineCodeTokens(paragraph.text);
+    const candidates = new Set<string>();
+    for (const token of tokens) {
+      if (!PARAM_TOKEN_RE.test(token)) continue;
+      if (enums.has(token)) continue;
+      candidates.add(token);
+    }
+    const score = [...candidates].filter((name) => optional.has(name)).length;
+    return {
+      paragraph,
+      candidates,
+      mentionsTool: tokens.includes("dispatch_task"),
+      score,
+    };
+  });
+  const lists = sections.filter((section) => section.mentionsTool && section.score >= threshold);
+  if (lists.length === 0) {
+    problems.push({
+      kind: "param",
+      file: doc.path,
+      line: 1,
+      subject: "dispatch_task",
+      message:
+        "找不到 dispatch_task 的可选参数清单：文档里没有一段同时点名 dispatch_task 与多个可选参数",
+      fix: `在文档里列出 dispatch_task 的全部可选参数（${schema.optionalNames.join("、")}）。`,
+    });
+    return problems;
+  }
+  const named = new Set<string>();
+  for (const list of lists) for (const name of list.candidates) named.add(name);
+  const missing = schema.optionalNames.filter((name) => !named.has(name));
+  const extra = [...named].filter((name) => !optional.has(name));
+  const anchor = lists[0]!.paragraph.line;
+  for (const name of missing) {
+    problems.push({
+      kind: "param",
+      file: doc.path,
+      line: anchor,
+      subject: name,
+      message: `文档没写 dispatch_task 的可选参数：${name}（schema 里有，文档的参数清单里没有）`,
+      fix: `把 ${name} 写进 dispatch_task 的可选参数清单，或把它从 schema 里去掉。`,
+    });
+  }
+  for (const name of extra) {
+    const line = lists.find((list) => list.candidates.has(name))?.paragraph.line ?? anchor;
+    problems.push({
+      kind: "param",
+      file: doc.path,
+      line,
+      subject: name,
+      message: `文档写了 dispatch_task 没有的可选参数：${name}（schema 里没有这个属性名）`,
+      fix: `把 ${name} 改成 schema 里真实存在的参数名，或把它从文档里删掉。`,
+    });
+  }
+  return problems;
+}
+
+/** 一份文档跑全部七类检查。 */
 export function checkDoc(doc: Doc, facts: RepoFacts): Problem[] {
   return [
     ...checkPaths(doc, facts),
@@ -445,10 +700,11 @@ export function checkDoc(doc: Doc, facts: RepoFacts): Problem[] {
     ...checkCounts(doc, facts),
     ...checkTerms(doc, facts),
     ...checkRuleCounts(doc, facts),
+    ...checkDispatchTaskParams(doc, facts.dispatchTaskSchema),
   ];
 }
 
-/** 一批文档跑全部六类检查。 */
+/** 一批文档跑全部七类检查。 */
 export function checkDocs(docs: readonly Doc[], facts: RepoFacts): Problem[] {
   return docs.flatMap((doc) => checkDoc(doc, facts));
 }
@@ -544,6 +800,7 @@ export function collectFacts(cwd = process.cwd()): RepoFacts {
     knownExtensions: [...extensions],
     breakpointCount: countBreakpointEntries(breakpoints),
     disciplineRules: disciplineRuleIds(discipline),
+    dispatchTaskSchema: parseDispatchTaskSchema(fileTexts["src/index.ts"] ?? ""),
   };
 }
 

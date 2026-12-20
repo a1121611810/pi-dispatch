@@ -135,8 +135,9 @@ be resolved against the working directory before it can be matched, so an honest
 `unverified`. The record states what was observed; it does not conclude that the child lied.
 
 The exact matching rules — suffix matching for paths, per-segment trust for compound commands — are in
-[`docs/spec/core-spec.html`](./docs/spec/core-spec.html). Inside pi, the receipt window is capped at 20
-entries; the CLI below keeps every one unless you ask for a cap.
+[`docs/spec/core-spec.html`](./docs/spec/core-spec.html). Inside pi the receipt window keeps the
+first 20 path receipts, the last 65 command receipts, and the last 20 tool-call receipts; the CLI
+below keeps every one unless you ask for a cap.
 
 ### Checking a log that pi did not produce
 
@@ -154,7 +155,8 @@ language-neutral form.
 
 - `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode` — which log shape to read. `kimi` takes either the `wire.jsonl` or the session directory (it resolves `agents/main/wire.jsonl`). `minimax` reads `messages.jsonl` from the per-session directory under `~/.minimax/v2/sessions/YYYY/MM/DD/` (it auto-detects both `execution`/`ptc`/`flat` layouts). `omp` reads `~/.omp/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl` and accepts the sibling directory too; successful omp commands carry no `details.exitCode`, so most receipts come from `details.trace.status`. `opencode` reads `~/.local/share/opencode/opencode.db` (v2) or the v1 `storage/` JSON tree; it **requires a session**: `--session <id>` or `--session latest`, with `--list` to see candidates. A single DB holds 100+ sessions, so picking one by default would be a silent mis-audit — no session means exit 2.
 - `--cwd DIR` — base for relative paths in claims.
-- `--max N` — keep only the last N command / first N path receipts (default: keep all).
+- `--max N` — keep only the first N path receipts and the last N command and tool-call receipts
+  (default: keep all).
 - `--json` — the full record; `--strict` — treat `unclaimed` as a failure.
 
 `pi-session` reads pi's own main-session transcript (`~/.pi/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl`): the `message` entries supply the prose, and the `dispatch:turn` custom entries this extension appends once per turn supply the receipts it actually observed (`paths`, `commands` with the real `exitCode` when one existed) plus that turn's parallelism counters. Replaying a transcript written before that hook finds no receipts at all — an old session can come out `unclaimed` or `unverified`, never `verified`.
@@ -200,10 +202,15 @@ shape fits, copy it.
 The ecosystem already has mature packages. Each line is what that package is best at, from its own
 documentation:
 
-- [`pi-subagents`](https://github.com/nicobailon/pi-subagents) — scripted multi-agent workflows, missions, configurable acceptance gates.
-- [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents) — Claude Code-style named agents, with a queue and a live fleet view.
-- [`@quintinshaw/pi-dynamic-workflows`](https://github.com/QuintinShaw/pi-dynamic-workflows) — JavaScript fan-out with journaled resume.
-- [`pi-better-subagents`](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-subagents) — detached runs in an OS sandbox.
+- [`pi-subagents`](https://github.com/nicobailon/pi-subagents) — scripted multi-agent workflows, durable
+  missions, configurable acceptance gates, and a live fleet inspector.
+- [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents) — Claude Code-style named agents you
+  address with `@handle`, with a queue, mid-run steering, scripted workflows, and a live fleet view.
+- [`@quintinshaw/pi-dynamic-workflows`](https://github.com/QuintinShaw/pi-dynamic-workflows) — JavaScript
+  fan-out with per-agent model routing, worktree isolation, and journaled resume.
+- [`pi-better-subagents`](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-subagents) —
+  detached runs with an opt-in OS sandbox (macOS and Linux; Linux needs Bubblewrap), durable logs,
+  and resumable sessions.
 
 Two design choices separate this package, and both are about defaults rather than features:
 
@@ -219,7 +226,7 @@ is nothing to configure. That is a different mechanism, not a stronger one.
 Where they are ahead: OS sandboxing, journaled resume, workflow and persona systems, and a live UI.
 If you need those, use them.
 
-_Package descriptions were checked against upstream documentation on 2026-11-26. Upstreams move
+_Package descriptions were checked against upstream documentation on 2026-12-20. Upstreams move
 quickly; verify before relying on any claim here._
 
 ## Dispatch tools
@@ -241,6 +248,33 @@ Optional `dispatch_task` parameters include `why`, `readOnly` (`strict` or `leni
 thinking level the child model supports (for example `low` on deepseek-flash); if the model is not
 in the catalog, no level is forced and the session default applies. An explicit `thinkingLevel`
 is still validated against the catalog and only downgraded, never upgraded.
+
+## Why (`why`)
+
+`why` says what the parent actually wants to know: the motive, the trade-offs, where the
+constraint belongs. It is the part of the brief no machine can judge.
+
+**One paragraph by default.** Write what the parent wants answered — why it is done this way, what
+was given up, why that choice. Only split it into lines when every line is a separate question or
+judgement; the child then answers line by line, in the same order, in the report's `why` section.
+
+**Left out** means no reason was given. That is not the same as the reason being dropped — there
+was none.
+
+**Coverage.** A `why` of more than one line is counted: `whyCoverage` records how many questions
+were asked, how many were answered, and the numbers of the unanswered ones. A single-line `why`
+gets no coverage field — one question has no "which one was missed". The record, the terminal
+notification, `dispatch_list`, and the offline session audit all show it, and the same text always
+gets the same verdict online and offline.
+
+**Two reminders at acceptance time.** Both only remind; neither rejects a dispatch:
+`whyDupCriteria` when a criterion is written in `why` as well as in the acceptance criteria, and
+`whyUnverifiedCommands` when a command written in inline code or in a fenced block inside `why` is
+not registered as a `verify` command.
+
+**Where each thing belongs.** `why` holds only what a machine cannot judge; machine-checkable
+criteria belong in the acceptance criteria, and a rule a script can enforce belongs in the
+repository's own checks.
 
 ## Acceptance criteria (`doneWhen`)
 
@@ -267,6 +301,47 @@ receipts were truncated (`unknown`). A criterion without a `verify` command is r
 
 This reports facts. It does not decide pass or fail, does not re-run anything, and does not send
 the work back: what to do about a missed criterion is the parent's call.
+
+## Usage budget (`usageBudget`)
+
+`usageBudget` is a soft ceiling on what one dispatch may cost. Give at least one of `maxUsd`
+(cumulative cost in dollars) or `maxTokens` (cumulative tokens processed: input + output +
+cacheRead + cacheWrite, cache hits included). Each ceiling must be a positive finite number; a
+budget with neither is rejected. `maxUsd` is the recommended one.
+
+**Soft gate first.** When the observed usage reaches the ceiling, the child gets one wrap-up
+instruction through the steering channel: stop expanding, deliver what you have. In-flight tool
+calls are not interrupted.
+
+**Hard gate second.** The child is stopped when the usage reaches the ceiling times `hardFactor`
+(default 2), or when `hardGraceMs` (default 120000 ms) passes after the soft gate without a
+delivery. The stop is SIGTERM then SIGKILL, `status` stays `canceled`, and whatever body arrived
+is still handed over.
+
+The budget is judged on the usage the parent observed, never on what the child reports. Usage is
+only known after a request completes, so the round that crossed the line was already paid for:
+the real ceiling is the limit times `hardFactor`. `hardFactor: 1` puts the hard gate on the
+ceiling itself — no wrap-up chance.
+
+Two edges: the budget is pinned when the dispatch is accepted, so changing it while the task waits
+in the queue changes nothing; and a dispatch whose report channel is `none` is still judged
+against it.
+
+## Dependencies (`dependsOn`)
+
+`dependsOn` takes task ids. The dispatch waits for them.
+
+**Rejected at acceptance** when an id is unknown — no record is written and no seat is taken.
+Declare real data or file dependencies only; independent work should be dispatched in parallel.
+
+**Queued** while a dependency is still running. A blocked task does not hold up the tasks behind
+it: independent ones still start.
+
+**Canceled** when a dependency ends in anything but success — failed, canceled, lost — with the
+reason recorded.
+
+**Released** when a dependency's record is no longer in the ledger (a restart, an evicted
+record): the dispatch starts instead of waiting forever.
 
 ## Isolation and blackboard
 

@@ -5487,6 +5487,15 @@ const CASES: Breakpoint[] = [
     red: "文档事实：术语——机制词条的名字还在实现文件里时零问题",
     why: "D2 那种「规则删了词条还在」不被发现 ⇒ 机制没了，文档还当它在",
   },
+  {
+    feature: "文档事实：README 的 dispatch_task 可选参数与 schema 不一致 ⇒ 判红",
+    file: "scripts/docs-facts.ts",
+    from: "  const missing = schema.optionalNames.filter((name) => !named.has(name));",
+    to: "  const missing = schema.optionalNames.filter(() => false);",
+    test: "test/docs-facts.test.ts",
+    red: "文档事实：参数集合——少一个参数判红，点名缺哪个",
+    why: "参数名漂了不被发现 ⇒ README 教人传一个不存在的参数，或让人以为新参数还不存在",
+  },
   // ── 纪律检查 ────────────────────────────────────────────────────────────
   {
     feature: "纪律检查：src 行为变了却没补破坏点 ⇒ 判红",

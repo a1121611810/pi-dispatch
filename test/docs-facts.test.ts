@@ -22,6 +22,7 @@ import { test } from "node:test";
 import {
   checkCounts,
   checkCommands,
+  checkDispatchTaskParams,
   checkDoc,
   checkIdentifiers,
   checkPaths,
@@ -34,8 +35,10 @@ import {
   identifierCandidates,
   identifierKind,
   mechanismTerms,
+  parseDispatchTaskSchema,
   parseRuleCount,
   pathCandidate,
+  paragraphs,
   scannedFiles,
   SCANNED_DOCS,
   stripComments,
@@ -81,6 +84,12 @@ function facts(overrides: Partial<RepoFacts> = {}): RepoFacts {
     knownExtensions: ["ts", "md", "json", "yml", "html"],
     breakpointCount: 1,
     disciplineRules: ["D1"],
+    dispatchTaskSchema: {
+      properties: ["taskDescription", "why", "readOnly", "model", "usageBudget", "dependsOn"],
+      required: ["taskDescription"],
+      optionalNames: ["why", "readOnly", "model", "usageBudget", "dependsOn"],
+      enumValues: ["strict", "lenient"],
+    },
     ...overrides,
   };
 }
@@ -326,6 +335,124 @@ test("文档事实：规则计数——阿拉伯数字与中文数字都认", ()
 
 test("文档事实：规则计数——实现里的规则 id 从 rule: 取", () => {
   assert.deepEqual(disciplineRuleIds('rule: "D1"; rule: "D2"; rule: "D1";'), ["D1", "D2"]);
+});
+
+// ── F7：dispatch_task 的可选参数名 ─────────────────────────────────────────
+
+/** 一份参数清单与夹具的 schema 对得上。 */
+const PARAM_DOC = [
+  "Optional `dispatch_task` parameters include `why`, `readOnly` (`strict` or `lenient`),",
+  "`usageBudget`, `dependsOn`, and `model`.",
+  "",
+].join("\n");
+
+test("文档事实：参数集合——README 的可选参数与 schema 一致时零问题", () => {
+  const problems = checkDispatchTaskParams(doc("README.md", PARAM_DOC), facts().dispatchTaskSchema);
+  assert.deepEqual(problems, []);
+});
+
+test("文档事实：参数集合——少一个参数判红，点名缺哪个", () => {
+  const text = PARAM_DOC.replace("`dependsOn`, and ", "");
+  const problems = checkDispatchTaskParams(doc("README.md", text), facts().dispatchTaskSchema);
+  assert.equal(problems.length, 1);
+  assert.equal(problems[0]?.kind, "param");
+  assert.equal(problems[0]?.subject, "dependsOn");
+  assert.equal(problems[0]?.file, "README.md");
+  assert.ok((problems[0]?.line ?? 0) > 0);
+  assert.ok((problems[0]?.fix ?? "").length > 0);
+});
+
+test("文档事实：参数集合——多一个参数判红，点名多哪个", () => {
+  const text = PARAM_DOC.replace("and `model`.", "and `model`, `usageLimits`.");
+  const problems = checkDispatchTaskParams(doc("README.md", text), facts().dispatchTaskSchema);
+  assert.equal(problems.length, 1);
+  assert.equal(problems[0]?.kind, "param");
+  assert.equal(problems[0]?.subject, "usageLimits");
+});
+
+test("文档事实：参数集合——拼错参数名判红（少一个又多一个）", () => {
+  const text = PARAM_DOC.replace("`usageBudget`", "`usageBudg`");
+  const problems = checkDispatchTaskParams(doc("README.md", text), facts().dispatchTaskSchema);
+  assert.equal(problems.length, 2);
+  assert.deepEqual(problems.map((problem) => problem.subject).sort(), ["usageBudg", "usageBudget"]);
+});
+
+test("文档事实：参数集合——枚举取值不算参数名（strict / lenient 不是参数）", () => {
+  // strict / lenient 是 readOnly 的取值；它们出现在清单里不该被判成「多一个参数」。
+  const problems = checkDispatchTaskParams(doc("README.md", PARAM_DOC), facts().dispatchTaskSchema);
+  assert.deepEqual(problems, []);
+});
+
+test("文档事实：参数集合——清单段找不到时判红（不是静默放过）", () => {
+  const problems = checkDispatchTaskParams(
+    doc("README.md", "这个包派子代理出去干活。\n"),
+    facts().dispatchTaskSchema,
+  );
+  assert.equal(problems.length, 1);
+  assert.equal(problems[0]?.kind, "param");
+  assert.match(problems[0]?.message ?? "", /找不到/);
+});
+
+test("文档事实：参数集合——只判 README 两份文档", () => {
+  // 别的文档里出现一串参数名不该被判红。
+  const problems = checkDispatchTaskParams(
+    doc("GLOSSARY.md", PARAM_DOC),
+    facts().dispatchTaskSchema,
+  );
+  assert.deepEqual(problems, []);
+});
+
+test("文档事实：参数集合——schema 解析：属性名、必填项与枚举取值都读得出来", () => {
+  const source = [
+    "const DISPATCH_TASK_SCHEMA = {",
+    '  type: "object",',
+    "  properties: {",
+    '    taskDescription: { type: "string", description: "x" },',
+    '    why: { type: "string" },',
+    '    readOnly: { type: "string", enum: ["strict", "lenient"] },',
+    "  },",
+    '  required: ["taskDescription"],',
+    "} as const;",
+    "",
+  ].join("\n");
+  const schema = parseDispatchTaskSchema(source);
+  assert.deepEqual(schema.properties, ["taskDescription", "why", "readOnly"]);
+  assert.deepEqual(schema.required, ["taskDescription"]);
+  assert.deepEqual(schema.optionalNames, ["why", "readOnly"]);
+  assert.deepEqual(schema.enumValues, ["strict", "lenient"]);
+});
+
+test("文档事实：参数集合——切段：空行分段、表格行各成一段、围栏代码不算段", () => {
+  const text = [
+    "第一段。",
+    "",
+    "| a | b |",
+    "| --- | --- |",
+    "",
+    "```",
+    "`code`",
+    "```",
+    "",
+    "第二段。",
+    "",
+  ].join("\n");
+  const sections = paragraphs(text);
+  assert.deepEqual(
+    sections.map((section) => section.text),
+    ["第一段。", "| a | b |", "| --- | --- |", "第二段。"],
+  );
+  assert.equal(sections[0]?.line, 1);
+  assert.equal(sections[1]?.line, 3);
+});
+
+test("文档事实：参数集合——本仓两份 README 零漂移（真实文件）", () => {
+  const real = collectFacts();
+  for (const file of ["README.md", "README.zh-CN.md"]) {
+    const text = real.fileTexts[file];
+    assert.ok(text !== undefined, `${file} 读不到`);
+    const problems = checkDispatchTaskParams(doc(file, text!), real.dispatchTaskSchema);
+    assert.deepEqual(problems, []);
+  }
 });
 
 // ── 组合与真实仓库 ───────────────────────────────────────────────────────────
