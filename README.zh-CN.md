@@ -58,7 +58,7 @@ pi -p "派一个任务，把它的 taskId 给我"
 
 ## 环境要求
 
-- Node.js >= 22.19.0
+- Node.js >= 22.22.1
 - `@earendil-works/pi-coding-agent` >= 1.0.0（peer）
 - 宿主模式：`rpc` 和 `tui` 异步派发，跑完再通知；`print` 和 `json` 一路等到终态，因为一次性
   宿主进程会先退出，后台跑的子代理就没法把交付物交回来。
@@ -120,8 +120,8 @@ message——是带判词依据的线索，不是命令。文件不变，块逐�
 子代理也可能被标成 `unverified`。记录只陈述观测到什么，不是判定它撒谎。
 
 精确的匹配规则——路径后缀匹配、复合命令按段判定——写在
-[`docs/spec/core-spec.html`](./docs/spec/core-spec.html)。在 pi 内部，收据窗口是 20 条；
-下面的 CLI 默认**全都留着**，除非你显式要上限。
+[`docs/spec/core-spec.html`](./docs/spec/core-spec.html)。在 pi 内部，收据窗口留最先 20 条路径收据、
+最近 65 条命令收据、最近 20 条工具调用收据；下面的 CLI 默认**全都留着**，除非你显式要上限。
 
 ### 查 pi 没产出的日志
 
@@ -134,7 +134,7 @@ npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 
 - `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode` —— 读哪种日志；`kimi` 可以给 `wire.jsonl`，也可以直接给会话目录（自动取 `agents/main/wire.jsonl`）；`minimax` 读 `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`（自动识别 execution / ptc / flat 三种布局）；`omp` 读 `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`，也可以给同名目录；omp 成功的命令没有 `details.exitCode`，收据主要来自 `details.trace.status`；`opencode` 读 `~/.local/share/opencode/opencode.db`（v2）或 v1 的 `storage/` JSON 树，**必须同时指定会话**：`--session <id>` / `--session latest`，不知道 id 就先 `--list`；一个库里有 100+ 个会话，默认挑一条就是静默错账，所以没给会话直接退 2；
 - `--cwd DIR` —— 解析自述里相对路径的基准；
-- `--max N` —— 只留最近 N 条命令、最先 N 条路径收据（默认全留）；
+- `--max N` —— 只留最先 N 条路径收据、最近 N 条命令收据与工具调用收据（默认全留）；
 - `--json` —— 完整记录；`--strict` —— 把 `unclaimed` 也当失败。
 
 `pi-session` 读 pi 自己的主会话 transcript（`~/.pi/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`）：`message` 条目给正文，本扩展每回合在 `turn_end` 追加的 `dispatch:turn` custom 条目给真正观测到的收据（`paths`、`commands`——有真实退出码才写 `exitCode`）和当回合的并发计数。回放早于这个钩子的历史会话拿不到任何收据：旧会话可以是 `unclaimed` 或 `unverified`，不会是 `verified`。
@@ -171,10 +171,10 @@ pi 自带 `examples/extensions/subagent`，是一份可以拷走改的参考实�
 
 这个生态里已经有成熟的包。下面每行写的是那个包最强的一件事，都出自它自己的文档：
 
-- [`pi-subagents`](https://github.com/nicobailon/pi-subagents) —— 脚本化的多智能体工作流、missions、可配的 acceptance gate。
-- [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents) —— Claude Code 风格的命名智能体，带队列和实时面板。
-- [`@quintinshaw/pi-dynamic-workflows`](https://github.com/QuintinShaw/pi-dynamic-workflows) —— JavaScript 扇出，带 journaled resume。
-- [`pi-better-subagents`](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-subagents) —— 在 OS 沙箱里跑独立进程。
+- [`pi-subagents`](https://github.com/nicobailon/pi-subagents) —— 脚本化的多智能体工作流、持久的 missions、可配的 acceptance gate，外加实时舰队面板。
+- [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents) —— Claude Code 风格的命名智能体，用 `@handle` 点名，带队列、中途转向、脚本化工作流与实时面板。
+- [`@quintinshaw/pi-dynamic-workflows`](https://github.com/QuintinShaw/pi-dynamic-workflows) —— JavaScript 扇出，每个子代理可选模型、带 worktree 隔离与 journaled resume。
+- [`pi-better-subagents`](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-subagents) —— 独立进程跑着，可选的 OS 沙箱（macOS Seatbelt、Linux Bubblewrap），日志留存、会话可续。
 
 这个包跟它们的区别是两个设计选择，都在**默认值**这一层，不是功能多少：
 
@@ -188,7 +188,7 @@ pi 自带 `examples/extensions/subagent`，是一份可以拷走改的参考实�
 
 它们比这个包强的地方：OS 沙箱、journaled resume、工作流与人格系统、实时界面。需要那些就用它们。
 
-_包描述是 2026-11-26 对着上游文档核的。上游动得快，用之前自己再确认一遍。_
+_包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前自己再确认一遍。_
 
 ## 派发的工具
 
@@ -206,6 +206,24 @@ _包描述是 2026-11-26 对着上游文档核的。上游动得快，用之前�
 `playbook`、`dependsOn`、`doneWhen`、`usageBudget`。
 
 `thinkingLevel` 覆盖子代理的思考深度。不传时引擎取该模型支持的最低思考档（例如 deepseek-flash 取 `low`）；模型不在目录里就不强加档位，沿用会话默认。显式传值时仍按目录校验，只降不升。
+
+## 理由（`why`）
+
+`why` 说的是父方真正想知道什么：动机、取舍、约束该落在哪一层。它是任务书里机器判不了的那部分。
+
+**默认一段。** 写清父方想听见的答案——为什么按现在这样实现、放弃了哪些方案、理由是什么。只有确实要
+分项逐条回答时才按行写（每行一个问题 / 一条判断），孩子按行作答、顺序对应，答在报告的 `why` 段里。
+
+**不给**就是没给理由。这不等于「理由被丢了」——本来就没有。
+
+**覆盖。** 多行的 `why` 会计数：`whyCoverage` 记问题数、回答数、未答的是第几条。单行的 `why` 没有覆盖
+字段——一个问题不存在「漏的是哪一条」。记录、终态通知、`dispatch_list`、离线会话审计都看得到它；同一段
+文字，在线（引擎定终态）与离线（会话审计）两边必得同一个结论。
+
+**受理时两条提醒。** 两条都只提醒、不拒单：`whyDupCriteria`（同一条判据既在 `why` 又在验收标准里）、
+`whyUnverifiedCommands`（`why` 里行内代码或围栏块中的命令没登记成 `verify`）。
+
+**各管一层。** `why` 只装机器判不了的东西；机器判得了的写验收标准；能自动执行的规则进仓里的检查。
 
 ## 验收标准（`doneWhen`）
 
@@ -227,6 +245,37 @@ _包描述是 2026-11-26 对着上游文档核的。上游动得快，用之前�
 没法核（`unknown`）。没给 `verify` 的判据报 `manual`——机器核不了，归父方判。
 
 这条只报事实：不判 pass/fail，不重跑，也不把活打回去——没命中的判据怎么办由父方决定。
+
+## 用量预算（`usageBudget`）
+
+`usageBudget` 是这一单用量的软上限。至少给 `maxUsd`（累计成本，美元）或 `maxTokens`（累计处理过的
+token：input + output + cacheRead + cacheWrite，含缓存命中）里的一项；每个上限都必须是正的有限数，两个
+都不给就是没设预算（拒单）。默认推荐 `maxUsd`。
+
+**软门先行。** 观测到的用量到上限时，先走转向通道给孩子一条收尾指令：停止扩展工作，用现有结果收尾。
+在飞的工具调用不会被打断。
+
+**硬门兜底。** 用量到上限 × `hardFactor`（默认 2），或软门后过了 `hardGraceMs`（默认 120000 毫秒）
+还没交付，就收掉它：先 SIGTERM 再 SIGKILL，`status` 仍是 `canceled`，已经拿到的正文照交。
+
+预算按父方观测到的用量判，不看孩子自报。用量只有请求跑完才知道，所以越线的那一轮已经付过钱了——
+实际最多超到上限 × `hardFactor`。`hardFactor: 1` 把硬门压在上限本身，不给降级交付的机会。
+
+两条边界：预算在受理时钉死，排队期间改参数不影响这一单；报告通道是 `none` 的派发，预算照判、账照记。
+
+## 依赖（`dependsOn`）
+
+`dependsOn` 填要等的任务编号，这一单等它们。
+
+**受理时拒单**：含未知编号直接拒，不留记录、不占座位。只声明真实的数据或文件依赖；互不依赖的活应该
+并行派。
+
+**排队等**：依赖没结束就排队。队首被挡住的单子不挡后面的——独立的单子照常起。
+
+**依赖失败就取消**：依赖终态但不是成功（`failed`、`canceled`、`lost`），这一单转 `canceled`，并写明
+是哪条依赖。
+
+**依赖的记录查不到就放行**：编号不在账上了（重启恢复、记录被清走），这一单直接起，不无限等。
 
 ## 隔离与黑板
 

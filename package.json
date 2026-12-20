@@ -1,8 +1,9 @@
 {
   "name": "@goodali/pi-dispatch",
   "version": "0.9.1",
-  "description": "Programmable subagent dispatch for pi: queue, spawn, watch, stop, and account for child agents",
+  "description": "Subagent dispatch for the pi coding agent: memory-sized seats, FIFO queue, stall detection, mid-run steering, worktree isolation, acceptance criteria, and a learned project playbook. Status and deliverable stay separate — claims are checked against the receipts the parent observed, not the child's summary.",
   "keywords": [
+    "acceptance-criteria",
     "agent",
     "agents",
     "autonomous",
@@ -15,10 +16,13 @@
     "pi-coding-agent",
     "pi-extension",
     "pi-package",
+    "playbook",
+    "steering",
     "subagent",
     "subagents",
     "task-queue",
-    "verification"
+    "verification",
+    "worktree"
   ],
   "homepage": "https://github.com/a1121611810/pi-dispatch",
   "bugs": "https://github.com/a1121611810/pi-dispatch/issues",
