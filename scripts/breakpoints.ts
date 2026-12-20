@@ -6834,6 +6834,15 @@ const CASES: Breakpoint[] = [
     red: "归因：prompt 差值按字符比例分摊、tokenTurns 按存活轮数放大",
     why: "存活轮数多算一轮 ⇒ 早进上下文的内容被虚增 ⇒ 越早的工具看起来越贵",
   },
+  {
+    feature: "派发记录用量口径：顶层（引擎观察值）优先，自报兜底",
+    file: "scripts/token-stages.ts",
+    from: "  const preferred = isNonZeroUsage(observed) ? observed : selfReported;",
+    to: "  const preferred = isNonZeroUsage(selfReported) ? selfReported : observed;",
+    test: "test/token-stages.test.ts",
+    red: "记录用量：两处都有且不同时以引擎观察值为准",
+    why: "改成自报优先 ⇒ 引擎逐轮累加的真实用量被孩子自述盖掉 ⇒ 量具算出来的账不是引擎记的账",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */

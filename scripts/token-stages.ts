@@ -658,9 +658,70 @@ export type RecordReport = {
   path: string;
   status: string;
   model: string;
-  usage: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
+  usage: RecordUsage;
+  /** 这一单的用量取自哪儿：引擎观察到的 / 孩子自报的 / 没有。 */
+  usageSource: RecordUsageSource;
   toolCalls: Record<string, number>;
 };
+
+export type RecordUsage = {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost: number;
+};
+
+/** 用量的来源：observed = 引擎从事件流逐轮累加；self-reported = 孩子自报。 */
+export type RecordUsageSource = "observed" | "self-reported" | "none";
+
+const EMPTY_RECORD_USAGE: RecordUsage = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  cost: 0,
+};
+
+/** 这个用量对象有没有非零值（全零 ⇒ 当作没交）。 */
+export function isNonZeroUsage(raw: unknown): boolean {
+  if (!raw || typeof raw !== "object") return false;
+  const usage = raw as Record<string, unknown>;
+  return ["input", "output", "cacheRead", "cacheWrite", "cost"].some(
+    (key) => num(usage[key]) !== 0,
+  );
+}
+
+/**
+ * 派发记录里的用量取值：**引擎观察到的（顶层 usage）为准，孩子自报（report.usage）兜底**。
+ *
+ * 与 `src/core/engine.ts` 写记录那一行（`usage: record.usage ?? record.report?.usage`）同一份口径——
+ * 顶层 usage 是引擎从事件流逐轮累加的真实用量，自报是孩子自己说的，同一件事只有一个事实源。
+ *
+ * 顶层有非零值就用它；顶层没有或全零，才回退到 `report.usage`；都没有 ⇒ 这一单没用量。
+ */
+export function pickRecordUsage(raw: Record<string, unknown>): {
+  usage: RecordUsage;
+  source: RecordUsageSource;
+} {
+  const observed = raw.usage;
+  const selfReported = (raw.report as Record<string, unknown> | undefined)?.usage;
+  const preferred = isNonZeroUsage(observed) ? observed : selfReported;
+  if (!isNonZeroUsage(preferred)) {
+    return { usage: { ...EMPTY_RECORD_USAGE }, source: "none" };
+  }
+  const usage = preferred as Record<string, unknown>;
+  return {
+    usage: {
+      input: num(usage.input),
+      output: num(usage.output),
+      cacheRead: num(usage.cacheRead),
+      cacheWrite: num(usage.cacheWrite),
+      cost: num(usage.cost),
+    },
+    source: preferred === observed ? "observed" : "self-reported",
+  };
+}
 
 function homeDir(): string {
   return process.env.HOME ?? homedir();
@@ -789,8 +850,7 @@ export function scan(options: ScanOptions): ScanResult {
       notes.push(`派发记录读不出来，跳过：${tildify(file)}`);
       continue;
     }
-    const report = (raw.report ?? {}) as Record<string, unknown>;
-    const usage = (report.usage ?? {}) as Record<string, unknown>;
+    const { usage, source } = pickRecordUsage(raw);
     const delivery = (raw.delivery ?? {}) as Record<string, unknown>;
     const tools = (delivery.tools ?? {}) as Record<string, unknown>;
     const toolCalls: Record<string, number> = {};
@@ -808,13 +868,8 @@ export function scan(options: ScanOptions): ScanResult {
       path: tildify(file),
       status: typeof raw.status === "string" ? raw.status : "",
       model: typeof raw.model === "string" ? raw.model : "",
-      usage: {
-        input: num(usage.input),
-        output: num(usage.output),
-        cacheRead: num(usage.cacheRead),
-        cacheWrite: num(usage.cacheWrite),
-        cost: num(usage.cost),
-      },
+      usage,
+      usageSource: source,
       toolCalls,
     });
   }
@@ -920,15 +975,21 @@ export function renderMarkdown(result: ScanResult, scope: Record<string, string>
   if (result.records.length > 0) {
     lines.push("## 派发记录（孩子账，仓内已有的那份）");
     lines.push("");
-    lines.push("| 任务 | 状态 | 模型 | input | output | cacheRead | 工具调用 |");
-    lines.push("| --- | --- | --- | ---: | ---: | ---: | --- |");
+    lines.push("| 任务 | 状态 | 模型 | 用量来源 | input | output | cacheRead | 工具调用 |");
+    lines.push("| --- | --- | --- | --- | ---: | ---: | ---: | --- |");
     for (const record of result.records) {
       const tools = Object.entries(record.toolCalls)
         .sort((a, b) => b[1] - a[1])
         .map(([name, count]) => `${name} ${count}`)
         .join("、");
       lines.push(
-        `| ${record.taskId} | ${record.status} | ${record.model || "—"} | ${fmt(
+        `| ${record.taskId} | ${record.status} | ${record.model || "—"} | ${
+          record.usageSource === "observed"
+            ? "引擎观察"
+            : record.usageSource === "self-reported"
+              ? "孩子自报"
+              : "无"
+        } | ${fmt(
           record.usage.input,
         )} | ${fmt(record.usage.output)} | ${fmt(record.usage.cacheRead)} | ${tools || "—"} |`,
       );

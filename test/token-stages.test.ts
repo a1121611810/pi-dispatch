@@ -16,6 +16,7 @@ import {
   attributeTurns,
   classifyTool,
   isReadOnlyBash,
+  pickRecordUsage,
   parseSession,
   READ_ONLY_COMMANDS,
   renderMarkdown,
@@ -176,7 +177,62 @@ test("归因：没有工具调用的轮次归 纯文本输出，不分走任何�
   assert.equal(stageOf(attribution.stages, "读码检索").contextTokens, 500);
 });
 
-// ── 3. 端到端 ───────────────────────────────────────────────────────────────
+// ── 3. 派发记录的用量口径 ───────────────────────────────────────────────────
+//
+// 口径与 src/core/engine.ts 写记录那一行（`usage: record.usage ?? record.report?.usage`）一致：
+// 顶层 usage = 引擎从事件流逐轮累加的真实用量；report.usage = 孩子自报。
+// 顶层优先，自报兜底——同一件事只有一个事实源。
+
+test("记录用量：只有顶层 usage（引擎观察值）时取它", () => {
+  const picked = pickRecordUsage({
+    usage: { input: 100, output: 20, cacheRead: 300, cacheWrite: 0, cost: 0.5 },
+  });
+  assert.equal(picked.source, "observed");
+  assert.equal(picked.usage.input, 100);
+  assert.equal(picked.usage.output, 20);
+  assert.equal(picked.usage.cacheRead, 300);
+  assert.equal(picked.usage.cost, 0.5);
+});
+
+test("记录用量：只有 report.usage（孩子自报）时取它", () => {
+  const picked = pickRecordUsage({
+    report: { usage: { input: 7, output: 8, cacheRead: 9, cacheWrite: 0, cost: 0 } },
+  });
+  assert.equal(picked.source, "self-reported");
+  assert.equal(picked.usage.input, 7);
+  assert.equal(picked.usage.output, 8);
+  assert.equal(picked.usage.cacheRead, 9);
+});
+
+test("记录用量：两处都有且不同时以引擎观察值为准", () => {
+  const picked = pickRecordUsage({
+    usage: { input: 1000, output: 200, cacheRead: 3000, cacheWrite: 0, cost: 1 },
+    report: { usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 0, cost: 0 } },
+  });
+  assert.equal(picked.source, "observed");
+  assert.equal(picked.usage.input, 1000);
+  assert.equal(picked.usage.output, 200);
+  assert.equal(picked.usage.cacheRead, 3000);
+  assert.equal(picked.usage.cost, 1);
+});
+
+test("记录用量：两处都没有时这一单没用量", () => {
+  const none = pickRecordUsage({ id: "x", status: "succeeded" });
+  assert.equal(none.source, "none");
+  assert.equal(none.usage.input, 0);
+  assert.equal(none.usage.output, 0);
+  assert.equal(none.usage.cacheRead, 0);
+
+  // 两处都在但全零 ⇒ 同样当没用量。
+  const zero = pickRecordUsage({
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+    report: { usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } },
+  });
+  assert.equal(zero.source, "none");
+  assert.equal(zero.usage.input, 0);
+});
+
+// ── 4. 端到端 ───────────────────────────────────────────────────────────────
 
 test("端到端：父方会话 + 孩子会话 + 派发记录跑出合计行与环节名", () => {
   const root = mkdtempSync(join(tmpdir(), "pd-token-stages-"));
@@ -217,6 +273,17 @@ test("端到端：父方会话 + 孩子会话 + 派发记录跑出合计行与�
         delivery: { tools: { read: 1 } },
       }),
     );
+    // 只有顶层 usage 的记录：引擎观察值，不是孩子自报。
+    writeFileSync(
+      join(dispatchDir, "records", "task-b.json"),
+      JSON.stringify({
+        id: "task-b",
+        status: "succeeded",
+        model: "test-model",
+        usage: { input: 600, output: 9, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        delivery: { tools: { read: 1 } },
+      }),
+    );
 
     const result = scan({ sessionsDir, dispatchDir });
     assert.equal(result.sessions.length, 2, "父方 + 孩子各一个会话");
@@ -226,11 +293,15 @@ test("端到端：父方会话 + 孩子会话 + 派发记录跑出合计行与�
     assert.equal(parent.attribution.turns, 3);
     assert.equal(child.attribution.turns, 2);
 
-    // 派发记录里的孩子账与孩子会话对得上。
-    assert.equal(result.records.length, 1);
+    // 派发记录里的孩子账与孩子会话对得上；用量来源按「顶层优先、自报兜底」判。
+    assert.equal(result.records.length, 2);
     assert.equal(result.records[0]!.taskId, "task-a");
     assert.equal(result.records[0]!.status, "succeeded");
     assert.equal(result.records[0]!.usage.output, 8);
+    assert.equal(result.records[0]!.usageSource, "self-reported");
+    assert.equal(result.records[1]!.taskId, "task-b");
+    assert.equal(result.records[1]!.usage.input, 600);
+    assert.equal(result.records[1]!.usageSource, "observed");
     assert.equal(child.attribution.outputTokens, 20);
 
     const markdown = renderMarkdown(result, {

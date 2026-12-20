@@ -30,7 +30,7 @@
   父方 3,642 轮扛了全机 **84.0%** 的 prompt token。
 - **父方替孩子读码的重复**：那一次跑里父子读的是同一批 12 个文件（父方唯一文件的 48%），
   同一批内容付了两次钱。
-- **token 数 ≠ 钱**：cacheRead 占 token 数的 89.2%，却只占成本的 28.4%；
+- **token 数 ≠ 钱**：cacheRead 占 token 数的 89.2%，却只占成本的 28.3%；
   真正该盯的是 output（含 reasoning）和未命中的 input。
 
 ## 口径
@@ -251,25 +251,36 @@ node scripts/token-stages.ts --since 2026-12-01 --json
 **token 数不是钱。** 同一批 token，单价差 40 倍（output $0.6/M 对 cacheRead $0.015/M）。
 
 派发记录（`~/.pi/dispatch/<桶>/records/*.json`）里带用量的单，本次实测 **1,596 条**。
-口径：一份记录的用量可能记在 `report.usage` 或顶层 `usage` 两处，取**并集**、同一份单只算一次；
-（量具当前只读 `report.usage`，那一口径下是 1,396 条——差的 200 条是早期记录把用量记在顶层。）
+
+**口径只有一个，和仓里引擎写记录那一行一致**（`src/core/engine.ts`：
+`usage: record.usage ?? record.report?.usage`）：
+
+- 顶层 `usage` = **引擎从事件流逐轮累加的真实用量**，是主；
+- `report.usage` = **孩子自报**，只在引擎没观察到时兜底；
+- 顶层有非零值就用它；顶层没有或全零，才回退到 `report.usage`；都没有 ⇒ 这一单没用量。
+
+同一件事只有一个事实源：量具跟引擎用同一份口径，不另发明。
+实测 2,545 条记录里，**1,528 条**取引擎观察值、**68 条**走自报兜底、949 条没有用量。
+
+> 脚注：**12 条记录两处都有非零值且不相同**（其余 1,316 条两处一致）。
+> 这 12 条一律**取引擎观察值**——引擎逐轮累加的数比孩子自述的数更接近真实账单。
 
 定价基准取 `docs/spec/cost-control.md` 的那一套：input $0.15/M、output $0.6/M、
 cacheRead $0.015/M、cacheWrite $0。
 
-token 绝对量：input 9,613,700 / output 5,530,101 / cacheRead 125,597,934 / cacheWrite 0。
+token 绝对量：input 9,632,524 / output 5,541,768 / cacheRead 125,757,038 / cacheWrite 0。
 
 |           | token 数份额 | 成本份额（按基准价折算） |
 | --------- | -----------: | -----------------------: |
-| cacheRead |        89.2% |                    28.4% |
+| cacheRead |        89.2% |                    28.3% |
 | input     |         6.8% |                    21.7% |
-| output    |         3.9% |                **49.9%** |
+| output    |         3.9% |                **50.0%** |
 
-折算总成本 **$6.64**；记录里 `cost` 字段合计 **$6.63**——两者对得上（差 0.2%）。
+折算总成本 **$6.66**；记录里 `cost` 字段合计 **$6.65**——两者对得上（差 0.1%）。
 
 所以：
 
-1. **优化目标不是 cacheRead。** 它是 token 数的大头（89.2%），但单价最低，只占成本的 28.4%。
+1. **优化目标不是 cacheRead。** 它是 token 数的大头（89.2%），但单价最低，只占成本的 28.3%。
    真要降成本，要动的是 **output（含 reasoning）** 和**未命中的 input**。
 2. **父方那部分没有实付金额。** 父方会话的 `usage.cost` 字段常常是 0（免费路由），
    所以父方只有 token 数、没有钱。要谈父方的成本只能用同一基准价**折算**，
@@ -286,7 +297,7 @@ token 绝对量：input 9,613,700 / output 5,530,101 / cacheRead 125,597,934 / c
 node scripts/token-stages.ts --since 2026-12-01 --json
 ```
 
-重复读码（第二节）与成本份额（第三节）：
+重复读码（第二节）：
 
 ```bash
 python3 - <<'PY'
@@ -319,9 +330,38 @@ p, c = reads(PARENT), reads(CHILD)
 print("父方", len(p), "次 /", len(set(p)), "个唯一文件")
 print("孩子", len(c), "次 /", len(set(c)), "个唯一文件")
 print("交集", len(set(p) & set(c)), "个")
+PY
+```
 
-# 成本份额：派发记录里带用量的单，report.usage 与顶层 usage 取并集
-rows = []
+成本份额（第三节）——直接用量具的输出，用量取值已经是「引擎观察值优先、自报兜底」：
+
+```bash
+node scripts/token-stages.ts --json | python3 -c '
+import json, sys
+
+d = json.load(sys.stdin)
+used = [r for r in d["records"] if r["usageSource"] != "none"]
+ti = sum(r["usage"]["input"] for r in used)
+to = sum(r["usage"]["output"] for r in used)
+tc = sum(r["usage"]["cacheRead"] for r in used)
+tw = sum(r["usage"]["cacheWrite"] for r in used)
+tt = ti + to + tc + tw
+ci, co, cc = ti * 0.15 / 1e6, to * 0.6 / 1e6, tc * 0.015 / 1e6
+ct = ci + co + cc
+print(len(used), "单", {s: sum(1 for r in used if r["usageSource"] == s) for s in ("observed", "self-reported")})
+print("token 份额: input %.1f%% output %.1f%% cacheRead %.1f%%" % (ti / tt * 100, to / tt * 100, tc / tt * 100))
+print("成本份额: input %.1f%% output %.1f%% cacheRead %.1f%%  合计 $%.2f" % (ci / ct * 100, co / ct * 100, cc / ct * 100, ct))
+'
+```
+
+脚注里那条「12 条两处不同」要单独数（量具的输出不带两处原值）：
+
+```bash
+python3 - <<'PY'
+import json, os
+
+HOME = os.path.expanduser("~")
+same = diff = 0
 for bucket in os.listdir(f"{HOME}/.pi/dispatch"):
     d = f"{HOME}/.pi/dispatch/{bucket}/records"
     if not os.path.isdir(d):
@@ -330,18 +370,18 @@ for bucket in os.listdir(f"{HOME}/.pi/dispatch"):
         if not n.endswith(".json"):
             continue
         r = json.load(open(os.path.join(d, n)))
-        u = (r.get("report") or {}).get("usage") or r.get("usage")
-        if u and any(u.get(k) for k in ("input", "output", "cacheRead", "cacheWrite")):
-            rows.append(u)
-
-ti = sum(u.get("input", 0) for u in rows)
-to = sum(u.get("output", 0) for u in rows)
-tc = sum(u.get("cacheRead", 0) for u in rows)
-tt = ti + to + tc
-ci, co, cc = ti * 0.15 / 1e6, to * 0.6 / 1e6, tc * 0.015 / 1e6
-print(len(rows), "单")
-print("token 份额: input %.1f%% output %.1f%% cacheRead %.1f%%" % (ti / tt * 100, to / tt * 100, tc / tt * 100))
-print("成本份额: input %.1f%% output %.1f%% cacheRead %.1f%%  合计 $%.2f" % (ci / (ci + co + cc) * 100, co / (ci + co + cc) * 100, cc / (ci + co + cc) * 100, ci + co + cc))
+        top = r.get("usage")
+        rep = (r.get("report") or {}).get("usage")
+        if not top or not rep:
+            continue
+        keys = ("input", "output", "cacheRead", "cacheWrite")
+        if not any((top.get(k) or 0) for k in keys) or not any((rep.get(k) or 0) for k in keys):
+            continue
+        if all((top.get(k) or 0) == (rep.get(k) or 0) for k in keys):
+            same += 1
+        else:
+            diff += 1
+print("两处都有非零值：一 %d 条 / 不同 %d 条（不同的取引擎观察值）" % (same, diff))
 PY
 ```
 
@@ -364,7 +404,7 @@ PY
 6. **派单时把「我已经读过的文件 + 要点」交给孩子。** 父子读的是同一批 12 个文件，
    父方那 30 次共享文件上的 read 值 2,679,245 tokenTurns（父方 read 开销的 65%）。
    父方那遍省不掉，孩子那遍可以省。
-7. **盯钱别盯 token 数。** cacheRead 占 token 数的 89.2%，只占成本的 28.4%；
+7. **盯钱别盯 token 数。** cacheRead 占 token 数的 89.2%，只占成本的 28.3%；
    output（含 reasoning）只占 token 数的 3.9%，却占成本的一半。
    父方的 `usage.cost` 常年是 0，父方的钱只能按基准价**折算**，别当实付。
 
