@@ -174,7 +174,7 @@ pi 自带 `examples/extensions/subagent`，是一份可以拷走改的参考实�
 - [`pi-subagents`](https://github.com/nicobailon/pi-subagents) —— 脚本化的多智能体工作流、持久的 missions、可配的 acceptance gate，外加实时舰队面板。
 - [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents) —— Claude Code 风格的命名智能体，用 `@handle` 点名，带队列、中途转向、脚本化工作流与实时面板。
 - [`@quintinshaw/pi-dynamic-workflows`](https://github.com/QuintinShaw/pi-dynamic-workflows) —— JavaScript 扇出，每个子代理可选模型、带 worktree 隔离与 journaled resume。
-- [`pi-better-subagents`](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-subagents) —— 独立进程跑着，可选的 OS 沙箱（macOS Seatbelt、Linux Bubblewrap），日志留存、会话可续。
+- [`pi-better-subagents`](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-subagents) —— 独立进程跑着，可选的 OS 沙箱（macOS 与 Linux；Linux 需要 Bubblewrap），日志留存、会话可续。
 
 这个包跟它们的区别是两个设计选择，都在**默认值**这一层，不是功能多少：
 

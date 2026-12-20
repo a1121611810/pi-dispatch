@@ -209,8 +209,8 @@ documentation:
 - [`@quintinshaw/pi-dynamic-workflows`](https://github.com/QuintinShaw/pi-dynamic-workflows) — JavaScript
   fan-out with per-agent model routing, worktree isolation, and journaled resume.
 - [`pi-better-subagents`](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-subagents) —
-  detached runs with an opt-in OS sandbox (macOS Seatbelt, Linux Bubblewrap), durable logs, and
-  resumable sessions.
+  detached runs with an opt-in OS sandbox (macOS and Linux; Linux needs Bubblewrap), durable logs,
+  and resumable sessions.
 
 Two design choices separate this package, and both are about defaults rather than features:
 
