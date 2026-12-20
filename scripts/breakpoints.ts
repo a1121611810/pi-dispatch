@@ -6815,6 +6815,52 @@ const CASES: Breakpoint[] = [
     red: "引擎：验收标准写进记录，错形状拒单（不留记录不占座位）",
     why: "不校验判据 ⇒ 空判据也受理 ⇒ 验收标准形同虚设",
   },
+  // ── 按环节分账的 token 量具（scripts/token-stages.ts） ─────────────────────
+  {
+    feature: "只读命令表：cat 掉了要掉进执行命令",
+    file: "scripts/token-stages.ts",
+    from: '  "cat",\n',
+    to: '  "zcat",\n',
+    test: "test/token-stages.test.ts",
+    red: "环节分类：bash 只读命令 → 读码检索，非只读 → 执行命令",
+    why: "只读表少一项 ⇒ 读文件的轮次被算成执行 ⇒ 「哪个环节最费」的结论整个错位",
+  },
+  {
+    feature: "存活轮数：tokenTurns 按后续重发轮数放大",
+    file: "scripts/token-stages.ts",
+    from: "    const survival = n - 1 - turn.index;",
+    to: "    const survival = n - turn.index;",
+    test: "test/token-stages.test.ts",
+    red: "归因：prompt 差值按字符比例分摊、tokenTurns 按存活轮数放大",
+    why: "存活轮数多算一轮 ⇒ 早进上下文的内容被虚增 ⇒ 越早的工具看起来越贵",
+  },
+  {
+    feature: "派发记录用量口径：顶层（引擎观察值）优先，自报兜底",
+    file: "scripts/token-stages.ts",
+    from: "  const preferred = isNonZeroUsage(observed) ? observed : selfReported;",
+    to: "  const preferred = isNonZeroUsage(selfReported) ? selfReported : observed;",
+    test: "test/token-stages.test.ts",
+    red: "记录用量：两处都有且不同时以引擎观察值为准",
+    why: "改成自报优先 ⇒ 引擎逐轮累加的真实用量被孩子自述盖掉 ⇒ 量具算出来的账不是引擎记的账",
+  },
+  {
+    feature: "零值环节不渲染（表格不出现空环节行）",
+    file: "scripts/token-stages.ts",
+    from: "    if (stage.turns === 0 && stage.tokenTurns === 0) continue;",
+    to: "",
+    test: "test/token-stages.test.ts",
+    red: "端到端：父方会话 + 孩子会话 + 派发记录跑出合计行与环节名",
+    why: "不过滤零值环节 ⇒ 表格里混进一排 0 的空行 ⇒ 读表的人看不出哪个环节真有开销",
+  },
+  {
+    feature: "工具级细分表渲染（同一口径，按工具名拆）",
+    file: "scripts/token-stages.ts",
+    from: '  lines.push("工具级细分（同一口径，按工具名拆）：");',
+    to: '  lines.push("按工具名拆的明细：");',
+    test: "test/token-stages.test.ts",
+    red: "端到端：父方会话 + 孩子会话 + 派发记录跑出合计行与环节名",
+    why: "工具级那张表没了 ⇒ 环节级看不出是哪个工具吃的 ⇒ 报告里复现锚点的那张表消失",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */
