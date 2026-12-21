@@ -1570,6 +1570,25 @@
         只报事实：不判 pass/fail、不重跑、不复核——没命中的判据怎么办由父方决定。结果随终态通知回报，
         记录里也留同一份 <code>doneWhenChecks</code>（<code>dispatch_list</code> 查得到）。
       </p>
+      <p>
+        <b>父方验收与自动返工</b>：孩子成功终态后，若 <code>doneWhen</code> 里至少有一条带
+        <code>verify</code> 命令，父方引擎自己（不花模型 token）在任务自己的工作目录（worktree
+        隔离就是
+        那个 worktree，否则项目根）用 shell 逐条真跑这些命令，记录退出码与输出尾（≤2000
+        字符），写进记录
+        <code
+          >acceptance: { passed, rounds, checks: [{criterion?, command, exitCode, outputTail}]
+          }</code
+        >
+        并带进终态通知（<code>dispatch_list</code> 也查得到）。任一条失败（退出码非 0 / 超时 /
+        起不来）⇒ 自动返工：同 taskId、同 worktree、同 doneWhen 再起一个孩子，user message 带
+        <code>&lt;pi-dispatch-acceptance-feedback&gt;</code> 失败反馈块（哪条命令退出码/超时/起不来
+        + 输出尾）；返工轮数受 config <code>acceptance.maxRounds</code> 控制（默认 1，0 =
+        只验收不返工，
+        上限 3）。全绿 ⇒ <code>acceptance.passed=true</code>，原终态语义不变；轮数用完仍有失败 ⇒ 记
+        <code>acceptance.passed=false</code> 停在终态。无 verify 的 doneWhen、无
+        doneWhen、失败任务都不触发验收返工。
+      </p>
 
       <div class="card">
         <h3>理由与验收标准：三个 why 判定（只记、只提醒，不拒单）</h3>
@@ -1741,6 +1760,20 @@
             <td><code>read.maxChars</code> / <code>read.contextLines</code></td>
             <td>读产出的摘要上限与行锚窗口半径（显式参数仍然覆盖）。</td>
             <td>8192 / 20</td>
+          </tr>
+          <tr>
+            <td><code>writeGate.enabled</code></td>
+            <td>
+              孩子侧写后语法校验门（<code>edit</code>/<code>write</code> 成功后
+              parse，坏语法回滚并报错）；
+              经 env 通道 <code>PI_DISPATCH_WRITE_GATE=1</code> 传给子代理。
+            </td>
+            <td>true</td>
+          </tr>
+          <tr>
+            <td><code>acceptance.maxRounds</code></td>
+            <td>父方验收返工的最大轮数（0 = 只验收不返工；范围 0..3）。</td>
+            <td>1</td>
           </tr>
         </tbody>
       </table>
@@ -2597,6 +2630,19 @@
             带 <code>resolve</code> 才写盘，回
             <code>{writtenCount, replaced}</code>（写前重跑同一批改写比对
             命中数，对不上报 <code>stalePreview</code> 拒绝）。
+          </li>
+          <li>
+            <b>写后语法校验门（孩子侧）</b>：孩子进程用 pi 的 <code>tool_call</code> 记下
+            <code>edit</code>/<code>write</code> 目标文件的改前内容（不存在记 null），<code
+              >tool_result</code
+            >
+            成功时读回该文件用 @ast-grep/napi 按扩展名 parse（不支持的扩展名跳过）；出 ERROR 节点 ⇒
+            回滚到改前内容（改前不存在就删掉），把 <code>tool_result</code> 改写成
+            <code>isError=true</code> 并写清「写后语法校验失败：&lt;path&gt;
+            解析出错，已回滚这次写入；请重读该文件后重试」。
+            由 config <code>writeGate.enabled</code>（默认 true）经 env
+            <code>PI_DISPATCH_WRITE_GATE=1</code> 控制；<code>ast_edit</code> 自带 parse-error
+            验红、<code>bash</code> 不管。
           </li>
           <li>
             <b>黑板不加提示块</b>：契约全在工具描述与读信封的 trust 常量里——孩子每次读都会看到

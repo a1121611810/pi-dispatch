@@ -2001,6 +2001,85 @@ function changelogTransformer(markdown, ctx) {
 	if (resolveLang() !== "zh") return markdown;
 	return localizeChangelogMarkdown(markdown, zhSections(), OWN_PACKAGE_NAME);
 }
+// src/core/acceptance.ts
+const VERIFY_OUTPUT_TAIL_CHARS = 2e3;
+const DEFAULT_VERIFY_TIMEOUT_MS = 12e4;
+/** doneWhen 里带 verify 命令的条目（验收只跑这些；无 verify 的只能人工看）。 */
+function verifyChecksOf(doneWhen) {
+	if (doneWhen === void 0) return [];
+	return doneWhen.filter((check) => typeof check.verify === "string" && check.verify.trim() !== "");
+}
+/** 输出截尾：只留最后 maxChars 字符（默认 2000）。 */
+function outputTailOf(output, maxChars = VERIFY_OUTPUT_TAIL_CHARS) {
+	return output.slice(Math.max(0, output.length - maxChars));
+}
+function checkPassed(check) {
+	return check.exitCode === 0 && check.timedOut !== true;
+}
+/** VerifyRunner 的结果 → 记录里的 check（criterion 从 doneWhen 条目带过来）。 */
+function acceptanceCheckOf(check, result) {
+	return {
+		criterion: check.criterion,
+		command: typeof check.verify === "string" ? check.verify : "",
+		exitCode: result.exitCode,
+		outputTail: outputTailOf(result.output),
+		...result.timedOut ? { timedOut: true } : {},
+		...result.error !== void 0 ? { error: result.error } : {}
+	};
+}
+function acceptanceReportOf(checks, rounds) {
+	return {
+		passed: checks.every(checkPassed),
+		rounds,
+		checks
+	};
+}
+/** 返工提示块正文：哪条命令失败（退出码/超时/起不来）+ 输出尾。 */
+function acceptanceFeedback(checks) {
+	return checks.filter((check) => !checkPassed(check)).map((check) => {
+		const reason = check.timedOut ? "超时" : check.error !== void 0 ? `无法运行（${check.error}）` : `退出码 ${check.exitCode}`;
+		const tail = check.outputTail.trim() === "" ? "（无输出）" : check.outputTail;
+		return `- 命令 ${check.command} 失败：${reason}\n输出尾部：\n${tail}`;
+	}).join("\n");
+}
+/** 真跑 verify：/bin/sh -c 在任务工作目录里跑，输出收尾，超时先 SIGTERM 再 SIGKILL。 */
+const defaultVerifyRunner = (command, options) => new Promise((resolveRun) => {
+	const child = spawn("/bin/sh", ["-c", command], {
+		cwd: options.cwd,
+		stdio: [
+			"ignore",
+			"pipe",
+			"pipe"
+		]
+	});
+	let output = "";
+	let timedOut = false;
+	const append = (chunk) => {
+		output = `${output}${chunk}`.slice(-8e3);
+	};
+	child.stdout.on("data", (chunk) => append(String(chunk)));
+	child.stderr.on("data", (chunk) => append(String(chunk)));
+	const timer = setTimeout(() => {
+		timedOut = true;
+		child.kill("SIGTERM");
+		setTimeout(() => child.kill("SIGKILL"), 1e3).unref();
+	}, options.timeoutMs);
+	timer.unref();
+	const finish = (exitCode, error) => {
+		clearTimeout(timer);
+		resolveRun({
+			exitCode: timedOut ? -1 : exitCode,
+			output,
+			...timedOut ? { timedOut: true } : {},
+			...error !== void 0 ? { error } : {}
+		});
+	};
+	child.on("error", (error) => finish(-1, error.message));
+	child.on("close", (code, signal) => {
+		if (code !== null) finish(code);
+		else finish(-1, signal !== null ? `signal ${signal}` : void 0);
+	});
+});
 // src/core/cache-warming.ts
 /** 预热决策：depth > 0 ⇒ 停；depth === 0 ⇒ 不表态（undefined）。 */
 function cacheWarmingDecision(depth) {
@@ -2106,6 +2185,7 @@ function buildUserMessage(options) {
 		options.task,
 		options.why ? `${WHY_BLOCK_HEADER}\n<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",
 		options.doneWhen && options.doneWhen.length > 0 ? `<pi-dispatch-done-when>\n${DONE_WHEN_BLOCK_HEADER}\n${options.doneWhen.map((check) => `- ${escapeXmlText(doneWhenLine(check))}`).join("\n")}\n</pi-dispatch-done-when>` : "",
+		options.acceptanceFeedback ? `<pi-dispatch-acceptance-feedback>\n父方验收未通过（上一轮）：下面这些 verify 命令失败，请修复后重新交付。\n${escapeXmlText(options.acceptanceFeedback)}\n</pi-dispatch-acceptance-feedback>` : "",
 		options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : ""
 	].filter(Boolean).join("\n\n");
 }
@@ -2577,6 +2657,10 @@ const BOUNDED_RULES = {
 	"astEdit.maxCharsPerFile": {
 		min: 1,
 		max: MAX_AST_EDIT_CHARS_PER_FILE
+	},
+	"acceptance.maxRounds": {
+		min: 0,
+		max: 3
 	}
 };
 const PLAYBOOK_FIELDS = ["maxEntries", "maxChars"];
@@ -2586,6 +2670,8 @@ const AST_EDIT_FIELDS = [
 	"maxFiles",
 	"maxCharsPerFile"
 ];
+const WRITE_GATE_FIELDS = ["enabled"];
+const ACCEPTANCE_FIELDS = ["maxRounds"];
 function describePath(path) {
 	return path.file;
 }
@@ -2629,6 +2715,25 @@ function validateBoundedSection(raw, section, names, errors, path) {
 		const error = checkBounded(observed, `${section}.${name}`, path);
 		if (error !== void 0) errors.push({
 			field: `${section}.${name}`,
+			message: error
+		});
+	}
+}
+/** writeGate 小节：enabled 是布尔。 */
+function validateWriteGateSection(raw, errors, path) {
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+		errors.push({
+			field: "writeGate",
+			message: `invalid config writeGate: non-object; expected object; file ${describePath(path)}`
+		});
+		return;
+	}
+	const value = raw;
+	validateObject(value, "writeGate", WRITE_GATE_FIELDS, errors, path);
+	if (value.enabled !== void 0) {
+		const error = checkBoolean(value.enabled, "writeGate.enabled", path);
+		if (error !== void 0) errors.push({
+			field: "writeGate.enabled",
 			message: error
 		});
 	}
@@ -2705,7 +2810,9 @@ function validate(raw, path) {
 		"defaults",
 		"playbook",
 		"read",
-		"astEdit"
+		"astEdit",
+		"writeGate",
+		"acceptance"
 	], errors, path);
 	if (raw.version !== 1) errors.push({
 		field: "version",
@@ -2811,6 +2918,8 @@ function validate(raw, path) {
 	if (raw.playbook !== void 0) validateBoundedSection(raw.playbook, "playbook", PLAYBOOK_FIELDS, errors, path);
 	if (raw.read !== void 0) validateBoundedSection(raw.read, "read", READ_FIELDS, errors, path);
 	if (raw.astEdit !== void 0) validateAstEditSection(raw.astEdit, errors, path);
+	if (raw.writeGate !== void 0) validateWriteGateSection(raw.writeGate, errors, path);
+	if (raw.acceptance !== void 0) validateBoundedSection(raw.acceptance, "acceptance", ACCEPTANCE_FIELDS, errors, path);
 	return errors;
 }
 function mergeConfigs(globalConfig, projectConfig) {
@@ -2842,13 +2951,23 @@ function mergeConfigs(globalConfig, projectConfig) {
 		...globalConfig.astEdit,
 		...projectConfig.astEdit
 	} : void 0;
+	const writeGate = globalConfig.writeGate !== void 0 || projectConfig.writeGate !== void 0 ? {
+		...globalConfig.writeGate,
+		...projectConfig.writeGate
+	} : void 0;
+	const acceptance = globalConfig.acceptance !== void 0 || projectConfig.acceptance !== void 0 ? {
+		...globalConfig.acceptance,
+		...projectConfig.acceptance
+	} : void 0;
 	return {
 		version: 1,
 		...engine !== void 0 ? { engine } : {},
 		...defaults !== void 0 ? { defaults } : {},
 		...playbook !== void 0 ? { playbook } : {},
 		...read !== void 0 ? { read } : {},
-		...astEdit !== void 0 ? { astEdit } : {}
+		...astEdit !== void 0 ? { astEdit } : {},
+		...writeGate !== void 0 ? { writeGate } : {},
+		...acceptance !== void 0 ? { acceptance } : {}
 	};
 }
 function resolveConfig(config) {
@@ -2873,7 +2992,9 @@ function resolveConfig(config) {
 		...config.read?.contextLines !== void 0 ? { readContextLines: config.read.contextLines } : {},
 		...config.astEdit?.enabled !== void 0 ? { astEditEnabled: config.astEdit.enabled } : {},
 		...config.astEdit?.maxFiles !== void 0 ? { astEditMaxFiles: config.astEdit.maxFiles } : {},
-		...config.astEdit?.maxCharsPerFile !== void 0 ? { astEditMaxCharsPerFile: config.astEdit.maxCharsPerFile } : {}
+		...config.astEdit?.maxCharsPerFile !== void 0 ? { astEditMaxCharsPerFile: config.astEdit.maxCharsPerFile } : {},
+		...config.writeGate?.enabled !== void 0 ? { writeGateEnabled: config.writeGate.enabled } : {},
+		...config.acceptance?.maxRounds !== void 0 ? { acceptanceMaxRounds: config.acceptance.maxRounds } : {}
 	};
 }
 /** 配置对象的叶子（标量）路径。 */
@@ -5121,7 +5242,7 @@ async function prepareIsolationFor(git, repoRoot, record) {
 	};
 }
 /** 深度 + 编号：孩子知道自己 depth 与父任务 id；继承来的黑板/转向/ast_edit env 一律擦掉（G5）。 */
-function childEnvFor(baseEnv, taskId, blackboard, steerFile, astEdit) {
+function childEnvFor(baseEnv, taskId, blackboard, steerFile, astEdit, writeGate) {
 	const env = {
 		...baseEnv,
 		PI_DISPATCH_DEPTH: String(Number(baseEnv.PI_DISPATCH_DEPTH ?? 0) + 1),
@@ -5131,12 +5252,14 @@ function childEnvFor(baseEnv, taskId, blackboard, steerFile, astEdit) {
 	delete env.PI_DISPATCH_BLACKBOARD_ID;
 	delete env.PI_DISPATCH_STEER_FILE;
 	delete env.PI_DISPATCH_AST_EDIT;
+	delete env.PI_DISPATCH_WRITE_GATE;
 	if (blackboard) {
 		env.PI_DISPATCH_BLACKBOARD_DIR = blackboard.path;
 		env.PI_DISPATCH_BLACKBOARD_ID = blackboard.boardId;
 	}
 	if (steerFile) env.PI_DISPATCH_STEER_FILE = steerFile;
 	if (astEdit) env.PI_DISPATCH_AST_EDIT = JSON.stringify(astEdit);
+	if (writeGate) env.PI_DISPATCH_WRITE_GATE = "1";
 	return env;
 }
 /**
@@ -5237,6 +5360,12 @@ var TaskEngine = class {
 	#thinkingCatalog;
 	/** ast_edit 的孩子侧开关与上限（缺省关）。 */
 	#astEdit;
+	/** 孩子侧写后语法校验门开关。 */
+	#writeGate;
+	/** 父方验收返工最大轮数。 */
+	#acceptanceMaxRounds;
+	/** 父方验收的 verify 执行器。 */
+	#verifyRunner;
 	/** 受理时解析出的思考档位后缀（拼进 --model 的 :<档位>）。key = taskId。 */
 	#thinkingSuffixes = /* @__PURE__ */ new Map();
 	/** 受理时读到的 playbook 文本（任务终态即清）。记录里只留回执，文本只为拼 argv。 */
@@ -5290,6 +5419,9 @@ var TaskEngine = class {
 		this.#hostMode = cfg.hostMode;
 		this.#thinkingCatalog = deps.thinkingCatalog;
 		this.#astEdit = deps.astEdit;
+		this.#writeGate = deps.writeGate === true;
+		this.#acceptanceMaxRounds = deps.acceptanceMaxRounds ?? 1;
+		this.#verifyRunner = deps.verifyRunner ?? defaultVerifyRunner;
 		this.#sessionModel = deps.sessionModel;
 		this.#childHasExtension = deps.childHasExtension === true;
 		this.#now = cfg.now;
@@ -5754,16 +5886,16 @@ var TaskEngine = class {
 	* 起孩子：隔离时把 cwd 指到 worktree；默认关时 spec 里连 cwd 键都不出现。
 	* 命令行由宿主拼（core 只给意图），环境与工作目录是 core 自己的事。
 	*/
-	#spawnChild(input, taskId, worktree) {
+	#spawnChild(input, taskId, worktree, acceptanceFeedbackText) {
 		const spec = {
-			argv: this.#buildArgv(input, taskId),
+			argv: this.#buildArgv(input, taskId, acceptanceFeedbackText),
 			env: this.#childEnv(taskId, input)
 		};
 		if (worktree) spec.cwd = worktree.path;
 		return this.#host.launch(spec);
 	}
 	/** 派发意图（core 的语义）→ 宿主拼命令行。 */
-	#buildArgv(input, taskId) {
+	#buildArgv(input, taskId, acceptanceFeedbackText) {
 		const resolved = this.#thinkingSuffixes.get(taskId);
 		const thinkingLevel = this.#thinkingSuffixes.has(taskId) ? resolved : input.thinkingLevel ?? void 0;
 		const request = {
@@ -5777,7 +5909,8 @@ var TaskEngine = class {
 			allowScripts: input.allowScripts,
 			isolation: input.isolation,
 			blackboard: input.blackboard,
-			...input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {}
+			...input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {},
+			...acceptanceFeedbackText ? { acceptanceFeedback: acceptanceFeedbackText } : {}
 		};
 		return this.#host.buildArgv(request);
 	}
@@ -5903,13 +6036,93 @@ var TaskEngine = class {
 		return childEnvFor(process.env, taskId, input.blackboard === true ? board : void 0, this.#storage?.steerPath(taskId), this.#astEdit?.enabled === true ? {
 			maxFiles: this.#astEdit.maxFiles,
 			maxCharsPerFile: this.#astEdit.maxCharsPerFile
-		} : void 0);
+		} : void 0, this.#writeGate);
 	}
 	/**
-	* 盯住已经起好的孩子：超时 / 卡住 / 收四样 / 定终态。
+	* 盯住任务直到终态：跑孩子 → 成功且有 verify 时父方实跑验收 → 失败按 maxRounds 自动返工
+	* （同 taskId / 同 worktree / 同 doneWhen，user message 带失败反馈块）→ 定终态。
 	* 不返回结果：一次性宿主等的是 #awaitTerminal，最终结果由 #resultFromRecord 现算。
 	*/
 	async #pump(taskId, input, child) {
+		let rounds = 0;
+		let acceptance;
+		let currentChild = child;
+		let outcome = await this.#runAttempt(taskId, input, currentChild);
+		for (;;) {
+			const record = this.#registry.get(taskId);
+			if (!record || record.status !== "running") break;
+			if (outcome.failure || outcome.exitCode !== 0) break;
+			const checks = verifyChecksOf(input.doneWhen);
+			if (checks.length === 0) break;
+			const results = await this.#runVerifyChecks(record, checks);
+			acceptance = acceptanceReportOf(results, rounds);
+			if (acceptance.passed) break;
+			if (rounds >= this.#acceptanceMaxRounds) break;
+			const next = await this.#spawnReworkChild(taskId, input, acceptanceFeedback(results));
+			if (!next) break;
+			rounds += 1;
+			currentChild = next;
+			outcome = await this.#runAttempt(taskId, input, currentChild);
+		}
+		if (acceptance) await this.#registry.submit({
+			kind: "attach-acceptance",
+			id: taskId,
+			acceptance
+		});
+		const result = await this.#registry.submit({
+			kind: "resolve-exit",
+			id: taskId,
+			exitCode: outcome.exitCode,
+			detail: outcome.detail,
+			...outcome.failure ? { failure: outcome.failure } : {}
+		});
+		this.#notifyTerminal(result.record);
+		this.#evictAndPurge("runtime");
+	}
+	/** 父方在任务自己的工作目录跑 verify（worktree 隔离就在 worktree，否则项目根）；逐条记退出码与输出尾。 */
+	async #runVerifyChecks(record, checks) {
+		const cwd = record.isolation === "worktree" && record.worktree !== void 0 ? record.worktree.path : this.#repoRoot ?? process.cwd();
+		const results = [];
+		for (const check of checks) {
+			const command = check.verify ?? "";
+			let result;
+			try {
+				result = await this.#verifyRunner(command, {
+					cwd,
+					timeoutMs: DEFAULT_VERIFY_TIMEOUT_MS
+				});
+			} catch (error) {
+				result = {
+					exitCode: -1,
+					output: "",
+					error: error instanceof Error ? error.message : String(error)
+				};
+			}
+			results.push(acceptanceCheckOf(check, result));
+		}
+		return results;
+	}
+	/** 返工：同 taskId / 同 worktree / 同 doneWhen 再起一个孩子；起不来返回 undefined。 */
+	async #spawnReworkChild(taskId, input, feedback) {
+		if (this.#teardown) return void 0;
+		await this.#acquireLaunchSlot();
+		try {
+			if (this.#teardown) return void 0;
+			const record = this.#registry.get(taskId);
+			if (!record || record.status !== "running") return void 0;
+			const worktree = record.worktree ? { path: record.worktree.path } : void 0;
+			if (input.isolation === "worktree" && worktree === void 0) return void 0;
+			const child = this.#spawnChild(input, taskId, worktree, feedback);
+			this.#children.set(taskId, child);
+			return child;
+		} catch {
+			return;
+		} finally {
+			this.#releaseLaunchSlot();
+		}
+	}
+	/** 盯住已起好的一个孩子：超时 / 卡住 / 收四样 / 附报告与产出，返回这次尝试的结果给验收环节。 */
+	async #runAttempt(taskId, input, child) {
 		const timeoutMs = typeof input.timeoutMs === "number" && input.timeoutMs > 0 ? input.timeoutMs : void 0;
 		const timer = timeoutMs ? setTimeout(() => {
 			this.stop(taskId, `timeout after ${timeoutMs}ms`).catch(() => {});
@@ -6044,15 +6257,11 @@ var TaskEngine = class {
 			truncated: outputTruncated
 		});
 		if (this.#hostMode === "one-shot") this.#finalTexts.set(taskId, finalText);
-		const result = await this.#registry.submit({
-			kind: "resolve-exit",
-			id: taskId,
+		return {
 			exitCode,
-			detail: exitDetail(exitCode, stderrTail),
-			...failure ? { failure } : {}
-		});
-		this.#notifyTerminal(result.record);
-		this.#evictAndPurge("runtime");
+			failure,
+			detail: exitDetail(exitCode, stderrTail)
+		};
 	}
 	#resultFromRecord(taskId, input, record, text) {
 		const startedAt = record.startedAt ?? 0;
@@ -6082,6 +6291,7 @@ var TaskEngine = class {
 			deliveryPartial: record.deliveryPartial,
 			verifyPartial: record.verifyPartial,
 			...record.doneWhenChecks ? { doneWhenChecks: record.doneWhenChecks } : {},
+			...record.acceptance ? { acceptance: record.acceptance } : {},
 			...record.whyCoverage ? { whyCoverage: record.whyCoverage } : {},
 			...record.whyDupCriteria ? { whyDupCriteria: record.whyDupCriteria } : {},
 			...record.whyUnverifiedCommands ? { whyUnverifiedCommands: record.whyUnverifiedCommands } : {},
@@ -6359,6 +6569,7 @@ var NotificationCenter = class {
 				...next.budgetExhausted ? { budgetExhausted: true } : {},
 				...next.thinking ? { thinking: next.thinking } : {},
 				...next.doneWhenChecks ? { doneWhenChecks: next.doneWhenChecks } : {},
+				...next.acceptance ? { acceptance: next.acceptance } : {},
 				...next.whyCoverage ? { whyCoverage: next.whyCoverage } : {},
 				...next.whyDupCriteria && next.whyDupCriteria.length > 0 ? { dupCriteria: next.whyDupCriteria } : {},
 				...next.whyUnverifiedCommands && next.whyUnverifiedCommands.length > 0 ? { whyUnverifiedCommands: next.whyUnverifiedCommands } : {}
@@ -6677,6 +6888,25 @@ var TaskRegistry = class {
 					this.#emit(next.record, current);
 				}
 				return next;
+			}
+			case "attach-acceptance": {
+				const current = this.#require(command.id);
+				if (isTerminal(current.status)) return {
+					record: current,
+					fromStatus: current.status,
+					changed: false
+				};
+				const next = {
+					...current,
+					acceptance: command.acceptance
+				};
+				this.#records.set(command.id, next);
+				this.#emit(next, current);
+				return {
+					record: next,
+					fromStatus: current.status,
+					changed: true
+				};
 			}
 			case "attach-output": {
 				const current = this.#require(command.id);
@@ -7430,6 +7660,7 @@ function piChildHost(options = {}) {
 			why: request.why,
 			playbook: request.playbook,
 			doneWhen: request.doneWhen,
+			acceptanceFeedback: request.acceptanceFeedback,
 			model: request.model,
 			thinkingLevel: request.thinkingLevel,
 			readOnly: request.readOnly,
@@ -7930,6 +8161,79 @@ function attachTuiSurface(opts) {
 		} catch {}
 	};
 }
+/** 语法坏了没有：重新 parse，有 ERROR 节点就是坏（不看措辞）。 */
+function hasSyntaxError(text, lang) {
+	return parse(lang, text).root().findAll({ rule: { kind: "ERROR" } }).length > 0;
+}
+function isWriteTool(toolName) {
+	return toolName === "edit" || toolName === "write";
+}
+/** tool_call：按 toolCallId 记下 edit/write 目标文件的改前内容。 */
+function rememberWriteCall(state, event, cwd) {
+	if (typeof event.toolCallId !== "string" || event.toolCallId === "") return;
+	if (!isWriteTool(event.toolName)) return;
+	const input = event.input;
+	if (input === null || typeof input !== "object" || Array.isArray(input)) return;
+	const rawPath = input.path;
+	if (typeof rawPath !== "string" || rawPath === "") return;
+	const absPath = resolve(cwd, rawPath);
+	let before;
+	try {
+		before = readFileSync(absPath, "utf8");
+	} catch (error) {
+		if (error.code === "ENOENT") before = null;
+		else return;
+	}
+	state.set(event.toolCallId, {
+		path: rawPath,
+		absPath,
+		before
+	});
+}
+/**
+* tool_result：成功的 edit/write 之后检查写出的文件。
+* 坏语法 ⇒ 回滚该文件，返回替换用的 tool_result 覆盖（isError=true）。
+* 其他情况返回 undefined（保持原结果）。返回里不含 structuredContent —— pi 按它自己的
+* 契约「只换 content 不带 structuredContent 就丢 structuredContent」，不留旧残留。
+*/
+function checkWriteResult(state, event, fs = {}) {
+	if (typeof event.toolCallId !== "string") return void 0;
+	const pending = state.get(event.toolCallId);
+	if (pending === void 0) return void 0;
+	state.delete(event.toolCallId);
+	if (!isWriteTool(event.toolName)) return void 0;
+	if (event.isError === true) return void 0;
+	const lang = langOfPath(pending.absPath);
+	if (lang === void 0) return void 0;
+	const read = fs.readFile === void 0 ? (absPath) => readFileSync(absPath, "utf8") : fs.readFile;
+	let text;
+	try {
+		text = read(pending.absPath);
+	} catch {
+		return;
+	}
+	if (!hasSyntaxError(text, lang)) return void 0;
+	const base = `写后语法校验失败：${pending.path} 解析出错，已回滚这次写入；请重读该文件后重试`;
+	try {
+		if (pending.before === null) (fs.removeFile === void 0 ? (absPath) => rmSync(absPath, { force: true }) : fs.removeFile)(pending.absPath);
+		else (fs.writeFile === void 0 ? (absPath, value) => writeFileSync(absPath, value, "utf8") : fs.writeFile)(pending.absPath, pending.before);
+	} catch (error) {
+		return {
+			content: [{
+				type: "text",
+				text: `${base}（但回滚失败：${error.message}）`
+			}],
+			isError: true
+		};
+	}
+	return {
+		content: [{
+			type: "text",
+			text: base
+		}],
+		isError: true
+	};
+}
 // src/index.ts
 /** ctx.mode → 核心层的宿主模式。tui 与 rpc 同属长驻；人看面另挂 src/tui.ts。 */
 function toHostMode(mode) {
@@ -8166,6 +8470,9 @@ function piDispatchEntry(pi) {
 	try {
 		if (depth > 0) pi.on("cache_warming_decision", () => cacheWarmingDecision(depth));
 	} catch {}
+	try {
+		if (depth > 0) registerWriteGate(pi);
+	} catch {}
 	pi.on("session_start", (_event, ctx) => {
 		cleanup?.();
 		engine?.shutdown();
@@ -8225,6 +8532,8 @@ function startSession(pi, ctx) {
 			maxFiles: engineConfig.astEditMaxFiles ?? 1e3,
 			maxCharsPerFile: engineConfig.astEditMaxCharsPerFile ?? 2e5
 		},
+		writeGate: engineConfig.writeGateEnabled ?? true,
+		acceptanceMaxRounds: engineConfig.acceptanceMaxRounds ?? 1,
 		registry: new TaskRegistry(),
 		storage,
 		hostMode: toHostMode(ctx.mode),
@@ -8388,6 +8697,7 @@ function deliver(pi, notifications) {
 				n.steers ? steerHint(n.steers) : "",
 				n.budgetExhausted ? "｜预算到点（降级交付）" : "",
 				n.doneWhenChecks ? doneWhenHint(n.doneWhenChecks) : "",
+				n.acceptance ? acceptanceHint(n.acceptance) : "",
 				n.whyCoverage ? whyCoverageHint(n.whyCoverage) : "",
 				n.dupCriteria && n.dupCriteria.length > 0 ? dupCriteriaHint(n.dupCriteria) : "",
 				n.whyUnverifiedCommands && n.whyUnverifiedCommands.length > 0 ? whyUnverifiedHint(n.whyUnverifiedCommands) : "",
@@ -8500,7 +8810,9 @@ const CONFIG_CODE_DEFAULTS = {
 	"read.contextLines": 20,
 	"astEdit.enabled": false,
 	"astEdit.maxFiles": AST_EDIT_DEFAULT_MAX_FILES,
-	"astEdit.maxCharsPerFile": AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE
+	"astEdit.maxCharsPerFile": AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE,
+	"writeGate.enabled": true,
+	"acceptance.maxRounds": 1
 };
 /**
 * 读配置：全局 <存储根>/config.json + 项目桶 <存储根>/<桶>/config.json。
@@ -8622,6 +8934,7 @@ function registerTools(pi, current, projectRoot, hostMode, config) {
 				playbook: r.playbook,
 				...r.doneWhen && r.doneWhen.length > 0 ? { doneWhen: r.doneWhen } : {},
 				...r.doneWhenChecks ? { doneWhenChecks: r.doneWhenChecks } : {},
+				...r.acceptance ? { acceptance: r.acceptance } : {},
 				...r.whyCoverage ? { whyCoverage: r.whyCoverage } : {},
 				...r.whyDupCriteria && r.whyDupCriteria.length > 0 ? { whyDupCriteria: r.whyDupCriteria } : {},
 				...r.whyUnverifiedCommands && r.whyUnverifiedCommands.length > 0 ? { whyUnverifiedCommands: r.whyUnverifiedCommands } : {},
@@ -8920,6 +9233,24 @@ function registerSteerInbox(pi, cursor) {
 	}
 	return off;
 }
+/** 父方验收的提示（一行）：过没过、几项检查、返工几轮。 */
+function acceptanceHint(acceptance) {
+	const failed = acceptance.checks.filter((check) => !checkPassed(check)).length;
+	if (acceptance.passed) return `｜父方验收 通过（${acceptance.checks.length} 项，返工 ${acceptance.rounds} 轮）`;
+	return `｜父方验收 未通过（${failed}/${acceptance.checks.length} 项失败，返工 ${acceptance.rounds} 轮）`;
+}
+/**
+* 孩子的写后语法校验门：edit/write 成功后 parse 目标文件，坏语法就回滚并把 tool_result
+* 改写成错误。只有孩子进程（depth>0）且 env 带开关（父方 config writeGate.enabled）才挂。
+*/
+function registerWriteGate(pi) {
+	if (process.env["PI_DISPATCH_WRITE_GATE"] !== "1") return;
+	const pending = /* @__PURE__ */ new Map();
+	pi.on("tool_call", (event) => {
+		rememberWriteCall(pending, event, process.cwd());
+	});
+	pi.on("tool_result", (event) => checkWriteResult(pending, event));
+}
 /** 孩子的 ast_edit：只有父方在 config 的 astEdit 段开了（env 带开关）才注册。 */
 const astEditSessions = /* @__PURE__ */ new WeakMap();
 function registerAstEditTool(pi) {
@@ -9035,4 +9366,4 @@ function safe(fn) {
 		return;
 	}
 }
-export { READ_DEFAULT_CONTEXT_LINES, READ_DEFAULT_MAX_CHARS, anchoredRead, piDispatchEntry as default, deliver, doneWhenHint, dupCriteriaHint, excerptDeliverable, isGitRepoAt, lineHash, registerSteerCommand, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode, whyCoverageHint, whyUnverifiedHint };
+export { READ_DEFAULT_CONTEXT_LINES, READ_DEFAULT_MAX_CHARS, acceptanceHint, anchoredRead, piDispatchEntry as default, deliver, doneWhenHint, dupCriteriaHint, excerptDeliverable, isGitRepoAt, lineHash, registerSteerCommand, registerWriteGate, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode, whyCoverageHint, whyUnverifiedHint };

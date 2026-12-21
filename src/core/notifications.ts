@@ -1,3 +1,4 @@
+import type { AcceptanceReport } from "./acceptance.ts";
 import type { ClaimCoverage, Deliverable, DoneWhenReport, WhyCoverage } from "./delivery-types.ts";
 import type { TaskRegistry } from "./registry.ts";
 import { tallySteers, type SteerTally } from "./steer.ts";
@@ -41,6 +42,8 @@ export interface TaskNotification {
   thinking?: ThinkingReceipt;
   /** 验收标准的核验报告（只在给了验收标准时出现） */
   doneWhenChecks?: DoneWhenReport;
+  /** 父方验收实跑报告（只在有带 verify 的 doneWhen 时出现） */
+  acceptance?: AcceptanceReport;
   /** why 覆盖判定的事实（只在给了 why 时出现）：父方问了几个、孩子答了几条 */
   whyCoverage?: WhyCoverage;
   /** 受理时记下的「判据重复」（既在 why 又在 doneWhen） */
@@ -107,6 +110,7 @@ export class NotificationCenter {
         ...(next.budgetExhausted ? { budgetExhausted: true as const } : {}),
         ...(next.thinking ? { thinking: next.thinking } : {}),
         ...(next.doneWhenChecks ? { doneWhenChecks: next.doneWhenChecks } : {}),
+        ...(next.acceptance ? { acceptance: next.acceptance } : {}),
         ...(next.whyCoverage ? { whyCoverage: next.whyCoverage } : {}),
         ...(next.whyDupCriteria && next.whyDupCriteria.length > 0
           ? { dupCriteria: next.whyDupCriteria }

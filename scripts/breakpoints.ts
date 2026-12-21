@@ -4088,6 +4088,9 @@ const CASES: Breakpoint[] = [
       "    options.doneWhen && options.doneWhen.length > 0\n" +
       '      ? `<pi-dispatch-done-when>\\n${DONE_WHEN_BLOCK_HEADER}\\n${options.doneWhen.map((check) => `- ${escapeXmlText(doneWhenLine(check))}`).join("\\n")}\\n</pi-dispatch-done-when>`\n' +
       '      : "",\n' +
+      "    options.acceptanceFeedback\n" +
+      "      ? `<pi-dispatch-acceptance-feedback>\\n父方验收未通过（上一轮）：下面这些 verify 命令失败，请修复后重新交付。\\n${escapeXmlText(options.acceptanceFeedback)}\\n</pi-dispatch-acceptance-feedback>`\n" +
+      '      : "",\n' +
       '    options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : "",',
     to:
       "    options.task,\n" +
@@ -4097,6 +4100,9 @@ const CASES: Breakpoint[] = [
       '      : "",\n' +
       "    options.doneWhen && options.doneWhen.length > 0\n" +
       '      ? `<pi-dispatch-done-when>\\n${DONE_WHEN_BLOCK_HEADER}\\n${options.doneWhen.map((check) => `- ${escapeXmlText(doneWhenLine(check))}`).join("\\n")}\\n</pi-dispatch-done-when>`\n' +
+      '      : "",\n' +
+      "    options.acceptanceFeedback\n" +
+      "      ? `<pi-dispatch-acceptance-feedback>\\n父方验收未通过（上一轮）：下面这些 verify 命令失败，请修复后重新交付。\\n${escapeXmlText(options.acceptanceFeedback)}\\n</pi-dispatch-acceptance-feedback>`\n" +
       '      : "",',
     test: "test/child.test.ts",
     red: "拼命令：user message 的顺序是 任务 → why → 隔离契约",
@@ -7460,6 +7466,89 @@ const CASES: Breakpoint[] = [
     test: "test/ast-edit-tool.test.ts",
     red: "ast_edit：samplePairs 按变化块配对、最多 2 条；clipSampleLine 160 字符边界",
     why: "恰好 160 字符也被截断加 … ⇒ 边界少一个字、示例内容失真",
+  },
+  // ── 写后语法校验门（孩子侧）─────────────────────────────────────────────
+  {
+    feature: "write-gate：坏语法回滚并改写 tool_result 为错误",
+    file: "src/write-gate/gate.ts",
+    from: "  if (!hasSyntaxError(text, lang)) return undefined;",
+    to: "  if (true) return undefined;",
+    test: "test/write-gate.test.ts",
+    red: "write-gate：坏语法被回滚并改写成错误（structuredContent 不带残留）",
+    why: "不拦坏语法 ⇒ 写坏的源文件留在盘上，下一轮才炸",
+  },
+  {
+    feature: "write-gate：改前文件不存在 ⇒ 回滚删除新文件",
+    file: "src/write-gate/gate.ts",
+    from: "    if (pending.before === null) {",
+    to: "    if (false) {",
+    test: "test/write-gate.test.ts",
+    red: "write-gate：改前文件不存在 ⇒ 回滚 = 删除新文件",
+    why: "新建的坏文件不删 ⇒ 回滚失败留下垃圾文件",
+  },
+  {
+    feature: "write-gate：env 开关控制挂不挂 handler",
+    file: "src/index.ts",
+    from: '  if (process.env[WRITE_GATE_ENV] !== "1") return;',
+    to: "  if (false) return;",
+    test: "test/write-gate.test.ts",
+    red: "write-gate：registerWriteGate 只在 env 开关为 1 时挂 handler，事件流 tool_call→tool_result 回滚",
+    why: "config 关了写门仍挂 handler ⇒ 开关失效",
+  },
+  // ── 验收返工闭环（父方引擎）─────────────────────────────────────────────
+  {
+    feature: "验收：成功终态后父方实跑 verify 命令",
+    file: "src/core/engine.ts",
+    from: "      const checks = verifyChecksOf(input.doneWhen);",
+    to: "      const checks: DoneWhenCheck[] = [];",
+    test: "test/acceptance.test.ts",
+    red: "验收：verify 全过 ⇒ 无返工，acceptance.passed=true / rounds=0；cwd=项目根",
+    why: "不跑父方验收 ⇒ acceptance 永远不出现，失败交付没人拦",
+  },
+  {
+    feature: "验收：失败自动返工带上失败反馈",
+    file: "src/core/engine.ts",
+    from: "      const next = await this.#spawnReworkChild(taskId, input, acceptanceFeedback(results));",
+    to: '      const next = await this.#spawnReworkChild(taskId, input, "");',
+    test: "test/acceptance.test.ts",
+    red: "验收：verify 失败 ⇒ 起第二个孩子，prompt 带失败输出；返工成功 ⇒ succeeded + rounds=1",
+    why: "返工不带失败输出 ⇒ 孩子不知道修什么，白跑一轮",
+  },
+  {
+    feature: "验收：maxRounds 上限（轮数用完就停）",
+    file: "src/core/engine.ts",
+    from: "      if (rounds >= this.#acceptanceMaxRounds) break;",
+    to: "      if (rounds > this.#acceptanceMaxRounds) break;",
+    test: "test/acceptance.test.ts",
+    red: "验收：超 maxRounds ⇒ 停（默认 1 轮返工），passed=false；通知能看出未过",
+    why: "边界错一格 ⇒ 多返工一轮（maxRounds=1 起了 3 个孩子）",
+  },
+  {
+    feature: "验收：超时不算通过（checkPassed）",
+    file: "src/core/acceptance.ts",
+    from: "  return check.exitCode === 0 && check.timedOut !== true;",
+    to: "  return check.exitCode === 0;",
+    test: "test/acceptance.test.ts",
+    red: "验收纯函数：checkPassed / acceptanceCheckOf / acceptanceReportOf 口径",
+    why: "超时（exitCode=-1 或带 timedOut）被当通过 ⇒ 验收形同虚设",
+  },
+  {
+    feature: "config：acceptance 小节坏值校验 fail-closed",
+    file: "src/core/config.ts",
+    from: "  if (raw.acceptance !== undefined) {",
+    to: "  if (false && raw.acceptance !== undefined) {",
+    test: "test/config.test.ts",
+    red: "config：writeGate / acceptance 坏值 fail-closed（每条单独一份配置）",
+    why: "跳过 acceptance 校验 ⇒ 越界 maxRounds 悄悄进引擎",
+  },
+  {
+    feature: "config：writeGate 小节坏值校验 fail-closed",
+    file: "src/core/config.ts",
+    from: "  if (raw.writeGate !== undefined) {",
+    to: "  if (false && raw.writeGate !== undefined) {",
+    test: "test/config.test.ts",
+    red: "config：writeGate / acceptance 坏值 fail-closed（每条单独一份配置）",
+    why: "跳过 writeGate 校验 ⇒ 坏类型开关悄悄进引擎",
   },
 ];
 

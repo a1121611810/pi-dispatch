@@ -105,6 +105,10 @@ const BOUNDED_RULES = {
 	"astEdit.maxCharsPerFile": {
 		min: 1,
 		max: MAX_AST_EDIT_CHARS_PER_FILE
+	},
+	"acceptance.maxRounds": {
+		min: 0,
+		max: 3
 	}
 };
 const PLAYBOOK_FIELDS = ["maxEntries", "maxChars"];
@@ -114,6 +118,8 @@ const AST_EDIT_FIELDS = [
 	"maxFiles",
 	"maxCharsPerFile"
 ];
+const WRITE_GATE_FIELDS = ["enabled"];
+const ACCEPTANCE_FIELDS = ["maxRounds"];
 function describePath(path) {
 	return path.file;
 }
@@ -157,6 +163,25 @@ function validateBoundedSection(raw, section, names, errors, path) {
 		const error = checkBounded(observed, `${section}.${name}`, path);
 		if (error !== void 0) errors.push({
 			field: `${section}.${name}`,
+			message: error
+		});
+	}
+}
+/** writeGate 小节：enabled 是布尔。 */
+function validateWriteGateSection(raw, errors, path) {
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+		errors.push({
+			field: "writeGate",
+			message: `invalid config writeGate: non-object; expected object; file ${describePath(path)}`
+		});
+		return;
+	}
+	const value = raw;
+	validateObject(value, "writeGate", WRITE_GATE_FIELDS, errors, path);
+	if (value.enabled !== void 0) {
+		const error = checkBoolean(value.enabled, "writeGate.enabled", path);
+		if (error !== void 0) errors.push({
+			field: "writeGate.enabled",
 			message: error
 		});
 	}
@@ -233,7 +258,9 @@ function validate(raw, path) {
 		"defaults",
 		"playbook",
 		"read",
-		"astEdit"
+		"astEdit",
+		"writeGate",
+		"acceptance"
 	], errors, path);
 	if (raw.version !== 1) errors.push({
 		field: "version",
@@ -339,6 +366,8 @@ function validate(raw, path) {
 	if (raw.playbook !== void 0) validateBoundedSection(raw.playbook, "playbook", PLAYBOOK_FIELDS, errors, path);
 	if (raw.read !== void 0) validateBoundedSection(raw.read, "read", READ_FIELDS, errors, path);
 	if (raw.astEdit !== void 0) validateAstEditSection(raw.astEdit, errors, path);
+	if (raw.writeGate !== void 0) validateWriteGateSection(raw.writeGate, errors, path);
+	if (raw.acceptance !== void 0) validateBoundedSection(raw.acceptance, "acceptance", ACCEPTANCE_FIELDS, errors, path);
 	return errors;
 }
 function mergeConfigs(globalConfig, projectConfig) {
@@ -370,13 +399,23 @@ function mergeConfigs(globalConfig, projectConfig) {
 		...globalConfig.astEdit,
 		...projectConfig.astEdit
 	} : void 0;
+	const writeGate = globalConfig.writeGate !== void 0 || projectConfig.writeGate !== void 0 ? {
+		...globalConfig.writeGate,
+		...projectConfig.writeGate
+	} : void 0;
+	const acceptance = globalConfig.acceptance !== void 0 || projectConfig.acceptance !== void 0 ? {
+		...globalConfig.acceptance,
+		...projectConfig.acceptance
+	} : void 0;
 	return {
 		version: 1,
 		...engine !== void 0 ? { engine } : {},
 		...defaults !== void 0 ? { defaults } : {},
 		...playbook !== void 0 ? { playbook } : {},
 		...read !== void 0 ? { read } : {},
-		...astEdit !== void 0 ? { astEdit } : {}
+		...astEdit !== void 0 ? { astEdit } : {},
+		...writeGate !== void 0 ? { writeGate } : {},
+		...acceptance !== void 0 ? { acceptance } : {}
 	};
 }
 function resolveConfig(config) {
@@ -401,7 +440,9 @@ function resolveConfig(config) {
 		...config.read?.contextLines !== void 0 ? { readContextLines: config.read.contextLines } : {},
 		...config.astEdit?.enabled !== void 0 ? { astEditEnabled: config.astEdit.enabled } : {},
 		...config.astEdit?.maxFiles !== void 0 ? { astEditMaxFiles: config.astEdit.maxFiles } : {},
-		...config.astEdit?.maxCharsPerFile !== void 0 ? { astEditMaxCharsPerFile: config.astEdit.maxCharsPerFile } : {}
+		...config.astEdit?.maxCharsPerFile !== void 0 ? { astEditMaxCharsPerFile: config.astEdit.maxCharsPerFile } : {},
+		...config.writeGate?.enabled !== void 0 ? { writeGateEnabled: config.writeGate.enabled } : {},
+		...config.acceptance?.maxRounds !== void 0 ? { acceptanceMaxRounds: config.acceptance.maxRounds } : {}
 	};
 }
 function parseConfig(text, fileName) {

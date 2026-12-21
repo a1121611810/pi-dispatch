@@ -96,6 +96,11 @@ export type TaskCommand =
       steers: NonNullable<TaskRecord["steers"]>;
       reportStale?: boolean;
     }
+  | {
+      kind: "attach-acceptance";
+      id: string;
+      acceptance: NonNullable<TaskRecord["acceptance"]>;
+    }
   | { kind: "attach-output"; id: string; outputPath: string; truncated?: boolean }
   | {
       kind: "attach-budget";
@@ -403,6 +408,15 @@ export class TaskRegistry {
           this.#emit(next.record, current);
         }
         return next;
+      }
+      case "attach-acceptance": {
+        const current = this.#require(command.id);
+        if (isTerminal(current.status))
+          return { record: current, fromStatus: current.status, changed: false };
+        const next: TaskRecord = { ...current, acceptance: command.acceptance };
+        this.#records.set(command.id, next);
+        this.#emit(next, current);
+        return { record: next, fromStatus: current.status, changed: true };
       }
       case "attach-output": {
         // 产出路径挂记录：任务链的「产出」锚点；终态上的迟到写入静默丢弃

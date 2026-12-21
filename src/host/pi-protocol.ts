@@ -115,6 +115,8 @@ export interface BuildArgvOptions {
   playbook?: string;
   /** 验收标准（逐条判据 + 可选的验证命令）。给了就在 user message 里加验收标准块。 */
   doneWhen?: readonly DoneWhenCheck[];
+  /** 父方验收失败反馈（返工轮）。给了就在 user message 里加失败反馈块。 */
+  acceptanceFeedback?: string;
   /** 会话当前模型（调用没给时的回落）。 */
   sessionModel?: string;
   /** pi 版本——--no-mcp 只在 1.1.0 之后有。 */

@@ -54,6 +54,7 @@ export function piChildHost(options: PiHostOptions = {}): ChildHost {
         why: request.why,
         playbook: request.playbook,
         doneWhen: request.doneWhen,
+        acceptanceFeedback: request.acceptanceFeedback,
         model: request.model,
         thinkingLevel: request.thinkingLevel,
         readOnly: request.readOnly,

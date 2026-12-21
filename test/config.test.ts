@@ -8,6 +8,7 @@ import { DEFAULT_STALL_MS } from "../src/core/activity.ts";
 import { DEFAULT_HARD_FACTOR, DEFAULT_HARD_GRACE_MS } from "../src/core/budget.ts";
 import type { DispatchConfig, LoadResult } from "../src/core/config.ts";
 import {
+  MAX_ACCEPTANCE_ROUNDS,
   MAX_AST_EDIT_CHARS_PER_FILE,
   MAX_AST_EDIT_FILES,
   MAX_CONFIG_BYTES,
@@ -791,5 +792,76 @@ test("config：astEdit 段合法值全收（只开 enabled 也合 schema）", ()
   if (full.ok) {
     assert.equal(resolveConfig(full.value).astEditMaxFiles, 10);
     assert.equal(resolveConfig(full.value).astEditMaxCharsPerFile, 1024);
+  }
+});
+
+test("config：writeGate / acceptance 段合法值解析合并并进 resolved（0 与上限 3 合法）", () => {
+  const merged = mergeConfigs(
+    { version: 1, writeGate: { enabled: true }, acceptance: { maxRounds: 2 } },
+    { version: 1, writeGate: { enabled: false } },
+  );
+  assert.ok(merged);
+  const resolved = resolveConfig(merged);
+  assert.equal(resolved.writeGateEnabled, false, "项目桶覆盖全局");
+  assert.equal(resolved.acceptanceMaxRounds, 2);
+  const range = parse({ version: 1, acceptance: { maxRounds: 0 }, writeGate: { enabled: true } });
+  assert.equal(range.ok, true);
+  if (range.ok) {
+    assert.equal(resolveConfig(range.value).acceptanceMaxRounds, 0, "0 合法（只验收不返工）");
+    assert.equal(resolveConfig(range.value).writeGateEnabled, true);
+  }
+  const max = parse({ version: 1, acceptance: { maxRounds: MAX_ACCEPTANCE_ROUNDS } });
+  assert.equal(max.ok, true, "上限 3 合法");
+});
+
+test("config：writeGate / acceptance 坏值 fail-closed（每条单独一份配置）", () => {
+  const cases: Array<{ name: string; config: unknown; field: string }> = [
+    { name: "writeGate 非对象", config: { version: 1, writeGate: "on" }, field: "writeGate" },
+    {
+      name: "writeGate 未知字段",
+      config: { version: 1, writeGate: { enabled: true, extra: 1 } },
+      field: "writeGate.extra",
+    },
+    {
+      name: "writeGate.enabled 非布尔",
+      config: { version: 1, writeGate: { enabled: "yes" } },
+      field: "writeGate.enabled",
+    },
+    { name: "acceptance 非对象", config: { version: 1, acceptance: [] }, field: "acceptance" },
+    {
+      name: "acceptance 未知字段",
+      config: { version: 1, acceptance: { maxRounds: 1, extra: 2 } },
+      field: "acceptance.extra",
+    },
+    {
+      name: "acceptance.maxRounds -1",
+      config: { version: 1, acceptance: { maxRounds: -1 } },
+      field: "acceptance.maxRounds",
+    },
+    {
+      name: "acceptance.maxRounds 超上限",
+      config: { version: 1, acceptance: { maxRounds: MAX_ACCEPTANCE_ROUNDS + 1 } },
+      field: "acceptance.maxRounds",
+    },
+    {
+      name: "acceptance.maxRounds 小数",
+      config: { version: 1, acceptance: { maxRounds: 1.5 } },
+      field: "acceptance.maxRounds",
+    },
+    {
+      name: "acceptance.maxRounds 字符串",
+      config: { version: 1, acceptance: { maxRounds: "1" } },
+      field: "acceptance.maxRounds",
+    },
+  ];
+  for (const c of cases) {
+    const result = parse(c.config);
+    assert.equal(result.ok, false, c.name);
+    if (!result.ok) {
+      assert.ok(
+        result.errors.some((e) => e.field === c.field),
+        `${c.name} ⇒ 期望 field ${c.field}，实际 ${JSON.stringify(result.errors)}`,
+      );
+    }
   }
 });

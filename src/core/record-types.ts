@@ -2,6 +2,7 @@
 //
 // 它是**最上层**：import 其它领域，不被其它领域 import（装反了就成环）。
 
+import type { AcceptanceReport } from "./acceptance.ts";
 import type { BudgetReceipt } from "./budget-types.ts";
 import type { CacheObservation } from "./cache-metrics.ts";
 import type {
@@ -106,6 +107,8 @@ export interface TaskRecord {
   doneWhen?: DoneWhenCheck[];
   /** 验收标准的核验报告（终态时按真实收据算；只在给了验收标准时出现） */
   doneWhenChecks?: DoneWhenReport;
+  /** 父方验收的实跑报告（孩子成功后父方自己跑 verify 命令；只在有带 verify 的 doneWhen 时出现） */
+  acceptance?: AcceptanceReport;
   /**
    * why 覆盖判定的事实（终态时算）：父方按行问了几个、孩子按行答了几条、
    * 没答的是第几条。没给 why 时不出现——没有可对质的面，不造 0/0 的假结论。
@@ -172,6 +175,8 @@ export interface DispatchResult {
   thinking?: ThinkingReceipt;
   /** 验收标准的核验报告（只在给了验收标准时带出） */
   doneWhenChecks?: DoneWhenReport;
+  /** 父方验收的实跑报告（只在有带 verify 的 doneWhen 时带出） */
+  acceptance?: AcceptanceReport;
   /** why 覆盖判定的事实（一次性宿主拿得到这一份；长驻宿主走终态通知） */
   whyCoverage?: WhyCoverage;
   /** 受理时记下的「判据重复」（既在 why 又在 doneWhen） */

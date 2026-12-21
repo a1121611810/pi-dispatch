@@ -74,6 +74,8 @@ test("ast 工具门禁：夹具——astEdit schema 多字段而代码默认没�
   assert.ok(defaults.has("astEdit.enabled"));
   assert.ok(defaults.has("astEdit.maxFiles"));
   assert.ok(defaults.has("astEdit.maxCharsPerFile"));
+  assert.ok(defaults.has("writeGate.enabled"), "writeGate 字段在 CONFIG_CODE_DEFAULTS 有落点");
+  assert.ok(defaults.has("acceptance.maxRounds"), "acceptance 字段在 CONFIG_CODE_DEFAULTS 有落点");
 
   const patchedConfig = configSource.replace(
     "readonly maxCharsPerFile?: number;",

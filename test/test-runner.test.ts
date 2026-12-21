@@ -133,6 +133,7 @@ test("测试环境：继承来的测试上下文与派发注入全套擦掉、lo
     PI_DISPATCH_BLACKBOARD_ID: "b-1",
     PI_DISPATCH_STEER_FILE: "/tmp/steer.jsonl",
     PI_DISPATCH_AST_EDIT: '{"maxFiles":10}',
+    PI_DISPATCH_WRITE_GATE: "1",
   });
   assert.deepEqual(env, {
     PATH: "/usr/bin",
@@ -148,6 +149,7 @@ test("测试环境：继承来的测试上下文与派发注入全套擦掉、lo
     "PI_DISPATCH_DEPTH",
     "PI_DISPATCH_STEER_FILE",
     "PI_DISPATCH_TASK_ID",
+    "PI_DISPATCH_WRITE_GATE",
   ]);
 
   // 不传 base 时读进程环境：擦口只有一个，不留旁路

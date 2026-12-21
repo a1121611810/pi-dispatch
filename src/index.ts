@@ -19,6 +19,11 @@ import {
 import { sessionReceiptsOf, turnReceiptsOf, type ToolEndFact } from "./audit/session-receipts.ts";
 import { NO_AUDITABLE_SURFACE_NOTE } from "./audit/verdict.ts";
 import { changelogTransformer } from "./changelog.ts";
+import {
+  DEFAULT_ACCEPTANCE_MAX_ROUNDS,
+  checkPassed,
+  type AcceptanceReport,
+} from "./core/acceptance.ts";
 import { BLACKBOARD_READ, BLACKBOARD_WRITE, BlackboardStore } from "./core/blackboard.ts";
 import { cacheWarmingDecision } from "./core/cache-warming.ts";
 import { CHILD_REPORT_TOOL_NAME } from "./core/child-contract.ts";
@@ -60,6 +65,13 @@ import {
   resolvePlaybookCap,
 } from "./playbook/refresh.ts";
 import { attachTuiSurface, currentOwner, runSteerCommand } from "./tui.ts";
+import {
+  DEFAULT_WRITE_GATE_ENABLED,
+  WRITE_GATE_ENV,
+  checkWriteResult,
+  rememberWriteCall,
+  type WriteGateState,
+} from "./write-gate/gate.ts";
 
 // pi 适配层：注册工具、装事件、投递通知。
 // 不写任何业务规则——业务规则全在 src/core/。
@@ -358,6 +370,12 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
   } catch {
     // 老版本 pi 不认识这个事件 ⇒ 不炸（不影响派发）
   }
+  // 写后语法校验门：孩子进程（depth>0）且父方开了 config writeGate（env 带开关）才挂。
+  try {
+    if (depth > 0) registerWriteGate(pi);
+  } catch {
+    // 老版本 pi 不认识 tool_call / tool_result 事件 ⇒ 不炸（不影响派发）
+  }
 
   // 注册必须发生在 session_start——factory 阶段 getActiveTools() 是 throw 的桩。
   pi.on("session_start", (_event, ctx) => {
@@ -452,6 +470,8 @@ export function startSession(
       maxFiles: engineConfig.astEditMaxFiles ?? AST_EDIT_DEFAULT_MAX_FILES,
       maxCharsPerFile: engineConfig.astEditMaxCharsPerFile ?? AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE,
     },
+    writeGate: engineConfig.writeGateEnabled ?? DEFAULT_WRITE_GATE_ENABLED,
+    acceptanceMaxRounds: engineConfig.acceptanceMaxRounds ?? DEFAULT_ACCEPTANCE_MAX_ROUNDS,
     registry: new TaskRegistry(),
     storage,
     hostMode: toHostMode(ctx.mode),
@@ -634,6 +654,8 @@ export function deliver(pi: ExtensionAPI, notifications: NotificationCenter): vo
           n.budgetExhausted ? "｜预算到点（降级交付）" : "",
           // 验收标准的核验结果：只报事实，父方自己决定怎么办。
           n.doneWhenChecks ? doneWhenHint(n.doneWhenChecks) : "",
+          // 父方验收（自己实跑 verify 命令）的结果：过没过、返工几轮。
+          n.acceptance ? acceptanceHint(n.acceptance) : "",
           // why 覆盖：父方问了几个、孩子答了几条；没答的点名第几条。
           n.whyCoverage ? whyCoverageHint(n.whyCoverage) : "",
           // 判据重复：既在 why 又在 doneWhen——只提醒，不拒单。
@@ -792,6 +814,8 @@ const CONFIG_CODE_DEFAULTS: Readonly<Record<string, unknown>> = {
   "astEdit.enabled": false,
   "astEdit.maxFiles": AST_EDIT_DEFAULT_MAX_FILES,
   "astEdit.maxCharsPerFile": AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE,
+  "writeGate.enabled": DEFAULT_WRITE_GATE_ENABLED,
+  "acceptance.maxRounds": DEFAULT_ACCEPTANCE_MAX_ROUNDS,
 };
 
 /**
@@ -943,6 +967,7 @@ function registerTools(
           playbook: r.playbook,
           ...(r.doneWhen && r.doneWhen.length > 0 ? { doneWhen: r.doneWhen } : {}),
           ...(r.doneWhenChecks ? { doneWhenChecks: r.doneWhenChecks } : {}),
+          ...(r.acceptance ? { acceptance: r.acceptance } : {}),
           ...(r.whyCoverage ? { whyCoverage: r.whyCoverage } : {}),
           ...(r.whyDupCriteria && r.whyDupCriteria.length > 0
             ? { whyDupCriteria: r.whyDupCriteria }
@@ -1254,6 +1279,28 @@ function registerSteerInbox(
     steerShutdownInstalled.add(pi);
   }
   return off;
+}
+
+/** 父方验收的提示（一行）：过没过、几项检查、返工几轮。 */
+export function acceptanceHint(acceptance: AcceptanceReport): string {
+  const failed = acceptance.checks.filter((check) => !checkPassed(check)).length;
+  if (acceptance.passed) {
+    return `｜父方验收 通过（${acceptance.checks.length} 项，返工 ${acceptance.rounds} 轮）`;
+  }
+  return `｜父方验收 未通过（${failed}/${acceptance.checks.length} 项失败，返工 ${acceptance.rounds} 轮）`;
+}
+
+/**
+ * 孩子的写后语法校验门：edit/write 成功后 parse 目标文件，坏语法就回滚并把 tool_result
+ * 改写成错误。只有孩子进程（depth>0）且 env 带开关（父方 config writeGate.enabled）才挂。
+ */
+export function registerWriteGate(pi: ExtensionAPI): void {
+  if (process.env[WRITE_GATE_ENV] !== "1") return;
+  const pending: WriteGateState = new Map();
+  pi.on("tool_call", (event) => {
+    rememberWriteCall(pending, event, process.cwd());
+  });
+  pi.on("tool_result", (event) => checkWriteResult(pending, event));
 }
 
 /** 孩子的 ast_edit：只有父方在 config 的 astEdit 段开了（env 带开关）才注册。 */

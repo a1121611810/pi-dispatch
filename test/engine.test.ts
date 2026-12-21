@@ -48,6 +48,7 @@ import { dirname, join } from "node:path";
 //     （默认谓词 `() => false` → `true` 不等价，已由「没注入 isGitRepo ⇒ 默认不许开隔离」杀掉。）
 import { test } from "node:test";
 
+import type { VerifyRunner } from "../src/core/acceptance.ts";
 import { BlackboardStore } from "../src/core/blackboard.ts";
 import { BUDGET_STEER_TEXT } from "../src/core/budget.ts";
 import type { ChildHandle } from "../src/core/child.ts";
@@ -156,6 +157,8 @@ function freshEngine(
     thinkingCatalog?: () => readonly ThinkingModelInfo[];
     now?: () => number;
     ownerProbes?: OwnerProbes;
+    verifyRunner?: VerifyRunner;
+    acceptanceMaxRounds?: number;
   } = {},
 ) {
   const registry = opts.registry ?? new TaskRegistry();
@@ -177,6 +180,9 @@ function freshEngine(
     thinkingCatalog: opts.thinkingCatalog,
     now: opts.now,
     ownerProbes: opts.ownerProbes,
+    // 既有用例只测「孩子收据比对」：父方验收用恒过的假 runner，不真跑 pnpm test
+    verifyRunner: opts.verifyRunner ?? (() => Promise.resolve({ exitCode: 0, output: "" })),
+    acceptanceMaxRounds: opts.acceptanceMaxRounds,
   });
   return { registry, engine };
 }
