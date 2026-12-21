@@ -1,6 +1,6 @@
 {
   "name": "@goodali/pi-dispatch",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "description": "Subagent dispatch for the pi coding agent: memory-sized seats, FIFO queue, stall detection, mid-run steering, worktree isolation, acceptance criteria, and a learned project playbook. Status and deliverable stay separate — claims are checked against the receipts the parent observed, not the child's summary.",
   "keywords": [
     "acceptance-criteria",

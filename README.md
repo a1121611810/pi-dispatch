@@ -42,7 +42,7 @@ pi install git:github.com/a1121611810/pi-dispatch
 Auditing needs neither: `npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex`
 runs straight from the package.
 
-The git form tracks `main`; append `@v0.9.1` to pin. The npm form takes `@0.9.1`.
+The git form tracks `main`; append `@v0.10.0` to pin. The npm form takes `@0.10.0`.
 
 Use the scoped name. `pi-dispatch` on npm is a different project by another author.
 

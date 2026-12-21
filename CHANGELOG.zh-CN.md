@@ -5,6 +5,16 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.10.0] - 2026-12-21
+
+### 新增
+
+- 显式配置文件：全局用 `~/.pi/dispatch/config.json`，项目用项目桶里的 `config.json`。项目值按字段覆盖全局值，嵌套对象也按字段合并；未知键与越界值会被拒绝，文件不存在就用内置默认值。坏配置采用失败关闭：`dispatch_task` 直接拒绝，不静默回退。
+- 可配项覆盖引擎限制（`stallMs`、`maxDepth`、`terminalKeep`、`archiveTtlDays`）、座位池比例（`reserveRatio`、`perSeatMinBytes`、`perSeatMaxRatio`）、派发默认值（`readOnly`、`projectContext`、`allowScripts`、`timeoutMs`、`usageBudget`）、playbook 上限（`maxEntries`、`maxChars`）和 `dispatch_read` 默认值（`maxChars`、`contextLines`）。`usageBudget` 不填就不设预算。
+- 新增 `pi-dispatch-config` 命令行工具，提供 `get`、`set`、`validate` 三个子命令。写入前先校验合并后的配置，先留一份 `.bak` 备份，再经同目录临时文件重命名替换，最后读回核对写入值；`version` 不能改，未知键会被拒绝。
+- 新增只读工具 `dispatch_config`，列出每个已配置字段的值以及来源（全局文件、项目文件或内置默认），配置非法时把错误一并列出。
+- `dispatch_playbook` 的 refresh 与 prune 现在按配置的 playbook 上限执行，playbook 命令行也读同一份配置。
+
 ## [0.9.1] - 2026-12-19
 
 ### 修复

@@ -43,7 +43,7 @@ pi install git:github.com/a1121611810/pi-dispatch
 只查日志的话不用装扩展：`npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex`
 直接跑。
 
-git 装法跟 `main` 走，末尾加 `@v0.9.1` 就钉住版本。npm 装法加 `@0.9.1`。
+git 装法跟 `main` 走，末尾加 `@v0.10.0` 就钉住版本。npm 装法加 `@0.10.0`。
 
 用带 scope 的名字。npm 上的裸名 `pi-dispatch` 是另一个作者的项目。
 

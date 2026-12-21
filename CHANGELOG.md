@@ -4,6 +4,16 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] - 2026-12-21
+
+### Added
+
+- Explicit config files: `~/.pi/dispatch/config.json` for global settings and a per-project `config.json` in the project's dispatch bucket. Project values override global values field by field, nested objects merge per field, unknown keys and out-of-range values are rejected, and a missing file means the built-in defaults. Invalid config fails closed: `dispatch_task` returns a rejection instead of silently falling back.
+- Configurable settings cover engine limits (`stallMs`, `maxDepth`, `terminalKeep`, `archiveTtlDays`), seat pool ratios (`reserveRatio`, `perSeatMinBytes`, `perSeatMaxRatio`), dispatch defaults (`readOnly`, `projectContext`, `allowScripts`, `timeoutMs`, `usageBudget`), playbook caps (`maxEntries`, `maxChars`), and `dispatch_read` defaults (`maxChars`, `contextLines`). No budget is set unless you put a `usageBudget` in the config.
+- A `pi-dispatch-config` command-line tool with `get`, `set` and `validate` subcommands. Writes check the merged config first, keep a `.bak` copy, replace the file through a temp file and rename, and read it back to verify the value; `version` cannot be changed and unknown keys are rejected.
+- A read-only `dispatch_config` tool that lists each configured field, its value, and whether it came from the global file, the project file, or a built-in default, and prints config errors when the configuration is invalid.
+- `dispatch_playbook` refresh and prune honor the configured playbook caps, and the playbook command line reads the same config.
+
 ## [0.9.1] - 2026-12-19
 
 ### Fixed
