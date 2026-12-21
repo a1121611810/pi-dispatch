@@ -8,6 +8,8 @@ import { DEFAULT_STALL_MS } from "../src/core/activity.ts";
 import { DEFAULT_HARD_FACTOR, DEFAULT_HARD_GRACE_MS } from "../src/core/budget.ts";
 import type { DispatchConfig, LoadResult } from "../src/core/config.ts";
 import {
+  MAX_AST_EDIT_CHARS_PER_FILE,
+  MAX_AST_EDIT_FILES,
   MAX_CONFIG_BYTES,
   MAX_PLAYBOOK_CHARS,
   MAX_PLAYBOOK_ENTRIES,
@@ -717,4 +719,77 @@ test("config：isFirstOccurrence 只合并 field 与 message 都相同的错误"
   assert.deepEqual(flags([base, { field: "x", message: "m2" }]), [true, true]);
   assert.deepEqual(flags([base, { field: "y", message: "m1" }]), [true, true]);
   assert.deepEqual(flags([base, { field: "z", message: "m3" }]), [true, true]);
+});
+
+test("config：astEdit 段合法值解析并合并（项目桶覆盖全局）", () => {
+  const merged = mergeConfigs(
+    { version: 1, astEdit: { enabled: true, maxFiles: 50 } },
+    { version: 1, astEdit: { maxFiles: 80, maxCharsPerFile: 4096 } },
+  );
+  assert.ok(merged);
+  const resolved = resolveConfig(merged);
+  assert.equal(resolved.astEditEnabled, true);
+  assert.equal(resolved.astEditMaxFiles, 80);
+  assert.equal(resolved.astEditMaxCharsPerFile, 4096);
+});
+
+test("config：astEdit 段类型/范围坏值 fail-closed（每条单独一份配置）", () => {
+  const cases: Array<{ name: string; astEdit: unknown; field: string }> = [
+    { name: "非对象", astEdit: "on", field: "astEdit" },
+    { name: "数组", astEdit: [], field: "astEdit" },
+    { name: "未知字段", astEdit: { dryRun: true }, field: "astEdit.dryRun" },
+    { name: "enabled 非布尔", astEdit: { enabled: "yes" }, field: "astEdit.enabled" },
+    { name: "maxFiles 0", astEdit: { maxFiles: 0 }, field: "astEdit.maxFiles" },
+    { name: "maxFiles 小数", astEdit: { maxFiles: 1.5 }, field: "astEdit.maxFiles" },
+    {
+      name: "maxFiles 超上限",
+      astEdit: { maxFiles: MAX_AST_EDIT_FILES + 1 },
+      field: "astEdit.maxFiles",
+    },
+    { name: "maxFiles 字符串", astEdit: { maxFiles: "10" }, field: "astEdit.maxFiles" },
+    {
+      name: "maxCharsPerFile 0",
+      astEdit: { maxCharsPerFile: 0 },
+      field: "astEdit.maxCharsPerFile",
+    },
+    {
+      name: "maxCharsPerFile 超上限",
+      astEdit: { maxCharsPerFile: MAX_AST_EDIT_CHARS_PER_FILE + 1 },
+      field: "astEdit.maxCharsPerFile",
+    },
+    {
+      name: "maxCharsPerFile 字符串",
+      astEdit: { maxCharsPerFile: "x" },
+      field: "astEdit.maxCharsPerFile",
+    },
+  ];
+  for (const c of cases) {
+    const result = parse({ version: 1, astEdit: c.astEdit });
+    assert.equal(result.ok, false, c.name);
+    if (!result.ok) {
+      assert.ok(
+        result.errors.some((e) => e.field === c.field),
+        `${c.name} ⇒ 期望 field ${c.field}，实际 ${JSON.stringify(result.errors)}`,
+      );
+    }
+  }
+});
+
+test("config：astEdit 段合法值全收（只开 enabled 也合 schema）", () => {
+  const minimal = parse({ version: 1, astEdit: { enabled: true } });
+  assert.equal(minimal.ok, true);
+  if (minimal.ok) {
+    const resolved = resolveConfig(minimal.value);
+    assert.equal(resolved.astEditEnabled, true);
+    assert.equal(resolved.astEditMaxFiles, undefined, "没写就不编造默认（代码默认由适配层补）");
+  }
+  const full = parse({
+    version: 1,
+    astEdit: { enabled: false, maxFiles: 10, maxCharsPerFile: 1024 },
+  });
+  assert.equal(full.ok, true);
+  if (full.ok) {
+    assert.equal(resolveConfig(full.value).astEditMaxFiles, 10);
+    assert.equal(resolveConfig(full.value).astEditMaxCharsPerFile, 1024);
+  }
 });

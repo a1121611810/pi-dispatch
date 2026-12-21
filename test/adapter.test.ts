@@ -2494,3 +2494,21 @@ test("适配层：dispatch_list 的行带 notes 列（无可核面那条要能�
     else process.env.HOME = oldHome;
   }
 });
+
+test("适配层：depth>0 时有 astEdit env 才注册 ast_edit（坏 env 不注册）", async () => {
+  const tools = await withChildTools(
+    { PI_DISPATCH_DEPTH: "1", PI_DISPATCH_AST_EDIT: '{"maxFiles":50,"maxCharsPerFile":4096}' },
+    (t) => Promise.resolve(t),
+  );
+  assert.deepEqual([...tools.keys()].sort(), ["ast_edit", "child_report"]);
+  const def = tools.get("ast_edit") as { parameters: { properties: Record<string, unknown> } };
+  assert.ok("ops" in def.parameters.properties);
+  assert.ok("paths" in def.parameters.properties);
+  assert.ok("resolve" in def.parameters.properties, "两阶段协议：resolve 字段在 schema 里");
+
+  const broken = await withChildTools(
+    { PI_DISPATCH_DEPTH: "1", PI_DISPATCH_AST_EDIT: "not-json" },
+    (t) => Promise.resolve(t),
+  );
+  assert.deepEqual([...broken.keys()], ["child_report"], "坏 env 不注册（fail-closed）");
+});

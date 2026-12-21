@@ -74,6 +74,9 @@
     "baseline:verdict": "node scripts/verdict-baseline.ts",
     "mutate:audit": "mutator --no-coverage --mutate-all src/audit --test-command \"node scripts/test.ts test/session-audit.test.ts test/session-audit-normalize.test.ts test/session-audit-fuzz.test.ts test/session-audit-normalize-fuzz.test.ts test/session-audit-omp-malformed.test.ts test/session-audit-opencode.test.ts\""
   },
+  "dependencies": {
+    "@ast-grep/napi": "0.51.4"
+  },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.5.2",
     "@types/node": "^26.6.6",

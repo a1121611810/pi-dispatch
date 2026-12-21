@@ -3006,10 +3006,15 @@ function textOfContent(content) {
 }
 // src/host/pi-protocol.ts
 /**
-* 会改文件的工具（pi 内置只有这两个）。收据只认白名单——
+* 会改文件的工具（pi 内置的 edit / write + 本扩展给孩子装的 ast_edit）。收据只认白名单——
 * 黑名单会把「任何带 path 参数的调用」都当改文件，`child_report` 多传个 path 就能伪造收据。
+* 名单里的每个工具都必须在 PATH_ARGS_OF 有路径参数落点（scripts/ast-tools-gate.ts 判）。
 */
-const WRITE_TOOLS = ["edit", "write"];
+const WRITE_TOOLS = [
+	"edit",
+	"write",
+	"ast_edit"
+];
 function emptyStreamAcc(limits) {
 	return {
 		text: "",
@@ -3064,12 +3069,29 @@ function declaredToolNames(sections) {
 * 这是一次写类工具调用要记的路径（读类工具与 bash 不给路径）。
 * 读类工具（read/grep/find/ls）不算——读过不等于改过，否则「自述改了 N 个文件」
 * 只要把那 N 个文件读一遍就能对上（实测可洗白）。
+* 白名单而不是黑名单：黑名单只排读类工具，于是**任何**带 `path` 参数的工具调用成功
+* 都会被当成「改过文件」——`child_report` 多传一个 `path` 就能凭空造一条收据换到
+* 「已核对」（实测可达）。每个写类工具的路径参数形状钉在 PATH_ARGS_OF（与 WRITE_TOOLS 对齐）。
+* `sed -i` 这类 bash 副作用没有 args.path，进不了路径收据——重定向收据只认
+* `>` / `>>` / `tee`，`sed -i` 本身仍是已知盲区。
 */
-function writablePath(toolName, args) {
-	if (!WRITE_TOOLS.includes(toolName)) return void 0;
-	const path = args?.path;
-	if (typeof path !== "string" || !path) return void 0;
-	return path;
+const PATH_ARGS_OF = {
+	edit: (args) => singlePath(args.path),
+	write: (args) => singlePath(args.path),
+	ast_edit: (args) => pathList(args.paths)
+};
+function singlePath(value) {
+	return typeof value === "string" && value !== "" ? [value] : [];
+}
+function pathList(value) {
+	if (!Array.isArray(value)) return [];
+	return value.filter((item) => typeof item === "string" && item !== "");
+}
+function writablePaths(toolName, args) {
+	if (!WRITE_TOOLS.includes(toolName)) return [];
+	const extract = PATH_ARGS_OF[toolName];
+	if (extract === void 0) return [];
+	return extract(args ?? {});
 }
 /**
 * 记一条改过的路径。到上限就丢并置 truncated。
@@ -3133,15 +3155,15 @@ function takeToolEvent(event, acc) {
 		const name = typeof event.toolName === "string" ? event.toolName : "unknown";
 		acc.tools[name] = (acc.tools[name] ?? 0) + 1;
 		const callId = typeof event.toolCallId === "string" ? event.toolCallId : void 0;
-		const path = writablePath(name, event.args);
+		const paths = writablePaths(name, event.args);
 		const command = commandOf(name, event.args);
 		if (callId === void 0) {
-			if (path !== void 0) acc.lostPath = true;
+			if (paths.length > 0) acc.lostPath = true;
 			if (command !== void 0) acc.lostCommand = true;
 			if (isToolReceiptTool(name)) acc.lostToolCall = true;
 		}
-		if (callId !== void 0 && (path !== void 0 || command !== void 0)) acc.pendingWrites.set(callId, {
-			...path !== void 0 ? { path } : {},
+		if (callId !== void 0 && (paths.length > 0 || command !== void 0)) acc.pendingWrites.set(callId, {
+			...paths.length > 0 ? { paths } : {},
 			...command !== void 0 ? { command } : {}
 		});
 		if (isToolReceiptTool(name) && callId !== void 0) acc.pendingTools.set(callId, {
@@ -3164,8 +3186,8 @@ function takeToolEvent(event, acc) {
 		const pending = acc.pendingWrites.get(callId);
 		if (pending === void 0) return;
 		acc.pendingWrites.delete(callId);
-		if (pending.path !== void 0) {
-			if (outcome.outcome === "ok") recordPath(pending.path, acc);
+		if (pending.paths !== void 0) {
+			if (outcome.outcome === "ok") for (const path of pending.paths) recordPath(path, acc);
 			else if (outcome.outcome === "unknown") acc.lostPath = true;
 		}
 		if (pending.command !== void 0) {
@@ -3356,7 +3378,7 @@ function finishAcc(acc) {
 	let danglingCommand = false;
 	let danglingToolCall = false;
 	for (const pending of acc.pendingWrites.values()) {
-		if (pending.path !== void 0) danglingPath = true;
+		if (pending.paths !== void 0) danglingPath = true;
 		if (pending.command !== void 0) danglingCommand = true;
 	}
 	if (acc.pendingTools.size > 0) danglingToolCall = true;

@@ -330,3 +330,29 @@ test("离线面：失败的工具事件不产收据，未知的置截断位，�
   assert.equal(capped.receipts.toolCalls.length, 1, "上限只留一条");
   assert.equal(capped.toolCallsTruncated, true, "撞上限丢证据 ⇒ 置位");
 });
+
+// ── ast_edit：写类工具的路径收据 ─────────────────────────────────────────────
+
+test("收件：ast_edit 跑通 ⇒ args.paths 每个路径进路径收据（在线离线同口径）", () => {
+  const stream = blackboardStream("ast_edit", {
+    ops: [{ pat: "const $A = $B;", out: "let $A = $B;" }],
+    paths: ["src/a.ts", "src/b.ts"],
+  });
+  const parsed = parseChildStream(stream);
+  assert.deepEqual(parsed.delivery.paths, ["src/a.ts", "src/b.ts"]);
+  assert.equal(parsed.delivery.pathsTruncated, undefined);
+  const normalized = normalizePi(stream.split("\n"));
+  assert.deepEqual(collectReceipts(normalized.events).receipts.paths, ["src/a.ts", "src/b.ts"]);
+});
+
+test("负向夹具：ast_edit 失败或没给 paths ⇒ 不产路径收据", () => {
+  const failed = parseChildStream(
+    blackboardStream("ast_edit", { paths: ["src/a.ts"] }, { isError: true }),
+  );
+  assert.deepEqual(failed.delivery.paths, []);
+  const noPaths = parseChildStream(blackboardStream("ast_edit", { resolve: "已确认" }));
+  assert.deepEqual(noPaths.delivery.paths, []);
+  const unknown = parseChildStream(blackboardStream("ast_edit", { paths: ["src/a.ts"] }, {}));
+  assert.deepEqual(unknown.delivery.paths, []);
+  assert.equal(unknown.delivery.pathsTruncated, true, "结局不可知 ⇒ 路径维标截断");
+});

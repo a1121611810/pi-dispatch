@@ -1,12 +1,594 @@
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as nodePath from "node:path";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { VERSION } from "@earendil-works/pi-coding-agent";
+import { Lang, parse } from "@ast-grep/napi";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:os";
 import { createGunzip, gunzipSync, gzipSync } from "node:zlib";
+// src/ast-edit/paths.ts
+const EXT_LANGS = {
+	".ts": Lang.TypeScript,
+	".mts": Lang.TypeScript,
+	".cts": Lang.TypeScript,
+	".tsx": Lang.Tsx,
+	".js": Lang.JavaScript,
+	".mjs": Lang.JavaScript,
+	".cjs": Lang.JavaScript,
+	".jsx": Lang.JavaScript,
+	".css": Lang.Css,
+	".html": Lang.Html,
+	".htm": Lang.Html
+};
+/** 扩展名 → ast-grep 语言；不认识的返回 undefined。 */
+function langOfPath(path) {
+	const dot = path.lastIndexOf(".");
+	if (dot < 0) return void 0;
+	return EXT_LANGS[path.slice(dot).toLowerCase()];
+}
+const GLOB_META = /[*?{}[\]]/;
+/** 这段路径像不像 glob（带通配符）。 */
+function isGlob(pattern) {
+	return GLOB_META.test(pattern);
+}
+/** 一行 .gitignore → 规则；注释与空行返回 undefined。 */
+function parseIgnoreLine(line, base) {
+	let text = line.replace(/\r$/, "").trim();
+	if (text === "" || text.startsWith("#")) return void 0;
+	let negate = false;
+	if (text.startsWith("!")) {
+		negate = true;
+		text = text.slice(1);
+	}
+	let dirOnly = false;
+	if (text.endsWith("/")) {
+		dirOnly = true;
+		text = text.slice(0, -1);
+	}
+	let anchored = false;
+	if (text.startsWith("/")) {
+		anchored = true;
+		text = text.slice(1);
+	} else if (text.includes("/")) anchored = true;
+	if (text === "") return void 0;
+	const pattern = anchored ? text : `**/${text}`;
+	return {
+		base,
+		negate,
+		dirOnly,
+		pattern
+	};
+}
+/** 读一个目录的 .gitignore 并追加规则。 */
+function loadIgnoreFile(dirAbs, base, rules) {
+	const file = resolve(dirAbs, ".gitignore");
+	if (!existsSync(file)) return;
+	let text = "";
+	try {
+		text = readFileSync(file, "utf8");
+	} catch {
+		return;
+	}
+	for (const line of text.split("\n")) {
+		const rule = parseIgnoreLine(line, base);
+		if (rule) rules.push(rule);
+	}
+}
+/** 路径（相对 cwd，posix）在现有规则下是否被忽略；后匹配的规则覆盖先匹配的（取反生效）。 */
+function isIgnored(relPath, isDir, rules) {
+	let ignored = false;
+	for (const rule of rules) {
+		if (rule.base !== "") {
+			if (!relPath.startsWith(`${rule.base}/`)) continue;
+		}
+		if (matchesRule(rule.base === "" ? relPath : relPath.slice(rule.base.length + 1), isDir, rule)) ignored = !rule.negate;
+	}
+	return ignored;
+}
+function matchesRule(local, isDir, rule) {
+	if (rule.dirOnly) {
+		const parts = local.split("/");
+		const limit = isDir ? parts.length : parts.length - 1;
+		return parts.slice(0, limit).some((_, index) => matchesGlob(parts.slice(0, index + 1).join("/"), rule.pattern));
+	}
+	return matchesGlob(local, rule.pattern);
+}
+const MAX_SCAN_ENTRIES = 1e5;
+/** 手走目录：应用 .gitignore，跳过 .git 与符号链接；条目数撞上限就报错。 */
+function walkFiles(root, maxEntries = MAX_SCAN_ENTRIES) {
+	const files = [];
+	const rules = [];
+	let visited = 0;
+	const walk = (dirAbs, base) => {
+		loadIgnoreFile(dirAbs, base, rules);
+		let entries;
+		try {
+			entries = readdirSync(dirAbs, { withFileTypes: true });
+		} catch {
+			return true;
+		}
+		for (const entry of entries) {
+			visited += 1;
+			if (visited > maxEntries) return false;
+			if (entry.name === ".git") continue;
+			if (entry.isSymbolicLink()) continue;
+			const rel = base === "" ? entry.name : `${base}/${entry.name}`;
+			if (entry.isDirectory()) {
+				if (isIgnored(rel, true, rules)) continue;
+				if (!walk(resolve(dirAbs, entry.name), rel)) return false;
+			} else if (entry.isFile()) {
+				if (isIgnored(rel, false, rules)) continue;
+				files.push(rel);
+			}
+		}
+		return true;
+	};
+	if (!walk(root, "")) return {
+		ok: false,
+		message: `目录扫描超过上限 ${maxEntries} 个条目`
+	};
+	return {
+		ok: true,
+		files: files.sort()
+	};
+}
+/** git 仓库里的文件清单（gitignore 感知由 git 自己判）；不是 git 仓库返回 undefined。 */
+function gitFiles(root) {
+	let out = "";
+	try {
+		out = execFileSync("git", [
+			"ls-files",
+			"--cached",
+			"--others",
+			"--exclude-standard",
+			"-z"
+		], {
+			cwd: root,
+			encoding: "utf8",
+			stdio: [
+				"ignore",
+				"pipe",
+				"ignore"
+			],
+			maxBuffer: Number.MAX_SAFE_INTEGER
+		});
+	} catch {
+		return;
+	}
+	return out.split("\0").filter((name) => name !== "");
+}
+/**
+* 把 paths 参数解析成去重排序的文件清单（cwd 相对、posix 分隔）。
+* 文件直给按原样收；目录与 glob 展开时只收支持的语言文件（gitignore 忽略掉的不算）。
+*/
+function resolveTargets(cwd, patterns, maxFiles, maxScanEntries = MAX_SCAN_ENTRIES) {
+	const root = resolve(cwd);
+	const seen = /* @__PURE__ */ new Set();
+	let universe;
+	let universeError;
+	const listUniverse = () => {
+		if (universe !== void 0) return universe;
+		const git = gitFiles(root);
+		if (git !== void 0) {
+			if (git.length > maxScanEntries) {
+				universeError = `目录扫描超过上限 ${maxScanEntries} 个条目`;
+				universe = [];
+				return universe;
+			}
+			universe = git.filter((rel) => {
+				try {
+					return lstatSync(resolve(root, rel)).isFile();
+				} catch {
+					return false;
+				}
+			});
+			return universe;
+		}
+		const walked = walkFiles(root, maxScanEntries);
+		if (!walked.ok) {
+			universeError = walked.message;
+			universe = [];
+			return universe;
+		}
+		universe = walked.files;
+		return universe;
+	};
+	for (const raw of patterns) {
+		const pattern = raw.trim();
+		if (pattern === "") return {
+			ok: false,
+			reason: "not-found",
+			message: "空路径"
+		};
+		const abs = resolve(root, pattern);
+		const rel = relative(root, abs);
+		if (rel.startsWith("..") || isAbsolute(rel)) return {
+			ok: false,
+			reason: "outside-cwd",
+			message: `路径在 cwd 之外：${raw}`
+		};
+		const relPosix = rel.split(sep).join("/");
+		if (isGlob(pattern)) {
+			const all = listUniverse();
+			if (universeError !== void 0) return {
+				ok: false,
+				reason: "scan-limit",
+				message: universeError
+			};
+			const matched = all.filter((file) => matchesGlob(file, relPosix) && langOfPath(file) !== void 0);
+			if (matched.length === 0) return {
+				ok: false,
+				reason: "not-found",
+				message: `glob 没有命中支持的文件：${raw}`
+			};
+			for (const file of matched) seen.add(file);
+			continue;
+		}
+		if (!existsSync(abs)) return {
+			ok: false,
+			reason: "not-found",
+			message: `路径不存在：${raw}`
+		};
+		const info = statSync(abs);
+		if (info.isDirectory()) {
+			const all = listUniverse();
+			if (universeError !== void 0) return {
+				ok: false,
+				reason: "scan-limit",
+				message: universeError
+			};
+			const prefix = relPosix === "" ? "" : `${relPosix}/`;
+			const matched = all.filter((file) => file.startsWith(prefix) && langOfPath(file) !== void 0);
+			if (matched.length === 0) return {
+				ok: false,
+				reason: "not-found",
+				message: `目录里没有支持的文件：${raw}`
+			};
+			for (const file of matched) seen.add(file);
+			continue;
+		}
+		if (langOfPath(relPosix) === void 0) return {
+			ok: false,
+			reason: "unsupported",
+			message: `不支持的文件类型：${raw}`
+		};
+		if (!info.isFile()) return {
+			ok: false,
+			reason: "unsupported",
+			message: `不是普通文件或目录：${raw}`
+		};
+		seen.add(relPosix);
+	}
+	const files = [...seen].sort();
+	if (files.length > maxFiles) return {
+		ok: false,
+		reason: "too-many-files",
+		message: `目标文件 ${files.length} 个，超过 maxFiles=${maxFiles}`
+	};
+	return {
+		ok: true,
+		files
+	};
+}
+// src/ast-edit/rewrite.ts
+/** 子树里有没有 tree-sitter 的 ERROR 节点（解析失败的事实，不看措辞）。 */
+function hasError(root) {
+	return root.findAll({ rule: { kind: "ERROR" } }).length > 0;
+}
+/**
+* pattern 能不能编译成 ast-grep 模式。
+*
+* napi 对非法 pattern 不抛错——findAll 静默返回 0 命中，跟「合法但没匹配」长得一样。
+* 所以自己判：把元变量换成合法标识符（ast-grep 内部也是这么干的），单独 parse 一遍，
+* 出 ERROR 就是编不出来。
+*/
+function patternIsValid(lang, pattern) {
+	if (pattern.trim() === "") return false;
+	const placeholder = pattern.replaceAll(/\$\$\$|\$\$|\$([A-Za-z_][A-Za-z0-9_]*)/g, (_m, name) => name ? `µ${name}` : "µ");
+	try {
+		const root = parse(lang, placeholder).root();
+		return root.text().trim() !== "" && !hasError(root);
+	} catch {
+		return false;
+	}
+}
+function matchText(node, name) {
+	const matched = node.getMatch(name);
+	if (matched === null) return "";
+	return matched.text();
+}
+/** 把 out 里的 $NAME 换成命中节点该元变量的文本；截不到的当空串（验红闸会兜住坏语法）。 */
+function fillMetavars(node, out) {
+	return out.replaceAll(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_m, name) => matchText(node, name));
+}
+/**
+* 对一段文本执行一批重写。
+*
+* 语义：
+*   - pattern 编不出来 ⇒ pattern-invalid；
+*   - 所有 op 加起来零命中 ⇒ no-match；
+*   - 两个编辑区间相交 ⇒ ambiguous（拒绝猜谁的优先级）；
+*   - 写回后重新 parse 出 ERROR ⇒ parse-error（校验闸）；
+*   - identity rewrite（out 拼出来跟原节点一字不差）也计入 replaced——不静默跳过。
+*/
+function rewriteText(lang, text, ops) {
+	if (ops.length === 0) return {
+		ok: false,
+		reason: "no-match",
+		detail: "没有给出 ops"
+	};
+	for (const op of ops) if (!patternIsValid(lang, op.pat)) return {
+		ok: false,
+		reason: "pattern-invalid",
+		detail: `pattern 编译失败：${op.pat}`
+	};
+	const root = parse(lang, text).root();
+	const edits = [];
+	let replaced = 0;
+	for (const op of ops) for (const node of root.findAll(op.pat)) {
+		edits.push(node.replace(fillMetavars(node, op.out)));
+		replaced += 1;
+	}
+	if (replaced === 0) return {
+		ok: false,
+		reason: "no-match",
+		detail: "pattern 没有命中任何节点"
+	};
+	if (edits.some((edit, index) => edits.slice(index + 1).some((other) => edit.startPos < other.endPos && other.startPos < edit.endPos))) return {
+		ok: false,
+		reason: "ambiguous",
+		detail: "两个编辑区间相交"
+	};
+	const nextText = root.commitEdits(edits);
+	if (hasError(parse(lang, nextText).root())) return {
+		ok: false,
+		reason: "parse-error",
+		detail: "重写结果解析出 ERROR 节点"
+	};
+	return {
+		ok: true,
+		text: nextText,
+		replaced
+	};
+}
+// src/ast-edit/tool.ts
+const AST_EDIT_TOOL_NAME = "ast_edit";
+/** 孩子进程里带这个 env 才有 ast_edit 工具（内容是 JSON：{maxFiles, maxCharsPerFile}）。 */
+const AST_EDIT_ENV = "PI_DISPATCH_AST_EDIT";
+const AST_EDIT_DEFAULT_MAX_FILES = 1e3;
+const AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE = 2e5;
+const AST_EDIT_PARAMETERS = {
+	type: "object",
+	properties: {
+		ops: {
+			type: "array",
+			description: "重写操作：pat = ast-grep 模式（$X 元变量），out = 替换文本（$X 代入命中节点文本；空串 = 删除节点）。重叠编辑/结果解析失败会被拒绝。",
+			items: {
+				type: "object",
+				properties: {
+					pat: {
+						type: "string",
+						description: "ast-grep 模式，如 const $A = $B"
+					},
+					out: {
+						type: "string",
+						description: "替换文本；$X 元变量；空串表示删除"
+					}
+				},
+				required: ["pat", "out"]
+			}
+		},
+		paths: {
+			type: "array",
+			description: "文件、目录或 glob（相对 cwd；cwd 之外的路径被拒；目录/glob 遵循 .gitignore）。",
+			items: { type: "string" }
+		},
+		resolve: {
+			type: "string",
+			description: "第二阶段：写盘。第一次只给 ops+paths 时回预览 diff 不落盘；确认后带 resolve 再调一次才写盘。写入前重跑改写比对命中数，对不上报 stalePreview 拒绝。"
+		}
+	},
+	required: []
+};
+const MAX_DIFF_LINES = 200;
+const MAX_DIFF_HEAD = 100;
+/** 预览 diff：整段改动按 -/+ 列出；过长只留头尾（预览不是全文）。 */
+function previewDiff(path, before, after) {
+	if (before === after) return "";
+	const removed = before.split("\n").map((line) => `-${line}`);
+	const added = after.split("\n").map((line) => `+${line}`);
+	const body = [...removed, ...added];
+	const lines = [`--- a/${path}`, `+++ b/${path}`];
+	if (body.length > MAX_DIFF_LINES) {
+		const head = body.slice(0, MAX_DIFF_HEAD);
+		const tail = body.slice(-100);
+		lines.push(...head, `…（省略 ${body.length - MAX_DIFF_LINES} 行）`, ...tail);
+	} else lines.push(...body);
+	return lines.join("\n");
+}
+/** 只读阶段：解析目标、读文件、跑 rewrite、生成预览；不落盘。 */
+function planAstEdit(runtime, ops, paths) {
+	const targets = resolveTargets(runtime.cwd, paths, runtime.maxFiles);
+	if (!targets.ok) return {
+		ok: false,
+		reason: targets.reason,
+		message: targets.message
+	};
+	const files = [];
+	let replaced = 0;
+	for (const rel of targets.files) {
+		const absPath = resolve(runtime.cwd, rel);
+		const lang = langOfPath(rel);
+		if (lang === void 0) continue;
+		let before = "";
+		try {
+			const size = statSync(absPath).size;
+			if (size > runtime.maxCharsPerFile) return {
+				ok: false,
+				reason: "too-large",
+				message: `${rel} 大小 ${size} 字节，超过 maxCharsPerFile=${runtime.maxCharsPerFile}`
+			};
+			before = readFileSync(absPath, "utf8");
+		} catch (error) {
+			return {
+				ok: false,
+				reason: "read-error",
+				message: `读不了 ${rel}：${error.message}`
+			};
+		}
+		const result = rewriteText(lang, before, ops);
+		if (!result.ok) {
+			if (result.reason === "no-match") continue;
+			return {
+				ok: false,
+				reason: result.reason,
+				message: `${result.detail}：${rel}`
+			};
+		}
+		files.push({
+			path: rel,
+			absPath,
+			lang,
+			before,
+			after: result.text,
+			replaced: result.replaced,
+			diff: previewDiff(rel, before, result.text)
+		});
+		replaced += result.replaced;
+	}
+	if (files.length === 0) return {
+		ok: false,
+		reason: "no-match",
+		message: "没有任何目标文件命中这些 op"
+	};
+	return {
+		ok: true,
+		proposal: {
+			ops,
+			files,
+			replaced
+		}
+	};
+}
+/** 第二阶段：重跑同一批 rewrite 比对 replaced 计数；全对上才写盘（任一不一致整批不写）。 */
+function applyAstEdit(proposal) {
+	const writes = [];
+	let replaced = 0;
+	for (const file of proposal.files) {
+		let current = "";
+		try {
+			current = readFileSync(file.absPath, "utf8");
+		} catch {
+			return {
+				ok: false,
+				reason: "stalePreview",
+				message: `文件读不到：${file.path}`
+			};
+		}
+		const fresh = rewriteText(file.lang, current, proposal.ops);
+		if (!fresh.ok) return {
+			ok: false,
+			reason: "stalePreview",
+			message: `重跑失败（${fresh.reason}）：${file.path}`
+		};
+		if (fresh.replaced !== file.replaced) return {
+			ok: false,
+			reason: "stalePreview",
+			message: `预览过期：${file.path} 重跑命中 ${fresh.replaced} 处，预览时是 ${file.replaced} 处`
+		};
+		writes.push({
+			file,
+			text: fresh.text
+		});
+		replaced += fresh.replaced;
+	}
+	for (const write of writes) writeFileSync(write.file.absPath, write.text, "utf8");
+	return {
+		ok: true,
+		written: proposal.files.map((file) => file.path),
+		replaced
+	};
+}
+function parseOps(raw) {
+	if (!Array.isArray(raw) || raw.length === 0) return void 0;
+	const ops = [];
+	for (const item of raw) {
+		if (item === null || typeof item !== "object" || Array.isArray(item)) return void 0;
+		const record = item;
+		if (typeof record.pat !== "string" || record.pat.trim() === "" || typeof record.out !== "string") return;
+		ops.push({
+			pat: record.pat,
+			out: record.out
+		});
+	}
+	return ops;
+}
+function parsePaths(raw) {
+	if (!Array.isArray(raw) || raw.length === 0) return void 0;
+	const paths = [];
+	for (const item of raw) {
+		if (typeof item !== "string" || item.trim() === "") return void 0;
+		paths.push(item);
+	}
+	return paths;
+}
+/** 会话级状态机：预览挂起 → resolve 写盘；同一会话只挂一个待确认 proposal。 */
+function createAstEditSession(runtime) {
+	let pending;
+	return { execute(rawArgs) {
+		const args = rawArgs !== null && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
+		const resolveReason = args.resolve;
+		if (typeof resolveReason === "string" && resolveReason.trim() !== "") {
+			if (pending === void 0) return {
+				ok: false,
+				reason: "no-proposal",
+				message: "没有待确认的预览：先不带 resolve 调一次 ast_edit"
+			};
+			const applied = applyAstEdit(pending);
+			if (!applied.ok) return { ...applied };
+			pending = void 0;
+			return {
+				ok: true,
+				phase: "applied",
+				resolve: resolveReason,
+				written: applied.written,
+				replaced: applied.replaced
+			};
+		}
+		const ops = parseOps(args.ops);
+		if (ops === void 0) return {
+			ok: false,
+			reason: "bad-args",
+			message: "ops 必须是非空数组，每项 { pat: string, out: string }"
+		};
+		const paths = parsePaths(args.paths);
+		if (paths === void 0) return {
+			ok: false,
+			reason: "bad-args",
+			message: "paths 必须是非空字符串数组"
+		};
+		const planned = planAstEdit(runtime, ops, paths);
+		if (!planned.ok) return {
+			ok: false,
+			reason: planned.reason,
+			message: planned.message
+		};
+		pending = planned.proposal;
+		return {
+			ok: true,
+			phase: "preview",
+			replaced: planned.proposal.replaced,
+			files: planned.proposal.files.map((file) => ({
+				path: file.path,
+				replaced: file.replaced,
+				diff: file.diff
+			})),
+			hint: "预览未落盘：确认后带 { \"resolve\": \"<理由>\" } 再调一次 ast_edit 写盘"
+		};
+	} };
+}
 // src/core/match.ts
 /**
 * 交付核对：自述的路径和收据里的路径是不是同一个文件。
@@ -1760,6 +2342,8 @@ const MAX_CONFIG_BYTES = 65536;
 const MAX_PLAYBOOK_CHARS = 2e4;
 const MAX_READ_CHARS = 1e6;
 const MAX_READ_CONTEXT_LINES = 1e3;
+const MAX_AST_EDIT_FILES = 1e4;
+const MAX_AST_EDIT_CHARS_PER_FILE = 2e6;
 const CONFIG_DEFAULTS = { pool: DEFAULT_POOL_OPTIONS };
 const NUMBER_RULES = {
 	stallMs: {
@@ -1800,10 +2384,23 @@ const BOUNDED_RULES = {
 	"read.contextLines": {
 		min: 0,
 		max: MAX_READ_CONTEXT_LINES
+	},
+	"astEdit.maxFiles": {
+		min: 1,
+		max: MAX_AST_EDIT_FILES
+	},
+	"astEdit.maxCharsPerFile": {
+		min: 1,
+		max: MAX_AST_EDIT_CHARS_PER_FILE
 	}
 };
 const PLAYBOOK_FIELDS = ["maxEntries", "maxChars"];
 const READ_FIELDS = ["maxChars", "contextLines"];
+const AST_EDIT_FIELDS = [
+	"enabled",
+	"maxFiles",
+	"maxCharsPerFile"
+];
 function describePath(path) {
 	return path.file;
 }
@@ -1847,6 +2444,33 @@ function validateBoundedSection(raw, section, names, errors, path) {
 		const error = checkBounded(observed, `${section}.${name}`, path);
 		if (error !== void 0) errors.push({
 			field: `${section}.${name}`,
+			message: error
+		});
+	}
+}
+/** ast_edit 小节：enabled 是布尔，两个上限是有界整数。 */
+function validateAstEditSection(raw, errors, path) {
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+		errors.push({
+			field: "astEdit",
+			message: `invalid config astEdit: non-object; expected object; file ${describePath(path)}`
+		});
+		return;
+	}
+	const value = raw;
+	validateObject(value, "astEdit", AST_EDIT_FIELDS, errors, path);
+	if (value.enabled !== void 0) {
+		const error = checkBoolean(value.enabled, "astEdit.enabled", path);
+		if (error !== void 0) errors.push({
+			field: "astEdit.enabled",
+			message: error
+		});
+	}
+	for (const name of ["maxFiles", "maxCharsPerFile"]) {
+		if (value[name] === void 0) continue;
+		const error = checkBounded(value[name], `astEdit.${name}`, path);
+		if (error !== void 0) errors.push({
+			field: `astEdit.${name}`,
 			message: error
 		});
 	}
@@ -1895,7 +2519,8 @@ function validate(raw, path) {
 		"engine",
 		"defaults",
 		"playbook",
-		"read"
+		"read",
+		"astEdit"
 	], errors, path);
 	if (raw.version !== 1) errors.push({
 		field: "version",
@@ -2000,6 +2625,7 @@ function validate(raw, path) {
 	}
 	if (raw.playbook !== void 0) validateBoundedSection(raw.playbook, "playbook", PLAYBOOK_FIELDS, errors, path);
 	if (raw.read !== void 0) validateBoundedSection(raw.read, "read", READ_FIELDS, errors, path);
+	if (raw.astEdit !== void 0) validateAstEditSection(raw.astEdit, errors, path);
 	return errors;
 }
 function mergeConfigs(globalConfig, projectConfig) {
@@ -2027,12 +2653,17 @@ function mergeConfigs(globalConfig, projectConfig) {
 		...globalConfig.read,
 		...projectConfig.read
 	} : void 0;
+	const astEdit = globalConfig.astEdit !== void 0 || projectConfig.astEdit !== void 0 ? {
+		...globalConfig.astEdit,
+		...projectConfig.astEdit
+	} : void 0;
 	return {
 		version: 1,
 		...engine !== void 0 ? { engine } : {},
 		...defaults !== void 0 ? { defaults } : {},
 		...playbook !== void 0 ? { playbook } : {},
-		...read !== void 0 ? { read } : {}
+		...read !== void 0 ? { read } : {},
+		...astEdit !== void 0 ? { astEdit } : {}
 	};
 }
 function resolveConfig(config) {
@@ -2054,7 +2685,10 @@ function resolveConfig(config) {
 		...config.playbook?.maxEntries !== void 0 ? { playbookMaxEntries: config.playbook.maxEntries } : {},
 		...config.playbook?.maxChars !== void 0 ? { playbookMaxChars: config.playbook.maxChars } : {},
 		...config.read?.maxChars !== void 0 ? { readMaxChars: config.read.maxChars } : {},
-		...config.read?.contextLines !== void 0 ? { readContextLines: config.read.contextLines } : {}
+		...config.read?.contextLines !== void 0 ? { readContextLines: config.read.contextLines } : {},
+		...config.astEdit?.enabled !== void 0 ? { astEditEnabled: config.astEdit.enabled } : {},
+		...config.astEdit?.maxFiles !== void 0 ? { astEditMaxFiles: config.astEdit.maxFiles } : {},
+		...config.astEdit?.maxCharsPerFile !== void 0 ? { astEditMaxCharsPerFile: config.astEdit.maxCharsPerFile } : {}
 	};
 }
 /** 配置对象的叶子（标量）路径。 */
@@ -4301,8 +4935,8 @@ async function prepareIsolationFor(git, repoRoot, record) {
 		}
 	};
 }
-/** 深度 + 编号：孩子知道自己 depth 与父任务 id；继承来的黑板 env 一律擦掉（G5）。 */
-function childEnvFor(baseEnv, taskId, blackboard, steerFile) {
+/** 深度 + 编号：孩子知道自己 depth 与父任务 id；继承来的黑板/转向/ast_edit env 一律擦掉（G5）。 */
+function childEnvFor(baseEnv, taskId, blackboard, steerFile, astEdit) {
 	const env = {
 		...baseEnv,
 		PI_DISPATCH_DEPTH: String(Number(baseEnv.PI_DISPATCH_DEPTH ?? 0) + 1),
@@ -4311,11 +4945,13 @@ function childEnvFor(baseEnv, taskId, blackboard, steerFile) {
 	delete env.PI_DISPATCH_BLACKBOARD_DIR;
 	delete env.PI_DISPATCH_BLACKBOARD_ID;
 	delete env.PI_DISPATCH_STEER_FILE;
+	delete env.PI_DISPATCH_AST_EDIT;
 	if (blackboard) {
 		env.PI_DISPATCH_BLACKBOARD_DIR = blackboard.path;
 		env.PI_DISPATCH_BLACKBOARD_ID = blackboard.boardId;
 	}
 	if (steerFile) env.PI_DISPATCH_STEER_FILE = steerFile;
+	if (astEdit) env.PI_DISPATCH_AST_EDIT = JSON.stringify(astEdit);
 	return env;
 }
 /**
@@ -4414,6 +5050,8 @@ var TaskEngine = class {
 	#repoRoot;
 	#owner;
 	#thinkingCatalog;
+	/** ast_edit 的孩子侧开关与上限（缺省关）。 */
+	#astEdit;
 	/** 受理时解析出的思考档位后缀（拼进 --model 的 :<档位>）。key = taskId。 */
 	#thinkingSuffixes = /* @__PURE__ */ new Map();
 	/** 受理时读到的 playbook 文本（任务终态即清）。记录里只留回执，文本只为拼 argv。 */
@@ -4466,6 +5104,7 @@ var TaskEngine = class {
 		this.#allowScriptsDefault = cfg.allowScriptsDefault;
 		this.#hostMode = cfg.hostMode;
 		this.#thinkingCatalog = deps.thinkingCatalog;
+		this.#astEdit = deps.astEdit;
 		this.#sessionModel = deps.sessionModel;
 		this.#childHasExtension = deps.childHasExtension === true;
 		this.#now = cfg.now;
@@ -5076,7 +5715,10 @@ var TaskEngine = class {
 	/** 深度 + 编号：孩子知道自己 depth 与父任务 id。 */
 	#childEnv(taskId, input) {
 		const board = this.#registry.get(taskId)?.blackboard;
-		return childEnvFor(process.env, taskId, input.blackboard === true ? board : void 0, this.#storage?.steerPath(taskId));
+		return childEnvFor(process.env, taskId, input.blackboard === true ? board : void 0, this.#storage?.steerPath(taskId), this.#astEdit?.enabled === true ? {
+			maxFiles: this.#astEdit.maxFiles,
+			maxCharsPerFile: this.#astEdit.maxCharsPerFile
+		} : void 0);
 	}
 	/**
 	* 盯住已经起好的孩子：超时 / 卡住 / 收四样 / 定终态。
@@ -6015,10 +6657,15 @@ const READ_ONLY_TOOLS = [
 	"ls"
 ];
 /**
-* 会改文件的工具（pi 内置只有这两个）。收据只认白名单——
+* 会改文件的工具（pi 内置的 edit / write + 本扩展给孩子装的 ast_edit）。收据只认白名单——
 * 黑名单会把「任何带 path 参数的调用」都当改文件，`child_report` 多传个 path 就能伪造收据。
+* 名单里的每个工具都必须在 PATH_ARGS_OF 有路径参数落点（scripts/ast-tools-gate.ts 判）。
 */
-const WRITE_TOOLS = ["edit", "write"];
+const WRITE_TOOLS = [
+	"edit",
+	"write",
+	"ast_edit"
+];
 /**
 * --no-mcp 出现于 pi 1.1.0；解不出版本按不支持处理（发了会报错）。
 */
@@ -6094,6 +6741,8 @@ function buildPiArgv(options) {
 * 只读档位的工具名单；非 strict 不收窄——收窄会把 bash/edit/write 全砍掉。
 * allowScripts 时读集里必须含 codemode，否则「能力进来了也调不到」
 * （实测：--tools 白名单会砍掉没列进去的扩展工具）。
+* ast_edit 也列在白名单里：strict 档的 --tools 会把它砍掉（没开 astEdit 时孩子没注册
+* 这个工具，列个不存在的名字不激活任何东西）。
 * 黑板是唯一的例外：strict 档也放行黑板那两个工具——只读子代理要能跟兄弟交换信息。
 */
 function strictToolsArgv(options) {
@@ -6101,6 +6750,7 @@ function strictToolsArgv(options) {
 	return ["--tools", [
 		...READ_ONLY_TOOLS,
 		CHILD_REPORT_TOOL_NAME,
+		"ast_edit",
 		...options.allowScripts ? ["codemode"] : [],
 		...options.blackboard ? [BLACKBOARD_READ, BLACKBOARD_WRITE] : []
 	].join(",")];
@@ -6159,12 +6809,29 @@ function declaredToolNames(sections) {
 * 这是一次写类工具调用要记的路径（读类工具与 bash 不给路径）。
 * 读类工具（read/grep/find/ls）不算——读过不等于改过，否则「自述改了 N 个文件」
 * 只要把那 N 个文件读一遍就能对上（实测可洗白）。
+* 白名单而不是黑名单：黑名单只排读类工具，于是**任何**带 `path` 参数的工具调用成功
+* 都会被当成「改过文件」——`child_report` 多传一个 `path` 就能凭空造一条收据换到
+* 「已核对」（实测可达）。每个写类工具的路径参数形状钉在 PATH_ARGS_OF（与 WRITE_TOOLS 对齐）。
+* `sed -i` 这类 bash 副作用没有 args.path，进不了路径收据——重定向收据只认
+* `>` / `>>` / `tee`，`sed -i` 本身仍是已知盲区。
 */
-function writablePath(toolName, args) {
-	if (!WRITE_TOOLS.includes(toolName)) return void 0;
-	const path = args?.path;
-	if (typeof path !== "string" || !path) return void 0;
-	return path;
+const PATH_ARGS_OF = {
+	edit: (args) => singlePath(args.path),
+	write: (args) => singlePath(args.path),
+	ast_edit: (args) => pathList(args.paths)
+};
+function singlePath(value) {
+	return typeof value === "string" && value !== "" ? [value] : [];
+}
+function pathList(value) {
+	if (!Array.isArray(value)) return [];
+	return value.filter((item) => typeof item === "string" && item !== "");
+}
+function writablePaths(toolName, args) {
+	if (!WRITE_TOOLS.includes(toolName)) return [];
+	const extract = PATH_ARGS_OF[toolName];
+	if (extract === void 0) return [];
+	return extract(args ?? {});
 }
 /**
 * 记一条改过的路径。到上限就丢并置 truncated。
@@ -6228,15 +6895,15 @@ function takeToolEvent(event, acc) {
 		const name = typeof event.toolName === "string" ? event.toolName : "unknown";
 		acc.tools[name] = (acc.tools[name] ?? 0) + 1;
 		const callId = typeof event.toolCallId === "string" ? event.toolCallId : void 0;
-		const path = writablePath(name, event.args);
+		const paths = writablePaths(name, event.args);
 		const command = commandOf(name, event.args);
 		if (callId === void 0) {
-			if (path !== void 0) acc.lostPath = true;
+			if (paths.length > 0) acc.lostPath = true;
 			if (command !== void 0) acc.lostCommand = true;
 			if (isToolReceiptTool(name)) acc.lostToolCall = true;
 		}
-		if (callId !== void 0 && (path !== void 0 || command !== void 0)) acc.pendingWrites.set(callId, {
-			...path !== void 0 ? { path } : {},
+		if (callId !== void 0 && (paths.length > 0 || command !== void 0)) acc.pendingWrites.set(callId, {
+			...paths.length > 0 ? { paths } : {},
 			...command !== void 0 ? { command } : {}
 		});
 		if (isToolReceiptTool(name) && callId !== void 0) acc.pendingTools.set(callId, {
@@ -6259,8 +6926,8 @@ function takeToolEvent(event, acc) {
 		const pending = acc.pendingWrites.get(callId);
 		if (pending === void 0) return;
 		acc.pendingWrites.delete(callId);
-		if (pending.path !== void 0) {
-			if (outcome.outcome === "ok") recordPath(pending.path, acc);
+		if (pending.paths !== void 0) {
+			if (outcome.outcome === "ok") for (const path of pending.paths) recordPath(path, acc);
 			else if (outcome.outcome === "unknown") acc.lostPath = true;
 		}
 		if (pending.command !== void 0) {
@@ -6451,7 +7118,7 @@ function finishAcc(acc) {
 	let danglingCommand = false;
 	let danglingToolCall = false;
 	for (const pending of acc.pendingWrites.values()) {
-		if (pending.path !== void 0) danglingPath = true;
+		if (pending.paths !== void 0) danglingPath = true;
 		if (pending.command !== void 0) danglingCommand = true;
 	}
 	if (acc.pendingTools.size > 0) danglingToolCall = true;
@@ -7321,6 +7988,7 @@ function piDispatchEntry(pi) {
 		if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
 			registerChildReportTool(pi);
 			registerBlackboardTools(pi);
+			registerAstEditTool(pi);
 			offSteerInbox?.();
 			offSteerInbox = registerSteerInbox(pi, steerCursor);
 			return;
@@ -7367,6 +8035,11 @@ function startSession(pi, ctx) {
 		...engineConfig.terminalKeep !== void 0 ? { terminalKeep: engineConfig.terminalKeep } : {},
 		...engineConfig.archiveTtlDays !== void 0 ? { archiveTtlDays: engineConfig.archiveTtlDays } : {},
 		...engineConfig.poolOptions !== void 0 ? { poolOptions: engineConfig.poolOptions } : {},
+		astEdit: {
+			enabled: engineConfig.astEditEnabled === true,
+			maxFiles: engineConfig.astEditMaxFiles ?? 1e3,
+			maxCharsPerFile: engineConfig.astEditMaxCharsPerFile ?? 2e5
+		},
 		registry: new TaskRegistry(),
 		storage,
 		hostMode: toHostMode(ctx.mode),
@@ -7639,7 +8312,10 @@ const CONFIG_CODE_DEFAULTS = {
 	"playbook.maxEntries": DEFAULT_CAP.maxEntries,
 	"playbook.maxChars": DEFAULT_CAP.maxChars,
 	"read.maxChars": READ_DEFAULT_MAX_CHARS,
-	"read.contextLines": 20
+	"read.contextLines": 20,
+	"astEdit.enabled": false,
+	"astEdit.maxFiles": AST_EDIT_DEFAULT_MAX_FILES,
+	"astEdit.maxCharsPerFile": AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE
 };
 /**
 * 读配置：全局 <存储根>/config.json + 项目桶 <存储根>/<桶>/config.json。
@@ -8058,6 +8734,38 @@ function registerSteerInbox(pi, cursor) {
 		steerShutdownInstalled.add(pi);
 	}
 	return off;
+}
+/** 孩子的 ast_edit：只有父方在 config 的 astEdit 段开了（env 带开关）才注册。 */
+const astEditSessions = /* @__PURE__ */ new WeakMap();
+function registerAstEditTool(pi) {
+	const raw = process.env[AST_EDIT_ENV];
+	if (!raw) return;
+	let parsed;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return;
+	}
+	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return;
+	const cfg = parsed;
+	const positiveInt = (value, fallback) => typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback;
+	let session = astEditSessions.get(pi);
+	if (!session) {
+		session = createAstEditSession({
+			cwd: process.cwd(),
+			maxFiles: positiveInt(cfg.maxFiles, AST_EDIT_DEFAULT_MAX_FILES),
+			maxCharsPerFile: positiveInt(cfg.maxCharsPerFile, AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE)
+		});
+		astEditSessions.set(pi, session);
+	}
+	const active = session;
+	pi.registerTool({
+		name: AST_EDIT_TOOL_NAME,
+		label: "AST 重写",
+		description: "基于 ast-grep 的 AST 结构化重写。两阶段：第一次只给 ops + paths，只回预览 diff 不落盘；确认后带 resolve 再调一次才写盘（写前重跑同一批改写，命中数对不上报 stalePreview 拒绝）。ops: {pat, out}；$X 元变量用命中节点文本代入；out 为空串表示删除节点；重叠编辑、pattern 非法、结果解析失败都会拒绝。",
+		parameters: AST_EDIT_PARAMETERS,
+		execute: (_id, args) => Promise.resolve(textResult(active.execute(args)))
+	});
 }
 /** 孩子的黑板工具：只有开了黑板（env 里有板目录）才注册——默认关时孩子的工具表不变。 */
 function registerBlackboardTools(pi) {

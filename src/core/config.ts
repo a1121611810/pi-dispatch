@@ -21,6 +21,8 @@ export const MAX_PLAYBOOK_ENTRIES = 200;
 export const MAX_PLAYBOOK_CHARS = 20_000;
 export const MAX_READ_CHARS = 1_000_000;
 export const MAX_READ_CONTEXT_LINES = 1_000;
+export const MAX_AST_EDIT_FILES = 10_000;
+export const MAX_AST_EDIT_CHARS_PER_FILE = 2_000_000;
 
 export const CONFIG_DEFAULTS = {
   pool: DEFAULT_POOL_OPTIONS,
@@ -52,6 +54,12 @@ export interface DispatchConfig {
     readonly maxChars?: number;
     readonly contextLines?: number;
   };
+  /** ast_edit（孩子侧 AST 结构化重写）：默认关，开了才给孩子注册这个工具。 */
+  readonly astEdit?: {
+    readonly enabled?: boolean;
+    readonly maxFiles?: number;
+    readonly maxCharsPerFile?: number;
+  };
 }
 
 export interface ResolvedConfig {
@@ -69,6 +77,9 @@ export interface ResolvedConfig {
   readonly playbookMaxChars?: number;
   readonly readMaxChars?: number;
   readonly readContextLines?: number;
+  readonly astEditEnabled?: boolean;
+  readonly astEditMaxFiles?: number;
+  readonly astEditMaxCharsPerFile?: number;
 }
 
 export type ConfigError = {
@@ -106,12 +117,15 @@ const BOUNDED_RULES = {
   "playbook.maxChars": { min: 1, max: MAX_PLAYBOOK_CHARS },
   "read.maxChars": { min: 1, max: MAX_READ_CHARS },
   "read.contextLines": { min: 0, max: MAX_READ_CONTEXT_LINES },
+  "astEdit.maxFiles": { min: 1, max: MAX_AST_EDIT_FILES },
+  "astEdit.maxCharsPerFile": { min: 1, max: MAX_AST_EDIT_CHARS_PER_FILE },
 } as const;
 
 type BoundedField = keyof typeof BOUNDED_RULES;
 
 const PLAYBOOK_FIELDS = ["maxEntries", "maxChars"] as const;
 const READ_FIELDS = ["maxChars", "contextLines"] as const;
+const AST_EDIT_FIELDS = ["enabled", "maxFiles", "maxCharsPerFile"] as const;
 
 function describePath(path: ConfigPath): string {
   return path.file;
@@ -192,6 +206,28 @@ function validateBoundedSection(
   }
 }
 
+/** ast_edit 小节：enabled 是布尔，两个上限是有界整数。 */
+function validateAstEditSection(raw: unknown, errors: ConfigError[], path: ConfigPath): void {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    errors.push({
+      field: "astEdit",
+      message: `invalid config astEdit: non-object; expected object; file ${describePath(path)}`,
+    });
+    return;
+  }
+  const value = raw as Record<string, unknown>;
+  validateObject(value, "astEdit", AST_EDIT_FIELDS, errors, path);
+  if (value.enabled !== undefined) {
+    const error = checkBoolean(value.enabled, "astEdit.enabled", path);
+    if (error !== undefined) errors.push({ field: "astEdit.enabled", message: error });
+  }
+  for (const name of ["maxFiles", "maxCharsPerFile"] as const) {
+    if (value[name] === undefined) continue;
+    const error = checkBounded(value[name], `astEdit.${name}`, path);
+    if (error !== undefined) errors.push({ field: `astEdit.${name}`, message: error });
+  }
+}
+
 function validateUsageBudget(raw: unknown, path: ConfigPath): ConfigError[] {
   const errors: ConfigError[] = [];
   const field = "defaults.usageBudget";
@@ -251,7 +287,13 @@ function validateUsageBudget(raw: unknown, path: ConfigPath): ConfigError[] {
 
 function validate(raw: Record<string, unknown>, path: ConfigPath): ConfigError[] {
   const errors: ConfigError[] = [];
-  validateObject(raw, "", ["version", "engine", "defaults", "playbook", "read"], errors, path);
+  validateObject(
+    raw,
+    "",
+    ["version", "engine", "defaults", "playbook", "read", "astEdit"],
+    errors,
+    path,
+  );
   if (raw.version !== 1) {
     errors.push({
       field: "version",
@@ -382,6 +424,9 @@ function validate(raw: Record<string, unknown>, path: ConfigPath): ConfigError[]
   if (raw.read !== undefined) {
     validateBoundedSection(raw.read, "read", READ_FIELDS, errors, path);
   }
+  if (raw.astEdit !== undefined) {
+    validateAstEditSection(raw.astEdit, errors, path);
+  }
   return errors;
 }
 
@@ -415,12 +460,17 @@ export function mergeConfigs(
     globalConfig.read !== undefined || projectConfig.read !== undefined
       ? { ...globalConfig.read, ...projectConfig.read }
       : undefined;
+  const astEdit =
+    globalConfig.astEdit !== undefined || projectConfig.astEdit !== undefined
+      ? { ...globalConfig.astEdit, ...projectConfig.astEdit }
+      : undefined;
   return {
     version: 1,
     ...(engine !== undefined ? { engine } : {}),
     ...(defaults !== undefined ? { defaults } : {}),
     ...(playbook !== undefined ? { playbook } : {}),
     ...(read !== undefined ? { read } : {}),
+    ...(astEdit !== undefined ? { astEdit } : {}),
   };
 }
 
@@ -458,6 +508,11 @@ export function resolveConfig(config: DispatchConfig | undefined): ResolvedConfi
     ...(config.read?.maxChars !== undefined ? { readMaxChars: config.read.maxChars } : {}),
     ...(config.read?.contextLines !== undefined
       ? { readContextLines: config.read.contextLines }
+      : {}),
+    ...(config.astEdit?.enabled !== undefined ? { astEditEnabled: config.astEdit.enabled } : {}),
+    ...(config.astEdit?.maxFiles !== undefined ? { astEditMaxFiles: config.astEdit.maxFiles } : {}),
+    ...(config.astEdit?.maxCharsPerFile !== undefined
+      ? { astEditMaxCharsPerFile: config.astEdit.maxCharsPerFile }
       : {}),
   };
 }

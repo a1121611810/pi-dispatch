@@ -132,6 +132,7 @@ test("测试环境：继承来的测试上下文与派发注入全套擦掉、lo
     PI_DISPATCH_BLACKBOARD_DIR: "/tmp/b",
     PI_DISPATCH_BLACKBOARD_ID: "b-1",
     PI_DISPATCH_STEER_FILE: "/tmp/steer.jsonl",
+    PI_DISPATCH_AST_EDIT: '{"maxFiles":10}',
   });
   assert.deepEqual(env, {
     PATH: "/usr/bin",
@@ -141,6 +142,7 @@ test("测试环境：继承来的测试上下文与派发注入全套擦掉、lo
   });
   // 名单与 childEnvFor 注给孩子的全套对齐：少擦一个，子代理里跑门禁就假红
   assert.deepEqual([...INHERITED_DISPATCH_VARS].sort(), [
+    "PI_DISPATCH_AST_EDIT",
     "PI_DISPATCH_BLACKBOARD_DIR",
     "PI_DISPATCH_BLACKBOARD_ID",
     "PI_DISPATCH_DEPTH",

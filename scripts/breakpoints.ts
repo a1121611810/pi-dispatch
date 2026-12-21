@@ -1155,8 +1155,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "路径只取 args.path",
     file: "src/host/pi-protocol.ts",
-    from: '  if (typeof path !== "string" || !path) return undefined;',
-    to: "  if (!path) return undefined;",
+    from: '  return typeof value === "string" && value !== "" ? [value] : [];',
+    to: "  return value ? [String(value)] : [];",
     test: "test/child.test.ts",
     red: "收件：args 不是对象或 path 不是字符串时不记路径",
     why: "收据里混进非路径值",
@@ -1752,9 +1752,11 @@ const CASES: Breakpoint[] = [
     from: `    if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
       registerChildReportTool(pi);
       registerBlackboardTools(pi);
+      registerAstEditTool(pi);
       offSteerInbox?.();`,
     to: `    if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
       registerBlackboardTools(pi);
+      registerAstEditTool(pi);
       offSteerInbox?.();`,
     test: "test/adapter.test.ts",
     red: "适配层：子代理进程（depth>0）只注册 child_report",
@@ -4320,8 +4322,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "读过不算改过（读类工具不进收据）",
     file: "src/host/pi-protocol.ts",
-    from: "  if (!WRITE_TOOLS.includes(toolName)) return undefined;",
-    to: "  if (false) return undefined;",
+    from: "  if (!WRITE_TOOLS.includes(toolName)) return [];\n  const extract = PATH_ARGS_OF[toolName];\n  if (extract === undefined) return [];",
+    to: "  if (false) return [];\n  const extract = PATH_ARGS_OF[toolName] ?? ((args: { path?: unknown }) => singlePath(args.path));",
     test: "test/child.test.ts",
     red: "收件：读不算改过——read/grep 的 path 不进收据，bash 的也不进",
     why: "把声称改过的文件读一遍就能对上，覆盖度再严也没用",
@@ -4456,8 +4458,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "失败的工具调用不算碰过（路径与命令同构）",
     file: "src/host/pi-protocol.ts",
-    from: '      if (outcome.outcome === "ok") recordPath(pending.path, acc);',
-    to: '      if (outcome.outcome !== "unknown") recordPath(pending.path, acc);',
+    from: '      if (outcome.outcome === "ok") {\n        for (const path of pending.paths) recordPath(path, acc);',
+    to: '      if (outcome.outcome !== "unknown") {\n        for (const path of pending.paths) recordPath(path, acc);',
     test: "test/child.test.ts",
     red: "收件：失败的工具调用不算碰过（5 次全失败的 edit 也换不到自述对上）",
     why: "5 次全失败的 edit / 跑挂的 pnpm test 都算兑现，照着自述写一遍就换到「已核对」",
@@ -4465,8 +4467,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "没有 end 的调用不算碰过（结局未知）",
     file: "src/host/pi-protocol.ts",
-    from: "    if (callId !== undefined && (path !== undefined || command !== undefined)) {",
-    to: "    if (path !== undefined) recordPath(path, acc);\n    if (callId !== undefined && (path !== undefined || command !== undefined)) {",
+    from: "    if (callId !== undefined && (paths.length > 0 || command !== undefined)) {",
+    to: "    if (paths.length > 0) for (const path of paths) recordPath(path, acc);\n    if (callId !== undefined && (paths.length > 0 || command !== undefined)) {",
     test: "test/child.test.ts",
     red: "收件：没有 end 的调用不算碰过（流被截断，不知道成没成）",
     why: "start 就落账 ⇒ 不知道成没成也当成了",
@@ -4474,7 +4476,7 @@ const CASES: Breakpoint[] = [
   {
     feature: "孤儿 start 置截断位（证据丢了不是没做过）",
     file: "src/host/pi-protocol.ts",
-    from: "    if (pending.path !== undefined) danglingPath = true;",
+    from: "    if (pending.paths !== undefined) danglingPath = true;",
     to: "    if (false) danglingPath = true;",
     test: "test/child.test.ts",
     red: "收件：只有 start 没有 end ⇒ 只置那一维的截断位（证据丢了，不是没做过）",
@@ -4528,8 +4530,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "收据只认写类工具白名单",
     file: "src/host/pi-protocol.ts",
-    from: "  if (!WRITE_TOOLS.includes(toolName)) return undefined;",
-    to: "  if (READ_ONLY_TOOLS.includes(toolName)) return undefined;",
+    from: "  if (!WRITE_TOOLS.includes(toolName)) return [];\n  const extract = PATH_ARGS_OF[toolName];\n  if (extract === undefined) return [];",
+    to: "  if (READ_ONLY_TOOLS.includes(toolName)) return [];\n  const extract = PATH_ARGS_OF[toolName] ?? ((args: { path?: unknown }) => singlePath(args.path));",
     test: "test/child.test.ts",
     red: "收件：控制面工具带 path 也不进收据",
     why: "黑名单 ⇒ 任何带 path 的调用都算改过文件，child_report 多传一个 path 就能伪造收据",
@@ -4750,8 +4752,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "结局未知不产路径收据",
     file: "src/host/pi-protocol.ts",
-    from: '      if (outcome.outcome === "ok") recordPath(pending.path, acc);',
-    to: '      if (outcome.outcome !== "failed") recordPath(pending.path, acc);',
+    from: '      if (outcome.outcome === "ok") {\n        for (const path of pending.paths) recordPath(path, acc);',
+    to: '      if (outcome.outcome !== "failed") {\n        for (const path of pending.paths) recordPath(path, acc);',
     test: "test/child.test.ts",
     red: "收件：结局未知（没有 isError 也没有退出码）不产路径收据",
     redKeyword: "结局未知不是成功",
@@ -4904,7 +4906,7 @@ const CASES: Breakpoint[] = [
   {
     feature: "缺 toolCallId 时记结局未知",
     file: "src/host/pi-protocol.ts",
-    from: "      if (path !== undefined) acc.lostPath = true;",
+    from: "      if (paths.length > 0) acc.lostPath = true;",
     to: "      if (false) acc.lostPath = true;",
     test: "test/child.test.ts",
     red: "收件：缺 toolCallId 时记「结局未知」，不静默丢",
@@ -7330,6 +7332,79 @@ const CASES: Breakpoint[] = [
     test: "test/token-stages.test.ts",
     red: "端到端：父方会话 + 孩子会话 + 派发记录跑出合计行与环节名",
     why: "工具级那张表没了 ⇒ 环节级看不出是哪个工具吃的 ⇒ 报告里复现锚点的那张表消失",
+  },
+  // ── ast_edit（AST 结构化重写）─────────────────────────────────────────────
+  {
+    feature: "ast_edit：写类工具白名单收路径收据（args.paths 逐条进账）",
+    file: "src/host/pi-protocol.ts",
+    from: 'export const WRITE_TOOLS: readonly string[] = ["edit", "write", "ast_edit"];',
+    to: 'export const WRITE_TOOLS: readonly string[] = ["edit", "write"];',
+    test: "test/tool-call-receipts.test.ts",
+    red: "收件：ast_edit 跑通 ⇒ args.paths 每个路径进路径收据（在线离线同口径）",
+    why: "ast_edit 不在写类工具白名单 ⇒ 成功调用产不出路径收据（孩子改了文件父方核不上）",
+  },
+  {
+    feature: "ast_edit：strict 档 --tools 白名单保留 ast_edit",
+    file: "src/host/pi-protocol.ts",
+    from: '    CHILD_REPORT_TOOL_NAME,\n    "ast_edit",\n',
+    to: "    CHILD_REPORT_TOOL_NAME,\n",
+    test: "test/child.test.ts",
+    red: "拼命令：strict 白名单含 ast_edit（strict 档不丢）",
+    why: "strict 的 --tools 白名单没有 ast_edit ⇒ pi 把这个扩展工具砍掉",
+  },
+  {
+    feature: "ast_edit：写回后重新 parse 的验红闸（坏语法拒绝）",
+    file: "src/ast-edit/rewrite.ts",
+    from: "  if (hasError(nextRoot)) {",
+    to: "  if (false && hasError(nextRoot)) {",
+    test: "test/ast-edit-rewrite.test.ts",
+    red: "rewrite：输出重新 parse 出 ERROR ⇒ parse-error 拒绝",
+    why: "去掉写回后的 parse 校验 ⇒ 重写产出坏语法仍被当成功返回",
+  },
+  {
+    feature: "ast_edit：resolve 写前重跑比对 replaced 计数（stalePreview 拒）",
+    file: "src/ast-edit/tool.ts",
+    from: "    if (fresh.replaced !== file.replaced) {",
+    to: "    if (false && fresh.replaced !== file.replaced) {",
+    test: "test/ast-edit-tool.test.ts",
+    red: "ast_edit：stalePreview——预览后命中数变了 ⇒ resolve 拒绝写盘",
+    why: "不比对重跑命中数 ⇒ 预览过期照写盘，用户确认的不是实际改的",
+  },
+  {
+    feature: "ast_edit：重叠编辑区间拒绝（ambiguous）",
+    file: "src/ast-edit/rewrite.ts",
+    from: "  if (overlapping) {",
+    to: "  if (false && overlapping) {",
+    test: "test/ast-edit-rewrite.test.ts",
+    red: "rewrite：重叠编辑区间直接拒（ambiguous）",
+    why: "不查区间相交 ⇒ 嵌套命中被一起提交，commitEdits 静默吐出错误结果",
+  },
+  {
+    feature: "ast_edit：pattern 编译失败单独报 pattern-invalid",
+    file: "src/ast-edit/rewrite.ts",
+    from: "    if (!patternIsValid(lang, op.pat)) {",
+    to: "    if (false && !patternIsValid(lang, op.pat)) {",
+    test: "test/ast-edit-rewrite.test.ts",
+    red: "rewrite：pattern 编译失败 ⇒ pattern-invalid（不是静默零命中）",
+    why: "不做合法性检查 ⇒ napi 对非法 pattern 静默 0 命中，被误报成 no-match",
+  },
+  {
+    feature: "ast_edit：childEnvFor 擦掉继承来的 ast_edit 开关",
+    file: "src/core/engine.ts",
+    from: "  delete env.PI_DISPATCH_AST_EDIT;",
+    to: "  // ast_edit 开关不擦（破坏点）",
+    test: "test/ast-edit-env.test.ts",
+    red: "引擎：childEnvFor——开了 astEdit 注入 JSON（上限随孩子），没开擦掉继承来的",
+    why: "不擦继承来的开关 ⇒ 父方没开 astEdit，孩子的孩子也自带开关",
+  },
+  {
+    feature: "config：astEdit 小节坏值校验 fail-closed",
+    file: "src/core/config.ts",
+    from: "  if (raw.astEdit !== undefined) {",
+    to: "  if (false && raw.astEdit !== undefined) {",
+    test: "test/config.test.ts",
+    red: "config：astEdit 段类型/范围坏值 fail-closed（每条单独一份配置）",
+    why: "跳过 astEdit 小节校验 ⇒ 坏类型/越界上限悄悄进引擎，没有 fail-closed",
   },
 ];
 

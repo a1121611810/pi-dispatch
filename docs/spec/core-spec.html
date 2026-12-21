@@ -2446,7 +2446,11 @@
           </tr>
           <tr>
             <td><code>--tools 名单</code>（可选）</td>
-            <td>只给这几个工具。<b>名单里必须包含写程序那个能力和回执工具</b>，否则会被砍掉</td>
+            <td>
+              只给这几个工具。<b>名单里必须包含写程序那个能力和回执工具</b>，否则会被砍掉。strict
+              档白名单：<code>read,grep,find,ls,child_report,ast_edit</code>，再按开关追加
+              <code>codemode</code> 与黑板两个工具
+            </td>
           </tr>
           <tr>
             <td><b>user message 放最后</b>（任务 + why + 隔离契约）</td>
@@ -2575,8 +2579,16 @@
           </li>
           <li>
             <b>strict + 黑板</b>：<code>--tools</code> 名单末尾追加
-            <code>blackboard_read,blackboard_write</code>——这是 strict 唯一的例外（黑板写的是
+            <code>blackboard_read,blackboard_write</code>——按开关追加的白名单例外（黑板写的是
             dispatch 桶里的板，不是被隔离的工作区）。
+          </li>
+          <li>
+            <b>ast_edit 在 strict 白名单里</b>：<code>--tools</code> 名单恒含
+            <code>ast_edit</code>（否则这个扩展工具被砍掉）；但只有父方 config 的
+            <code>astEdit.enabled</code> 开了（孩子 env 带
+            <code>PI_DISPATCH_AST_EDIT</code>）才注册。
+            两阶段：首次只回预览 diff 不落盘，带 <code>resolve</code> 才写盘（写前重跑同一批改写比对
+            命中数，对不上报 <code>stalePreview</code> 拒绝）。
           </li>
           <li>
             <b>黑板不加提示块</b>：契约全在工具描述与读信封的 trust 常量里——孩子每次读都会看到

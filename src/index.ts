@@ -6,6 +6,15 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
 
+import {
+  AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE,
+  AST_EDIT_DEFAULT_MAX_FILES,
+  AST_EDIT_ENV,
+  AST_EDIT_PARAMETERS,
+  AST_EDIT_TOOL_NAME,
+  createAstEditSession,
+  type AstEditSession,
+} from "./ast-edit/tool.ts";
 import { sessionReceiptsOf, turnReceiptsOf, type ToolEndFact } from "./audit/session-receipts.ts";
 import { NO_AUDITABLE_SURFACE_NOTE } from "./audit/verdict.ts";
 import { changelogTransformer } from "./changelog.ts";
@@ -359,6 +368,7 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
     if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
       registerChildReportTool(pi);
       registerBlackboardTools(pi);
+      registerAstEditTool(pi);
       offSteerInbox?.();
       offSteerInbox = registerSteerInbox(pi, steerCursor);
       return;
@@ -436,6 +446,11 @@ export function startSession(
       ? { archiveTtlDays: engineConfig.archiveTtlDays }
       : {}),
     ...(engineConfig.poolOptions !== undefined ? { poolOptions: engineConfig.poolOptions } : {}),
+    astEdit: {
+      enabled: engineConfig.astEditEnabled === true,
+      maxFiles: engineConfig.astEditMaxFiles ?? AST_EDIT_DEFAULT_MAX_FILES,
+      maxCharsPerFile: engineConfig.astEditMaxCharsPerFile ?? AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE,
+    },
     registry: new TaskRegistry(),
     storage,
     hostMode: toHostMode(ctx.mode),
@@ -773,6 +788,9 @@ const CONFIG_CODE_DEFAULTS: Readonly<Record<string, unknown>> = {
   "playbook.maxChars": DEFAULT_CAP.maxChars,
   "read.maxChars": READ_DEFAULT_MAX_CHARS,
   "read.contextLines": READ_DEFAULT_CONTEXT_LINES,
+  "astEdit.enabled": false,
+  "astEdit.maxFiles": AST_EDIT_DEFAULT_MAX_FILES,
+  "astEdit.maxCharsPerFile": AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE,
 };
 
 /**
@@ -1235,6 +1253,42 @@ function registerSteerInbox(
     steerShutdownInstalled.add(pi);
   }
   return off;
+}
+
+/** 孩子的 ast_edit：只有父方在 config 的 astEdit 段开了（env 带开关）才注册。 */
+const astEditSessions = new WeakMap<object, AstEditSession>();
+
+function registerAstEditTool(pi: ExtensionAPI): void {
+  const raw = process.env[AST_EDIT_ENV];
+  if (!raw) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return;
+  const cfg = parsed as Record<string, unknown>;
+  const positiveInt = (value: unknown, fallback: number): number =>
+    typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback;
+  let session = astEditSessions.get(pi);
+  if (!session) {
+    session = createAstEditSession({
+      cwd: process.cwd(),
+      maxFiles: positiveInt(cfg.maxFiles, AST_EDIT_DEFAULT_MAX_FILES),
+      maxCharsPerFile: positiveInt(cfg.maxCharsPerFile, AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE),
+    });
+    astEditSessions.set(pi, session);
+  }
+  const active = session;
+  pi.registerTool({
+    name: AST_EDIT_TOOL_NAME,
+    label: "AST 重写",
+    description:
+      "基于 ast-grep 的 AST 结构化重写。两阶段：第一次只给 ops + paths，只回预览 diff 不落盘；确认后带 resolve 再调一次才写盘（写前重跑同一批改写，命中数对不上报 stalePreview 拒绝）。ops: {pat, out}；$X 元变量用命中节点文本代入；out 为空串表示删除节点；重叠编辑、pattern 非法、结果解析失败都会拒绝。",
+    parameters: AST_EDIT_PARAMETERS as never,
+    execute: (_id, args) => Promise.resolve(textResult(active.execute(args))),
+  });
 }
 
 /** 孩子的黑板工具：只有开了黑板（env 里有板目录）才注册——默认关时孩子的工具表不变。 */

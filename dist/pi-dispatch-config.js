@@ -39,6 +39,8 @@ const MAX_CONFIG_BYTES = 65536;
 const MAX_PLAYBOOK_CHARS = 2e4;
 const MAX_READ_CHARS = 1e6;
 const MAX_READ_CONTEXT_LINES = 1e3;
+const MAX_AST_EDIT_FILES = 1e4;
+const MAX_AST_EDIT_CHARS_PER_FILE = 2e6;
 const NUMBER_RULES = {
 	stallMs: {
 		min: 0,
@@ -78,10 +80,23 @@ const BOUNDED_RULES = {
 	"read.contextLines": {
 		min: 0,
 		max: MAX_READ_CONTEXT_LINES
+	},
+	"astEdit.maxFiles": {
+		min: 1,
+		max: MAX_AST_EDIT_FILES
+	},
+	"astEdit.maxCharsPerFile": {
+		min: 1,
+		max: MAX_AST_EDIT_CHARS_PER_FILE
 	}
 };
 const PLAYBOOK_FIELDS = ["maxEntries", "maxChars"];
 const READ_FIELDS = ["maxChars", "contextLines"];
+const AST_EDIT_FIELDS = [
+	"enabled",
+	"maxFiles",
+	"maxCharsPerFile"
+];
 function describePath(path) {
 	return path.file;
 }
@@ -125,6 +140,33 @@ function validateBoundedSection(raw, section, names, errors, path) {
 		const error = checkBounded(observed, `${section}.${name}`, path);
 		if (error !== void 0) errors.push({
 			field: `${section}.${name}`,
+			message: error
+		});
+	}
+}
+/** ast_edit 小节：enabled 是布尔，两个上限是有界整数。 */
+function validateAstEditSection(raw, errors, path) {
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+		errors.push({
+			field: "astEdit",
+			message: `invalid config astEdit: non-object; expected object; file ${describePath(path)}`
+		});
+		return;
+	}
+	const value = raw;
+	validateObject(value, "astEdit", AST_EDIT_FIELDS, errors, path);
+	if (value.enabled !== void 0) {
+		const error = checkBoolean(value.enabled, "astEdit.enabled", path);
+		if (error !== void 0) errors.push({
+			field: "astEdit.enabled",
+			message: error
+		});
+	}
+	for (const name of ["maxFiles", "maxCharsPerFile"]) {
+		if (value[name] === void 0) continue;
+		const error = checkBounded(value[name], `astEdit.${name}`, path);
+		if (error !== void 0) errors.push({
+			field: `astEdit.${name}`,
 			message: error
 		});
 	}
@@ -173,7 +215,8 @@ function validate(raw, path) {
 		"engine",
 		"defaults",
 		"playbook",
-		"read"
+		"read",
+		"astEdit"
 	], errors, path);
 	if (raw.version !== 1) errors.push({
 		field: "version",
@@ -278,6 +321,7 @@ function validate(raw, path) {
 	}
 	if (raw.playbook !== void 0) validateBoundedSection(raw.playbook, "playbook", PLAYBOOK_FIELDS, errors, path);
 	if (raw.read !== void 0) validateBoundedSection(raw.read, "read", READ_FIELDS, errors, path);
+	if (raw.astEdit !== void 0) validateAstEditSection(raw.astEdit, errors, path);
 	return errors;
 }
 function mergeConfigs(globalConfig, projectConfig) {
@@ -305,12 +349,17 @@ function mergeConfigs(globalConfig, projectConfig) {
 		...globalConfig.read,
 		...projectConfig.read
 	} : void 0;
+	const astEdit = globalConfig.astEdit !== void 0 || projectConfig.astEdit !== void 0 ? {
+		...globalConfig.astEdit,
+		...projectConfig.astEdit
+	} : void 0;
 	return {
 		version: 1,
 		...engine !== void 0 ? { engine } : {},
 		...defaults !== void 0 ? { defaults } : {},
 		...playbook !== void 0 ? { playbook } : {},
-		...read !== void 0 ? { read } : {}
+		...read !== void 0 ? { read } : {},
+		...astEdit !== void 0 ? { astEdit } : {}
 	};
 }
 function parseConfig(text, fileName) {

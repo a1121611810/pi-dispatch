@@ -135,6 +135,11 @@ export interface EngineDeps {
    * 它是**数据**不是机器读：适配层从 ctx.modelRegistry 摊成纯数据传进来。
    */
   thinkingCatalog?: () => readonly ThinkingModelInfo[];
+  /**
+   * ast_edit 工具的孩子侧开关与上限（config 的 astEdit 段解析后）。
+   * 缺省不开：孩子环境里没有 PI_DISPATCH_AST_EDIT，也不注册这个工具。
+   */
+  astEdit?: { enabled: boolean; maxFiles: number; maxCharsPerFile: number };
 }
 
 const DEFAULT_STOP_GRACE_MS = 5_000;
@@ -284,27 +289,30 @@ export async function prepareIsolationFor(
   };
 }
 
-/** 深度 + 编号：孩子知道自己 depth 与父任务 id；继承来的黑板 env 一律擦掉（G5）。 */
+/** 深度 + 编号：孩子知道自己 depth 与父任务 id；继承来的黑板/转向/ast_edit env 一律擦掉（G5）。 */
 export function childEnvFor(
   baseEnv: NodeJS.ProcessEnv,
   taskId: string,
   blackboard?: { boardId: string; path: string },
   steerFile?: string,
+  astEdit?: { maxFiles: number; maxCharsPerFile: number },
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...baseEnv,
     PI_DISPATCH_DEPTH: String(Number(baseEnv.PI_DISPATCH_DEPTH ?? 0) + 1),
     PI_DISPATCH_TASK_ID: taskId,
   };
-  // 继承来的黑板/转向 env 一律擦掉：这块会话没开就不该有对应目录
+  // 继承来的黑板/转向/ast_edit env 一律擦掉：这块会话没开就不该有对应目录/开关
   delete env.PI_DISPATCH_BLACKBOARD_DIR;
   delete env.PI_DISPATCH_BLACKBOARD_ID;
   delete env.PI_DISPATCH_STEER_FILE;
+  delete env.PI_DISPATCH_AST_EDIT;
   if (blackboard) {
     env.PI_DISPATCH_BLACKBOARD_DIR = blackboard.path;
     env.PI_DISPATCH_BLACKBOARD_ID = blackboard.boardId;
   }
   if (steerFile) env.PI_DISPATCH_STEER_FILE = steerFile;
+  if (astEdit) env.PI_DISPATCH_AST_EDIT = JSON.stringify(astEdit);
   return env;
 }
 
@@ -423,6 +431,8 @@ export class TaskEngine {
   readonly #repoRoot?: string;
   readonly #owner: { pid: number; startMs: number };
   readonly #thinkingCatalog?: () => readonly ThinkingModelInfo[];
+  /** ast_edit 的孩子侧开关与上限（缺省关）。 */
+  readonly #astEdit?: { enabled: boolean; maxFiles: number; maxCharsPerFile: number };
   /** 受理时解析出的思考档位后缀（拼进 --model 的 :<档位>）。key = taskId。 */
   readonly #thinkingSuffixes = new Map<string, string | undefined>();
   /** 受理时读到的 playbook 文本（任务终态即清）。记录里只留回执，文本只为拼 argv。 */
@@ -473,6 +483,7 @@ export class TaskEngine {
     this.#allowScriptsDefault = cfg.allowScriptsDefault;
     this.#hostMode = cfg.hostMode;
     this.#thinkingCatalog = deps.thinkingCatalog;
+    this.#astEdit = deps.astEdit;
     this.#sessionModel = deps.sessionModel;
     this.#childHasExtension = deps.childHasExtension === true;
     this.#now = cfg.now;
@@ -1221,6 +1232,9 @@ export class TaskEngine {
       taskId,
       input.blackboard === true ? board : undefined,
       this.#storage?.steerPath(taskId),
+      this.#astEdit?.enabled === true
+        ? { maxFiles: this.#astEdit.maxFiles, maxCharsPerFile: this.#astEdit.maxCharsPerFile }
+        : undefined,
     );
   }
 
