@@ -9,6 +9,7 @@ import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
 import {
   AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE,
   AST_EDIT_DEFAULT_MAX_FILES,
+  AST_EDIT_DESCRIPTION,
   AST_EDIT_ENV,
   AST_EDIT_PARAMETERS,
   AST_EDIT_TOOL_NAME,
@@ -1284,10 +1285,13 @@ function registerAstEditTool(pi: ExtensionAPI): void {
   pi.registerTool({
     name: AST_EDIT_TOOL_NAME,
     label: "AST 重写",
-    description:
-      "基于 ast-grep 的 AST 结构化重写。两阶段：第一次只给 ops + paths，只回预览 diff 不落盘；确认后带 resolve 再调一次才写盘（写前重跑同一批改写，命中数对不上报 stalePreview 拒绝）。ops: {pat, out}；$X 元变量用命中节点文本代入；out 为空串表示删除节点；重叠编辑、pattern 非法、结果解析失败都会拒绝。",
+    description: AST_EDIT_DESCRIPTION,
     parameters: AST_EDIT_PARAMETERS as never,
-    execute: (_id, args) => Promise.resolve(textResult(active.execute(args))),
+    execute: (_id, args) =>
+      Promise.resolve({
+        content: [{ type: "text", text: JSON.stringify(active.execute(args)) }],
+        details: undefined,
+      }),
   });
 }
 

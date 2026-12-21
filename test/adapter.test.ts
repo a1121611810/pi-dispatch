@@ -2501,10 +2501,22 @@ test("适配层：depth>0 时有 astEdit env 才注册 ast_edit（坏 env 不注
     (t) => Promise.resolve(t),
   );
   assert.deepEqual([...tools.keys()].sort(), ["ast_edit", "child_report"]);
-  const def = tools.get("ast_edit") as { parameters: { properties: Record<string, unknown> } };
+  const def = tools.get("ast_edit") as {
+    description: string;
+    parameters: { properties: Record<string, unknown> };
+    execute: (id: string, args: unknown) => Promise<{ content: Array<{ text: string }> }>;
+  };
   assert.ok("ops" in def.parameters.properties);
   assert.ok("paths" in def.parameters.properties);
+  assert.ok("diff" in def.parameters.properties, "可选 diff 开关在 schema 里");
   assert.ok("resolve" in def.parameters.properties, "两阶段协议：resolve 字段在 schema 里");
+  assert.ok(def.description.length <= 200, `工具描述 ${def.description.length} 字符应 ≤ 200`);
+  assert.match(def.description, /resolve/);
+  assert.match(def.description, /diff:true/);
+  // 响应走紧凑 JSON（不缩进、不换行）——省 token
+  const reply = await def.execute("id", {});
+  assert.equal(reply.content[0]!.text.includes("\n"), false, "紧凑 JSON 不带换行缩进");
+  assert.equal(JSON.parse(reply.content[0]!.text).reason, "bad-args");
 
   const broken = await withChildTools(
     { PI_DISPATCH_DEPTH: "1", PI_DISPATCH_AST_EDIT: "not-json" },

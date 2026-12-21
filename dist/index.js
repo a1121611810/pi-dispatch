@@ -359,22 +359,24 @@ const AST_EDIT_TOOL_NAME = "ast_edit";
 const AST_EDIT_ENV = "PI_DISPATCH_AST_EDIT";
 const AST_EDIT_DEFAULT_MAX_FILES = 1e3;
 const AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE = 2e5;
+/** 工具描述（≤200 字符）：两阶段语义 + diff 开关。 */
+const AST_EDIT_DESCRIPTION = "AST 结构化重写（ast-grep）。两阶段：先给 ops+paths 预览不落盘（默认只回摘要，diff:true 回行级 diff）；确认后带 resolve 再调一次才写盘，写前重跑，命中数变了报 stalePreview 拒绝。";
 const AST_EDIT_PARAMETERS = {
 	type: "object",
 	properties: {
 		ops: {
 			type: "array",
-			description: "重写操作：pat = ast-grep 模式（$X 元变量），out = 替换文本（$X 代入命中节点文本；空串 = 删除节点）。重叠编辑/结果解析失败会被拒绝。",
+			description: "重写操作：pat 是 ast-grep 模式（$X 元变量），out 是替换文本（$X 代入命中文本，空串删除节点）。",
 			items: {
 				type: "object",
 				properties: {
 					pat: {
 						type: "string",
-						description: "ast-grep 模式，如 const $A = $B"
+						description: "ast-grep 模式，如 const $A = $B。"
 					},
 					out: {
 						type: "string",
-						description: "替换文本；$X 元变量；空串表示删除"
+						description: "替换文本；$X 元变量；空串表示删除。"
 					}
 				},
 				required: ["pat", "out"]
@@ -382,31 +384,151 @@ const AST_EDIT_PARAMETERS = {
 		},
 		paths: {
 			type: "array",
-			description: "文件、目录或 glob（相对 cwd；cwd 之外的路径被拒；目录/glob 遵循 .gitignore）。",
+			description: "文件、目录或 glob（相对 cwd，cwd 之外被拒，目录/glob 遵循 .gitignore）。",
 			items: { type: "string" }
+		},
+		diff: {
+			type: "boolean",
+			description: "true 才回行级 diff（只列变化行 ± 上下文；有单文件与总量字符上限，截断标 …truncated）。"
 		},
 		resolve: {
 			type: "string",
-			description: "第二阶段：写盘。第一次只给 ops+paths 时回预览 diff 不落盘；确认后带 resolve 再调一次才写盘。写入前重跑改写比对命中数，对不上报 stalePreview 拒绝。"
+			description: "第二阶段：先预览，确认后带 resolve 再调一次才写盘（写前重跑核对命中数）。"
 		}
 	},
 	required: []
 };
-const MAX_DIFF_LINES = 200;
-const MAX_DIFF_HEAD = 100;
-/** 预览 diff：整段改动按 -/+ 列出；过长只留头尾（预览不是全文）。 */
-function previewDiff(path, before, after) {
+const MAX_FILE_DIFF_CHARS = 2e3;
+const MAX_TOTAL_DIFF_CHARS = 16e3;
+const TRUNCATED_MARK = "…truncated";
+const CONTEXT_LINES = 1;
+/** Myers 行级 diff：返回 del/add/same 操作序列；不会丢行、不会多行（测试用 LCS 最小编辑数对账）。 */
+function diffLines(a, b) {
+	const n = a.length;
+	const m = b.length;
+	if (n === 0) return b.map((text) => ({
+		kind: "add",
+		text
+	}));
+	if (m === 0) return a.map((text) => ({
+		kind: "del",
+		text
+	}));
+	const max = n + m;
+	const offset = max;
+	const v = new Int32Array(2 * max + 2);
+	const trace = [];
+	outer: for (let d = 0; d <= max; d += 1) {
+		trace.push(v.slice());
+		for (let k = -d; k <= d; k += 2) {
+			let x;
+			if (k === -d || k !== d && v[offset + k - 1] < v[offset + k + 1]) x = v[offset + k + 1];
+			else x = v[offset + k - 1] + 1;
+			let y = x - k;
+			while (a[x] !== void 0 && a[x] === b[y]) {
+				x += 1;
+				y += 1;
+			}
+			v[offset + k] = x;
+			if (x >= n && y >= m) break outer;
+		}
+	}
+	const out = [];
+	let x = n;
+	let y = m;
+	for (let d = trace.length - 1; d > 0; d -= 1) {
+		const prev = trace[d];
+		const k = x - y;
+		let prevK;
+		if (k === -d || k !== d && prev[offset + k - 1] < prev[offset + k + 1]) prevK = k + 1;
+		else prevK = k - 1;
+		const prevX = prev[offset + prevK];
+		const prevY = prevX - prevK;
+		while (x > prevX && y > prevY) {
+			out.push({
+				kind: "same",
+				text: a[x - 1]
+			});
+			x -= 1;
+			y -= 1;
+		}
+		if (x === prevX) {
+			out.push({
+				kind: "add",
+				text: b[y - 1]
+			});
+			y -= 1;
+		} else {
+			out.push({
+				kind: "del",
+				text: a[x - 1]
+			});
+			x -= 1;
+		}
+	}
+	for (let i = x - 1; i >= 0; i -= 1) out.push({
+		kind: "same",
+		text: a[i]
+	});
+	return out.reverse();
+}
+/** 行级预览 diff：只列变化行（± CONTEXT_LINES 行上下文），不贴整份文件；没变化返回空串。 */
+function previewDiff(before, after) {
 	if (before === after) return "";
-	const removed = before.split("\n").map((line) => `-${line}`);
-	const added = after.split("\n").map((line) => `+${line}`);
-	const body = [...removed, ...added];
-	const lines = [`--- a/${path}`, `+++ b/${path}`];
-	if (body.length > MAX_DIFF_LINES) {
-		const head = body.slice(0, MAX_DIFF_HEAD);
-		const tail = body.slice(-100);
-		lines.push(...head, `…（省略 ${body.length - MAX_DIFF_LINES} 行）`, ...tail);
-	} else lines.push(...body);
-	return lines.join("\n");
+	const ops = diffLines(before.split("\n"), after.split("\n"));
+	const keep = /* @__PURE__ */ new Set();
+	ops.forEach((op, index) => {
+		if (op.kind === "same") return;
+		const from = Math.max(0, index - CONTEXT_LINES);
+		const to = Math.min(ops.length, index + CONTEXT_LINES + 1);
+		for (let j = from; j < to; j += 1) keep.add(j);
+	});
+	const out = [];
+	let inHunk = false;
+	ops.forEach((op, index) => {
+		if (!keep.has(index)) {
+			inHunk = false;
+			return;
+		}
+		if (!inHunk) {
+			out.push("@@");
+			inHunk = true;
+		}
+		const prefix = op.kind === "same" ? " " : op.kind === "del" ? "-" : "+";
+		out.push(`${prefix}${op.text}`);
+	});
+	return out.join("\n");
+}
+function clipDiff(text, limit) {
+	if (text.length <= limit) return {
+		text,
+		truncated: false
+	};
+	const keep = Math.max(0, limit - 10);
+	return {
+		text: `${text.slice(0, keep)}${TRUNCATED_MARK}`,
+		truncated: true
+	};
+}
+/** 预览响应：默认只有 {path, replaced} 摘要；wantDiff 时才挂行级 diff 并套单文件/总量上限。 */
+function previewFiles(files, wantDiff) {
+	let budget = MAX_TOTAL_DIFF_CHARS;
+	let truncated = false;
+	return {
+		files: files.map((file) => {
+			const entry = {
+				path: file.path,
+				replaced: file.replaced
+			};
+			if (!wantDiff) return entry;
+			const clipped = clipDiff(previewDiff(file.before, file.after), Math.min(MAX_FILE_DIFF_CHARS, budget));
+			entry.diff = clipped.text;
+			budget -= clipped.text.length;
+			if (clipped.truncated) truncated = true;
+			return entry;
+		}),
+		truncated
+	};
 }
 /** 只读阶段：解析目标、读文件、跑 rewrite、生成预览；不落盘。 */
 function planAstEdit(runtime, ops, paths) {
@@ -453,8 +575,7 @@ function planAstEdit(runtime, ops, paths) {
 			lang,
 			before,
 			after: result.text,
-			replaced: result.replaced,
-			diff: previewDiff(rel, before, result.text)
+			replaced: result.replaced
 		});
 		replaced += result.replaced;
 	}
@@ -553,7 +674,7 @@ function createAstEditSession(runtime) {
 				ok: true,
 				phase: "applied",
 				resolve: resolveReason,
-				written: applied.written,
+				writtenCount: applied.written.length,
 				replaced: applied.replaced
 			};
 		}
@@ -576,16 +697,14 @@ function createAstEditSession(runtime) {
 			message: planned.message
 		};
 		pending = planned.proposal;
+		const preview = previewFiles(planned.proposal.files, args.diff === true);
 		return {
 			ok: true,
 			phase: "preview",
 			replaced: planned.proposal.replaced,
-			files: planned.proposal.files.map((file) => ({
-				path: file.path,
-				replaced: file.replaced,
-				diff: file.diff
-			})),
-			hint: "预览未落盘：确认后带 { \"resolve\": \"<理由>\" } 再调一次 ast_edit 写盘"
+			files: preview.files,
+			...preview.truncated ? { diffTruncated: true } : {},
+			hint: "预览未落盘：确认后带 resolve 再调一次 ast_edit 写盘（diff:true 才回行级 diff）"
 		};
 	} };
 }
@@ -8762,9 +8881,15 @@ function registerAstEditTool(pi) {
 	pi.registerTool({
 		name: AST_EDIT_TOOL_NAME,
 		label: "AST 重写",
-		description: "基于 ast-grep 的 AST 结构化重写。两阶段：第一次只给 ops + paths，只回预览 diff 不落盘；确认后带 resolve 再调一次才写盘（写前重跑同一批改写，命中数对不上报 stalePreview 拒绝）。ops: {pat, out}；$X 元变量用命中节点文本代入；out 为空串表示删除节点；重叠编辑、pattern 非法、结果解析失败都会拒绝。",
+		description: AST_EDIT_DESCRIPTION,
 		parameters: AST_EDIT_PARAMETERS,
-		execute: (_id, args) => Promise.resolve(textResult(active.execute(args)))
+		execute: (_id, args) => Promise.resolve({
+			content: [{
+				type: "text",
+				text: JSON.stringify(active.execute(args))
+			}],
+			details: void 0
+		})
 	});
 }
 /** 孩子的黑板工具：只有开了黑板（env 里有板目录）才注册——默认关时孩子的工具表不变。 */

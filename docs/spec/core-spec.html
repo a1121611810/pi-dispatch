@@ -2587,7 +2587,13 @@
             <code>ast_edit</code>（否则这个扩展工具被砍掉）；但只有父方 config 的
             <code>astEdit.enabled</code> 开了（孩子 env 带
             <code>PI_DISPATCH_AST_EDIT</code>）才注册。
-            两阶段：首次只回预览 diff 不落盘，带 <code>resolve</code> 才写盘（写前重跑同一批改写比对
+            两阶段：首次只回摘要预览（<code>{path, replaced}</code>，默认不回 diff；<code
+              >diff:true</code
+            >
+            才回行级 diff，单文件 2000 / 总量 16000 字符上限，截断标
+            <code>…truncated</code>）不落盘；
+            带 <code>resolve</code> 才写盘，回
+            <code>{writtenCount, replaced}</code>（写前重跑同一批改写比对
             命中数，对不上报 <code>stalePreview</code> 拒绝）。
           </li>
           <li>

@@ -7406,6 +7406,34 @@ const CASES: Breakpoint[] = [
     red: "config：astEdit 段类型/范围坏值 fail-closed（每条单独一份配置）",
     why: "跳过 astEdit 小节校验 ⇒ 坏类型/越界上限悄悄进引擎，没有 fail-closed",
   },
+  // ── ast_edit 响应压缩（省 token）──────────────────────────────────────────
+  {
+    feature: "ast_edit：预览默认只回摘要（不回 diff）",
+    file: "src/ast-edit/tool.ts",
+    from: "    if (!wantDiff) return entry;",
+    to: "    if (false) return entry;",
+    test: "test/ast-edit-tool.test.ts",
+    red: "ast_edit：第一次只回摘要预览不落盘；带 resolve 第二次才写盘（响应压缩）",
+    why: "默认预览带上 diff ⇒ 40 文件响应回到几万字符，省 token 失效",
+  },
+  {
+    feature: "ast_edit：diff 未超上限不截断（≤limit 原样返回）",
+    file: "src/ast-edit/tool.ts",
+    from: "  if (text.length <= limit) return { text, truncated: false };",
+    to: "  if (false) return { text, truncated: false };",
+    test: "test/ast-edit-tool.test.ts",
+    red: "ast_edit：diff 且 identity 改写（文本没变）⇒ 该文件 diff 为空串、不标截断",
+    why: "未超上限也标 …truncated ⇒ 正常行级 diff 被截断标记污染",
+  },
+  {
+    feature: "ast_edit：resolve 回 writtenCount（不再列 40 条路径）",
+    file: "src/ast-edit/tool.ts",
+    from: "          writtenCount: applied.written.length,",
+    to: "          writtenCount: 0,",
+    test: "test/ast-edit-tool.test.ts",
+    red: "ast_edit：第一次只回摘要预览不落盘；带 resolve 第二次才写盘（响应压缩）",
+    why: "写盘回执丢计数 ⇒ 调用方不知道写了几个文件",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */
