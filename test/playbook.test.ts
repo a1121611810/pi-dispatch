@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { resolveConfig } from "../src/core/config.ts";
 import type { TaskRecord } from "../src/core/record-types.ts";
 import {
   DEFAULT_CAP,
@@ -31,6 +32,7 @@ import {
   PlaybookFormatError,
   prunePlaybook,
   refreshPlaybook,
+  resolvePlaybookCap,
   statsToEntries,
 } from "../src/playbook/refresh.ts";
 import { distillStats, NO_CATEGORY, NO_DELIVERABLE, UNKNOWN_MODEL } from "../src/playbook/stats.ts";
@@ -346,6 +348,73 @@ test("CLI：check 撞坏格式退 1 并报行号；不认识的子命令退 2", 
   assert.equal(refresh.code, 1, "refresh 撞坏文件也退 1（不覆盖人写的内容）");
 });
 
+test("playbook：cap 走 config——refresh / prune 按 config 的上限裁", () => {
+  const { recordsDir, playbookPath } = freshBucket();
+  writeRecord(
+    recordsDir,
+    record("a", { model: "m1", category: "重构", deliverable: "verified", finishedAt: 100 }),
+  );
+  writeRecord(
+    recordsDir,
+    record("b", { model: "m2", category: "调研", deliverable: "unverified", finishedAt: 200 }),
+  );
+  const cap = resolvePlaybookCap(resolveConfig({ version: 1, playbook: { maxEntries: 1 } }));
+  assert.deepEqual(cap, { maxEntries: 1 }, "config 的 cap 进 resolver");
+  const refreshed = refreshPlaybook(recordsDir, playbookPath, cap);
+  assert.equal(refreshed.selected, 1, "refresh 按 config 的 maxEntries 裁");
+  const parsed = parsePlaybook(readFileSync(playbookPath, "utf8"));
+  assert.ok(parsed.ok);
+  assert.equal(parsed.entries.length, 1, "手册里只剩一条");
+  const entries = Array.from({ length: 3 }, (_, i) =>
+    entry({ text: `经验 ${i}`, taskIds: ["t-1"] }),
+  );
+  writeFileSync(playbookPath, renderPlaybook(entries), "utf8");
+  const pruned = prunePlaybook(recordsDir, playbookPath, cap);
+  assert.equal(pruned.kept, 1, "prune 按同一个 cap 裁");
+});
+
+test("CLI：playbook cap 走 config——refresh 与 prune 按同一个上限裁", () => {
+  const { home, project } = cliFixture();
+  const paths = playbookPaths(join(home, ".pi", "dispatch"), project);
+  mkdirSync(paths.recordsDir, { recursive: true });
+  writeFileSync(
+    join(paths.recordsDir, "a.json"),
+    JSON.stringify(
+      record("a", { model: "m1", category: "重构", deliverable: "verified", finishedAt: 100 }),
+    ),
+    "utf8",
+  );
+  writeFileSync(
+    join(paths.recordsDir, "b.json"),
+    JSON.stringify(
+      record("b", { model: "m2", category: "调研", deliverable: "unverified", finishedAt: 200 }),
+    ),
+    "utf8",
+  );
+  writeFileSync(
+    join(paths.bucketDir, "config.json"),
+    JSON.stringify({ version: 1, playbook: { maxEntries: 1 } }),
+    "utf8",
+  );
+  const refresh = runCli(["refresh", "--project", project], { HOME: home });
+  assert.equal(refresh.code, 0, refresh.stderr);
+  const parsed = parsePlaybook(readFileSync(paths.playbookPath, "utf8"));
+  assert.ok(parsed.ok);
+  assert.equal(parsed.entries.length, 1, "CLI refresh 按 config 的 maxEntries 裁");
+  writeFileSync(
+    paths.playbookPath,
+    renderPlaybook([
+      entry({ text: "经验一", taskIds: ["t-1"] }),
+      entry({ text: "经验二", taskIds: ["t-1"] }),
+      entry({ text: "经验三", taskIds: ["t-1"] }),
+    ]),
+    "utf8",
+  );
+  const prune = runCli(["prune", "--project", project], { HOME: home });
+  assert.equal(prune.code, 0, prune.stderr);
+  assert.match(prune.stdout, /保留 1 条/, "CLI prune 按同一个 cap 裁");
+});
+
 // ── 独立性：core 对 playbook 的全部认知 = 一个可选文本文件 ───────────────
 
 test("独立性：core 里提到 playbook 的文件只有已知那几个（类型拆开后多几个）", () => {
@@ -357,6 +426,8 @@ test("独立性：core 里提到 playbook 的文件只有已知那几个（类�
   assert.deepEqual(hitters, [
     "child-contract.ts",
     "child.ts",
+    // config.ts 只是提到 cap 的字段名（playbook 段），不 import playbook 模块。
+    "config.ts",
     "engine.ts",
     "gates.ts",
     "record-types.ts",

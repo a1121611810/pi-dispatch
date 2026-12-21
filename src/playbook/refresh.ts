@@ -8,6 +8,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
+import type { ResolvedConfig } from "../core/config.ts";
 import { readRecordsDir } from "../core/storage.ts";
 import { encodeBucket } from "../core/storage/paths.ts";
 import {
@@ -85,6 +86,17 @@ function writeAtomic(playbookPath: string, markdown: string): void {
   mkdirSync(dirname(playbookPath), { recursive: true });
   writeFileSync(`${playbookPath}.tmp`, markdown, "utf8");
   renameSync(`${playbookPath}.tmp`, playbookPath);
+}
+
+/**
+ * cap 的单一入口：config 覆盖代码默认（DEFAULT_CAP），没配就留空让 selectEntries 落回默认。
+ * 会话内的 dispatch_playbook 工具与 CLI 都走它——两处口径不许各写一套。
+ */
+export function resolvePlaybookCap(config: ResolvedConfig): Partial<PlaybookCap> {
+  return {
+    ...(config.playbookMaxEntries !== undefined ? { maxEntries: config.playbookMaxEntries } : {}),
+    ...(config.playbookMaxChars !== undefined ? { maxChars: config.playbookMaxChars } : {}),
+  };
 }
 
 export interface RefreshResult {

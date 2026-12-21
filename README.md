@@ -104,7 +104,8 @@ re-caps a hand-edited file without re-distilling.
 When `playbook.md` exists and is not empty, its text leads the child's user message inside a
 `<pi-dispatch-playbook>` block — clues with evidence, not commands. The block is byte-identical
 across dispatches until the file changes, so the child's prompt prefix stays cacheable. The
-injected selection is capped (20 entries / 2000 characters, whole entries, manual entries first).
+injected selection is capped (20 entries / 2000 characters by default — configurable in the `playbook`
+section of the config file; whole entries, manual entries first).
 Pass `playbook: false` to `dispatch_task` to opt a single dispatch out. Tag a dispatch with
 `category` (for example `refactor`) and the stats bucket by it; the engine does no heuristic
 classification.
@@ -231,14 +232,15 @@ quickly; verify before relying on any claim here._
 
 ## Dispatch tools
 
-| Tool                  | What it does                                                                  |
-| --------------------- | ----------------------------------------------------------------------------- |
-| `dispatch_task`       | Dispatch a child. `taskDescription` is required; everything else is optional. |
-| `dispatch_list`       | Read records: status, duration, usage, report, receipts.                      |
-| `dispatch_playbook`   | Refresh, read, or prune the project playbook.                                 |
-| `dispatch_blackboard` | Read this session's shared blackboard. Read-only.                             |
-| `dispatch_steer`      | Change a running child's direction. Running tasks only.                       |
-| `dispatch_stop`       | Stop a task: remove it from the queue, or signal it.                          |
+| Tool                  | What it does                                                                      |
+| --------------------- | --------------------------------------------------------------------------------- |
+| `dispatch_task`       | Dispatch a child. `taskDescription` is required; everything else is optional.     |
+| `dispatch_list`       | Read records: status, duration, usage, report, receipts.                          |
+| `dispatch_playbook`   | Refresh, read, or prune the project playbook.                                     |
+| `dispatch_blackboard` | Read this session's shared blackboard. Read-only.                                 |
+| `dispatch_config`     | Read the resolved config: every field, where it came from, and errors. Read-only. |
+| `dispatch_steer`      | Change a running child's direction. Running tasks only.                           |
+| `dispatch_stop`       | Stop a task: remove it from the queue, or signal it.                              |
 
 Optional `dispatch_task` parameters include `why`, `readOnly` (`strict` or `lenient`), `model`,
 `thinkingLevel`, `timeoutMs`, `projectContext`, `allowScripts`, `isolation`, `blackboard`,
@@ -248,6 +250,68 @@ Optional `dispatch_task` parameters include `why`, `readOnly` (`strict` or `leni
 thinking level the child model supports (for example `low` on deepseek-flash); if the model is not
 in the catalog, no level is forced and the session default applies. An explicit `thinkingLevel`
 is still validated against the catalog and only downgraded, never upgraded.
+
+## Config
+
+Two optional JSON files, read once per session:
+
+- `~/.pi/dispatch/config.json` — global.
+- `~/.pi/dispatch/<project bucket>/config.json` — project; it overrides the global file field by field.
+
+```json
+{
+  "version": 1,
+  "engine": {
+    "stallMs": 300000,
+    "maxDepth": 3,
+    "terminalKeep": 500,
+    "archiveTtlDays": 30,
+    "pool": { "reserveRatio": 0.1, "perSeatMinBytes": 536870912, "perSeatMaxRatio": 0.02 }
+  },
+  "playbook": { "maxEntries": 20, "maxChars": 2000 },
+  "read": { "maxChars": 8192, "contextLines": 20 },
+  "defaults": {
+    "readOnly": "strict",
+    "projectContext": "none",
+    "allowScripts": false,
+    "timeoutMs": 600000,
+    "usageBudget": { "maxUsd": 5 }
+  }
+}
+```
+
+Every field is optional. `engine`, `playbook`, and `read` hold the code defaults. `defaults` has
+none: those values are examples — a dispatch picks one up only when the field is set, and the parent's
+own parameter still wins. Unknown fields and out-of-range values are rejected — a broken config fails
+closed instead of quietly falling back to the defaults. The hard limits live in code:
+`playbook.maxEntries` ≤ 200, `playbook.maxChars` ≤ 20000, `read.maxChars` ≤ 1000000,
+`read.contextLines` ≤ 1000.
+
+`dispatch_config` is read-only: it reports every resolved field, where the value came from (global /
+project / code default), and any config errors. A broken config still registers the tool — that is how
+you diagnose it.
+
+### Writing config (`pi-dispatch-config` CLI)
+
+`pi-dispatch-config` is a terminal CLI, not a session tool: writing config is high-privilege, low-frequency, and
+the parent or a child should never do it by accident. Values are JSON (`300000`, `true`,
+`{"maxUsd":5}`).
+
+- `pi-dispatch-config get [--scope global|project] [--project <path>]` — print the raw config for one scope
+  (not the merged result); a missing file prints a note and exits 0.
+- `pi-dispatch-config set <dotted.field> <jsonValue> [--scope ...] [--project <path>]` — change one field.
+  Default scope is `global`; `project` uses the same bucket lookup as the playbook CLI.
+- `pi-dispatch-config validate [--scope ...] [--project <path>]` — validate only, no writes; prints `OK` per
+  field, exits 0 or 1.
+
+`version` cannot be set. A write loads the other scope, validates the whole merged result before
+touching the file, writes `<file>.tmp` then renames it into place, and reads the file back to confirm
+the field. If the target exists it is first copied to `<file>.bak` (overwrites an older `.bak`);
+to recover, copy `<file>.bak` back over `<file>`. Bad values and unknown fields are rejected before
+any write.
+
+`usageBudget` has no default: leave it out of config and there is no budget. Only a field explicitly
+written in config (or passed to `dispatch_task`) creates one.
 
 ## Why (`why`)
 

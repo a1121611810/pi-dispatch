@@ -38,6 +38,7 @@ import { parseDoneWhen } from "./done-when.ts";
 import { defaultGates, parseDepth, type Gate, rejection } from "./gates.ts";
 import { effectiveModel } from "./model.ts";
 import {
+  DEFAULT_POOL_OPTIONS,
   canOpenAnother,
   maxConcurrentStarts,
   perSeatBytes,
@@ -46,6 +47,7 @@ import {
   systemMachineReader,
   type MachineReader,
   type MachineSpec,
+  type PoolOptions,
 } from "./pool.ts";
 import type { DispatchOutcome, DispatchResult, TaskRecord } from "./record-types.ts";
 import type { TaskRegistry } from "./registry.ts";
@@ -120,6 +122,8 @@ export interface EngineDeps {
   childHasExtension?: boolean;
   /** 时钟（测试注入假时钟） */
   now?: () => number;
+  /** 池子算法参数：只接数值参数，不让 config 摊进来。 */
+  poolOptions?: PoolOptions;
   /** 跑 git（测试注入假 runner；缺省真跑 git） */
   git?: GitRunner;
   /** git 仓库根（适配层问 git 拿的；缺省 = 隔离不可用） */
@@ -138,14 +142,22 @@ const DEFAULT_TERMINAL_KEEP = 500;
 const DEFAULT_ARCHIVE_TTL_DAYS = 30;
 const WAKE_INTERVAL_MS = 5_000;
 
+/** 引擎缺省值：只有这一处定义（config 诊断要报「代码默认」这一档，取的就是它）。 */
+export const DEFAULT_ENGINE_VALUES = {
+  maxDepth: 3,
+  terminalKeep: DEFAULT_TERMINAL_KEEP,
+  archiveTtlDays: DEFAULT_ARCHIVE_TTL_DAYS,
+  stallMs: DEFAULT_STALL_MS,
+} as const;
+
 /** 缺省配置：一个地方定全部默认值。构造器只做「表 + 显式给的覆盖」。 */
 const DEFAULT_ENGINE = {
   host: defaultChildHost,
   machineReader: systemMachineReader,
-  terminalKeep: DEFAULT_TERMINAL_KEEP,
-  archiveTtlDays: DEFAULT_ARCHIVE_TTL_DAYS,
-  stallMs: DEFAULT_STALL_MS,
-  maxDepth: 3,
+  terminalKeep: DEFAULT_ENGINE_VALUES.terminalKeep,
+  archiveTtlDays: DEFAULT_ENGINE_VALUES.archiveTtlDays,
+  stallMs: DEFAULT_ENGINE_VALUES.stallMs,
+  maxDepth: DEFAULT_ENGINE_VALUES.maxDepth,
   hostMode: "long-lived" as HostMode,
   whyEnabled: () => true,
   allowScriptsDefault: () => false,
@@ -399,6 +411,7 @@ export class TaskEngine {
   readonly #archiveTtlDays: number;
   readonly #stallMs: number;
   readonly #maxDepth: number;
+  readonly #poolOptions: PoolOptions;
   readonly #whyEnabled: () => boolean;
   readonly #allowScriptsDefault: () => boolean;
   readonly #hostMode: HostMode;
@@ -463,6 +476,7 @@ export class TaskEngine {
     this.#sessionModel = deps.sessionModel;
     this.#childHasExtension = deps.childHasExtension === true;
     this.#now = cfg.now;
+    this.#poolOptions = deps.poolOptions ?? DEFAULT_POOL_OPTIONS;
     this.#git = deps.git ?? execFileGit;
     this.#repoRoot = deps.repoRoot;
     this.#spec = this.#machine.readSpec();
@@ -470,7 +484,7 @@ export class TaskEngine {
     // 座位上限：启动那一刻的可用 − 预留，÷ 每座份额
     this.#seatCap = seatCount(
       poolBytes(this.#machine.readAvailable(), this.#spec.totalBytes),
-      perSeatBytes(this.#spec.totalBytes),
+      perSeatBytes(this.#spec.totalBytes, this.#poolOptions),
     );
     this.#owner = { pid: process.pid, startMs: processStartMs(process.pid) ?? this.#now() };
     this.#gates = [
@@ -491,6 +505,26 @@ export class TaskEngine {
   /** 恢复完成的信号——有 storage 时等它，重启恢复（装载 + 标 lost）才算做完。 */
   get ready(): Promise<void> {
     return this.#ready;
+  }
+
+  /** 诊断/漂移测试只读：缺省引擎深度上限。 */
+  get maxDepth(): number {
+    return this.#maxDepth;
+  }
+
+  /** 诊断/漂移测试只读：卡住阈值。 */
+  get stallMs(): number {
+    return this.#stallMs;
+  }
+
+  /** 诊断/漂移测试只读：终态热存上限。 */
+  get terminalKeep(): number {
+    return this.#terminalKeep;
+  }
+
+  /** 诊断/漂移测试只读：归档 TTL 天数。 */
+  get archiveTtlDays(): number {
+    return this.#archiveTtlDays;
   }
 
   #startWakeTimer(): void {
@@ -516,7 +550,8 @@ export class TaskEngine {
     // #claimed 就是「已占用」：先进 claimed，起了之后同时也在 children 里，结束时一起删。
     // 把两个相加会把每个在跑的任务数两次——错峰时座位空着也不放行。
     if (this.#claimed.size >= this.#seatCap) return false;
-    return canOpenAnother(this.#machine.readAvailable(), this.#claimed.size, this.#spec);
+    const available = this.#machine.readAvailable();
+    return canOpenAnother(available, this.#claimed.size, this.#spec, this.#poolOptions);
   }
 
   /**
@@ -525,9 +560,10 @@ export class TaskEngine {
    * 池子比占用还紧时会算出负数——那是「超卖」的实况，不夹到 0。
    */
   seatsFree(): number {
+    const available = this.#machine.readAvailable();
     const poolSeats = seatCount(
-      poolBytes(this.#machine.readAvailable(), this.#spec.totalBytes),
-      perSeatBytes(this.#spec.totalBytes),
+      poolBytes(available, this.#spec.totalBytes),
+      perSeatBytes(this.#spec.totalBytes, this.#poolOptions),
     );
     return Math.min(this.#seatCap, poolSeats) - this.#claimed.size;
   }

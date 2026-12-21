@@ -203,6 +203,11 @@ export class Storage {
     return join(this.#base, "playbook.md");
   }
 
+  /** config 的落点：<桶>/config.json（只给路径，不读内容）。 */
+  configPath(): string {
+    return join(this.#base, "config.json");
+  }
+
   /**
    * 读 playbook 文本。core 对 playbook 的全部认知就是这个文件：
    * 只读文本、不解析内容（封顶 / 筛选 / 格式校验全在蒸馏侧 src/playbook/）。

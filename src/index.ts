@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -12,8 +12,16 @@ import { changelogTransformer } from "./changelog.ts";
 import { BLACKBOARD_READ, BLACKBOARD_WRITE, BlackboardStore } from "./core/blackboard.ts";
 import { cacheWarmingDecision } from "./core/cache-warming.ts";
 import { CHILD_REPORT_TOOL_NAME } from "./core/child-contract.ts";
+import {
+  CONFIG_DEFAULTS,
+  describeConfig,
+  loadDispatchConfig,
+  resolveConfig,
+  type ConfigFieldReport,
+  type ResolvedConfig,
+} from "./core/config.ts";
 import type { DoneWhenOutcome, DoneWhenReport, WhyCoverage } from "./core/delivery-types.ts";
-import { TaskEngine } from "./core/engine.ts";
+import { DEFAULT_ENGINE_VALUES, TaskEngine } from "./core/engine.ts";
 import { parseDepth } from "./core/gates.ts";
 import { NotificationCenter } from "./core/notifications.ts";
 import type { DispatchResult } from "./core/record-types.ts";
@@ -32,13 +40,14 @@ import {
 } from "./dispatch-guidance.ts";
 import { piChildHost } from "./host/pi-host.ts";
 import { CHILD_REPORT_SCHEMA, parseChildStream } from "./host/pi-protocol.ts";
-import { parsePlaybook } from "./playbook/format.ts";
+import { DEFAULT_CAP, parsePlaybook } from "./playbook/format.ts";
 import {
   defaultRootDir,
   playbookPaths,
   PlaybookFormatError,
   prunePlaybook,
   refreshPlaybook,
+  resolvePlaybookCap,
 } from "./playbook/refresh.ts";
 import { attachTuiSurface, currentOwner, runSteerCommand } from "./tui.ts";
 
@@ -123,6 +132,10 @@ export function lineHash(line: string): string {
   return (h & 0xffff).toString(16).padStart(4, "0");
 }
 
+/** dispatch_read 的代码默认（config 可以改；显式参数仍然覆盖 config 与默认）。 */
+export const READ_DEFAULT_MAX_CHARS = 8192;
+export const READ_DEFAULT_CONTEXT_LINES = 20;
+
 export interface AnchoredReadResult {
   text?: string;
   totalLines: number;
@@ -169,7 +182,7 @@ export function anchoredRead(
         error: `锚失配：第 ${n} 行内容已变或锚写错，拒绝读取`,
         freshAnchor: `${n}:${fresh}`,
       };
-    const ctx = Math.max(0, Math.floor(contextLines ?? 20));
+    const ctx = Math.max(0, Math.floor(contextLines ?? READ_DEFAULT_CONTEXT_LINES));
     const from = Math.max(0, n - 1 - ctx);
     const to = Math.min(lines.length, n - 1 + ctx + 1);
     return {
@@ -183,7 +196,7 @@ export function anchoredRead(
     };
   }
   const joined = lines.map((l, i) => `${i + 1}:${lineHash(l)}|${l}`).join("\n");
-  const maxChars = Math.min(maxCharsOpt ?? 8192, READ_MAX_CHARS_CAP);
+  const maxChars = Math.min(maxCharsOpt ?? READ_DEFAULT_MAX_CHARS, READ_MAX_CHARS_CAP);
   if (joined.length <= maxChars) return { text: joined, totalLines: lines.length };
   const head = Math.floor(maxChars / 4);
   const tail = maxChars - head;
@@ -354,7 +367,9 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
     const session = startSession(pi, ctx);
     engine = session.engine;
     cleanup = session.cleanup;
-    registerTools(pi, current, findProjectRoot(ctx.cwd), toHostMode(ctx.mode));
+    const storage = new Storage(defaultRootDir(), findProjectRoot(ctx.cwd));
+    const config = loadConfigState(storage, defaultRootDir());
+    registerTools(pi, current, findProjectRoot(ctx.cwd), toHostMode(ctx.mode), config);
   });
 }
 
@@ -410,7 +425,17 @@ export function startSession(
   // 探测一次布尔就够（会话内缓存）：每次隔离派发同步跑两条 git 太贵。
   // HEAD 会话中途消失时受理阶段（pinBaseCommit）读不到一样会退回——行为不变。
   let repoIsGit: boolean | undefined;
+  const configState = loadConfigState(storage, defaultRootDir());
+  // 坏配置 ⇒ 引擎不吃 config（fail-closed，不回退默认）；工具照常注册，dispatch_config 会报出错误。
+  const engineConfig = configState.ok ? configState.resolved : {};
   const engine = new TaskEngine({
+    ...(engineConfig.stallMs !== undefined ? { stallMs: engineConfig.stallMs } : {}),
+    ...(engineConfig.maxDepth !== undefined ? { maxDepth: engineConfig.maxDepth } : {}),
+    ...(engineConfig.terminalKeep !== undefined ? { terminalKeep: engineConfig.terminalKeep } : {}),
+    ...(engineConfig.archiveTtlDays !== undefined
+      ? { archiveTtlDays: engineConfig.archiveTtlDays }
+      : {}),
+    ...(engineConfig.poolOptions !== undefined ? { poolOptions: engineConfig.poolOptions } : {}),
     registry: new TaskRegistry(),
     storage,
     hostMode: toHostMode(ctx.mode),
@@ -716,6 +741,61 @@ export function registerSteerCommand(pi: ExtensionAPI, current: () => TaskEngine
 }
 
 /**
+ * 会话内的配置状态：一次解析，工具与引擎共用同一份。
+ * 坏配置 ⇒ fail-closed（不给默认、不进引擎），但工具照常注册——dispatch_config 要能报出来。
+ */
+export type ConfigState =
+  | {
+      readonly ok: true;
+      readonly resolved: ResolvedConfig;
+      readonly report: ConfigFieldReport[];
+      readonly paths: { readonly global: string; readonly project: string };
+    }
+  | {
+      readonly ok: false;
+      readonly errors: readonly string[];
+      readonly paths: { readonly global: string; readonly project: string };
+    };
+
+/**
+ * 「代码默认」这一档的取值表：config 诊断要报每个字段的来源。
+ * 默认值各家住在自己家（pool 在 core、playbook 在 src/playbook、read 在适配层），这里只汇点名。
+ */
+const CONFIG_CODE_DEFAULTS: Readonly<Record<string, unknown>> = {
+  "engine.stallMs": DEFAULT_ENGINE_VALUES.stallMs,
+  "engine.maxDepth": DEFAULT_ENGINE_VALUES.maxDepth,
+  "engine.terminalKeep": DEFAULT_ENGINE_VALUES.terminalKeep,
+  "engine.archiveTtlDays": DEFAULT_ENGINE_VALUES.archiveTtlDays,
+  "engine.pool.reserveRatio": CONFIG_DEFAULTS.pool.reserveRatio,
+  "engine.pool.perSeatMinBytes": CONFIG_DEFAULTS.pool.perSeatMinBytes,
+  "engine.pool.perSeatMaxRatio": CONFIG_DEFAULTS.pool.perSeatMaxRatio,
+  "playbook.maxEntries": DEFAULT_CAP.maxEntries,
+  "playbook.maxChars": DEFAULT_CAP.maxChars,
+  "read.maxChars": READ_DEFAULT_MAX_CHARS,
+  "read.contextLines": READ_DEFAULT_CONTEXT_LINES,
+};
+
+/**
+ * 读配置：全局 <存储根>/config.json + 项目桶 <存储根>/<桶>/config.json。
+ * CLI（src/bin/playbook.ts）与会话工具都走 core/config.ts 的同一个 resolver——两处不各写一套。
+ */
+function loadConfigState(storage: Storage, rootDir: string): ConfigState {
+  const globalPath = join(rootDir, "config.json");
+  const projectPath = storage.configPath();
+  const paths = { global: globalPath, project: projectPath };
+  const result = loadDispatchConfig(globalPath, projectPath);
+  if (!result.ok) {
+    return { ok: false, errors: result.errors.map((error) => error.message), paths };
+  }
+  return {
+    ok: true,
+    resolved: resolveConfig(result.config),
+    report: describeConfig(result.global, result.project, CONFIG_CODE_DEFAULTS),
+    paths,
+  };
+}
+
+/**
  * 宿主模式只影响「座位读数」：一次性宿主（print/json）结构上不可能并行 ⇒ 没有读数
  * （undefined，不是 0——0 是「读到了、此刻没座位」）。core/engine.ts 的 #hostMode 私有无
  * getter ⇒ 只能适配层存一份。
@@ -725,6 +805,7 @@ function registerTools(
   current: () => TaskEngine,
   projectRoot: string,
   hostMode: HostMode,
+  config: ConfigState,
 ): void {
   pi.registerTool({
     name: "dispatch_task",
@@ -754,23 +835,30 @@ function registerTools(
           hardGraceMs?: number;
         };
       };
+      if (!config.ok) {
+        return textResult({
+          status: "rejected",
+          errorMessage: config.errors.join("\n"),
+        });
+      }
+      const cfg = config.resolved;
       const input: DispatchInput = {
         task: a.taskDescription,
         why: a.why,
         // 形状不可信 ⇒ 引擎受理时查一次（parseDoneWhen）；这里只负责把原样送过去。
         doneWhen: a.doneWhen as DispatchInput["doneWhen"],
-        readOnly: a.readOnly,
+        readOnly: a.readOnly ?? cfg.readOnly,
         model: a.model,
         thinkingLevel: a.thinkingLevel,
-        timeoutMs: a.timeoutMs,
-        projectContext: a.projectContext,
-        allowScripts: a.allowScripts,
+        timeoutMs: a.timeoutMs ?? cfg.timeoutMs,
+        projectContext: a.projectContext ?? cfg.projectContext,
+        allowScripts: a.allowScripts ?? cfg.allowScripts,
         isolation: a.isolation,
         blackboard: a.blackboard,
         category: a.category,
         playbook: a.playbook,
         dependsOn: a.dependsOn,
-        usageBudget: a.usageBudget,
+        usageBudget: a.usageBudget ?? cfg.usageBudget,
       };
       const engine = current();
       // 记本回合派发读数（计数用）：派发「之前」的在飞数先取，座位在派发后取。
@@ -861,7 +949,7 @@ function registerTools(
     name: "dispatch_playbook",
     label: "经验手册",
     description:
-      "项目经验手册（playbook）：从历史派发记录蒸出的统计 + 人写的手动条目，派发时自动领头注入子代理（dispatch_task 传 playbook:false 可按单关闭）。refresh = 重刷统计条目（手动条目保留）；read = 读当前手册；prune = 不重新统计，只按 20 条 / 2000 字符上限重裁。",
+      "项目经验手册（playbook）：从历史派发记录蒸出的统计 + 人写的手动条目，派发时自动领头注入子代理（dispatch_task 传 playbook:false 可按单关闭）。refresh = 重刷统计条目（手动条目保留）；read = 读当前手册；prune = 不重新统计，只按上限重裁（上限 = config 的 playbook 段，默认 20 条 / 2000 字符）。",
     parameters: {
       type: "object",
       properties: {
@@ -876,12 +964,21 @@ function registerTools(
     execute: (_id, args) => {
       const a = args as { action: "refresh" | "read" | "prune" };
       const paths = playbookPaths(defaultRootDir(), projectRoot);
+      if (!config.ok) {
+        return Promise.resolve(textResult({ error: config.errors.join("\n") }));
+      }
+      // cap 口径与会话工具同一处（config 覆盖代码默认；没配就是 DEFAULT_CAP）。
+      const cap = resolvePlaybookCap(config.resolved);
       try {
         if (a.action === "refresh") {
-          return Promise.resolve(textResult(refreshPlaybook(paths.recordsDir, paths.playbookPath)));
+          return Promise.resolve(
+            textResult(refreshPlaybook(paths.recordsDir, paths.playbookPath, cap)),
+          );
         }
         if (a.action === "prune") {
-          return Promise.resolve(textResult(prunePlaybook(paths.recordsDir, paths.playbookPath)));
+          return Promise.resolve(
+            textResult(prunePlaybook(paths.recordsDir, paths.playbookPath, cap)),
+          );
         }
         if (!existsSync(paths.playbookPath)) {
           return Promise.resolve(
@@ -940,9 +1037,15 @@ function registerTools(
       type: "object",
       properties: {
         taskId: { type: "string", description: "任务编号" },
-        maxChars: { type: "number", description: "无 around 时摘要上限（默认 8192）" },
+        maxChars: {
+          type: "number",
+          description: "无 around 时摘要上限（默认 8192，config 的 read 段可改）",
+        },
         around: { type: "string", description: '形如 "12:9f3a" 的行锚' },
-        contextLines: { type: "number", description: "around 窗口半径（默认 20）" },
+        contextLines: {
+          type: "number",
+          description: "around 窗口半径（默认 20，config 的 read 段可改）",
+        },
       },
       required: ["taskId"],
     } as never,
@@ -962,19 +1065,62 @@ function registerTools(
         return textResult({ taskId: a.taskId, error: "around 必须是字符串（N:hash）" });
       if (a.contextLines !== undefined && typeof a.contextLines !== "number")
         return textResult({ taskId: a.taskId, error: "contextLines 必须是非负整数" });
+      if (!config.ok) {
+        return textResult({ taskId: a.taskId, error: config.errors.join("\n") });
+      }
       const raw = await current().readOutput(a.taskId);
       if (raw === undefined)
         return textResult({ taskId: a.taskId, error: "还没落盘：任务未结束或编号不存在" });
       // 盘上的是原始 JSONL 事件流——模型直接读会拿到一堆 JSON 行；先散文化再锚定
       const prose = parseChildStream(raw).text || raw;
+      // 默认值来自 config（没配就是代码默认）；显式参数仍然覆盖。
+      const maxChars =
+        typeof a.maxChars === "number"
+          ? a.maxChars
+          : (config.resolved.readMaxChars ?? READ_DEFAULT_MAX_CHARS);
+      const contextLines =
+        typeof a.contextLines === "number"
+          ? a.contextLines
+          : (config.resolved.readContextLines ?? READ_DEFAULT_CONTEXT_LINES);
       return textResult({
         taskId: a.taskId,
         ...anchoredRead(prose, {
-          ...(typeof a.maxChars === "number" ? { maxChars: a.maxChars } : {}),
+          maxChars,
           ...(typeof a.around === "string" ? { around: a.around } : {}),
-          ...(typeof a.contextLines === "number" ? { contextLines: a.contextLines } : {}),
+          contextLines,
         }),
       });
+    },
+  });
+
+  pi.registerTool({
+    name: "dispatch_config",
+    label: "看配置",
+    description:
+      "只读诊断：看当前 resolved 配置的每个字段、从哪来（global / project / 代码默认），以及配置错误。**只读**——不改任何文件、不改任何设置（写配置不在本工具的能力里）。",
+    parameters: {
+      type: "object",
+      properties: {
+        includeDefaults: {
+          type: "boolean",
+          description: "要不要连「代码默认」那一档一起列（默认 true）。",
+        },
+      },
+      required: [],
+    } as never,
+    execute: (_id, args) => {
+      const a = args as { includeDefaults?: unknown };
+      const includeDefaults = a.includeDefaults !== false;
+      // 坏配置也要能报出来：这个工具照常注册，把错误摆在明面上。
+      if (!config.ok) {
+        return Promise.resolve(
+          textResult({ ok: false, errors: config.errors, fields: [], paths: config.paths }),
+        );
+      }
+      const fields = includeDefaults
+        ? config.report
+        : config.report.filter((field) => field.source !== "default");
+      return Promise.resolve(textResult({ ok: true, fields, paths: config.paths }));
     },
   });
 

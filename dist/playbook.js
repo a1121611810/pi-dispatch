@@ -12,6 +12,408 @@ const C0_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
 function hasC0(text) {
 	return C0_RE.test(text);
 }
+// src/core/child-contract.ts
+/** 附加块：告诉子代理它是什么、交付物是什么。 */
+const SUBAGENT_CONTEXT_BLOCK = [
+	"<pi-dispatch-context>",
+	"你是子代理，看不到父方对话；最后一条消息就是交付物。",
+	"</pi-dispatch-context>"
+].join("\n");
+/**
+* 报告契约。刻意零 import——这里是契约的唯一持有者。
+* 报告是摘要，**交付物是正文**——不能把正文藏进 JSON 块。
+*/
+const REPORT_CONTRACT_BLOCK = [
+	"<child-report-contract>",
+	`Prefer calling the child_report tool; else fenced JSON block at end:`,
+	"{\"summary\":\"\",\"why\":\"\",\"assessment\":\"\"} + optional \"findings\",\"files_touched\",\"verified\",\"usage\".",
+	"The report is a SUMMARY, NOT the deliverable; never hide the deliverable in JSON.",
+	"In three sections: summary=one sentence; why=why you conclude (given <pi-dispatch-why> block, take it as input: multi-line => one per line in order; one paragraph => one paragraph of tradeoffs; else task text); assessment=how it went (quality/problems/deviations/unverified).",
+	"Goodhart: assessment names >=1 concrete problem/risk/limitation/recheck; uniformly positive = not delivered.",
+	"findings/files_touched/verified/usage: exact receipts, not prose. No .md reports.",
+	"</child-report-contract>"
+].join("\n");
+[
+	"<pi-dispatch-worktree>",
+	"你在一个独立工作区（git worktree）里干活：当前目录不是父方的仓库目录，你的改动不会踩到父方的工作区。",
+	"分支由父方掌握，你只管在当前分支上干活：交付前自己把改动 commit 在这个工作区里——父方靠提交收编你的产出。",
+	"不要 push、不要 rebase、不要切分支、不要动父方的主分支：合并归父方。",
+	"</pi-dispatch-worktree>"
+].join("\n");
+[SUBAGENT_CONTEXT_BLOCK, REPORT_CONTRACT_BLOCK].join("\n");
+// src/core/gates.ts
+/** 超时上限：Node 的定时器最大 2^31-1 毫秒，超了不是「很久」而是立刻溢出。 */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+// src/core/pool.ts
+const DEFAULT_POOL_OPTIONS = {
+	reserveRatio: .1,
+	perSeatMinBytes: 536870912,
+	perSeatMaxRatio: .02
+};
+// src/core/config.ts
+const MAX_CONFIG_BYTES = 65536;
+const MAX_PLAYBOOK_CHARS = 2e4;
+const MAX_READ_CHARS = 1e6;
+const MAX_READ_CONTEXT_LINES = 1e3;
+const CONFIG_DEFAULTS = { pool: DEFAULT_POOL_OPTIONS };
+const NUMBER_RULES = {
+	stallMs: {
+		min: 0,
+		integer: true
+	},
+	maxDepth: {
+		min: 1,
+		integer: true
+	},
+	terminalKeep: {
+		min: 0,
+		integer: true
+	},
+	archiveTtlDays: {
+		min: 1,
+		integer: true
+	},
+	timeoutMs: {
+		min: 1,
+		integer: true
+	}
+};
+/** 有界的整数：取值范围由代码常量钉死，config 只能在区间里选。 */
+const BOUNDED_RULES = {
+	"playbook.maxEntries": {
+		min: 1,
+		max: 200
+	},
+	"playbook.maxChars": {
+		min: 1,
+		max: MAX_PLAYBOOK_CHARS
+	},
+	"read.maxChars": {
+		min: 1,
+		max: MAX_READ_CHARS
+	},
+	"read.contextLines": {
+		min: 0,
+		max: MAX_READ_CONTEXT_LINES
+	}
+};
+const PLAYBOOK_FIELDS = ["maxEntries", "maxChars"];
+const READ_FIELDS = ["maxChars", "contextLines"];
+function describePath(path) {
+	return path.file;
+}
+function checkNumber(value, field, path) {
+	const rule = NUMBER_RULES[field];
+	if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value)) return `invalid config ${field}: ${String(value)}; expected positive finite integer; file ${describePath(path)}`;
+	if (value < rule.min) return `invalid config ${field}: ${String(value)}; expected >= ${rule.min}; file ${describePath(path)}`;
+	if (field === "timeoutMs" && value > MAX_TIMEOUT_MS) return `invalid config ${field}: ${String(value)}; expected <= ${MAX_TIMEOUT_MS}; file ${describePath(path)}`;
+}
+function checkBounded(value, field, path) {
+	const rule = BOUNDED_RULES[field];
+	if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value)) return `invalid config ${field}: ${String(value)}; expected integer; file ${describePath(path)}`;
+	if (value < rule.min || value > rule.max) return `invalid config ${field}: ${String(value)}; expected ${rule.min}..${rule.max}; file ${describePath(path)}`;
+}
+function checkBoolean(value, field, path) {
+	if (typeof value !== "boolean") return `invalid config ${field}: ${String(value)}; expected boolean; file ${describePath(path)}`;
+}
+function validateObject(raw, prefix, allowed, errors, path) {
+	for (const key of Object.keys(raw)) if (!allowed.includes(key)) {
+		const name = prefix === "" ? key : `${prefix}.${key}`;
+		errors.push({
+			field: name,
+			message: `invalid config ${name}: unknown field; expected ${allowed.join(", ")}; file ${describePath(path)}`
+		});
+	}
+}
+/** 一个平铺的小节（playbook / read）：字段名固定，值都是有界的整数。 */
+function validateBoundedSection(raw, section, names, errors, path) {
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+		errors.push({
+			field: section,
+			message: `invalid config ${section}: non-object; expected object; file ${describePath(path)}`
+		});
+		return;
+	}
+	const value = raw;
+	validateObject(value, section, names, errors, path);
+	for (const name of names) {
+		const observed = value[name];
+		if (observed === void 0) continue;
+		const error = checkBounded(observed, `${section}.${name}`, path);
+		if (error !== void 0) errors.push({
+			field: `${section}.${name}`,
+			message: error
+		});
+	}
+}
+function validateUsageBudget(raw, path) {
+	const errors = [];
+	const field = "defaults.usageBudget";
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return [{
+		field,
+		message: `invalid config ${field}: ${String(raw)}; expected object; file ${describePath(path)}`
+	}];
+	const value = raw;
+	validateObject(value, field, [
+		"maxUsd",
+		"maxTokens",
+		"hardFactor",
+		"hardGraceMs"
+	], errors, path);
+	if (value.maxUsd === void 0 && value.maxTokens === void 0) errors.push({
+		field,
+		message: `invalid config ${field}: at least one of maxUsd / maxTokens required; file ${describePath(path)}`
+	});
+	for (const key of ["maxUsd", "maxTokens"]) {
+		const observed = value[key];
+		if (observed !== void 0 && (typeof observed !== "number" || !Number.isFinite(observed) || observed <= 0)) errors.push({
+			field: `${field}.${key}`,
+			message: `invalid config ${field}.${key}: ${String(observed)}; expected positive finite number; file ${describePath(path)}`
+		});
+	}
+	const hardFactor = value.hardFactor;
+	if (hardFactor !== void 0 && (typeof hardFactor !== "number" || !Number.isFinite(hardFactor) || hardFactor < 1)) errors.push({
+		field: `${field}.hardFactor`,
+		message: `invalid config ${field}.hardFactor: ${String(hardFactor)}; expected finite >= 1; file ${describePath(path)}`
+	});
+	const hardGraceMs = value.hardGraceMs;
+	if (hardGraceMs !== void 0 && (typeof hardGraceMs !== "number" || !Number.isFinite(hardGraceMs) || hardGraceMs <= 0 || hardGraceMs > MAX_TIMEOUT_MS)) errors.push({
+		field: `${field}.hardGraceMs`,
+		message: `invalid config ${field}.hardGraceMs: ${String(hardGraceMs)}; expected finite 1..${MAX_TIMEOUT_MS}; file ${describePath(path)}`
+	});
+	return errors;
+}
+function validate(raw, path) {
+	const errors = [];
+	validateObject(raw, "", [
+		"version",
+		"engine",
+		"defaults",
+		"playbook",
+		"read"
+	], errors, path);
+	if (raw.version !== 1) errors.push({
+		field: "version",
+		message: `invalid config version: ${String(raw.version)}; expected 1; file ${describePath(path)}`
+	});
+	const engine = raw.engine;
+	if (engine !== void 0) {
+		if (engine === null || typeof engine !== "object" || Array.isArray(engine)) errors.push({
+			field: "engine",
+			message: `invalid config engine: non-object; expected object; file ${describePath(path)}`
+		});
+		else {
+			const value = engine;
+			validateObject(value, "engine", [
+				"stallMs",
+				"maxDepth",
+				"terminalKeep",
+				"archiveTtlDays",
+				"pool"
+			], errors, path);
+			for (const field of [
+				"stallMs",
+				"maxDepth",
+				"terminalKeep",
+				"archiveTtlDays"
+			]) {
+				if (value[field] === void 0) continue;
+				const error = checkNumber(value[field], field, path);
+				if (error !== void 0) errors.push({
+					field,
+					message: error
+				});
+			}
+			const pool = value.pool;
+			if (pool !== void 0) {
+				if (pool === null || typeof pool !== "object" || Array.isArray(pool)) errors.push({
+					field: "engine.pool",
+					message: `invalid config engine.pool: non-object; expected object; file ${describePath(path)}`
+				});
+				else {
+					const poolValue = pool;
+					validateObject(poolValue, "engine.pool", [
+						"reserveRatio",
+						"perSeatMinBytes",
+						"perSeatMaxRatio"
+					], errors, path);
+					for (const field of ["reserveRatio", "perSeatMaxRatio"]) {
+						const observed = poolValue[field];
+						if (observed !== void 0 && (typeof observed !== "number" || !Number.isFinite(observed) || observed <= 0 || observed > 1)) errors.push({
+							field: `engine.pool.${field}`,
+							message: `invalid config engine.pool.${field}: ${String(observed)}; expected number in (0, 1]; file ${describePath(path)}`
+						});
+					}
+					const observed = poolValue.perSeatMinBytes;
+					if (observed !== void 0 && (typeof observed !== "number" || !Number.isFinite(observed) || !Number.isInteger(observed) || observed < 1)) errors.push({
+						field: "engine.pool.perSeatMinBytes",
+						message: `invalid config engine.pool.perSeatMinBytes: ${String(observed)}; expected positive integer; file ${describePath(path)}`
+					});
+				}
+			}
+		}
+	}
+	const defaults = raw.defaults;
+	if (defaults !== void 0) {
+		if (defaults === null || typeof defaults !== "object" || Array.isArray(defaults)) errors.push({
+			field: "defaults",
+			message: `invalid config defaults: non-object; expected object; file ${describePath(path)}`
+		});
+		else {
+			const value = defaults;
+			validateObject(value, "defaults", [
+				"readOnly",
+				"projectContext",
+				"allowScripts",
+				"timeoutMs",
+				"usageBudget"
+			], errors, path);
+			if (value.readOnly !== void 0 && value.readOnly !== "strict" && value.readOnly !== "lenient") errors.push({
+				field: "defaults.readOnly",
+				message: `invalid config defaults.readOnly: ${String(value.readOnly)}; expected strict / lenient; file ${describePath(path)}`
+			});
+			if (value.projectContext !== void 0 && value.projectContext !== "auto" && value.projectContext !== "none") errors.push({
+				field: "defaults.projectContext",
+				message: `invalid config defaults.projectContext: ${String(value.projectContext)}; expected auto / none; file ${describePath(path)}`
+			});
+			if (value.allowScripts !== void 0) {
+				const error = checkBoolean(value.allowScripts, "defaults.allowScripts", path);
+				if (error !== void 0) errors.push({
+					field: "defaults.allowScripts",
+					message: error
+				});
+			}
+			if (value.timeoutMs !== void 0) {
+				const error = checkNumber(value.timeoutMs, "timeoutMs", path);
+				if (error !== void 0) errors.push({
+					field: "timeoutMs",
+					message: error
+				});
+			}
+			if (value.usageBudget !== void 0) errors.push(...validateUsageBudget(value.usageBudget, path));
+		}
+	}
+	if (raw.playbook !== void 0) validateBoundedSection(raw.playbook, "playbook", PLAYBOOK_FIELDS, errors, path);
+	if (raw.read !== void 0) validateBoundedSection(raw.read, "read", READ_FIELDS, errors, path);
+	return errors;
+}
+function mergeConfigs(globalConfig, projectConfig) {
+	if (globalConfig === void 0) return projectConfig;
+	if (projectConfig === void 0) return globalConfig;
+	const globalEngine = globalConfig.engine;
+	const projectEngine = projectConfig.engine;
+	const engine = globalEngine !== void 0 || projectEngine !== void 0 ? {
+		...globalEngine,
+		...projectEngine,
+		...globalEngine?.pool !== void 0 || projectEngine?.pool !== void 0 ? { pool: {
+			...globalEngine?.pool,
+			...projectEngine?.pool
+		} } : {}
+	} : void 0;
+	const defaults = globalConfig.defaults !== void 0 || projectConfig.defaults !== void 0 ? {
+		...globalConfig.defaults,
+		...projectConfig.defaults
+	} : void 0;
+	const playbook = globalConfig.playbook !== void 0 || projectConfig.playbook !== void 0 ? {
+		...globalConfig.playbook,
+		...projectConfig.playbook
+	} : void 0;
+	const read = globalConfig.read !== void 0 || projectConfig.read !== void 0 ? {
+		...globalConfig.read,
+		...projectConfig.read
+	} : void 0;
+	return {
+		version: 1,
+		...engine !== void 0 ? { engine } : {},
+		...defaults !== void 0 ? { defaults } : {},
+		...playbook !== void 0 ? { playbook } : {},
+		...read !== void 0 ? { read } : {}
+	};
+}
+function resolveConfig(config) {
+	if (config === void 0) return {};
+	return {
+		...config.engine?.stallMs !== void 0 ? { stallMs: config.engine.stallMs } : {},
+		...config.engine?.maxDepth !== void 0 ? { maxDepth: config.engine.maxDepth } : {},
+		...config.engine?.terminalKeep !== void 0 ? { terminalKeep: config.engine.terminalKeep } : {},
+		...config.engine?.archiveTtlDays !== void 0 ? { archiveTtlDays: config.engine.archiveTtlDays } : {},
+		...config.engine?.pool !== void 0 ? { poolOptions: {
+			...CONFIG_DEFAULTS.pool,
+			...config.engine.pool
+		} } : {},
+		...config.defaults?.readOnly !== void 0 ? { readOnly: config.defaults.readOnly } : {},
+		...config.defaults?.projectContext !== void 0 ? { projectContext: config.defaults.projectContext } : {},
+		...config.defaults?.allowScripts !== void 0 ? { allowScripts: config.defaults.allowScripts } : {},
+		...config.defaults?.timeoutMs !== void 0 ? { timeoutMs: config.defaults.timeoutMs } : {},
+		...config.defaults?.usageBudget !== void 0 ? { usageBudget: config.defaults.usageBudget } : {},
+		...config.playbook?.maxEntries !== void 0 ? { playbookMaxEntries: config.playbook.maxEntries } : {},
+		...config.playbook?.maxChars !== void 0 ? { playbookMaxChars: config.playbook.maxChars } : {},
+		...config.read?.maxChars !== void 0 ? { readMaxChars: config.read.maxChars } : {},
+		...config.read?.contextLines !== void 0 ? { readContextLines: config.read.contextLines } : {}
+	};
+}
+function parseConfig(text, fileName) {
+	let raw;
+	try {
+		raw = JSON.parse(text);
+	} catch (error) {
+		return {
+			ok: false,
+			errors: [{
+				field: "",
+				message: `invalid config JSON: ${error.message}; file ${fileName}`
+			}]
+		};
+	}
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {
+		ok: false,
+		errors: [{
+			field: "",
+			message: `invalid config JSON: not an object; file ${fileName}`
+		}]
+	};
+	const errors = validate(raw, { file: fileName });
+	return errors.length > 0 ? {
+		ok: false,
+		errors
+	} : {
+		ok: true,
+		value: raw
+	};
+}
+function loadConfig(path) {
+	if (!existsSync(path)) return void 0;
+	const info = lstatSync(path);
+	if (!info.isFile()) return {
+		ok: false,
+		errors: [{
+			field: "",
+			message: `invalid config JSON: not a regular file; file ${path}`
+		}]
+	};
+	if (info.size > 65536) return {
+		ok: false,
+		errors: [{
+			field: "",
+			message: `invalid config JSON: exceeds ${MAX_CONFIG_BYTES} bytes; file ${path}`
+		}]
+	};
+	return parseConfig(readFileSync(path, "utf8"), path);
+}
+function loadDispatchConfig(globalPath, projectPath) {
+	const global = globalPath === void 0 ? void 0 : loadConfig(globalPath);
+	if (global && !global.ok) return global;
+	const project = projectPath === void 0 ? void 0 : loadConfig(projectPath);
+	if (project && !project.ok) return project;
+	const globalConfig = global?.ok ? global.value : void 0;
+	const projectConfig = project?.ok ? project.value : void 0;
+	return {
+		ok: true,
+		config: mergeConfigs(globalConfig, projectConfig),
+		global: globalConfig,
+		project: projectConfig
+	};
+}
 // src/core/task-types.ts
 /** 全部任务状态（恢复记录的结构闸用）：七个值，少一个都不许进账。 */
 const TASK_STATUSES = [
@@ -416,6 +818,16 @@ function writeAtomic(playbookPath, markdown) {
 	renameSync(`${playbookPath}.tmp`, playbookPath);
 }
 /**
+* cap 的单一入口：config 覆盖代码默认（DEFAULT_CAP），没配就留空让 selectEntries 落回默认。
+* 会话内的 dispatch_playbook 工具与 CLI 都走它——两处口径不许各写一套。
+*/
+function resolvePlaybookCap(config) {
+	return {
+		...config.playbookMaxEntries !== void 0 ? { maxEntries: config.playbookMaxEntries } : {},
+		...config.playbookMaxChars !== void 0 ? { maxChars: config.playbookMaxChars } : {}
+	};
+}
+/**
 * 重刷 playbook.md：读 records → distill → 保留手动条目 + 重新生成统计条目 →
 * selectEntries 裁到上限 → 原子写。同样的记录刷两次，文件逐字节相同。
 */
@@ -457,7 +869,7 @@ const USAGE = `用法：playbook <refresh|read|prune|check> [--project <path>]
 
   refresh  从历史派发记录重刷统计条目（## manual 节原样保留），按上限裁好落盘
   read     打印当前 playbook.md
-  prune    不重新统计，只把现有文件按 20 条 / 2000 字符上限重裁
+  prune    不重新统计，只把现有文件按上限重裁（上限 = config 的 playbook 段，没配就是 20 条 / 2000 字符）
   check    校验 playbook.md 格式；格式错误报行号
 
   --project  项目路径（默认当前目录；桶按项目根定位，与扩展同一个桶）`;
@@ -468,6 +880,19 @@ function fail(message, code) {
 function reportFormatError(error) {
 	console.error(error.message);
 	process.exit(1);
+}
+/**
+* cap 的来源：读同一份 config（全局 <根>/config.json + 项目桶 <根>/<桶>/config.json），
+* 走 core/config.ts 的同一个 resolver——CLI 与会话工具口径不许各写一套。
+* 坏配置 ⇒ 退 1（不静默用默认值）。
+*/
+function loadCap(rootDir, paths) {
+	const result = loadDispatchConfig(join(rootDir, "config.json"), join(paths.bucketDir, "config.json"));
+	if (!result.ok) {
+		console.error(result.errors.map((error) => error.message).join("\n"));
+		process.exit(1);
+	}
+	return resolvePlaybookCap(resolveConfig(result.config));
 }
 function main() {
 	const args = (() => {
@@ -488,10 +913,11 @@ function main() {
 		"check"
 	].includes(command)) fail(USAGE, 2);
 	const projectRoot = findProjectRoot(resolve(args.values.project ?? process.cwd()));
-	const paths = playbookPaths(defaultRootDir(), projectRoot);
+	const rootDir = defaultRootDir();
+	const paths = playbookPaths(rootDir, projectRoot);
 	if (command === "refresh") {
 		try {
-			const result = refreshPlaybook(paths.recordsDir, paths.playbookPath);
+			const result = refreshPlaybook(paths.recordsDir, paths.playbookPath, loadCap(rootDir, paths));
 			console.log(`已重刷 ${result.path}：记录 ${result.totalRecords} 条 · 统计组 ${result.groups} · 手动条目保留 ${result.manualKept} · 入选 ${result.selected} · 裁掉 ${result.dropped}`);
 		} catch (error) {
 			if (error instanceof PlaybookFormatError) reportFormatError(error);
@@ -507,7 +933,7 @@ function main() {
 	if (command === "prune") {
 		if (!existsSync(paths.playbookPath)) fail(`（还没有 playbook：${paths.playbookPath}——先跑 playbook refresh）`, 1);
 		try {
-			const result = prunePlaybook(paths.recordsDir, paths.playbookPath);
+			const result = prunePlaybook(paths.recordsDir, paths.playbookPath, loadCap(rootDir, paths));
 			console.log(`已重裁 ${result.path}：保留 ${result.kept} 条 · 裁掉 ${result.dropped} 条`);
 		} catch (error) {
 			if (error instanceof PlaybookFormatError) reportFormatError(error);

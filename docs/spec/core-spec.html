@@ -1689,6 +1689,90 @@
         </table>
       </div>
 
+      <h3>配置文件（<code>config.json</code>）：默认值从这儿来</h3>
+
+      <p>
+        两处可选的 JSON：全局 <code>~/.pi/dispatch/config.json</code>，项目桶
+        <code>~/.pi/dispatch/&lt;项目桶&gt;/config.json</code
+        >；<b>项目桶按字段覆盖全局</b>。会话开始时读一次。
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>字段</th>
+            <th>是什么</th>
+            <th>默认</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>
+              <code>engine.stallMs</code> / <code>engine.maxDepth</code> /
+              <code>engine.terminalKeep</code> /
+              <code>engine.archiveTtlDays</code>
+            </td>
+            <td>卡住判定、递归深度、终态热存条数、归档保留天数。</td>
+            <td>300000 / 3 / 500 / 30</td>
+          </tr>
+          <tr>
+            <td>
+              <code>engine.pool.reserveRatio</code> / <code>engine.pool.perSeatMinBytes</code> /
+              <code>engine.pool.perSeatMaxRatio</code>
+            </td>
+            <td>预留比例、每座份额下限、每座份额上限比例。</td>
+            <td>0.1 / 536870912 / 0.02</td>
+          </tr>
+          <tr>
+            <td>
+              <code>defaults.readOnly</code> / <code>defaults.projectContext</code> /
+              <code>defaults.allowScripts</code> / <code>defaults.timeoutMs</code> /
+              <code>defaults.usageBudget</code>
+            </td>
+            <td>派发时的默认档位与预算（父方显式给的参数仍然优先）。</td>
+            <td>不设</td>
+          </tr>
+          <tr>
+            <td><code>playbook.maxEntries</code> / <code>playbook.maxChars</code></td>
+            <td>经验手册注入上限（条数 / 字符）。CLI 与会话工具同一个口径。</td>
+            <td>20 / 2000</td>
+          </tr>
+          <tr>
+            <td><code>read.maxChars</code> / <code>read.contextLines</code></td>
+            <td>读产出的摘要上限与行锚窗口半径（显式参数仍然覆盖）。</td>
+            <td>8192 / 20</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        未知字段、坏类型、越界的值一律<b>拒绝</b>：坏配置
+        fail-closed（不回退默认，也不进引擎），但工具照常注册。
+        硬上限写在代码里（playbook 200 条 / 20000 字符，read 1000000 字符 / 1000 行）。只读的
+        <code>dispatch_config</code> 报出每个字段的 resolved 值、来源（global / project /
+        代码默认）与配置错误——排障用它。
+      </p>
+
+      <p>
+        写配置走终端命令
+        <code>pi-dispatch-config</code>（不是会话工具：写配置高权限、低频，父方/子代理不应误改）。
+        <code>pi-dispatch-config get [--scope global|project] [--project &lt;path&gt;]</code>
+        打印指定层的原始配置；
+        <code
+          >pi-dispatch-config set &lt;dotted.field&gt; &lt;jsonValue&gt; [--scope ...] [--project
+          &lt;path&gt;]</code
+        >
+        按点路径改一个字段（值按 JSON 解析）；<code>pi-dispatch-config validate</code>
+        只校验不写。默认 scope 是 global， project 与 playbook CLI 同一套桶定位。<code
+          >version</code
+        >
+        不能改。
+        写前加载另一层、对<b>整个合并结果</b>校验，通过后写 <code>&lt;文件&gt;.tmp</code> 再 rename
+        落盘并读回确认；
+        目标已存在时先备份成 <code>&lt;文件&gt;.bak</code>（覆盖旧 bak），恢复时把 bak 拷回原文件。
+        坏值与未知字段在落盘前拒写。<code>usageBudget</code> 没有默认值：配置不填就没有预算。
+      </p>
+
       <h2><span class="n">7</span>主流程：一次派发走过的路</h2>
 
       <div class="flow">

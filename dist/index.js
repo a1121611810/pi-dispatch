@@ -1479,6 +1479,691 @@ function normalizeUsage(usage) {
 	}
 	return Object.keys(out).length > 0 ? out : void 0;
 }
+// src/core/c0.ts
+/**
+* C0 控制字符（NUL 等）不许进 argv / 附加块 / 信箱 / 编号。
+* \n \t \r 放行——它们是正常的文本换行与制表。
+*/
+const C0_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
+/** 文本里有 C0 控制字符吗（\n \t \r 不算）。 */
+function hasC0(text) {
+	return C0_RE.test(text);
+}
+// src/core/gates.ts
+const rejection = (errorMessage) => ({
+	status: "rejected",
+	errorMessage
+});
+/** 1 · 只读档位的值合法吗。写错值不要改成宽松值——那是把「只读」偷偷变成「可写」。 */
+const readOnlyGate = (input) => input.readOnly !== void 0 && input.readOnly !== "strict" && input.readOnly !== "lenient" ? rejection(`invalid readOnly value: ${String(input.readOnly)}（可用 strict / lenient，不 coerce）`) : null;
+/**
+* 深度解析：只认十进制数字串。
+* 坏值按 MAX_SAFE_INTEGER 算（fail-closed）：宁可当「太深」把派发拒掉，
+* 也不许当 0——「abc」当成 0 会让深度闸放行、子进程被当宿主装全套工具。
+*/
+function parseDepth(raw) {
+	if (raw === void 0) return 0;
+	const value = /^\d+$/.test(raw) ? Number(raw) : NaN;
+	return Number.isSafeInteger(value) ? value : Number.MAX_SAFE_INTEGER;
+}
+/** 超时上限：Node 的定时器最大 2^31-1 毫秒，超了不是「很久」而是立刻溢出。 */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+/**
+* 进 argv / 附加块的单个文本字段上限（UTF-8 字节）。
+* 依据：Linux 单参数上限 MAX_ARG_STRLEN = 128 KiB；task 与 why 各占一个参数，
+* 64 KiB 留一半余量。超了是 E2BIG（spawn 抛 ⇒ 记 failed），不是 rejected——
+* 所以必须在闸上拦。
+*/
+const MAX_TEXT_BYTES = 65536;
+/**
+* 9 · allowScripts 是布尔吗。
+* 写成 "false" / 1 / {} 不猜：truthy 就当开了 codemode——那是把「不许写脚本」
+* 偷偷变成「能写脚本」（能力扩大）。
+*/
+const allowScriptsGate = (input) => input.allowScripts !== void 0 && typeof input.allowScripts !== "boolean" ? rejection(`invalid allowScripts value: ${String(input.allowScripts)}（必须是 boolean，不 coerce）`) : null;
+/**
+* 10 · 会进 argv / 附加块 / 记录的文本字段（model / thinkingLevel / why / category）。
+* 必须是字符串：非字符串会在铸编号之后 .trim/.replace 抛错 ⇒ 记成 failed 而不是 rejected，
+* 留下一条没用的记录。带 C0 控制字符的也不许进命令行。
+* category 不进 argv，但它会进 playbook 统计与条目——口径与 why 同一把尺。
+*/
+const textFieldsGate = (input) => {
+	for (const field of [
+		"model",
+		"thinkingLevel",
+		"why",
+		"category"
+	]) {
+		const value = input[field];
+		if (value === void 0) continue;
+		if (typeof value !== "string") return rejection(`invalid ${field}: ${String(value)}（必须是字符串，不 coerce）`);
+		if (hasC0(value)) return rejection(`invalid ${field}：含控制字符（\\n \\t \\r 之外的一律拒）`);
+		if (Buffer.byteLength(value, "utf8") > 65536) return rejection(`invalid ${field}：超过 ${MAX_TEXT_BYTES} 字节上限`);
+	}
+	return null;
+};
+/**
+* 14 · playbook 开关是布尔吗。
+* 写成 "false" 不猜：truthy 的 "false" 会被当成「注入」，与父方意图相反——拒掉。
+*/
+const playbookGate = (input) => input.playbook !== void 0 && typeof input.playbook !== "boolean" ? rejection(`invalid playbook value: ${String(input.playbook)}（必须是 boolean，不 coerce）`) : null;
+/**
+* 11 · 项目上下文档位的值合法吗。
+* 错值方向只是「多加载上下文」，不是扩权——但写错值也不该被悄悄当成 auto：
+* 父方写 "none" 想少加载上下文，拼错成了 "NON"，加载量就悄悄变多了。
+*/
+const projectContextGate = (input) => input.projectContext !== void 0 && input.projectContext !== "auto" && input.projectContext !== "none" ? rejection(`invalid projectContext value: ${String(input.projectContext)}（可用 auto / none，不 coerce）`) : null;
+/** 4 · 会话要收尾了吗。 */
+const sessionEndingGate = (isEnding) => () => isEnding() ? rejection("session is ending：这次派发不被接受") : null;
+/** 5 · 递归太深了吗。子代理再派子代理，层数有上限。 */
+const depthGate = (depth, maxDepth) => () => depth() + 1 > maxDepth ? rejection(`dispatch depth limit reached（max ${maxDepth}）`) : null;
+/**
+* 2 · 任务的正文能安全进命令行吗。四种都退回：
+*   空的；
+*   以横线开头——纵深防御：孩子的 argv 里任务在 `--` 之后，pi 现在不会把它当选项
+*     （buildPiArgv）；留着是为了宿主参数解析变化时不至于把任务当旗标。
+*   以 @ 开头——pi 把**原始位置参数**当文件路径读：任务正文被丢弃，文件内容变成孩子的指令
+*     （`~` 会展开，绝对路径无白名单）；
+*   含 C0 控制字符——NUL 进 argv 会让 Node 的 spawn 同步抛，那会绕过「拒绝不留痕」变成「铸了编号再记 failed」。
+*/
+const taskTextGate = (input) => typeof input.task !== "string" || input.task.trim() === "" ? rejection("task 必须是非空字符串") : input.task.trimStart().startsWith("-") ? rejection("task 不能以 - 开头：当前 -- 分隔符已挡住旗标，这条是纵深防御") : input.task.startsWith("@") ? rejection("task 不能以 @ 开头：pi 会把它当文件读，任务正文被丢弃") : hasC0(input.task) ? rejection("task 不能含控制字符（\\n \\t \\r 之外的一律拒）") : Buffer.byteLength(input.task, "utf8") > 65536 ? rejection(`task 超过 ${MAX_TEXT_BYTES} 字节上限（argv 装不下）`) : null;
+/** 超时必须是正整数毫秒，且不超过 Node 定时器的上限——给了就计时，不给 = 不设限。 */
+const timeoutGate = (input) => input.timeoutMs !== void 0 && (typeof input.timeoutMs !== "number" || !Number.isFinite(input.timeoutMs) || !Number.isInteger(input.timeoutMs) || input.timeoutMs <= 0 || input.timeoutMs > MAX_TIMEOUT_MS) ? rejection(`invalid timeoutMs: ${String(input.timeoutMs)}（必须是 1..${MAX_TIMEOUT_MS} 的整数毫秒）`) : null;
+/**
+* 6 · 隔离档位的值合法吗。
+* 写错值不要改成别的档——那是把「隔离」偷偷变成「共享」。
+*/
+const isolationGate = (input) => input.isolation !== void 0 && input.isolation !== "worktree" ? rejection(`invalid isolation value: ${String(input.isolation)}（可用 worktree，不 coerce）`) : null;
+/**
+* 7 · 黑板开关是布尔吗。
+* 写成 "true" / 1 不猜：拒掉。猜出来的开关会写错父方的意图。
+*/
+const blackboardGate = (input) => input.blackboard !== void 0 && typeof input.blackboard !== "boolean" ? rejection(`invalid blackboard value: ${String(input.blackboard)}（必须是 boolean，不 coerce）`) : null;
+/**
+* 8 · 要隔离就得有 git 仓。
+* 谓词：探测由适配层注入（真探测），没注入就当没有——不许在非 git 目录里开隔离。
+*/
+const worktreeNeedsGit = (isGitRepo) => (input) => input.isolation === "worktree" && !isGitRepo() ? rejection("isolation=worktree 需要一个 git 仓库：当前目录不是 git 仓库（或没有可用的 git）") : null;
+/** 安检的默认顺序。第一道不过就退回，后面的一概不问。 */
+function defaultGates(deps) {
+	return [
+		readOnlyGate,
+		taskTextGate,
+		timeoutGate,
+		sessionEndingGate(deps.isEnding),
+		depthGate(deps.depth, deps.maxDepth),
+		isolationGate,
+		blackboardGate,
+		worktreeNeedsGit(deps.isGitRepo ?? (() => false)),
+		allowScriptsGate,
+		textFieldsGate,
+		projectContextGate,
+		usageBudgetGate,
+		messageBytesGate,
+		playbookGate
+	];
+}
+/**
+* 12 · usageBudget 的上限合法吗。
+* 至少要给一个上限（两个都没给 = 没设预算，不如不设）。
+* 上限必须是正的有限数——错值方向是「多花钱」，不 coerce。
+* hardFactor 必须是 ≥ 1 的有限数（<1 会让硬门早于软门）。
+* = 1 是合法值：硬门与软门同线、硬门先判 ⇒ 到点直接收掉（跳过降级交付）。
+* hardGraceMs 必须是正的有限数，且不超过 Node 定时器上限——超了会被夹成 1ms，
+* 变成「软门后立刻收尸」，不是「等很久」。
+*/
+const usageBudgetGate = (input) => {
+	const raw = input.usageBudget;
+	if (raw === void 0) return null;
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return rejection(`invalid usageBudget: ${String(raw)}（必须是对象）`);
+	const budget = raw;
+	if (budget.maxUsd === void 0 && budget.maxTokens === void 0) return rejection("usageBudget 至少要给一个上限（maxUsd / maxTokens）");
+	if (budget.maxUsd !== void 0 && (!Number.isFinite(budget.maxUsd) || budget.maxUsd <= 0)) return rejection(`invalid usageBudget.maxUsd: ${String(budget.maxUsd)}（必须是正的有限数）`);
+	if (budget.maxTokens !== void 0 && (!Number.isFinite(budget.maxTokens) || budget.maxTokens <= 0)) return rejection(`invalid usageBudget.maxTokens: ${String(budget.maxTokens)}（必须是正的有限数）`);
+	if (budget.hardFactor !== void 0 && (!Number.isFinite(budget.hardFactor) || budget.hardFactor < 1)) return rejection(`invalid usageBudget.hardFactor: ${String(budget.hardFactor)}（必须是 ≥ 1 的有限数，否则硬门早于软门）`);
+	if (budget.hardGraceMs !== void 0 && (!Number.isFinite(budget.hardGraceMs) || budget.hardGraceMs <= 0 || budget.hardGraceMs > MAX_TIMEOUT_MS)) return rejection(`invalid usageBudget.hardGraceMs: ${String(budget.hardGraceMs)}（必须是 1..${MAX_TIMEOUT_MS} 的有限数）`);
+	return null;
+};
+/**
+* 13 · user message 的体积与首字符合法吗。
+* 任务与理由现在合并进**同一个 argv 参数**：两个各 ≤64 KiB 合并后可能撞上 Linux 的
+* MAX_ARG_STRLEN（128 KiB）⇒ spawn 抛 E2BIG ⇒ 记 failed 而不是 rejected ⇒ 必须在闸上拦。
+* 首字符是 @ 的位置参数被 pi 当文件路径读（正文被丢弃）——message 的首字符恒等于 task 的首字符，
+* 这里再钉一道，防止将来有人在 task 前加前缀。
+*/
+const messageBytesGate = (input) => {
+	const message = buildUserMessage({
+		task: input.task,
+		why: input.why,
+		isolation: input.isolation
+	});
+	if (message.startsWith("@")) return rejection("user message 不能以 @ 开头：pi 会把它当文件读，正文被丢弃");
+	if (Buffer.byteLength(message, "utf8") > 65536) return rejection(`user message 超过 ${MAX_TEXT_BYTES} 字节上限（argv 装不下）`);
+	return null;
+};
+// src/core/pool.ts
+const DEFAULT_POOL_OPTIONS = {
+	reserveRatio: .1,
+	perSeatMinBytes: 536870912,
+	perSeatMaxRatio: .02
+};
+/**
+* 每座份额 = max(下限, 总内存 × 上限比例)。
+* 依据：实测一个 pi 子代理的峰值 RSS 约 148 MiB，取其数倍留余量。
+*/
+function perSeatBytes(totalBytes, options = DEFAULT_POOL_OPTIONS) {
+	return Math.max(options.perSeatMinBytes, Math.floor(totalBytes * options.perSeatMaxRatio));
+}
+/** 池子量 = 可用 − 预留。预留按总内存算，与当前占用无关。 */
+function poolBytes(availableBytes, totalBytes, options = DEFAULT_POOL_OPTIONS) {
+	return availableBytes - Math.floor(totalBytes * options.reserveRatio);
+}
+/** 座位数 = ⌊池子量 ÷ 每座份额⌋。可以是 0——机器太挤时一个都不开是正确答案。 */
+function seatCount(pool, perSeat) {
+	if (perSeat < 1) return 0;
+	return Math.max(0, Math.floor(pool / perSeat));
+}
+/**
+* 此刻还能不能再开一个？
+* 规格原话：此刻池子 ÷ 每座份额 ≥ 已经在跑的 + 1。
+*/
+function canOpenAnother(availableBytes, running, spec, options = DEFAULT_POOL_OPTIONS) {
+	return seatCount(poolBytes(availableBytes, spec.totalBytes, options), perSeatBytes(spec.totalBytes, options)) >= running + 1;
+}
+function execText(command, args) {
+	return execFileSync(command, args, {
+		encoding: "utf8",
+		stdio: [
+			"ignore",
+			"pipe",
+			"ignore"
+		]
+	});
+}
+/**
+* 解析 vm_stat 的输出。抽成纯函数是为了能测——
+* 读机器的分支里只有「解析」这件事有逻辑，「怎么拿到文本」没有。
+*/
+function parseVmStat(out) {
+	const pageSize = Number(/page size of (\d+) bytes/.exec(out)?.[1] ?? 16384);
+	const pages = (key) => {
+		const match = new RegExp(`${key}:\\s+(\\d+)`).exec(out);
+		return match ? Number(match[1]) : 0;
+	};
+	return (pages("Pages free") + pages("Pages inactive") + pages("Pages speculative") + pages("Pages purgeable")) * pageSize;
+}
+/** 从 /proc/meminfo 取一项（字节）。键不存在时返回 0。 */
+function meminfoBytes(meminfo, key) {
+	return Number(new RegExp(`^${key}:\\s+(\\d+) kB`, "m").exec(meminfo)?.[1] ?? 0) * 1024;
+}
+/** 解析 /proc/meminfo 的可用内存（Linux）。 */
+function parseMemAvailable(meminfo) {
+	return meminfoBytes(meminfo, "MemAvailable");
+}
+/** 解析 /proc/meminfo 的总内存（Linux）。 */
+function parseMemTotal(meminfo) {
+	return meminfoBytes(meminfo, "MemTotal");
+}
+/**
+* 核数兜底：读不到或读到 0 时按 1 算。
+* 单核机器也要能一个一个起子代理（规格第 4 节下限 1）。
+*/
+function normalizeCpuCount(cpus) {
+	return cpus || 1;
+}
+/**
+* macOS 读法：总内存与核数用 sysctl；「此刻可用」读 vm_stat 自己算。
+* 可用 = free + inactive + speculative + purgeable
+*   —— inactive 是文件缓存，可回收但回收有延迟，算进去偏乐观（规格已警告）。
+*/
+function readMacSpec() {
+	return {
+		totalBytes: Number(execText("sysctl", ["-n", "hw.memsize"]).trim()),
+		cpus: Number(execText("sysctl", ["-n", "hw.ncpu"]).trim())
+	};
+}
+function readMacAvailable() {
+	return parseVmStat(execText("vm_stat", []));
+}
+/**
+* Linux 读法：总内存与核数从 /proc；「此刻可用」取 MemAvailable。
+* 未在本机实测（本机是 macOS）—— 解析部分抽成纯函数，Linux 上可直接复用同一批探针。
+*/
+function readLinuxSpec() {
+	const meminfo = execText("cat", ["/proc/meminfo"]);
+	const cpus = execText("nproc", []).trim();
+	return {
+		totalBytes: parseMemTotal(meminfo),
+		cpus: normalizeCpuCount(Number(cpus))
+	};
+}
+function readLinuxAvailable() {
+	return parseMemAvailable(execText("cat", ["/proc/meminfo"]));
+}
+/** 生产实现：按平台选读法。 */
+const systemMachineReader = {
+	readSpec: () => process.platform === "darwin" ? readMacSpec() : readLinuxSpec(),
+	readAvailable: () => process.platform === "darwin" ? readMacAvailable() : readLinuxAvailable()
+};
+/**
+* CPU 启动节流上限：核数 ÷ 2，夹在 1 到 4。
+*   ÷ 2：留一半核给父方和系统。
+*   上限 4：启动再快也就 0.2 秒，节流到 4 个一批代价可忽略。
+*   下限 1：单核机器也要能一个一个起。
+* 不读实时 CPU 负载——读一次要起进程（几百毫秒），且负载是波动的。
+*/
+function maxConcurrentStarts(cpus) {
+	return Math.min(4, Math.max(1, Math.floor(cpus / 2)));
+}
+// src/core/config.ts
+const MAX_CONFIG_BYTES = 65536;
+const MAX_PLAYBOOK_CHARS = 2e4;
+const MAX_READ_CHARS = 1e6;
+const MAX_READ_CONTEXT_LINES = 1e3;
+const CONFIG_DEFAULTS = { pool: DEFAULT_POOL_OPTIONS };
+const NUMBER_RULES = {
+	stallMs: {
+		min: 0,
+		integer: true
+	},
+	maxDepth: {
+		min: 1,
+		integer: true
+	},
+	terminalKeep: {
+		min: 0,
+		integer: true
+	},
+	archiveTtlDays: {
+		min: 1,
+		integer: true
+	},
+	timeoutMs: {
+		min: 1,
+		integer: true
+	}
+};
+/** 有界的整数：取值范围由代码常量钉死，config 只能在区间里选。 */
+const BOUNDED_RULES = {
+	"playbook.maxEntries": {
+		min: 1,
+		max: 200
+	},
+	"playbook.maxChars": {
+		min: 1,
+		max: MAX_PLAYBOOK_CHARS
+	},
+	"read.maxChars": {
+		min: 1,
+		max: MAX_READ_CHARS
+	},
+	"read.contextLines": {
+		min: 0,
+		max: MAX_READ_CONTEXT_LINES
+	}
+};
+const PLAYBOOK_FIELDS = ["maxEntries", "maxChars"];
+const READ_FIELDS = ["maxChars", "contextLines"];
+function describePath(path) {
+	return path.file;
+}
+function checkNumber(value, field, path) {
+	const rule = NUMBER_RULES[field];
+	if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value)) return `invalid config ${field}: ${String(value)}; expected positive finite integer; file ${describePath(path)}`;
+	if (value < rule.min) return `invalid config ${field}: ${String(value)}; expected >= ${rule.min}; file ${describePath(path)}`;
+	if (field === "timeoutMs" && value > MAX_TIMEOUT_MS) return `invalid config ${field}: ${String(value)}; expected <= ${MAX_TIMEOUT_MS}; file ${describePath(path)}`;
+}
+function checkBounded(value, field, path) {
+	const rule = BOUNDED_RULES[field];
+	if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value)) return `invalid config ${field}: ${String(value)}; expected integer; file ${describePath(path)}`;
+	if (value < rule.min || value > rule.max) return `invalid config ${field}: ${String(value)}; expected ${rule.min}..${rule.max}; file ${describePath(path)}`;
+}
+function checkBoolean(value, field, path) {
+	if (typeof value !== "boolean") return `invalid config ${field}: ${String(value)}; expected boolean; file ${describePath(path)}`;
+}
+function validateObject(raw, prefix, allowed, errors, path) {
+	for (const key of Object.keys(raw)) if (!allowed.includes(key)) {
+		const name = prefix === "" ? key : `${prefix}.${key}`;
+		errors.push({
+			field: name,
+			message: `invalid config ${name}: unknown field; expected ${allowed.join(", ")}; file ${describePath(path)}`
+		});
+	}
+}
+/** 一个平铺的小节（playbook / read）：字段名固定，值都是有界的整数。 */
+function validateBoundedSection(raw, section, names, errors, path) {
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+		errors.push({
+			field: section,
+			message: `invalid config ${section}: non-object; expected object; file ${describePath(path)}`
+		});
+		return;
+	}
+	const value = raw;
+	validateObject(value, section, names, errors, path);
+	for (const name of names) {
+		const observed = value[name];
+		if (observed === void 0) continue;
+		const error = checkBounded(observed, `${section}.${name}`, path);
+		if (error !== void 0) errors.push({
+			field: `${section}.${name}`,
+			message: error
+		});
+	}
+}
+function validateUsageBudget(raw, path) {
+	const errors = [];
+	const field = "defaults.usageBudget";
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return [{
+		field,
+		message: `invalid config ${field}: ${String(raw)}; expected object; file ${describePath(path)}`
+	}];
+	const value = raw;
+	validateObject(value, field, [
+		"maxUsd",
+		"maxTokens",
+		"hardFactor",
+		"hardGraceMs"
+	], errors, path);
+	if (value.maxUsd === void 0 && value.maxTokens === void 0) errors.push({
+		field,
+		message: `invalid config ${field}: at least one of maxUsd / maxTokens required; file ${describePath(path)}`
+	});
+	for (const key of ["maxUsd", "maxTokens"]) {
+		const observed = value[key];
+		if (observed !== void 0 && (typeof observed !== "number" || !Number.isFinite(observed) || observed <= 0)) errors.push({
+			field: `${field}.${key}`,
+			message: `invalid config ${field}.${key}: ${String(observed)}; expected positive finite number; file ${describePath(path)}`
+		});
+	}
+	const hardFactor = value.hardFactor;
+	if (hardFactor !== void 0 && (typeof hardFactor !== "number" || !Number.isFinite(hardFactor) || hardFactor < 1)) errors.push({
+		field: `${field}.hardFactor`,
+		message: `invalid config ${field}.hardFactor: ${String(hardFactor)}; expected finite >= 1; file ${describePath(path)}`
+	});
+	const hardGraceMs = value.hardGraceMs;
+	if (hardGraceMs !== void 0 && (typeof hardGraceMs !== "number" || !Number.isFinite(hardGraceMs) || hardGraceMs <= 0 || hardGraceMs > MAX_TIMEOUT_MS)) errors.push({
+		field: `${field}.hardGraceMs`,
+		message: `invalid config ${field}.hardGraceMs: ${String(hardGraceMs)}; expected finite 1..${MAX_TIMEOUT_MS}; file ${describePath(path)}`
+	});
+	return errors;
+}
+function validate(raw, path) {
+	const errors = [];
+	validateObject(raw, "", [
+		"version",
+		"engine",
+		"defaults",
+		"playbook",
+		"read"
+	], errors, path);
+	if (raw.version !== 1) errors.push({
+		field: "version",
+		message: `invalid config version: ${String(raw.version)}; expected 1; file ${describePath(path)}`
+	});
+	const engine = raw.engine;
+	if (engine !== void 0) {
+		if (engine === null || typeof engine !== "object" || Array.isArray(engine)) errors.push({
+			field: "engine",
+			message: `invalid config engine: non-object; expected object; file ${describePath(path)}`
+		});
+		else {
+			const value = engine;
+			validateObject(value, "engine", [
+				"stallMs",
+				"maxDepth",
+				"terminalKeep",
+				"archiveTtlDays",
+				"pool"
+			], errors, path);
+			for (const field of [
+				"stallMs",
+				"maxDepth",
+				"terminalKeep",
+				"archiveTtlDays"
+			]) {
+				if (value[field] === void 0) continue;
+				const error = checkNumber(value[field], field, path);
+				if (error !== void 0) errors.push({
+					field,
+					message: error
+				});
+			}
+			const pool = value.pool;
+			if (pool !== void 0) {
+				if (pool === null || typeof pool !== "object" || Array.isArray(pool)) errors.push({
+					field: "engine.pool",
+					message: `invalid config engine.pool: non-object; expected object; file ${describePath(path)}`
+				});
+				else {
+					const poolValue = pool;
+					validateObject(poolValue, "engine.pool", [
+						"reserveRatio",
+						"perSeatMinBytes",
+						"perSeatMaxRatio"
+					], errors, path);
+					for (const field of ["reserveRatio", "perSeatMaxRatio"]) {
+						const observed = poolValue[field];
+						if (observed !== void 0 && (typeof observed !== "number" || !Number.isFinite(observed) || observed <= 0 || observed > 1)) errors.push({
+							field: `engine.pool.${field}`,
+							message: `invalid config engine.pool.${field}: ${String(observed)}; expected number in (0, 1]; file ${describePath(path)}`
+						});
+					}
+					const observed = poolValue.perSeatMinBytes;
+					if (observed !== void 0 && (typeof observed !== "number" || !Number.isFinite(observed) || !Number.isInteger(observed) || observed < 1)) errors.push({
+						field: "engine.pool.perSeatMinBytes",
+						message: `invalid config engine.pool.perSeatMinBytes: ${String(observed)}; expected positive integer; file ${describePath(path)}`
+					});
+				}
+			}
+		}
+	}
+	const defaults = raw.defaults;
+	if (defaults !== void 0) {
+		if (defaults === null || typeof defaults !== "object" || Array.isArray(defaults)) errors.push({
+			field: "defaults",
+			message: `invalid config defaults: non-object; expected object; file ${describePath(path)}`
+		});
+		else {
+			const value = defaults;
+			validateObject(value, "defaults", [
+				"readOnly",
+				"projectContext",
+				"allowScripts",
+				"timeoutMs",
+				"usageBudget"
+			], errors, path);
+			if (value.readOnly !== void 0 && value.readOnly !== "strict" && value.readOnly !== "lenient") errors.push({
+				field: "defaults.readOnly",
+				message: `invalid config defaults.readOnly: ${String(value.readOnly)}; expected strict / lenient; file ${describePath(path)}`
+			});
+			if (value.projectContext !== void 0 && value.projectContext !== "auto" && value.projectContext !== "none") errors.push({
+				field: "defaults.projectContext",
+				message: `invalid config defaults.projectContext: ${String(value.projectContext)}; expected auto / none; file ${describePath(path)}`
+			});
+			if (value.allowScripts !== void 0) {
+				const error = checkBoolean(value.allowScripts, "defaults.allowScripts", path);
+				if (error !== void 0) errors.push({
+					field: "defaults.allowScripts",
+					message: error
+				});
+			}
+			if (value.timeoutMs !== void 0) {
+				const error = checkNumber(value.timeoutMs, "timeoutMs", path);
+				if (error !== void 0) errors.push({
+					field: "timeoutMs",
+					message: error
+				});
+			}
+			if (value.usageBudget !== void 0) errors.push(...validateUsageBudget(value.usageBudget, path));
+		}
+	}
+	if (raw.playbook !== void 0) validateBoundedSection(raw.playbook, "playbook", PLAYBOOK_FIELDS, errors, path);
+	if (raw.read !== void 0) validateBoundedSection(raw.read, "read", READ_FIELDS, errors, path);
+	return errors;
+}
+function mergeConfigs(globalConfig, projectConfig) {
+	if (globalConfig === void 0) return projectConfig;
+	if (projectConfig === void 0) return globalConfig;
+	const globalEngine = globalConfig.engine;
+	const projectEngine = projectConfig.engine;
+	const engine = globalEngine !== void 0 || projectEngine !== void 0 ? {
+		...globalEngine,
+		...projectEngine,
+		...globalEngine?.pool !== void 0 || projectEngine?.pool !== void 0 ? { pool: {
+			...globalEngine?.pool,
+			...projectEngine?.pool
+		} } : {}
+	} : void 0;
+	const defaults = globalConfig.defaults !== void 0 || projectConfig.defaults !== void 0 ? {
+		...globalConfig.defaults,
+		...projectConfig.defaults
+	} : void 0;
+	const playbook = globalConfig.playbook !== void 0 || projectConfig.playbook !== void 0 ? {
+		...globalConfig.playbook,
+		...projectConfig.playbook
+	} : void 0;
+	const read = globalConfig.read !== void 0 || projectConfig.read !== void 0 ? {
+		...globalConfig.read,
+		...projectConfig.read
+	} : void 0;
+	return {
+		version: 1,
+		...engine !== void 0 ? { engine } : {},
+		...defaults !== void 0 ? { defaults } : {},
+		...playbook !== void 0 ? { playbook } : {},
+		...read !== void 0 ? { read } : {}
+	};
+}
+function resolveConfig(config) {
+	if (config === void 0) return {};
+	return {
+		...config.engine?.stallMs !== void 0 ? { stallMs: config.engine.stallMs } : {},
+		...config.engine?.maxDepth !== void 0 ? { maxDepth: config.engine.maxDepth } : {},
+		...config.engine?.terminalKeep !== void 0 ? { terminalKeep: config.engine.terminalKeep } : {},
+		...config.engine?.archiveTtlDays !== void 0 ? { archiveTtlDays: config.engine.archiveTtlDays } : {},
+		...config.engine?.pool !== void 0 ? { poolOptions: {
+			...CONFIG_DEFAULTS.pool,
+			...config.engine.pool
+		} } : {},
+		...config.defaults?.readOnly !== void 0 ? { readOnly: config.defaults.readOnly } : {},
+		...config.defaults?.projectContext !== void 0 ? { projectContext: config.defaults.projectContext } : {},
+		...config.defaults?.allowScripts !== void 0 ? { allowScripts: config.defaults.allowScripts } : {},
+		...config.defaults?.timeoutMs !== void 0 ? { timeoutMs: config.defaults.timeoutMs } : {},
+		...config.defaults?.usageBudget !== void 0 ? { usageBudget: config.defaults.usageBudget } : {},
+		...config.playbook?.maxEntries !== void 0 ? { playbookMaxEntries: config.playbook.maxEntries } : {},
+		...config.playbook?.maxChars !== void 0 ? { playbookMaxChars: config.playbook.maxChars } : {},
+		...config.read?.maxChars !== void 0 ? { readMaxChars: config.read.maxChars } : {},
+		...config.read?.contextLines !== void 0 ? { readContextLines: config.read.contextLines } : {}
+	};
+}
+/** 配置对象的叶子（标量）路径。 */
+function leafPaths(value, prefix, out) {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) {
+		if (prefix !== "") out.set(prefix, value);
+		return;
+	}
+	for (const [key, child] of Object.entries(value)) leafPaths(child, prefix === "" ? key : `${prefix}.${key}`, out);
+}
+/** 这个字段的值从哪来：项目桶覆盖全局，两边都没写就是代码默认。 */
+function sourceOf(field, globalLeaves, projectLeaves) {
+	if (projectLeaves.has(field)) return "project";
+	if (globalLeaves.has(field)) return "global";
+	return "default";
+}
+/**
+* 每个字段的 resolved 值 + 来源（global / project / 代码默认）。
+*
+* codeDefaults 是「代码默认」的取值表（键 = 字段路径）：没被任何配置文件写到的字段
+* 按它报来源 default。默认值各家住在自己家（pool 在 core，playbook 在 src/playbook），
+* 所以这张表由调用方给。
+*/
+function describeConfig(globalConfig, projectConfig, codeDefaults = {}) {
+	const merged = mergeConfigs(globalConfig, projectConfig);
+	const mergedLeaves = /* @__PURE__ */ new Map();
+	if (merged !== void 0) leafPaths(merged, "", mergedLeaves);
+	const globalLeaves = /* @__PURE__ */ new Map();
+	if (globalConfig !== void 0) leafPaths(globalConfig, "", globalLeaves);
+	const projectLeaves = /* @__PURE__ */ new Map();
+	if (projectConfig !== void 0) leafPaths(projectConfig, "", projectLeaves);
+	const report = [];
+	for (const [field, value] of mergedLeaves) report.push({
+		field,
+		value,
+		source: sourceOf(field, globalLeaves, projectLeaves)
+	});
+	for (const [field, value] of Object.entries(codeDefaults)) {
+		if (mergedLeaves.has(field)) continue;
+		report.push({
+			field,
+			value,
+			source: "default"
+		});
+	}
+	return report;
+}
+function parseConfig(text, fileName) {
+	let raw;
+	try {
+		raw = JSON.parse(text);
+	} catch (error) {
+		return {
+			ok: false,
+			errors: [{
+				field: "",
+				message: `invalid config JSON: ${error.message}; file ${fileName}`
+			}]
+		};
+	}
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {
+		ok: false,
+		errors: [{
+			field: "",
+			message: `invalid config JSON: not an object; file ${fileName}`
+		}]
+	};
+	const errors = validate(raw, { file: fileName });
+	return errors.length > 0 ? {
+		ok: false,
+		errors
+	} : {
+		ok: true,
+		value: raw
+	};
+}
+function loadConfig(path) {
+	if (!existsSync(path)) return void 0;
+	const info = lstatSync(path);
+	if (!info.isFile()) return {
+		ok: false,
+		errors: [{
+			field: "",
+			message: `invalid config JSON: not a regular file; file ${path}`
+		}]
+	};
+	if (info.size > 65536) return {
+		ok: false,
+		errors: [{
+			field: "",
+			message: `invalid config JSON: exceeds ${MAX_CONFIG_BYTES} bytes; file ${path}`
+		}]
+	};
+	return parseConfig(readFileSync(path, "utf8"), path);
+}
+function loadDispatchConfig(globalPath, projectPath) {
+	const global = globalPath === void 0 ? void 0 : loadConfig(globalPath);
+	if (global && !global.ok) return global;
+	const project = projectPath === void 0 ? void 0 : loadConfig(projectPath);
+	if (project && !project.ok) return project;
+	const globalConfig = global?.ok ? global.value : void 0;
+	const projectConfig = project?.ok ? project.value : void 0;
+	return {
+		ok: true,
+		config: mergeConfigs(globalConfig, projectConfig),
+		global: globalConfig,
+		project: projectConfig
+	};
+}
 // src/audit/report-claims.ts
 /**
 * why 按行拆：空行不算。一行 = 父方的一个问题 / 孩子的一条回应。
@@ -2137,168 +2822,6 @@ const defaultChildHost = {
 	launch: nodeChildLauncher.launch,
 	parser: emptyStreamParser
 };
-// src/core/c0.ts
-/**
-* C0 控制字符（NUL 等）不许进 argv / 附加块 / 信箱 / 编号。
-* \n \t \r 放行——它们是正常的文本换行与制表。
-*/
-const C0_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
-/** 文本里有 C0 控制字符吗（\n \t \r 不算）。 */
-function hasC0(text) {
-	return C0_RE.test(text);
-}
-// src/core/gates.ts
-const rejection = (errorMessage) => ({
-	status: "rejected",
-	errorMessage
-});
-/** 1 · 只读档位的值合法吗。写错值不要改成宽松值——那是把「只读」偷偷变成「可写」。 */
-const readOnlyGate = (input) => input.readOnly !== void 0 && input.readOnly !== "strict" && input.readOnly !== "lenient" ? rejection(`invalid readOnly value: ${String(input.readOnly)}（可用 strict / lenient，不 coerce）`) : null;
-/**
-* 深度解析：只认十进制数字串。
-* 坏值按 MAX_SAFE_INTEGER 算（fail-closed）：宁可当「太深」把派发拒掉，
-* 也不许当 0——「abc」当成 0 会让深度闸放行、子进程被当宿主装全套工具。
-*/
-function parseDepth(raw) {
-	if (raw === void 0) return 0;
-	const value = /^\d+$/.test(raw) ? Number(raw) : NaN;
-	return Number.isSafeInteger(value) ? value : Number.MAX_SAFE_INTEGER;
-}
-/** 超时上限：Node 的定时器最大 2^31-1 毫秒，超了不是「很久」而是立刻溢出。 */
-const MAX_TIMEOUT_MS = 2 ** 31 - 1;
-/**
-* 进 argv / 附加块的单个文本字段上限（UTF-8 字节）。
-* 依据：Linux 单参数上限 MAX_ARG_STRLEN = 128 KiB；task 与 why 各占一个参数，
-* 64 KiB 留一半余量。超了是 E2BIG（spawn 抛 ⇒ 记 failed），不是 rejected——
-* 所以必须在闸上拦。
-*/
-const MAX_TEXT_BYTES = 65536;
-/**
-* 9 · allowScripts 是布尔吗。
-* 写成 "false" / 1 / {} 不猜：truthy 就当开了 codemode——那是把「不许写脚本」
-* 偷偷变成「能写脚本」（能力扩大）。
-*/
-const allowScriptsGate = (input) => input.allowScripts !== void 0 && typeof input.allowScripts !== "boolean" ? rejection(`invalid allowScripts value: ${String(input.allowScripts)}（必须是 boolean，不 coerce）`) : null;
-/**
-* 10 · 会进 argv / 附加块 / 记录的文本字段（model / thinkingLevel / why / category）。
-* 必须是字符串：非字符串会在铸编号之后 .trim/.replace 抛错 ⇒ 记成 failed 而不是 rejected，
-* 留下一条没用的记录。带 C0 控制字符的也不许进命令行。
-* category 不进 argv，但它会进 playbook 统计与条目——口径与 why 同一把尺。
-*/
-const textFieldsGate = (input) => {
-	for (const field of [
-		"model",
-		"thinkingLevel",
-		"why",
-		"category"
-	]) {
-		const value = input[field];
-		if (value === void 0) continue;
-		if (typeof value !== "string") return rejection(`invalid ${field}: ${String(value)}（必须是字符串，不 coerce）`);
-		if (hasC0(value)) return rejection(`invalid ${field}：含控制字符（\\n \\t \\r 之外的一律拒）`);
-		if (Buffer.byteLength(value, "utf8") > 65536) return rejection(`invalid ${field}：超过 ${MAX_TEXT_BYTES} 字节上限`);
-	}
-	return null;
-};
-/**
-* 14 · playbook 开关是布尔吗。
-* 写成 "false" 不猜：truthy 的 "false" 会被当成「注入」，与父方意图相反——拒掉。
-*/
-const playbookGate = (input) => input.playbook !== void 0 && typeof input.playbook !== "boolean" ? rejection(`invalid playbook value: ${String(input.playbook)}（必须是 boolean，不 coerce）`) : null;
-/**
-* 11 · 项目上下文档位的值合法吗。
-* 错值方向只是「多加载上下文」，不是扩权——但写错值也不该被悄悄当成 auto：
-* 父方写 "none" 想少加载上下文，拼错成了 "NON"，加载量就悄悄变多了。
-*/
-const projectContextGate = (input) => input.projectContext !== void 0 && input.projectContext !== "auto" && input.projectContext !== "none" ? rejection(`invalid projectContext value: ${String(input.projectContext)}（可用 auto / none，不 coerce）`) : null;
-/** 4 · 会话要收尾了吗。 */
-const sessionEndingGate = (isEnding) => () => isEnding() ? rejection("session is ending：这次派发不被接受") : null;
-/** 5 · 递归太深了吗。子代理再派子代理，层数有上限。 */
-const depthGate = (depth, maxDepth) => () => depth() + 1 > maxDepth ? rejection(`dispatch depth limit reached（max ${maxDepth}）`) : null;
-/**
-* 2 · 任务的正文能安全进命令行吗。四种都退回：
-*   空的；
-*   以横线开头——纵深防御：孩子的 argv 里任务在 `--` 之后，pi 现在不会把它当选项
-*     （buildPiArgv）；留着是为了宿主参数解析变化时不至于把任务当旗标。
-*   以 @ 开头——pi 把**原始位置参数**当文件路径读：任务正文被丢弃，文件内容变成孩子的指令
-*     （`~` 会展开，绝对路径无白名单）；
-*   含 C0 控制字符——NUL 进 argv 会让 Node 的 spawn 同步抛，那会绕过「拒绝不留痕」变成「铸了编号再记 failed」。
-*/
-const taskTextGate = (input) => typeof input.task !== "string" || input.task.trim() === "" ? rejection("task 必须是非空字符串") : input.task.trimStart().startsWith("-") ? rejection("task 不能以 - 开头：当前 -- 分隔符已挡住旗标，这条是纵深防御") : input.task.startsWith("@") ? rejection("task 不能以 @ 开头：pi 会把它当文件读，任务正文被丢弃") : hasC0(input.task) ? rejection("task 不能含控制字符（\\n \\t \\r 之外的一律拒）") : Buffer.byteLength(input.task, "utf8") > 65536 ? rejection(`task 超过 ${MAX_TEXT_BYTES} 字节上限（argv 装不下）`) : null;
-/** 超时必须是正整数毫秒，且不超过 Node 定时器的上限——给了就计时，不给 = 不设限。 */
-const timeoutGate = (input) => input.timeoutMs !== void 0 && (typeof input.timeoutMs !== "number" || !Number.isFinite(input.timeoutMs) || !Number.isInteger(input.timeoutMs) || input.timeoutMs <= 0 || input.timeoutMs > MAX_TIMEOUT_MS) ? rejection(`invalid timeoutMs: ${String(input.timeoutMs)}（必须是 1..${MAX_TIMEOUT_MS} 的整数毫秒）`) : null;
-/**
-* 6 · 隔离档位的值合法吗。
-* 写错值不要改成别的档——那是把「隔离」偷偷变成「共享」。
-*/
-const isolationGate = (input) => input.isolation !== void 0 && input.isolation !== "worktree" ? rejection(`invalid isolation value: ${String(input.isolation)}（可用 worktree，不 coerce）`) : null;
-/**
-* 7 · 黑板开关是布尔吗。
-* 写成 "true" / 1 不猜：拒掉。猜出来的开关会写错父方的意图。
-*/
-const blackboardGate = (input) => input.blackboard !== void 0 && typeof input.blackboard !== "boolean" ? rejection(`invalid blackboard value: ${String(input.blackboard)}（必须是 boolean，不 coerce）`) : null;
-/**
-* 8 · 要隔离就得有 git 仓。
-* 谓词：探测由适配层注入（真探测），没注入就当没有——不许在非 git 目录里开隔离。
-*/
-const worktreeNeedsGit = (isGitRepo) => (input) => input.isolation === "worktree" && !isGitRepo() ? rejection("isolation=worktree 需要一个 git 仓库：当前目录不是 git 仓库（或没有可用的 git）") : null;
-/** 安检的默认顺序。第一道不过就退回，后面的一概不问。 */
-function defaultGates(deps) {
-	return [
-		readOnlyGate,
-		taskTextGate,
-		timeoutGate,
-		sessionEndingGate(deps.isEnding),
-		depthGate(deps.depth, deps.maxDepth),
-		isolationGate,
-		blackboardGate,
-		worktreeNeedsGit(deps.isGitRepo ?? (() => false)),
-		allowScriptsGate,
-		textFieldsGate,
-		projectContextGate,
-		usageBudgetGate,
-		messageBytesGate,
-		playbookGate
-	];
-}
-/**
-* 12 · usageBudget 的上限合法吗。
-* 至少要给一个上限（两个都没给 = 没设预算，不如不设）。
-* 上限必须是正的有限数——错值方向是「多花钱」，不 coerce。
-* hardFactor 必须是 ≥ 1 的有限数（<1 会让硬门早于软门）。
-* = 1 是合法值：硬门与软门同线、硬门先判 ⇒ 到点直接收掉（跳过降级交付）。
-* hardGraceMs 必须是正的有限数，且不超过 Node 定时器上限——超了会被夹成 1ms，
-* 变成「软门后立刻收尸」，不是「等很久」。
-*/
-const usageBudgetGate = (input) => {
-	const raw = input.usageBudget;
-	if (raw === void 0) return null;
-	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return rejection(`invalid usageBudget: ${String(raw)}（必须是对象）`);
-	const budget = raw;
-	if (budget.maxUsd === void 0 && budget.maxTokens === void 0) return rejection("usageBudget 至少要给一个上限（maxUsd / maxTokens）");
-	if (budget.maxUsd !== void 0 && (!Number.isFinite(budget.maxUsd) || budget.maxUsd <= 0)) return rejection(`invalid usageBudget.maxUsd: ${String(budget.maxUsd)}（必须是正的有限数）`);
-	if (budget.maxTokens !== void 0 && (!Number.isFinite(budget.maxTokens) || budget.maxTokens <= 0)) return rejection(`invalid usageBudget.maxTokens: ${String(budget.maxTokens)}（必须是正的有限数）`);
-	if (budget.hardFactor !== void 0 && (!Number.isFinite(budget.hardFactor) || budget.hardFactor < 1)) return rejection(`invalid usageBudget.hardFactor: ${String(budget.hardFactor)}（必须是 ≥ 1 的有限数，否则硬门早于软门）`);
-	if (budget.hardGraceMs !== void 0 && (!Number.isFinite(budget.hardGraceMs) || budget.hardGraceMs <= 0 || budget.hardGraceMs > MAX_TIMEOUT_MS)) return rejection(`invalid usageBudget.hardGraceMs: ${String(budget.hardGraceMs)}（必须是 1..${MAX_TIMEOUT_MS} 的有限数）`);
-	return null;
-};
-/**
-* 13 · user message 的体积与首字符合法吗。
-* 任务与理由现在合并进**同一个 argv 参数**：两个各 ≤64 KiB 合并后可能撞上 Linux 的
-* MAX_ARG_STRLEN（128 KiB）⇒ spawn 抛 E2BIG ⇒ 记 failed 而不是 rejected ⇒ 必须在闸上拦。
-* 首字符是 @ 的位置参数被 pi 当文件路径读（正文被丢弃）——message 的首字符恒等于 task 的首字符，
-* 这里再钉一道，防止将来有人在 task 前加前缀。
-*/
-const messageBytesGate = (input) => {
-	const message = buildUserMessage({
-		task: input.task,
-		why: input.why,
-		isolation: input.isolation
-	});
-	if (message.startsWith("@")) return rejection("user message 不能以 @ 开头：pi 会把它当文件读，正文被丢弃");
-	if (Buffer.byteLength(message, "utf8") > 65536) return rejection(`user message 超过 ${MAX_TEXT_BYTES} 字节上限（argv 装不下）`);
-	return null;
-};
 // src/core/model.ts
 /** 空串是坏值（会变成 `--model ""`），当没给处理。 */
 function nonEmpty(value) {
@@ -2310,120 +2833,6 @@ function nonEmpty(value) {
 */
 function effectiveModel(options) {
 	return nonEmpty(options.model) ?? nonEmpty(options.sessionModel);
-}
-// src/core/pool.ts
-const DEFAULT_POOL_OPTIONS = {
-	reserveRatio: .1,
-	perSeatMinBytes: 536870912,
-	perSeatMaxRatio: .02
-};
-/**
-* 每座份额 = max(下限, 总内存 × 上限比例)。
-* 依据：实测一个 pi 子代理的峰值 RSS 约 148 MiB，取其数倍留余量。
-*/
-function perSeatBytes(totalBytes, options = DEFAULT_POOL_OPTIONS) {
-	return Math.max(options.perSeatMinBytes, Math.floor(totalBytes * options.perSeatMaxRatio));
-}
-/** 池子量 = 可用 − 预留。预留按总内存算，与当前占用无关。 */
-function poolBytes(availableBytes, totalBytes, options = DEFAULT_POOL_OPTIONS) {
-	return availableBytes - Math.floor(totalBytes * options.reserveRatio);
-}
-/** 座位数 = ⌊池子量 ÷ 每座份额⌋。可以是 0——机器太挤时一个都不开是正确答案。 */
-function seatCount(pool, perSeat) {
-	if (perSeat < 1) return 0;
-	return Math.max(0, Math.floor(pool / perSeat));
-}
-/**
-* 此刻还能不能再开一个？
-* 规格原话：此刻池子 ÷ 每座份额 ≥ 已经在跑的 + 1。
-*/
-function canOpenAnother(availableBytes, running, spec, options = DEFAULT_POOL_OPTIONS) {
-	return seatCount(poolBytes(availableBytes, spec.totalBytes, options), perSeatBytes(spec.totalBytes, options)) >= running + 1;
-}
-function execText(command, args) {
-	return execFileSync(command, args, {
-		encoding: "utf8",
-		stdio: [
-			"ignore",
-			"pipe",
-			"ignore"
-		]
-	});
-}
-/**
-* 解析 vm_stat 的输出。抽成纯函数是为了能测——
-* 读机器的分支里只有「解析」这件事有逻辑，「怎么拿到文本」没有。
-*/
-function parseVmStat(out) {
-	const pageSize = Number(/page size of (\d+) bytes/.exec(out)?.[1] ?? 16384);
-	const pages = (key) => {
-		const match = new RegExp(`${key}:\\s+(\\d+)`).exec(out);
-		return match ? Number(match[1]) : 0;
-	};
-	return (pages("Pages free") + pages("Pages inactive") + pages("Pages speculative") + pages("Pages purgeable")) * pageSize;
-}
-/** 从 /proc/meminfo 取一项（字节）。键不存在时返回 0。 */
-function meminfoBytes(meminfo, key) {
-	return Number(new RegExp(`^${key}:\\s+(\\d+) kB`, "m").exec(meminfo)?.[1] ?? 0) * 1024;
-}
-/** 解析 /proc/meminfo 的可用内存（Linux）。 */
-function parseMemAvailable(meminfo) {
-	return meminfoBytes(meminfo, "MemAvailable");
-}
-/** 解析 /proc/meminfo 的总内存（Linux）。 */
-function parseMemTotal(meminfo) {
-	return meminfoBytes(meminfo, "MemTotal");
-}
-/**
-* 核数兜底：读不到或读到 0 时按 1 算。
-* 单核机器也要能一个一个起子代理（规格第 4 节下限 1）。
-*/
-function normalizeCpuCount(cpus) {
-	return cpus || 1;
-}
-/**
-* macOS 读法：总内存与核数用 sysctl；「此刻可用」读 vm_stat 自己算。
-* 可用 = free + inactive + speculative + purgeable
-*   —— inactive 是文件缓存，可回收但回收有延迟，算进去偏乐观（规格已警告）。
-*/
-function readMacSpec() {
-	return {
-		totalBytes: Number(execText("sysctl", ["-n", "hw.memsize"]).trim()),
-		cpus: Number(execText("sysctl", ["-n", "hw.ncpu"]).trim())
-	};
-}
-function readMacAvailable() {
-	return parseVmStat(execText("vm_stat", []));
-}
-/**
-* Linux 读法：总内存与核数从 /proc；「此刻可用」取 MemAvailable。
-* 未在本机实测（本机是 macOS）—— 解析部分抽成纯函数，Linux 上可直接复用同一批探针。
-*/
-function readLinuxSpec() {
-	const meminfo = execText("cat", ["/proc/meminfo"]);
-	const cpus = execText("nproc", []).trim();
-	return {
-		totalBytes: parseMemTotal(meminfo),
-		cpus: normalizeCpuCount(Number(cpus))
-	};
-}
-function readLinuxAvailable() {
-	return parseMemAvailable(execText("cat", ["/proc/meminfo"]));
-}
-/** 生产实现：按平台选读法。 */
-const systemMachineReader = {
-	readSpec: () => process.platform === "darwin" ? readMacSpec() : readLinuxSpec(),
-	readAvailable: () => process.platform === "darwin" ? readMacAvailable() : readLinuxAvailable()
-};
-/**
-* CPU 启动节流上限：核数 ÷ 2，夹在 1 到 4。
-*   ÷ 2：留一半核给父方和系统。
-*   上限 4：启动再快也就 0.2 秒，节流到 4 个一批代价可忽略。
-*   下限 1：单核机器也要能一个一个起。
-* 不读实时 CPU 负载——读一次要起进程（几百毫秒），且负载是波动的。
-*/
-function maxConcurrentStarts(cpus) {
-	return Math.min(4, Math.max(1, Math.floor(cpus / 2)));
 }
 // src/core/steer.ts
 /** 从逐条收据算通知/汇总用的计数。写盘 ≠ 孩子看到：只有 delivered/seen 才算送达。 */
@@ -2825,6 +3234,10 @@ var Storage = class {
 	/** playbook 的落点：<桶>/playbook.md（与 records/ 同级）。 */
 	playbookPath() {
 		return join(this.#base, "playbook.md");
+	}
+	/** config 的落点：<桶>/config.json（只给路径，不读内容）。 */
+	configPath() {
+		return join(this.#base, "config.json");
 	}
 	/**
 	* 读 playbook 文本。core 对 playbook 的全部认知就是这个文件：
@@ -3753,14 +4166,21 @@ const DEFAULT_STOP_GRACE_MS = 5e3;
 const DEFAULT_TERMINAL_KEEP = 500;
 const DEFAULT_ARCHIVE_TTL_DAYS = 30;
 const WAKE_INTERVAL_MS = 5e3;
+/** 引擎缺省值：只有这一处定义（config 诊断要报「代码默认」这一档，取的就是它）。 */
+const DEFAULT_ENGINE_VALUES = {
+	maxDepth: 3,
+	terminalKeep: DEFAULT_TERMINAL_KEEP,
+	archiveTtlDays: DEFAULT_ARCHIVE_TTL_DAYS,
+	stallMs: DEFAULT_STALL_MS
+};
 /** 缺省配置：一个地方定全部默认值。构造器只做「表 + 显式给的覆盖」。 */
 const DEFAULT_ENGINE = {
 	host: defaultChildHost,
 	machineReader: systemMachineReader,
-	terminalKeep: DEFAULT_TERMINAL_KEEP,
-	archiveTtlDays: DEFAULT_ARCHIVE_TTL_DAYS,
-	stallMs: DEFAULT_STALL_MS,
-	maxDepth: 3,
+	terminalKeep: DEFAULT_ENGINE_VALUES.terminalKeep,
+	archiveTtlDays: DEFAULT_ENGINE_VALUES.archiveTtlDays,
+	stallMs: DEFAULT_ENGINE_VALUES.stallMs,
+	maxDepth: DEFAULT_ENGINE_VALUES.maxDepth,
 	hostMode: "long-lived",
 	whyEnabled: () => true,
 	allowScriptsDefault: () => false,
@@ -3982,6 +4402,7 @@ var TaskEngine = class {
 	#archiveTtlDays;
 	#stallMs;
 	#maxDepth;
+	#poolOptions;
 	#whyEnabled;
 	#allowScriptsDefault;
 	#hostMode;
@@ -4048,11 +4469,12 @@ var TaskEngine = class {
 		this.#sessionModel = deps.sessionModel;
 		this.#childHasExtension = deps.childHasExtension === true;
 		this.#now = cfg.now;
+		this.#poolOptions = deps.poolOptions ?? DEFAULT_POOL_OPTIONS;
 		this.#git = deps.git ?? execFileGit;
 		this.#repoRoot = deps.repoRoot;
 		this.#spec = this.#machine.readSpec();
 		this.#launchLimit = maxConcurrentStarts(this.#spec.cpus);
-		this.#seatCap = seatCount(poolBytes(this.#machine.readAvailable(), this.#spec.totalBytes), perSeatBytes(this.#spec.totalBytes));
+		this.#seatCap = seatCount(poolBytes(this.#machine.readAvailable(), this.#spec.totalBytes), perSeatBytes(this.#spec.totalBytes, this.#poolOptions));
 		this.#owner = {
 			pid: process.pid,
 			startMs: processStartMs(process.pid) ?? this.#now()
@@ -4069,6 +4491,22 @@ var TaskEngine = class {
 	/** 恢复完成的信号——有 storage 时等它，重启恢复（装载 + 标 lost）才算做完。 */
 	get ready() {
 		return this.#ready;
+	}
+	/** 诊断/漂移测试只读：缺省引擎深度上限。 */
+	get maxDepth() {
+		return this.#maxDepth;
+	}
+	/** 诊断/漂移测试只读：卡住阈值。 */
+	get stallMs() {
+		return this.#stallMs;
+	}
+	/** 诊断/漂移测试只读：终态热存上限。 */
+	get terminalKeep() {
+		return this.#terminalKeep;
+	}
+	/** 诊断/漂移测试只读：归档 TTL 天数。 */
+	get archiveTtlDays() {
+		return this.#archiveTtlDays;
 	}
 	#startWakeTimer() {
 		if (this.#hostMode !== "long-lived") return;
@@ -4088,7 +4526,7 @@ var TaskEngine = class {
 	/** 此刻还能不能再开一个（座位够 + 池子不紧） */
 	#canStart() {
 		if (this.#claimed.size >= this.#seatCap) return false;
-		return canOpenAnother(this.#machine.readAvailable(), this.#claimed.size, this.#spec);
+		return canOpenAnother(this.#machine.readAvailable(), this.#claimed.size, this.#spec, this.#poolOptions);
 	}
 	/**
 	* 此刻还剩几个座位（F1b 的提示与 F1d 的计数都用它）。
@@ -4096,7 +4534,7 @@ var TaskEngine = class {
 	* 池子比占用还紧时会算出负数——那是「超卖」的实况，不夹到 0。
 	*/
 	seatsFree() {
-		const poolSeats = seatCount(poolBytes(this.#machine.readAvailable(), this.#spec.totalBytes), perSeatBytes(this.#spec.totalBytes));
+		const poolSeats = seatCount(poolBytes(this.#machine.readAvailable(), this.#spec.totalBytes), perSeatBytes(this.#spec.totalBytes, this.#poolOptions));
 		return Math.min(this.#seatCap, poolSeats) - this.#claimed.size;
 	}
 	/**
@@ -6440,6 +6878,16 @@ function writeAtomic(playbookPath, markdown) {
 	renameSync(`${playbookPath}.tmp`, playbookPath);
 }
 /**
+* cap 的单一入口：config 覆盖代码默认（DEFAULT_CAP），没配就留空让 selectEntries 落回默认。
+* 会话内的 dispatch_playbook 工具与 CLI 都走它——两处口径不许各写一套。
+*/
+function resolvePlaybookCap(config) {
+	return {
+		...config.playbookMaxEntries !== void 0 ? { maxEntries: config.playbookMaxEntries } : {},
+		...config.playbookMaxChars !== void 0 ? { maxChars: config.playbookMaxChars } : {}
+	};
+}
+/**
 * 重刷 playbook.md：读 records → distill → 保留手动条目 + 重新生成统计条目 →
 * selectEntries 裁到上限 → 原子写。同样的记录刷两次，文件逐字节相同。
 */
@@ -6688,6 +7136,9 @@ function lineHash(line) {
 	}
 	return (h & 65535).toString(16).padStart(4, "0");
 }
+/** dispatch_read 的代码默认（config 可以改；显式参数仍然覆盖 config 与默认）。 */
+const READ_DEFAULT_MAX_CHARS = 8192;
+const READ_DEFAULT_CONTEXT_LINES = 20;
 function anchoredRead(prose, opts = {}) {
 	const lines = prose.split("\n");
 	if (opts.maxChars !== void 0 && !(Number.isInteger(opts.maxChars) && opts.maxChars > 0)) return {
@@ -6877,7 +7328,8 @@ function piDispatchEntry(pi) {
 		const session = startSession(pi, ctx);
 		engine = session.engine;
 		cleanup = session.cleanup;
-		registerTools(pi, current, findProjectRoot(ctx.cwd), toHostMode(ctx.mode));
+		const config = loadConfigState(new Storage(defaultRootDir(), findProjectRoot(ctx.cwd)), defaultRootDir());
+		registerTools(pi, current, findProjectRoot(ctx.cwd), toHostMode(ctx.mode), config);
 	});
 }
 /** 按 engine 存：registerTools 每次读 current()，不会把派发记到旧会话账上。 */
@@ -6907,7 +7359,14 @@ function startSession(pi, ctx) {
 	const storage = new Storage(defaultRootDir(), projectRoot);
 	const repoRoot = resolveRepoRoot(projectRoot);
 	let repoIsGit;
+	const configState = loadConfigState(storage, defaultRootDir());
+	const engineConfig = configState.ok ? configState.resolved : {};
 	const engine = new TaskEngine({
+		...engineConfig.stallMs !== void 0 ? { stallMs: engineConfig.stallMs } : {},
+		...engineConfig.maxDepth !== void 0 ? { maxDepth: engineConfig.maxDepth } : {},
+		...engineConfig.terminalKeep !== void 0 ? { terminalKeep: engineConfig.terminalKeep } : {},
+		...engineConfig.archiveTtlDays !== void 0 ? { archiveTtlDays: engineConfig.archiveTtlDays } : {},
+		...engineConfig.poolOptions !== void 0 ? { poolOptions: engineConfig.poolOptions } : {},
 		registry: new TaskRegistry(),
 		storage,
 		hostMode: toHostMode(ctx.mode),
@@ -7166,11 +7625,52 @@ function registerSteerCommand(pi, current) {
 	});
 }
 /**
+* 「代码默认」这一档的取值表：config 诊断要报每个字段的来源。
+* 默认值各家住在自己家（pool 在 core、playbook 在 src/playbook、read 在适配层），这里只汇点名。
+*/
+const CONFIG_CODE_DEFAULTS = {
+	"engine.stallMs": DEFAULT_ENGINE_VALUES.stallMs,
+	"engine.maxDepth": DEFAULT_ENGINE_VALUES.maxDepth,
+	"engine.terminalKeep": DEFAULT_ENGINE_VALUES.terminalKeep,
+	"engine.archiveTtlDays": DEFAULT_ENGINE_VALUES.archiveTtlDays,
+	"engine.pool.reserveRatio": CONFIG_DEFAULTS.pool.reserveRatio,
+	"engine.pool.perSeatMinBytes": CONFIG_DEFAULTS.pool.perSeatMinBytes,
+	"engine.pool.perSeatMaxRatio": CONFIG_DEFAULTS.pool.perSeatMaxRatio,
+	"playbook.maxEntries": DEFAULT_CAP.maxEntries,
+	"playbook.maxChars": DEFAULT_CAP.maxChars,
+	"read.maxChars": READ_DEFAULT_MAX_CHARS,
+	"read.contextLines": 20
+};
+/**
+* 读配置：全局 <存储根>/config.json + 项目桶 <存储根>/<桶>/config.json。
+* CLI（src/bin/playbook.ts）与会话工具都走 core/config.ts 的同一个 resolver——两处不各写一套。
+*/
+function loadConfigState(storage, rootDir) {
+	const globalPath = join(rootDir, "config.json");
+	const projectPath = storage.configPath();
+	const paths = {
+		global: globalPath,
+		project: projectPath
+	};
+	const result = loadDispatchConfig(globalPath, projectPath);
+	if (!result.ok) return {
+		ok: false,
+		errors: result.errors.map((error) => error.message),
+		paths
+	};
+	return {
+		ok: true,
+		resolved: resolveConfig(result.config),
+		report: describeConfig(result.global, result.project, CONFIG_CODE_DEFAULTS),
+		paths
+	};
+}
+/**
 * 宿主模式只影响「座位读数」：一次性宿主（print/json）结构上不可能并行 ⇒ 没有读数
 * （undefined，不是 0——0 是「读到了、此刻没座位」）。core/engine.ts 的 #hostMode 私有无
 * getter ⇒ 只能适配层存一份。
 */
-function registerTools(pi, current, projectRoot, hostMode) {
+function registerTools(pi, current, projectRoot, hostMode, config) {
 	pi.registerTool({
 		name: "dispatch_task",
 		label: "派任务",
@@ -7178,22 +7678,27 @@ function registerTools(pi, current, projectRoot, hostMode) {
 		parameters: DISPATCH_TASK_SCHEMA,
 		execute: async (_id, args) => {
 			const a = args;
+			if (!config.ok) return textResult({
+				status: "rejected",
+				errorMessage: config.errors.join("\n")
+			});
+			const cfg = config.resolved;
 			const input = {
 				task: a.taskDescription,
 				why: a.why,
 				doneWhen: a.doneWhen,
-				readOnly: a.readOnly,
+				readOnly: a.readOnly ?? cfg.readOnly,
 				model: a.model,
 				thinkingLevel: a.thinkingLevel,
-				timeoutMs: a.timeoutMs,
-				projectContext: a.projectContext,
-				allowScripts: a.allowScripts,
+				timeoutMs: a.timeoutMs ?? cfg.timeoutMs,
+				projectContext: a.projectContext ?? cfg.projectContext,
+				allowScripts: a.allowScripts ?? cfg.allowScripts,
 				isolation: a.isolation,
 				blackboard: a.blackboard,
 				category: a.category,
 				playbook: a.playbook,
 				dependsOn: a.dependsOn,
-				usageBudget: a.usageBudget
+				usageBudget: a.usageBudget ?? cfg.usageBudget
 			};
 			const engine = current();
 			const state = turnStates.get(engine);
@@ -7272,7 +7777,7 @@ function registerTools(pi, current, projectRoot, hostMode) {
 	pi.registerTool({
 		name: "dispatch_playbook",
 		label: "经验手册",
-		description: "项目经验手册（playbook）：从历史派发记录蒸出的统计 + 人写的手动条目，派发时自动领头注入子代理（dispatch_task 传 playbook:false 可按单关闭）。refresh = 重刷统计条目（手动条目保留）；read = 读当前手册；prune = 不重新统计，只按 20 条 / 2000 字符上限重裁。",
+		description: "项目经验手册（playbook）：从历史派发记录蒸出的统计 + 人写的手动条目，派发时自动领头注入子代理（dispatch_task 传 playbook:false 可按单关闭）。refresh = 重刷统计条目（手动条目保留）；read = 读当前手册；prune = 不重新统计，只按上限重裁（上限 = config 的 playbook 段，默认 20 条 / 2000 字符）。",
 		parameters: {
 			type: "object",
 			properties: { action: {
@@ -7289,9 +7794,11 @@ function registerTools(pi, current, projectRoot, hostMode) {
 		execute: (_id, args) => {
 			const a = args;
 			const paths = playbookPaths(defaultRootDir(), projectRoot);
+			if (!config.ok) return Promise.resolve(textResult({ error: config.errors.join("\n") }));
+			const cap = resolvePlaybookCap(config.resolved);
 			try {
-				if (a.action === "refresh") return Promise.resolve(textResult(refreshPlaybook(paths.recordsDir, paths.playbookPath)));
-				if (a.action === "prune") return Promise.resolve(textResult(prunePlaybook(paths.recordsDir, paths.playbookPath)));
+				if (a.action === "refresh") return Promise.resolve(textResult(refreshPlaybook(paths.recordsDir, paths.playbookPath, cap)));
+				if (a.action === "prune") return Promise.resolve(textResult(prunePlaybook(paths.recordsDir, paths.playbookPath, cap)));
 				if (!existsSync(paths.playbookPath)) return Promise.resolve(textResult({
 					path: paths.playbookPath,
 					exists: false,
@@ -7358,7 +7865,7 @@ function registerTools(pi, current, projectRoot, hostMode) {
 				},
 				maxChars: {
 					type: "number",
-					description: "无 around 时摘要上限（默认 8192）"
+					description: "无 around 时摘要上限（默认 8192，config 的 read 段可改）"
 				},
 				around: {
 					type: "string",
@@ -7366,7 +7873,7 @@ function registerTools(pi, current, projectRoot, hostMode) {
 				},
 				contextLines: {
 					type: "number",
-					description: "around 窗口半径（默认 20）"
+					description: "around 窗口半径（默认 20，config 的 read 段可改）"
 				}
 			},
 			required: ["taskId"]
@@ -7389,20 +7896,54 @@ function registerTools(pi, current, projectRoot, hostMode) {
 				taskId: a.taskId,
 				error: "contextLines 必须是非负整数"
 			});
+			if (!config.ok) return textResult({
+				taskId: a.taskId,
+				error: config.errors.join("\n")
+			});
 			const raw = await current().readOutput(a.taskId);
 			if (raw === void 0) return textResult({
 				taskId: a.taskId,
 				error: "还没落盘：任务未结束或编号不存在"
 			});
 			const prose = parseChildStream(raw).text || raw;
+			const maxChars = typeof a.maxChars === "number" ? a.maxChars : config.resolved.readMaxChars ?? 8192;
+			const contextLines = typeof a.contextLines === "number" ? a.contextLines : config.resolved.readContextLines ?? 20;
 			return textResult({
 				taskId: a.taskId,
 				...anchoredRead(prose, {
-					...typeof a.maxChars === "number" ? { maxChars: a.maxChars } : {},
+					maxChars,
 					...typeof a.around === "string" ? { around: a.around } : {},
-					...typeof a.contextLines === "number" ? { contextLines: a.contextLines } : {}
+					contextLines
 				})
 			});
+		}
+	});
+	pi.registerTool({
+		name: "dispatch_config",
+		label: "看配置",
+		description: "只读诊断：看当前 resolved 配置的每个字段、从哪来（global / project / 代码默认），以及配置错误。**只读**——不改任何文件、不改任何设置（写配置不在本工具的能力里）。",
+		parameters: {
+			type: "object",
+			properties: { includeDefaults: {
+				type: "boolean",
+				description: "要不要连「代码默认」那一档一起列（默认 true）。"
+			} },
+			required: []
+		},
+		execute: (_id, args) => {
+			const includeDefaults = args.includeDefaults !== false;
+			if (!config.ok) return Promise.resolve(textResult({
+				ok: false,
+				errors: config.errors,
+				fields: [],
+				paths: config.paths
+			}));
+			const fields = includeDefaults ? config.report : config.report.filter((field) => field.source !== "default");
+			return Promise.resolve(textResult({
+				ok: true,
+				fields,
+				paths: config.paths
+			}));
 		}
 	});
 	pi.registerTool({
@@ -7595,4 +8136,4 @@ function safe(fn) {
 		return;
 	}
 }
-export { anchoredRead, piDispatchEntry as default, deliver, doneWhenHint, dupCriteriaHint, excerptDeliverable, isGitRepoAt, lineHash, registerSteerCommand, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode, whyCoverageHint, whyUnverifiedHint };
+export { READ_DEFAULT_CONTEXT_LINES, READ_DEFAULT_MAX_CHARS, anchoredRead, piDispatchEntry as default, deliver, doneWhenHint, dupCriteriaHint, excerptDeliverable, isGitRepoAt, lineHash, registerSteerCommand, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode, whyCoverageHint, whyUnverifiedHint };

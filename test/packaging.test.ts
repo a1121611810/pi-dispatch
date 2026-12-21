@@ -86,6 +86,18 @@ test("打包：bin 指向 dist 里真实存在、带 shebang 的入口", () => {
   // 空 bin 映射会在装完之后才疼：命令不存在，但 npm pack 一路绿。
   const bin = (pkg.bin ?? {}) as Record<string, string>;
   assert.equal(bin["session-audit"], "./dist/session-audit.js", "bin 要指向 dist 里的 CLI");
+  assert.equal(
+    bin["pi-dispatch-config"],
+    "./dist/pi-dispatch-config.js",
+    "config CLI 的 bin 要带前缀",
+  );
+  assert.equal(bin["config"], undefined, "通用名 config 不能占用");
+  const configEntry = new URL(bin["pi-dispatch-config"]!.replace(/^\.\//, ""), root);
+  assert.match(
+    readFileSync(configEntry, "utf8").split("\n")[0] ?? "",
+    /^#!\/usr\/bin\/env node$/,
+    "config CLI 首行必须是 shebang",
+  );
   const entry = new URL(bin["session-audit"]!.replace(/^\.\//, ""), root);
   const text = readFileSync(entry, "utf8");
   assert.match(text.split("\n")[0] ?? "", /^#!\/usr\/bin\/env node$/, "首行必须是 shebang");

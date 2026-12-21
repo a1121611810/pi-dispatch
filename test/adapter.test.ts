@@ -29,6 +29,7 @@ import { join } from "node:path";
 //   （undefined，两向都给 "unknown"）要么是非空串（恒真，两向同值）⇒ 等价。
 import { test } from "node:test";
 
+import { TaskEngine } from "../src/core/engine.ts";
 import { NOTIFICATION_PENDING_MAX, NotificationCenter } from "../src/core/notifications.ts";
 import type { TaskRecord } from "../src/core/record-types.ts";
 import { TaskRegistry } from "../src/core/registry.ts";
@@ -112,6 +113,22 @@ function fakeCtx(dir: string) {
   return { mode: "rpc" as const, cwd: dir, model: undefined };
 }
 
+/** 钉住引擎入口：断言「拒单/不进引擎」的用例一旦漏放，只让计数失败，绝不真 spawn 子进程。 */
+function stubDispatch(): { calls: () => number; restore: () => void } {
+  const original = TaskEngine.prototype.dispatch;
+  let calls = 0;
+  TaskEngine.prototype.dispatch = function (this: TaskEngine) {
+    calls += 1;
+    return Promise.resolve({ status: "completed", deliverable: "done" });
+  } as unknown as typeof TaskEngine.prototype.dispatch;
+  return {
+    calls: () => calls,
+    restore: () => {
+      TaskEngine.prototype.dispatch = original;
+    },
+  };
+}
+
 test("适配层：session_start 触发两次后，turn_end 只剩 1 个 handler", async () => {
   const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-"));
   const oldHome = process.env.HOME;
@@ -131,6 +148,7 @@ test("适配层：session_start 触发两次后，turn_end 只剩 1 个 handler"
     assert.equal(handlers.get("session_shutdown")!.size, 1, "session_shutdown 不能累积");
     assert.deepEqual([...tools.keys()].sort(), [
       "dispatch_blackboard",
+      "dispatch_config",
       "dispatch_list",
       "dispatch_playbook",
       "dispatch_read",
@@ -1099,6 +1117,71 @@ test("适配层：dispatch_read 把原始 JSONL 散文化并带行锚", async ()
   }
 });
 
+test("适配层：dispatch_read 的默认窗口走 config；显式参数仍然覆盖", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-read-cfg-"));
+  const project = mkdtempSync(join(tmpdir(), "dispatch-proj-cfg-"));
+  mkdirSync(join(project, ".git"), { recursive: true });
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const bucket = encodeBucket(findProjectRoot(project));
+    const bucketDir = join(home, ".pi", "dispatch", bucket);
+    mkdirSync(bucketDir, { recursive: true });
+    writeFileSync(
+      join(bucketDir, "config.json"),
+      JSON.stringify({ version: 1, read: { maxChars: 40, contextLines: 1 } }),
+      "utf8",
+    );
+    const lines = [`甲${"x".repeat(60)}`, `乙${"y".repeat(60)}`, `丙${"z".repeat(60)}`];
+    const stream = JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: lines.join("\n") }],
+      },
+    });
+    const outDir = join(bucketDir, "tasks", "abc123");
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, "output.log"), stream, "utf8");
+
+    const { pi, handlers, tools } = fakePi();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    entry(pi as any);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(project));
+    const def = tools.get("dispatch_read") as {
+      execute: (id: string, args: unknown) => Promise<{ content: Array<{ text: string }> }>;
+    };
+
+    // 不给参数 ⇒ 用 config 的 maxChars（代码默认是 8192，那样就不裁了）
+    const byConfig = JSON.parse(
+      (await def.execute("call_1", { taskId: "abc123" })).content[0]!.text,
+    ) as { text?: string };
+    assert.match(byConfig.text!, /【省略/, "config 的 maxChars=40 ⇒ 摘要被裁");
+    const explicitChars = JSON.parse(
+      (await def.execute("call_2", { taskId: "abc123", maxChars: 100000 })).content[0]!.text,
+    ) as { text?: string };
+    assert.doesNotMatch(explicitChars.text!, /【省略/, "显式 maxChars 覆盖 config");
+
+    // around 窗口：config 的 contextLines=1 ⇒ 上下各一行；显式 0 ⇒ 只给命中行
+    const anchor = `2:${lineHash(lines[1]!)}`;
+    const windowByConfig = JSON.parse(
+      (await def.execute("call_3", { taskId: "abc123", around: anchor })).content[0]!.text,
+    ) as { text?: string };
+    assert.match(windowByConfig.text!, /^1:/m, "config 的 contextLines=1 ⇒ 窗口带上第 1 行");
+    assert.match(windowByConfig.text!, /^3:/m, "config 的 contextLines=1 ⇒ 窗口带上第 3 行");
+    const windowExplicit = JSON.parse(
+      (await def.execute("call_4", { taskId: "abc123", around: anchor, contextLines: 0 }))
+        .content[0]!.text,
+    ) as { text?: string };
+    assert.match(windowExplicit.text!, /^2:/m);
+    assert.doesNotMatch(windowExplicit.text!, /^1:/m, "显式 contextLines=0 ⇒ 只给命中行");
+    assert.doesNotMatch(windowExplicit.text!, /^3:/m);
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});
+
 // ── git 根探测（隔离能力的前置） ──────────────────────────────────────────
 
 /** 真的 git 仓（git init 出来的）——rev-parse 只认真仓。 */
@@ -1928,6 +2011,193 @@ test("适配层：dispatch_task 的 schema 带 usageBudget", async () => {
       "maxTokens",
       "maxUsd",
     ]);
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});
+
+test("适配层：config 的 defaults.usageBudget 进引擎，显式参数仍覆盖", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-budget-config-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  const originalDispatch = TaskEngine.prototype.dispatch;
+  const inputs: unknown[] = [];
+  // 抓住真正进引擎的 input（不靠 dispatch_config 间接推断）。
+  TaskEngine.prototype.dispatch = function (this: TaskEngine, input: unknown) {
+    inputs.push(input);
+    return Promise.resolve({ status: "completed", deliverable: "done" });
+  } as unknown as typeof TaskEngine.prototype.dispatch;
+  try {
+    const projectRoot = join(home, "project");
+    mkdirSync(join(projectRoot, ".git"), { recursive: true });
+    writeFileSync(join(projectRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
+    const bucket = encodeBucket(projectRoot);
+    const projectDir = join(home, ".pi", "dispatch", bucket);
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      join(projectDir, "config.json"),
+      JSON.stringify({ version: 1, defaults: { usageBudget: { maxUsd: 3.5 } } }),
+    );
+    const { pi, handlers, tools } = fakePi();
+    entry(pi as never);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(projectRoot));
+    const def = tools.get("dispatch_task") as {
+      execute: (id: string, args: unknown) => Promise<unknown>;
+    };
+    await def.execute("call_cfg", { taskDescription: "no budget arg" });
+    assert.equal((inputs[0] as { usageBudget?: { maxUsd?: number } }).usageBudget?.maxUsd, 3.5);
+    await def.execute("call_explicit", {
+      taskDescription: "explicit budget",
+      usageBudget: { maxUsd: 9 },
+    });
+    assert.equal((inputs[1] as { usageBudget?: { maxUsd?: number } }).usageBudget?.maxUsd, 9);
+  } finally {
+    TaskEngine.prototype.dispatch = originalDispatch;
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});
+
+test("适配层：config 错误时 dispatch_task 立即拒绝，不进引擎", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-cfg-bad-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  const engine = stubDispatch();
+  try {
+    const projectRoot = join(home, "project");
+    mkdirSync(join(projectRoot, ".git"), { recursive: true });
+    writeFileSync(join(projectRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
+    const bucket = encodeBucket(projectRoot);
+    mkdirSync(join(home, ".pi", "dispatch", bucket), { recursive: true });
+    writeFileSync(
+      join(home, ".pi", "dispatch", bucket, "config.json"),
+      JSON.stringify({ version: 2 }),
+    );
+    const { pi, handlers, tools } = fakePi();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    entry(pi as any);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(projectRoot));
+    const def = tools.get("dispatch_task") as {
+      execute: (
+        id: string,
+        args: unknown,
+      ) => Promise<{ content: Array<{ type: string; text: string }> }>;
+    };
+    const payload = JSON.parse(
+      (await def.execute("call_1", { taskDescription: "干活" })).content[0]!.text,
+    ) as { status?: string; errorMessage?: string };
+    assert.equal(engine.calls(), 0, "坏配置不许进引擎");
+    assert.equal(payload.status, "rejected");
+    assert.match(payload.errorMessage ?? "", /invalid config version/);
+  } finally {
+    engine.restore();
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});
+
+test("适配层：dispatch_playbook 的 cap 走 config（refresh 按 config 的上限裁）", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-pb-cap-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const projectRoot = join(home, "project");
+    mkdirSync(join(projectRoot, ".git"), { recursive: true });
+    writeFileSync(join(projectRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
+    const bucketDir = join(home, ".pi", "dispatch", encodeBucket(projectRoot));
+    mkdirSync(join(bucketDir, "records"), { recursive: true });
+    for (const [id, model, category, deliverable] of [
+      ["a", "m1", "重构", "verified"],
+      ["b", "m2", "调研", "unverified"],
+    ] as const) {
+      writeFileSync(
+        join(bucketDir, "records", `${id}.json`),
+        JSON.stringify({ id, status: "succeeded", task: "t", model, category, deliverable }),
+        "utf8",
+      );
+    }
+    writeFileSync(
+      join(bucketDir, "config.json"),
+      JSON.stringify({ version: 1, playbook: { maxEntries: 1 } }),
+      "utf8",
+    );
+    const { pi, handlers, tools } = fakePi();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    entry(pi as any);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(projectRoot));
+    const def = tools.get("dispatch_playbook") as {
+      execute: (
+        id: string,
+        args: unknown,
+      ) => Promise<{ content: Array<{ type: string; text: string }> }>;
+    };
+    const payload = JSON.parse(
+      (await def.execute("call_1", { action: "refresh" })).content[0]!.text,
+    ) as { selected?: number };
+    assert.equal(payload.selected, 1, "config 的 maxEntries 生效");
+    const markdown = readFileSync(join(bucketDir, "playbook.md"), "utf8");
+    assert.equal(markdown.match(/^- \[/gm)?.length, 1, "手册里只剩一条");
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});
+
+test("适配层：dispatch_config 报出每个字段的来源；坏配置也照常注册并把错误摆出来", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-cfg-tool-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const projectRoot = join(home, "project");
+    mkdirSync(join(projectRoot, ".git"), { recursive: true });
+    writeFileSync(join(projectRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
+    const bucketDir = join(home, ".pi", "dispatch", encodeBucket(projectRoot));
+    mkdirSync(bucketDir, { recursive: true });
+    writeFileSync(
+      join(bucketDir, "config.json"),
+      JSON.stringify({ version: 1, engine: { maxDepth: 4 } }),
+      "utf8",
+    );
+    const { pi, handlers, tools } = fakePi();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    entry(pi as any);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(projectRoot));
+    const def = tools.get("dispatch_config") as {
+      execute: (
+        id: string,
+        args: unknown,
+      ) => Promise<{ content: Array<{ type: string; text: string }> }>;
+    };
+    const payload = JSON.parse((await def.execute("call_1", {})).content[0]!.text) as {
+      ok: boolean;
+      fields: Array<{ field: string; value: unknown; source: string }>;
+    };
+    assert.equal(payload.ok, true);
+    const depth = payload.fields.find((row) => row.field === "engine.maxDepth");
+    assert.equal(depth?.source, "project", "项目桶写的 ⇒ project");
+    assert.equal(depth?.value, 4);
+    const stall = payload.fields.find((row) => row.field === "engine.stallMs");
+    assert.equal(stall?.source, "default", "没写的 ⇒ 代码默认");
+    assert.equal(stall?.value, 300000);
+    // 坏配置：工具照常注册，把错误摆出来（排障用）
+    writeFileSync(join(bucketDir, "config.json"), JSON.stringify({ version: 2 }), "utf8");
+    const { pi: pi2, handlers: handlers2, tools: tools2 } = fakePi();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    entry(pi2 as any);
+    await [...(handlers2.get("session_start") ?? [])][0]!(undefined, fakeCtx(projectRoot));
+    const def2 = tools2.get("dispatch_config") as {
+      execute: (
+        id: string,
+        args: unknown,
+      ) => Promise<{ content: Array<{ type: string; text: string }> }>;
+    };
+    const bad = JSON.parse((await def2.execute("call_1", {})).content[0]!.text) as {
+      ok: boolean;
+      errors: string[];
+    };
+    assert.equal(bad.ok, false);
+    assert.match(bad.errors.join("\n"), /invalid config version/);
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;

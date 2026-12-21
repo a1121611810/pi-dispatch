@@ -95,7 +95,7 @@ pi 更新面板里的版本说明按终端语言显示。启动 pi 前设 `PI_DI
 
 `playbook.md` 存在且非空时，它的文本包在 `<pi-dispatch-playbook>` 块里领头孩子的 user
 message——是带判词依据的线索，不是命令。文件不变，块逐字节不变，孩子的前缀缓存接得上。注入
-有条数与字符上限（整条截断不腰斩，手动条目优先）。`dispatch_task` 传 `playbook: false` 可以
+有条数与字符上限（默认 20 条 / 2000 字符，配置文件里的 `playbook` 段可改；整条截断不腰斩，手动条目优先）。`dispatch_task` 传 `playbook: false` 可以
 按单关闭；传 `category`（比如「重构」）给这一单标注类别，统计按它分桶——引擎不做启发式归类。
 
 ## 查
@@ -198,6 +198,7 @@ _包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前�
 | `dispatch_list`       | 查记录：状态、时长、用量、报告、收据。           |
 | `dispatch_playbook`   | 重刷、查看、重裁项目经验手册。                   |
 | `dispatch_blackboard` | 读本会话的共享黑板。只读。                       |
+| `dispatch_config`     | 看 resolved 配置：每个字段、来源、错误。只读。   |
 | `dispatch_steer`      | 改在跑孩子的方向。只受理 running。               |
 | `dispatch_stop`       | 停任务：排队中的抽掉，在跑的给信号。             |
 
@@ -206,6 +207,53 @@ _包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前�
 `playbook`、`dependsOn`、`doneWhen`、`usageBudget`。
 
 `thinkingLevel` 覆盖子代理的思考深度。不传时引擎取该模型支持的最低思考档（例如 deepseek-flash 取 `low`）；模型不在目录里就不强加档位，沿用会话默认。显式传值时仍按目录校验，只降不升。
+
+## 配置
+
+两份可选的 JSON，会话开始时读一次：
+
+- `~/.pi/dispatch/config.json`——全局。
+- `~/.pi/dispatch/<项目桶>/config.json`——项目桶，按字段覆盖全局。
+
+```json
+{
+  "version": 1,
+  "engine": {
+    "stallMs": 300000,
+    "maxDepth": 3,
+    "terminalKeep": 500,
+    "archiveTtlDays": 30,
+    "pool": { "reserveRatio": 0.1, "perSeatMinBytes": 536870912, "perSeatMaxRatio": 0.02 }
+  },
+  "playbook": { "maxEntries": 20, "maxChars": 2000 },
+  "read": { "maxChars": 8192, "contextLines": 20 },
+  "defaults": {
+    "readOnly": "strict",
+    "projectContext": "none",
+    "allowScripts": false,
+    "timeoutMs": 600000,
+    "usageBudget": { "maxUsd": 5 }
+  }
+}
+```
+
+每个字段都可省。`engine`、`playbook`、`read` 三段是代码默认；`defaults` 段没有代码默认——里面的值只是
+示例：派发时字段写了才用，父方自己给的参数仍然优先。未知字段与越界的值一律拒绝——坏配置 fail-closed
+（不回退默认、不进引擎），但工具照常注册。硬上限写在代码里：`playbook.maxEntries` ≤ 200、
+`playbook.maxChars` ≤ 20000、`read.maxChars` ≤ 1000000、`read.contextLines` ≤ 1000。
+
+`pi-dispatch-config` 是终端 CLI，不是会话工具：写配置是高权限、低频操作，不让父方/子代理误改。值按 JSON 解析（`300000`、`true`、`{"maxUsd":5}`）。
+
+- `pi-dispatch-config get [--scope global|project] [--project <path>]`——打印某一层的原始配置（不是合并结果）；文件不存在给提示、退 0。
+- `pi-dispatch-config set <dotted.field> <jsonValue> [--scope ...] [--project <path>]`——按点路径改一个字段；默认 `global`，`project` 与 playbook CLI 用同一套桶定位。
+- `pi-dispatch-config validate [--scope ...] [--project <path>]`——只校验不写，逐字段报 OK，退 0/1。
+
+`version` 不能改。写入前会加载另一层、对整个合并结果校验，通过后写 `<文件>.tmp` 再 rename 落盘，并读回确认字段。目标已存在时先复制成 `<文件>.bak`（覆盖旧 bak）；恢复时把 `<文件>.bak` 拷回 `<文件>`。坏值与未知字段在落盘前拒写。
+
+`usageBudget` 没有默认值：配置里不填就没有预算，只有显式写进配置或传给 `dispatch_task` 才有。
+
+`dispatch_config` 只读：报出每个字段的 resolved 值、来源（global / project / 代码默认）与配置错误——
+排障用它。
 
 ## 理由（`why`）
 

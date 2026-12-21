@@ -5,6 +5,7 @@ import { defineConfig } from "rolldown";
 //   dist/audit.js          会话审计的库面
 //   dist/session-audit.js  CLI（带 shebang，package.json 的 bin 指向它）
 //   dist/playbook.js       playbook CLI（带 shebang，package.json 的 bin 指向它）
+//   dist/pi-dispatch-config.js  config CLI（带 shebang，package.json 的 bin 指向它）
 // 扩展入口不 import 审计模块——它的产物必须逐字节不变。
 export default defineConfig([
   {
@@ -32,6 +33,15 @@ export default defineConfig([
     platform: "node",
     output: {
       file: "dist/playbook.js",
+      format: "esm",
+      banner: "#!/usr/bin/env node",
+    },
+  },
+  {
+    input: "src/bin/config.ts",
+    platform: "node",
+    output: {
+      file: "dist/pi-dispatch-config.js",
       format: "esm",
       banner: "#!/usr/bin/env node",
     },
