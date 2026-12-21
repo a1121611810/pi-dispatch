@@ -7408,13 +7408,13 @@ const CASES: Breakpoint[] = [
   },
   // ── ast_edit 响应压缩（省 token）──────────────────────────────────────────
   {
-    feature: "ast_edit：预览默认只回摘要（不回 diff）",
+    feature: "ast_edit：预览默认走摘要分支（回 samples、不回 diff）",
     file: "src/ast-edit/tool.ts",
-    from: "    if (!wantDiff) return entry;",
-    to: "    if (false) return entry;",
+    from: "  if (wantDiff) {",
+    to: "  if (!wantDiff) {",
     test: "test/ast-edit-tool.test.ts",
     red: "ast_edit：第一次只回摘要预览不落盘；带 resolve 第二次才写盘（响应压缩）",
-    why: "默认预览带上 diff ⇒ 40 文件响应回到几万字符，省 token 失效",
+    why: "默认预览落到 diff 分支 ⇒ 不回 samples 且贴行级 diff，响应回到几万字符",
   },
   {
     feature: "ast_edit：diff 未超上限不截断（≤limit 原样返回）",
@@ -7433,6 +7433,33 @@ const CASES: Breakpoint[] = [
     test: "test/ast-edit-tool.test.ts",
     red: "ast_edit：第一次只回摘要预览不落盘；带 resolve 第二次才写盘（响应压缩）",
     why: "写盘回执丢计数 ⇒ 调用方不知道写了几个文件",
+  },
+  {
+    feature: "ast_edit：默认摘要附单行改动示例（samples，最多 2 条）",
+    file: "src/ast-edit/tool.ts",
+    from: "    const candidates = samplePairs(file.before, file.after);",
+    to: "    const candidates: PreviewFileSample[] = [];",
+    test: "test/ast-edit-tool.test.ts",
+    red: "ast_edit：第一次只回摘要预览不落盘；带 resolve 第二次才写盘（响应压缩）",
+    why: "默认摘要不带改了什么 ⇒ 模型看不到改动只能去要 diff:true（nobash 场景 token 反升）",
+  },
+  {
+    feature: "ast_edit：samples 预算省略时标 samplesTruncated",
+    file: "src/ast-edit/tool.ts",
+    from: "    if (selected.length < candidates.length) samplesTruncated = true;",
+    to: "    if (false) samplesTruncated = true;",
+    test: "test/ast-edit-tool.test.ts",
+    red: "ast_edit：每文件示例预算放不下时省略示例并置 samplesTruncated",
+    why: "省略了示例却不标 ⇒ 调用方以为每个文件都没改动示例",
+  },
+  {
+    feature: "ast_edit：单行示例恰好 160 字符不截断",
+    file: "src/ast-edit/tool.ts",
+    from: "  if (line.length <= MAX_SAMPLE_LINE_CHARS) return line;",
+    to: "  if (line.length < MAX_SAMPLE_LINE_CHARS) return line;",
+    test: "test/ast-edit-tool.test.ts",
+    red: "ast_edit：samplePairs 按变化块配对、最多 2 条；clipSampleLine 160 字符边界",
+    why: "恰好 160 字符也被截断加 … ⇒ 边界少一个字、示例内容失真",
   },
 ];
 

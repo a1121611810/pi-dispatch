@@ -402,6 +402,10 @@ const MAX_FILE_DIFF_CHARS = 2e3;
 const MAX_TOTAL_DIFF_CHARS = 16e3;
 const TRUNCATED_MARK = "…truncated";
 const CONTEXT_LINES = 1;
+const MAX_SAMPLES_PER_FILE = 2;
+const MAX_SAMPLE_LINE_CHARS = 160;
+/** 默认摘要里所有文件 samples 的总字符预算（按文件数均分，保证 40 文件响应 ≤ ~6k）。 */
+const TOTAL_SAMPLE_CHARS = 3e3;
 /** Myers 行级 diff：返回 del/add/same 操作序列；不会丢行、不会多行（测试用 LCS 最小编辑数对账）。 */
 function diffLines(a, b) {
 	const n = a.length;
@@ -510,24 +514,85 @@ function clipDiff(text, limit) {
 		truncated: true
 	};
 }
-/** 预览响应：默认只有 {path, replaced} 摘要；wantDiff 时才挂行级 diff 并套单文件/总量上限。 */
+/** 单行示例截到 ≤160 字符：超长把尾部换成 …（总长仍不超过上限）。 */
+function clipSampleLine(line) {
+	if (line.length <= MAX_SAMPLE_LINE_CHARS) return line;
+	return `${line.slice(0, 159)}…`;
+}
+/** 取 1–2 条单行改动示例：按 diff 变化块把删行/增行成对（缺的一侧填空串）。 */
+function samplePairs(before, after) {
+	const ops = diffLines(before.split("\n"), after.split("\n"));
+	const samples = [];
+	let dels = [];
+	let adds = [];
+	const flush = () => {
+		const count = Math.min(Math.max(dels.length, adds.length), MAX_SAMPLES_PER_FILE - samples.length);
+		for (let i = 0; i < count; i += 1) {
+			const oldLine = clipSampleLine(i < dels.length ? dels[i] : "");
+			const newLine = clipSampleLine(i < adds.length ? adds[i] : "");
+			if (oldLine === "" && newLine === "") continue;
+			samples.push({
+				before: oldLine,
+				after: newLine
+			});
+		}
+		dels = [];
+		adds = [];
+	};
+	for (const op of ops) {
+		if (op.kind === "del") {
+			dels.push(op.text);
+			continue;
+		}
+		if (op.kind === "add") {
+			adds.push(op.text);
+			continue;
+		}
+		flush();
+	}
+	flush();
+	return samples;
+}
+/** 预览响应：默认 {path, replaced, samples} 摘要（samples 每文件有预算）；wantDiff 才挂行级 diff。 */
 function previewFiles(files, wantDiff) {
-	let budget = MAX_TOTAL_DIFF_CHARS;
-	let truncated = false;
+	let samplesTruncated = false;
+	if (wantDiff) {
+		let budget = MAX_TOTAL_DIFF_CHARS;
+		let diffTruncated = false;
+		return {
+			files: files.map((file) => {
+				const clipped = clipDiff(previewDiff(file.before, file.after), Math.min(MAX_FILE_DIFF_CHARS, budget));
+				budget -= clipped.text.length;
+				if (clipped.truncated) diffTruncated = true;
+				return {
+					path: file.path,
+					replaced: file.replaced,
+					diff: clipped.text
+				};
+			}),
+			diffTruncated,
+			samplesTruncated
+		};
+	}
+	const perFileBudget = Math.floor(TOTAL_SAMPLE_CHARS / files.length);
 	return {
 		files: files.map((file) => {
-			const entry = {
+			const candidates = samplePairs(file.before, file.after);
+			const selected = [];
+			for (const sample of candidates) {
+				const next = [...selected, sample];
+				if (JSON.stringify(next).length <= perFileBudget) selected.push(sample);
+				else break;
+			}
+			if (selected.length < candidates.length) samplesTruncated = true;
+			return {
 				path: file.path,
-				replaced: file.replaced
+				replaced: file.replaced,
+				samples: selected
 			};
-			if (!wantDiff) return entry;
-			const clipped = clipDiff(previewDiff(file.before, file.after), Math.min(MAX_FILE_DIFF_CHARS, budget));
-			entry.diff = clipped.text;
-			budget -= clipped.text.length;
-			if (clipped.truncated) truncated = true;
-			return entry;
 		}),
-		truncated
+		diffTruncated: false,
+		samplesTruncated
 	};
 }
 /** 只读阶段：解析目标、读文件、跑 rewrite、生成预览；不落盘。 */
@@ -703,7 +768,8 @@ function createAstEditSession(runtime) {
 			phase: "preview",
 			replaced: planned.proposal.replaced,
 			files: preview.files,
-			...preview.truncated ? { diffTruncated: true } : {},
+			...preview.diffTruncated ? { diffTruncated: true } : {},
+			...preview.samplesTruncated ? { samplesTruncated: true } : {},
 			hint: "预览未落盘：确认后带 resolve 再调一次 ast_edit 写盘（diff:true 才回行级 diff）"
 		};
 	} };

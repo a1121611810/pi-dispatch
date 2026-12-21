@@ -32,10 +32,12 @@ import {
   AST_EDIT_DESCRIPTION,
   AST_EDIT_PARAMETERS,
   clipDiff,
+  clipSampleLine,
   createAstEditSession,
   diffLines,
   planAstEdit,
   previewDiff,
+  samplePairs,
 } from "../src/ast-edit/tool.ts";
 
 function tmpDir(): string {
@@ -59,9 +61,21 @@ test("ast_edit：第一次只回摘要预览不落盘；带 resolve 第二次才
   assert.equal(preview.ok, true);
   assert.equal(preview.phase, "preview");
   assert.equal(preview.replaced, 2);
-  const files = preview.files as Array<Record<string, unknown>>;
-  assert.deepEqual(files, [{ path: "a.ts", replaced: 2 }], "默认只回摘要，不回 diff");
-  assert.ok(!JSON.stringify(preview).includes("const x = 1;"), "默认预览不回文件原文");
+  const files = preview.files as Array<{
+    path: string;
+    replaced: number;
+    samples: Array<{ before: string; after: string }>;
+  }>;
+  assert.deepEqual(
+    files[0]!.samples,
+    [
+      { before: "const x = 1;", after: "let x = 1;" },
+      { before: "const y = 2;", after: "let y = 2;" },
+    ],
+    "默认摘要带 1–2 条单行改动示例，不回整份 diff",
+  );
+  assert.equal("diff" in files[0]!, false, "默认不回 diff");
+  assert.equal("samplesTruncated" in preview, false, "1 个文件两条示例都放得下");
   assert.equal(typeof preview.hint, "string");
   assert.equal(readFileSync(file, "utf8"), "const x = 1;\nconst y = 2;\n", "预览不落盘");
 
@@ -74,6 +88,134 @@ test("ast_edit：第一次只回摘要预览不落盘；带 resolve 第二次才
     replaced: 2,
   });
   assert.equal(readFileSync(file, "utf8"), "let x = 1;\nlet y = 2;\n");
+});
+
+test("ast_edit：samples 单行示例——替换/插入/删除各自成对，最多 2 条", () => {
+  const dir = tmpDir();
+  writeFileSync(
+    join(dir, "multi.ts"),
+    "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n",
+    "utf8",
+  );
+  const session = createAstEditSession({ cwd: dir, maxFiles: 100, maxCharsPerFile: 10_000 });
+  const preview = session.execute({ ops: RENAME_OP, paths: ["multi.ts"] });
+  assert.deepEqual(
+    (preview.files as Array<{ samples: unknown }>)[0]!.samples,
+    [
+      { before: "const a = 1;", after: "let a = 1;" },
+      { before: "const b = 2;", after: "let b = 2;" },
+    ],
+    "最多 2 条示例",
+  );
+
+  writeFileSync(join(dir, "ins.ts"), "function keep() {}\n", "utf8");
+  const inserted = session.execute({
+    ops: [{ pat: "function keep() {}", out: "function keep() {}\nfunction added() {}" }],
+    paths: ["ins.ts"],
+  });
+  assert.deepEqual((inserted.files as Array<{ samples: unknown }>)[0]!.samples, [
+    { before: "", after: "function added() {}" },
+  ]);
+
+  writeFileSync(join(dir, "del.ts"), "keep();\nconsole.log(1);\n", "utf8");
+  const deleted = session.execute({
+    ops: [{ pat: "console.log($A);", out: "" }],
+    paths: ["del.ts"],
+  });
+  assert.deepEqual((deleted.files as Array<{ samples: unknown }>)[0]!.samples, [
+    { before: "console.log(1);", after: "" },
+  ]);
+});
+
+test("ast_edit：samplePairs 按变化块配对、最多 2 条；clipSampleLine 160 字符边界", () => {
+  assert.deepEqual(samplePairs("a\nb\n", "A\nB\n"), [
+    { before: "a", after: "A" },
+    { before: "b", after: "B" },
+  ]);
+  assert.deepEqual(samplePairs("a\nx\nb\n", "a\nb\n"), [{ before: "x", after: "" }]);
+  assert.deepEqual(samplePairs("a\nb\n", "a\nx\nb\n"), [{ before: "", after: "x" }]);
+  assert.deepEqual(samplePairs("a\nb\nc\n", "A\nB\nC\n"), [
+    { before: "a", after: "A" },
+    { before: "b", after: "B" },
+  ]);
+  assert.deepEqual(samplePairs("same\n", "same\n"), []);
+  // 两个变化块：第一块 1 条 + 第二块 2 条 ⇒ 仍最多 2 条
+  assert.deepEqual(samplePairs("a\ns1\ns2\ns3\nb\nc\n", "A\ns1\ns2\ns3\nB\nC\n"), [
+    { before: "a", after: "A" },
+    { before: "b", after: "B" },
+  ]);
+
+  const exact = "x".repeat(160);
+  assert.equal(clipSampleLine(exact), exact, "恰好 160 不截");
+  const clipped = clipSampleLine(`${exact}y`);
+  assert.equal(clipped.length, 160);
+  assert.ok(clipped.endsWith("…"));
+
+  const dir = tmpDir();
+  const longLine = `const value = "${"z".repeat(200)}";`;
+  writeFileSync(join(dir, "long.ts"), `${longLine}\n`, "utf8");
+  const session = createAstEditSession({ cwd: dir, maxFiles: 100, maxCharsPerFile: 10_000 });
+  const preview = session.execute({
+    ops: [{ pat: "const $A = $B;", out: "let $A = $B;" }],
+    paths: ["long.ts"],
+  });
+  const samples = (
+    preview.files as Array<{ samples: Array<{ before: string; after: string }> }>
+  )[0]!.samples;
+  assert.equal(samples.length, 1);
+  assert.equal(samples[0]!.before.length, 160);
+  assert.ok(samples[0]!.before.endsWith("…"));
+  assert.ok(samples[0]!.after.length <= 160);
+});
+
+test("ast_edit：每文件示例预算放不下时省略示例并置 samplesTruncated", () => {
+  const dir = tmpDir();
+  for (let f = 0; f < 10; f += 1) {
+    const longLine = `const v${f} = "${"y".repeat(280)}";`;
+    writeFileSync(join(dir, `f${f}.ts`), `${longLine}\n`, "utf8");
+  }
+  const session = createAstEditSession({ cwd: dir, maxFiles: 100, maxCharsPerFile: 100_000 });
+  const preview = session.execute({ ops: RENAME_OP, paths: ["."] });
+  assert.equal(preview.ok, true);
+  assert.equal(preview.samplesTruncated, true);
+  const files = preview.files as Array<{ samples: unknown[] }>;
+  assert.ok(
+    files.every((file) => file.samples.length === 0),
+    "10 文件均分预算放不下 160+160 的示例 ⇒ 只能省略",
+  );
+  const wire = JSON.stringify(preview);
+  assert.ok(wire.length < 3000, `省略示例后响应仍小（${wire.length}）`);
+});
+
+test("ast_edit：示例预算恰好等于一条示例 JSON 长度时保留它（每文件预算边界）", () => {
+  // 88 个文件 ⇒ 每文件预算 floor(3000/88)=34；两行改动的单条示例数组 JSON 恰为 34
+  const sample = { before: "a();", after: "x();" };
+  const budget = Math.floor(3000 / 88);
+  assert.equal(JSON.stringify([sample]).length, budget, "夹具：单条示例数组长度恰好等于每文件预算");
+  const dir = tmpDir();
+  for (let f = 0; f < 88; f += 1) {
+    writeFileSync(join(dir, `f${String(f).padStart(2, "0")}.ts`), "a();\nb();\n", "utf8");
+  }
+  const session = createAstEditSession({ cwd: dir, maxFiles: 1000, maxCharsPerFile: 10_000 });
+  const preview = session.execute({
+    ops: [
+      { pat: "a();", out: "x();" },
+      { pat: "b();", out: "y();" },
+    ],
+    paths: ["."],
+  });
+  assert.equal(preview.ok, true);
+  const files = preview.files as Array<{ samples: unknown[] }>;
+  assert.equal(files.length, 88);
+  assert.ok(
+    files.every((file) => file.samples.length === 1),
+    "预算恰好够 1 条示例 ⇒ 保留 1 条且不超（预算多算/少算都会变 0 或 2）",
+  );
+  assert.equal(preview.samplesTruncated, true);
+  const wire = JSON.stringify(preview);
+  const samplesChars = files.reduce((sum, file) => sum + JSON.stringify(file.samples).length, 0);
+  assert.ok(samplesChars <= 3000, `samples 总字符受 3000 预算约束（${samplesChars}）`);
+  assert.ok(wire.length <= 7000, `摘要总响应受控（${wire.length}，含 88 条路径摘要）`);
 });
 
 test("ast_edit：diff:true 才回行级 diff（变化行 ± 上下文，远处没改的行不进响应）", () => {
@@ -97,6 +239,7 @@ test("ast_edit：diff:true 才回行级 diff（变化行 ± 上下文，远处�
   });
   assert.equal(preview.ok, true);
   const files = preview.files as Array<{ path: string; diff: string; replaced: number }>;
+  assert.equal("samples" in files[0]!, false, "diff:true 分支不带 samples");
   const diff = files[0]!.diff;
   assert.match(diff, /-const target = 1;/);
   assert.match(diff, /\+const target = 1 \+ 1;/);
@@ -196,7 +339,7 @@ test("ast_edit：diff 总量上限 16000 字符，超出的文件只标 …trunc
   assert.ok(total <= 16_000, "diff 总字符不超过 16000");
 });
 
-test("ast_edit：40 文件 / 170 处替换的摘要预览压到 2000 字符内", () => {
+test("ast_edit：40 文件 / 170 处替换的摘要预览带单行示例且压到 6000 字符内", () => {
   const dir = tmpDir();
   mkdirSync(join(dir, "src", "modules"), { recursive: true });
   let totalChars = 0;
@@ -226,13 +369,31 @@ test("ast_edit：40 文件 / 170 处替换的摘要预览压到 2000 字符内",
   assert.equal(summary.replaced, 170);
   const wire = JSON.stringify(summary);
   assert.ok(
-    wire.length <= 2000,
-    `摘要响应 ${wire.length} 字符应 ≤ 2000（源文件合计 ${totalChars} 字符）`,
+    wire.length <= 6000,
+    `摘要响应 ${wire.length} 字符应 ≤ 6000（源文件合计 ${totalChars} 字符）`,
   );
-  assert.deepEqual(Object.keys(summary).sort(), ["files", "hint", "ok", "phase", "replaced"]);
-  const files = summary.files as Array<{ path: string; replaced: number }>;
+  assert.ok(wire.length > 1960, "带单行示例后比纯摘要大（但仍受 6k 预算约束）");
+  assert.deepEqual(Object.keys(summary).sort(), [
+    "files",
+    "hint",
+    "ok",
+    "phase",
+    "replaced",
+    "samplesTruncated",
+  ]);
+  const files = summary.files as Array<{
+    path: string;
+    replaced: number;
+    samples: Array<{ before: string; after: string }>;
+  }>;
   assert.equal(files.length, 40);
-  assert.deepEqual(Object.keys(files[0]!).sort(), ["path", "replaced"]);
+  assert.deepEqual(Object.keys(files[0]!).sort(), ["path", "replaced", "samples"]);
+  assert.ok(
+    files.every((file) => file.samples.length >= 1 && file.samples.length <= 2),
+    "每文件至少 1 条示例",
+  );
+  assert.deepEqual(files[0]!.samples[0], { before: "const v0_0 = 0;", after: "let v0_0 = 0;" });
+  assert.equal(summary.samplesTruncated, true, "40 文件均分预算只放得下每文件 1 条 ⇒ 标省略");
 });
 
 test("ast_edit：工具描述 ≤200 字符，参数描述各一句（含 diff 参数），描述+schema 已瘦身", () => {
