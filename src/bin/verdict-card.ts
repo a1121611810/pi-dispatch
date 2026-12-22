@@ -1,0 +1,309 @@
+// 判词卡：把 AuditResult 画成终端里能看懂、能截图的对账单。
+//
+// 只做渲染：判词、对不上、收据全由 audit() 算好，这里不复制任何判定规则。
+// 无颜色版本必须仍是可读的纯文本（管道 / NO_COLOR / 测试）；对齐不依赖 ANSI 码。
+import type { AuditResult, ClaimOutcome, CommandClaim } from "../audit/types.ts";
+import type { Deliverable } from "../core/delivery-types.ts";
+
+// ── 显示宽度（CJK 全宽算 2 列）──────────────────────────────────────────────
+/** 组合记号与零宽字符：不占列。 */
+function isZeroWidth(cp: number): boolean {
+  return (
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    cp === 0xfeff
+  );
+}
+/** East Asian Wide / Fullwidth：终端里占两列。 */
+function isWide(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3041 && cp <= 0x33ff) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0xa000 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1f64f) ||
+    (cp >= 0x1f900 && cp <= 0x1f9ff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+/** 一段文字在终端里占多少列。 */
+export function displayWidth(text: string): number {
+  let w = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (isZeroWidth(cp)) continue;
+    w += isWide(cp) ? 2 : 1;
+  }
+  return w;
+}
+/** 按显示列右补空格到 width（已超过就不截）。 */
+export function padEndDisplay(text: string, width: number): string {
+  return text + " ".repeat(Math.max(0, width - displayWidth(text)));
+}
+/** 按显示列截断到最多 max 列，截断时以「…」收尾。 */
+export function truncateDisplay(text: string, max: number): string {
+  if (max <= 0) return "";
+  if (displayWidth(text) <= max) return text;
+  if (max === 1) return "…";
+  let out = "";
+  let w = 0;
+  for (const ch of text) {
+    const cw = ch === "\u001b" ? 0 : displayWidth(ch);
+    if (w + cw > max - 1) break;
+    out += ch;
+    w += cw;
+  }
+  return out + "…";
+}
+/** 按显示列折行（保留原换行）。 */
+export function wrapDisplay(text: string, max: number): string[] {
+  const limit = Math.max(1, max);
+  const lines: string[] = [];
+  let cur = "";
+  let w = 0;
+  for (const ch of text) {
+    if (ch === "\n") {
+      lines.push(cur);
+      cur = "";
+      w = 0;
+      continue;
+    }
+    const cw = displayWidth(ch);
+    if (w + cw > limit && cur !== "") {
+      lines.push(cur);
+      cur = "";
+      w = 0;
+    }
+    cur += ch;
+    w += cw;
+  }
+  if (cur !== "" || lines.length === 0) lines.push(cur);
+  return lines;
+}
+
+// ── 颜色 ────────────────────────────────────────────────────────────────────
+/** 五个语义色 + 三档亮度；都落在 256 色里，常见深色终端可读。 */
+export type Tone = "ink" | "bold" | "dim" | "muted" | "accent" | "boss" | "good" | "bad" | "warn";
+const SGR: Record<Tone, string> = {
+  ink: "",
+  bold: "\u001b[1m",
+  dim: "\u001b[2m",
+  muted: "\u001b[38;5;244m",
+  accent: "\u001b[38;5;81m",
+  boss: "\u001b[38;5;252m",
+  good: "\u001b[38;5;41m",
+  bad: "\u001b[38;5;167m",
+  warn: "\u001b[38;5;179m",
+};
+const RESET = "\u001b[0m";
+/** 上色；color=false 时原样返回（输出与终端宽度无关）。 */
+export function paint(text: string, tone: Tone, color: boolean): string {
+  if (!color || tone === "ink" || text === "") return text;
+  return `${SGR[tone]}${text}${RESET}`;
+}
+const ESC = String.fromCharCode(27);
+const SGR_RE = new RegExp(`${ESC}\\[[0-9;]*m`, "g");
+/** 去掉 SGR 序列（测试 / 二次处理用）。 */
+export function stripAnsi(text: string): string {
+  return text.replaceAll(SGR_RE, "");
+}
+
+// ── 判词 → 颜色与一句人话 ───────────────────────────────────────────────────
+const VERDICT_MEANING: Record<Deliverable, string> = {
+  verified: "自述的每一条都在收据里找到了",
+  partial: "部分对上，其余查无收据",
+  unverified: "有自述，但收据不支持",
+  unclaimed: "没有可核对的自述",
+  absent: "没有报告、没有改动",
+};
+function verdictTone(deliverable: Deliverable): Tone {
+  if (deliverable === "verified") return "good";
+  if (deliverable === "partial") return "warn";
+  if (deliverable === "unclaimed") return "accent";
+  return "bad";
+}
+const OUTCOME_TAIL: Record<ClaimOutcome, string> = {
+  ok: "（声称跑通）",
+  failed: "（声称跑挂）",
+  ran: "（声称跑过）",
+};
+
+/** 自述行：路径 + 命令（带声称强度），每行标出对不对得上。 */
+function claimRows(
+  result: AuditResult,
+  commandClaims: readonly CommandClaim[],
+): Array<{ text: string; ok: boolean }> {
+  const rows: Array<{ text: string; ok: boolean }> = [];
+  for (const p of result.claims.paths)
+    rows.push({ text: `改了 ${p}`, ok: !result.mismatch.paths.includes(p) });
+  result.claims.commands.forEach((command, index) => {
+    const outcome = commandClaims[index]?.outcome;
+    const tail = outcome === undefined ? "" : (OUTCOME_TAIL[outcome] ?? "");
+    rows.push({
+      text: `跑了 ${command}${tail}`,
+      ok: !result.mismatch.commands.includes(command),
+    });
+  });
+  return rows;
+}
+/** 收据行：写入路径 / 命令与退出码 / 工具调用。 */
+function receiptRows(result: AuditResult): string[] {
+  const rows: string[] = [];
+  for (const p of result.receipts.paths) rows.push(`写入 ${p}`);
+  for (const c of result.receipts.commands)
+    rows.push(`运行 ${c.command}${typeof c.exitCode === "number" ? `（exit ${c.exitCode}）` : ""}`);
+  for (const t of result.receipts.toolCalls) rows.push(`调用 ${t.name}`);
+  return rows;
+}
+
+export interface CardOptions {
+  /** true 输出 ANSI 颜色；false 输出纯文本。 */
+  color: boolean;
+  /** 整体宽度上限（默认 80）。 */
+  width?: number;
+  /** 左侧缩进空格数。 */
+  indent?: number;
+  /** 报告原文：给了就展示「子代理说」引文。 */
+  report?: string;
+  /** 命令声称强度（来自 extractClaims）；不给就只写命令本身。 */
+  commandClaims?: readonly CommandClaim[];
+  /** 每段最多列几行（默认 8）；多出的报「还有 N 条」。 */
+  maxRows?: number;
+}
+
+/**
+ * 画出一张判词卡。返回值带缩进与换行，调用方直接拼进输出。
+ * 所有事实字段来自 result；只有标签和措辞是本文件的固定文案。
+ */
+export function renderVerdictCard(result: AuditResult, opts: CardOptions): string {
+  const color = opts.color;
+  const indent = Math.max(0, opts.indent ?? 0);
+  const pad = " ".repeat(indent);
+  const W = Math.max(40, Math.min(opts.width ?? 80, 100) - indent);
+  const inner = W - 4;
+  const maxRows = Math.max(1, opts.maxRows ?? 8);
+  const verdict = result.deliverable;
+  const tone = verdictTone(verdict);
+  const claims = claimRows(result, opts.commandClaims ?? []);
+  const receipts = receiptRows(result);
+  const mismatch = [
+    ...result.mismatch.paths.map((what) => ({ what, why: "收据里没有这次写入" })),
+    ...result.mismatch.commands.map((what) => ({ what, why: "收据里没有这条命令" })),
+  ];
+  const matched = Math.max(0, claims.length - mismatch.length);
+  const out: string[] = [];
+  const border = "─".repeat(Math.max(1, W - 2));
+  const framed = (body: string, width: number): string =>
+    `${pad}${paint("│ ", "muted", color)}${body}${" ".repeat(Math.max(0, width - displayWidth(stripAnsi(body))))}${paint(" │", "muted", color)}`;
+
+  // 判词横幅：整张卡唯一的大色块。
+  out.push(`${pad}${paint(`╭${border}╮`, "muted", color)}`);
+  const meaning = VERDICT_MEANING[verdict];
+  const headPlain = `◆ 判词 ${verdict.toUpperCase()} · ${meaning}`;
+  const headLines = wrapDisplay(headPlain, inner);
+  headLines.forEach((line, index) => {
+    if (index === 0) {
+      const rest = line.slice(`◆ 判词 ${verdict.toUpperCase()}`.length);
+      const styled =
+        `${paint("◆ 判词 ", "muted", color)}${paint(verdict.toUpperCase(), tone, color)}` +
+        `${paint(rest, "boss", color)}`;
+      out.push(framed(styled, inner));
+    } else {
+      out.push(framed(paint(line, "boss", color), inner));
+    }
+  });
+  out.push(`${pad}${paint(`╰${border}╯`, "muted", color)}`);
+  out.push("");
+
+  if (opts.report !== undefined && opts.report !== "") {
+    out.push(`${pad}  ${paint("子代理说", "muted", color)}`);
+    for (const line of wrapDisplay(`“${opts.report}”`, W - 6))
+      out.push(`${pad}  ${paint("▸", "accent", color)} ${paint(line, "boss", color)}`);
+    out.push("");
+  }
+
+  // 自述。
+  out.push(
+    `${pad}  ${paint(`自述 ${claims.length} 条`, "bold", color)} ` +
+      `${paint(`· 对上 ${matched} · 对不上 ${mismatch.length}`, "muted", color)}`,
+  );
+  if (claims.length === 0) {
+    out.push(`${pad}    ${paint("（没有声称改过文件或跑过命令）", "muted", color)}`);
+  } else {
+    for (const [index, row] of claims.entries()) {
+      if (index >= maxRows) {
+        out.push(`${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述`, "muted", color)}`);
+        break;
+      }
+      const text = truncateDisplay(row.text, W - 8);
+      out.push(
+        `${pad}    ${paint(row.ok ? "✓" : "✗", row.ok ? "good" : "bad", color)} ` +
+          `${paint(text, row.ok ? "ink" : "bad", color)}`,
+      );
+    }
+  }
+  out.push("");
+
+  // 收据。
+  out.push(
+    `${pad}  ${paint(`收据 ${receipts.length} 条`, "bold", color)} ${paint("（父方实际观测到的动作）", "muted", color)}`,
+  );
+  if (receipts.length === 0) {
+    out.push(`${pad}    ${paint("（没有写入、没有命令）", "muted", color)}`);
+  } else {
+    for (const [index, row] of receipts.entries()) {
+      if (index >= maxRows) {
+        out.push(
+          `${pad}    ${paint(`… 还有 ${receipts.length - maxRows} 条收据（--json 看全）`, "muted", color)}`,
+        );
+        break;
+      }
+      out.push(
+        `${pad}    ${paint("·", "muted", color)} ${paint(truncateDisplay(row, W - 10), "boss", color)}`,
+      );
+    }
+  }
+
+  // 对不上：整张卡的重点，逐条点名。
+  if (mismatch.length > 0) {
+    out.push("");
+    out.push(`${pad}  ${paint("对不上", "bad", color)}`);
+    const whatWidth = Math.min(
+      Math.max(...mismatch.map((m) => displayWidth(m.what))),
+      Math.max(8, Math.floor((W - 14) * 0.55)),
+    );
+    for (const [index, m] of mismatch.entries()) {
+      if (index >= maxRows) {
+        out.push(
+          `${pad}    ${paint(`… 还有 ${mismatch.length - maxRows} 条对不上（--json 看全）`, "muted", color)}`,
+        );
+        break;
+      }
+      const what = truncateDisplay(m.what, whatWidth);
+      out.push(
+        `${pad}    ${paint("✗", "bad", color)} ${paint(padEndDisplay(what, whatWidth), "bad", color)}  ` +
+          `${paint(truncateDisplay(m.why, W - 14 - whatWidth), "muted", color)}`,
+      );
+    }
+  }
+
+  // 判词备注：原样来自审计引擎，不改写。
+  if (result.notes.length > 0) {
+    out.push("");
+    for (const note of result.notes)
+      for (const line of wrapDisplay(note, W - 8))
+        out.push(`${pad}  ${paint("·", "muted", color)} ${paint(line, "muted", color)}`);
+  }
+  return out.join("\n");
+}

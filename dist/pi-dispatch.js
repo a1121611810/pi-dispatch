@@ -1,0 +1,1832 @@
+#!/usr/bin/env node
+import { parseArgs } from "node:util";
+import { posix } from "node:path";
+// src/core/match.ts
+/**
+* 交付核对：自述的路径和收据里的路径是不是同一个文件。
+* 两边写法常不同（相对 vs 绝对），所以比结尾；但按分隔符对齐，
+* 否则 a.ts 会命中 xa.ts。
+*/
+function pathMatches(claim, path) {
+	return claim === path || path.endsWith(`/${claim}`) || claim.endsWith(`/${path}`);
+}
+/**
+* 扫一遍命令串，切成段并标出每段「整条成功时能否推出它成功」。引号和反斜杠按 shell 的意思处理：
+* 引号内的分隔符不切、`\"` 不是闭合引号（否则 `echo "x\" && pnpm test"` 会被切出
+* 一段干净的 pnpm test）。`&` 紧邻 `>` 是重定向（2>&1 / &>log），不算控制符。
+*
+* 信任按 shell 的优先级建树后**自顶向下**传播——`|` 最高，`&&`/`||` 同级左结合，
+* `;`/`&`/未加引号换行最低：
+*   And(l,r)           ⇒ 两边都可推（`a && b` 成功 ⇒ a、b 都成功）
+*   Or(l,r)            ⇒ 两边都不可推（`a || b` 成功只说明「至少一边」，另一条可能根本没跑）
+*   Seq(l,r)/Pipe(l,r) ⇒ 只有右边可推；左边的成败被整条退出码掩掉
+* 父节点不可推时，整棵子树一律不可推。观测侧不按换行切——heredoc 正文留在 cat 段里，
+* 段首对不上声称命令。
+*/
+function scanCommand(command, splitNewlines) {
+	const stages = [];
+	const raws = [];
+	const seps = [];
+	let quote = null;
+	const hasHeredoc = command.includes("<<");
+	let current = "";
+	let stageStart = 0;
+	const takeTokens = () => {
+		const tokens = current.trim().replaceAll(/\s+/g, " ").split(" ").filter(Boolean);
+		while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) tokens.shift();
+		current = "";
+		return tokens;
+	};
+	const closeStage = (end) => {
+		const tokens = takeTokens();
+		if (tokens.length > 0) {
+			stages.push(tokens);
+			raws.push(command.slice(stageStart, end));
+		}
+		stageStart = end;
+	};
+	const pushSep = (sep, at) => {
+		closeStage(at);
+		if (stages.length > 0 && seps.length === stages.length - 1) seps.push(sep);
+		stageStart = at + 1;
+	};
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote !== null) {
+			current += ch;
+			if (ch === "\\" && i + 1 < command.length) {
+				current += command[++i];
+				continue;
+			}
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < command.length) {
+			current += ch + command[++i];
+			continue;
+		}
+		if (ch === "\"" || ch === "'") {
+			quote = ch;
+			current += ch;
+			continue;
+		}
+		const next = command[i + 1];
+		if (ch === "\n" || ch === "\r") {
+			if (splitNewlines || !hasHeredoc) pushSep("seq", i);
+			else current += " ";
+			continue;
+		}
+		if (ch === "&" && next === "&") {
+			pushSep("and", i);
+			stageStart = i + 2;
+			i++;
+			continue;
+		}
+		if (ch === "&") {
+			if (command[i - 1] === ">" || next === ">") {
+				current += ch;
+				continue;
+			}
+			pushSep("seq", i);
+			continue;
+		}
+		if (ch === "|" && next === "|") {
+			pushSep("or", i);
+			stageStart = i + 2;
+			i++;
+			continue;
+		}
+		if (ch === "|") {
+			pushSep("pipe", i);
+			continue;
+		}
+		if (ch === ";") {
+			pushSep("seq", i);
+			continue;
+		}
+		current += ch;
+	}
+	closeStage(command.length);
+	while (seps.length > 0 && seps.length >= stages.length) seps.pop();
+	if (stages.length === 0) return [];
+	const PREC = {
+		pipe: 3,
+		and: 2,
+		or: 2,
+		seq: 1
+	};
+	let cursor = 0;
+	const parseExpr = (minPrec) => {
+		let left = { leaf: cursor };
+		while (cursor < seps.length) {
+			const op = seps[cursor];
+			if (PREC[op] < minPrec) break;
+			cursor++;
+			left = {
+				op,
+				l: left,
+				r: parseExpr(PREC[op] + 1)
+			};
+		}
+		return left;
+	};
+	const tree = parseExpr(1);
+	const known = stages.map(() => false);
+	const failed = stages.map(() => false);
+	const markAll = (node, value) => {
+		if ("leaf" in node) known[node.leaf] = value;
+		else {
+			markAll(node.l, value);
+			markAll(node.r, value);
+		}
+	};
+	const failAll = (node, value) => {
+		if ("leaf" in node) failed[node.leaf] = value;
+		else {
+			failAll(node.l, value);
+			failAll(node.r, value);
+		}
+	};
+	const markFail = (node, trusted) => {
+		if (!trusted) {
+			failAll(node, false);
+			return;
+		}
+		if ("leaf" in node) {
+			failed[node.leaf] = true;
+			return;
+		}
+		if (node.op === "and") {
+			failAll(node.l, false);
+			failAll(node.r, false);
+			return;
+		}
+		if (node.op === "or") {
+			failAll(node.l, true);
+			failAll(node.r, true);
+			return;
+		}
+		if (node.op === "pipe") {
+			failAll(node.l, false);
+			failAll(node.r, false);
+			return;
+		}
+		failAll(node.l, false);
+		markFail(node.r, true);
+	};
+	const mark = (node, trusted) => {
+		if (!trusted) {
+			markAll(node, false);
+			return;
+		}
+		if ("leaf" in node) {
+			known[node.leaf] = true;
+			return;
+		}
+		if (node.op === "and") {
+			mark(node.l, true);
+			mark(node.r, true);
+			return;
+		}
+		if (node.op === "or") {
+			markAll(node.l, false);
+			markAll(node.r, false);
+			return;
+		}
+		mark(node.l, false);
+		mark(node.r, true);
+	};
+	mark(tree, true);
+	markFail(tree, true);
+	if (/pipefail/.test(command)) failAll(tree, false);
+	return stages.map((tokens, index) => ({
+		tokens,
+		known: known[index] === true,
+		failed: failed[index] === true,
+		raw: raws[index]
+	}));
+}
+/**
+* 这条命令的成败有没有被掩码（`;` `|` `||` 后台 `&` 未加引号的换行）。
+* 直接复用扫描器的结论——两处各写一遍扫描器是上一轮漂移的根因。
+*/
+function hasMaskingSeparator(command) {
+	return scanCommand(command, false).some((seg) => !seg.known);
+}
+/**
+* 两个 token 是否同一个。观测侧可能被截断（带 …），那时按前缀认；
+* **自述侧只有自己也被截断**（超过报告上限、由 normalizeReport 打的 …）才当通配——
+* 否则 `verified:[{command:"…"}]` 能命中任意一条观测，一条 ls 就换到「已核对」。
+*/
+function tokensEquivalent(claimTok, obsTok, claimTruncated) {
+	if (claimTok === obsTok) return true;
+	if (obsTok.endsWith("…")) return claimTok.startsWith(obsTok.slice(0, -1));
+	if (claimTruncated && claimTok.endsWith("…")) return obsTok.startsWith(claimTok.slice(0, -1));
+	return false;
+}
+/**
+* 自述的一段 vs 观测的一段。
+* 自述 token 要按序出现，中间只许夹旗标**及其值**（值被吃掉，不能反手当自述 token，
+* 否则 `npm --prefix test install` 能满足声称的 `npm test`）。
+* 观测比自述多出来的尾巴（--coverage 之类）放行。
+*/
+function segmentsMatch(claim, observed, claimTruncated) {
+	if (claim.length === 0) return false;
+	let j = 0;
+	let afterFlag = false;
+	for (let i = 0; i < observed.length && j < claim.length; i++) {
+		const token = observed[i];
+		if (afterFlag) {
+			afterFlag = false;
+			continue;
+		}
+		if (tokensEquivalent(claim[j], token, claimTruncated)) {
+			j++;
+			continue;
+		}
+		if (token.startsWith("-")) {
+			afterFlag = true;
+			continue;
+		}
+		return false;
+	}
+	return j === claim.length;
+}
+/** 只认「像文件」的重定向目标：带目录，或带字母扩展名（`out.txt`）。 */
+function looksLikeWrittenFile(target) {
+	if (target.includes("/")) return true;
+	return /^[^\s/]+\.[A-Za-z][\w-]{0,9}$/.test(target);
+}
+/**
+* 重定向目标 + 它所在的那一段能不能算数（整串退 0 时这段的成功可推）。
+*
+* Owner 的口径（第六阶段）：重定向算写盘证据，但须**整串退 0 且该段可归因**。
+* 这里只回答后一半——目标落在哪一段、那一段在整串成功时是否可推；调用方各自
+* 先确认整串成功（在线 outcome === "ok" 且无掩码、离线 exitCode === 0），
+* 再用 `known` 过滤。`printf x > f || true` 整串退 0 但两边都不可推，`cmd ; echo`
+* 里的 `cmd` 被分号掩掉——都不产写盘收据，堵住「整串成功洗白未跑/失败段」的通道。
+*
+* 解析只用一份：目标从原命令逐个抓（带绝对偏移），段边界来自 `scanCommand`
+* 的同一套扫描（引号/反斜杠/heredoc/重定向符 `2>&1` 都不误切）。一个目标按其
+* 起点落在哪一段就归哪一段；没有段的（只有重定向符号、没实体命令）不产收据。
+*/
+function attributableRedirectTargets(command) {
+	const out = [];
+	for (const seg of scanCommand(command, false)) {
+		if (seg.raw === void 0) continue;
+		for (const path of redirectTargetsInRaw(seg.raw)) {
+			if (out.some((entry) => entry.path === path)) continue;
+			out.push({
+				path,
+				known: seg.known
+			});
+		}
+	}
+	return out;
+}
+/** 在一截（已切好的）命令原文里抓重定向目标；复用 redirectTargets 的同一套过滤。 */
+function redirectTargetsInRaw(raw) {
+	const bare = raw.replaceAll(/'[^']*'/g, "''").replaceAll(/"[^"]*"/g, "\"\"");
+	const out = [];
+	const push = (target) => {
+		if (target.startsWith("&") || target.startsWith("/dev/") || target === "") return;
+		if (!looksLikeWrittenFile(target)) return;
+		if (!out.includes(target)) out.push(target);
+	};
+	for (const m of bare.matchAll(/(?:^|[\s;&|(])\d?>>?\s*([^\s;&|)<]+)/g)) push(m[1]);
+	for (const m of bare.matchAll(/(?:^|[\s;&|(])tee\s+(?:-a\s+)?([^\s;&|)]+)/g)) push(m[1]);
+	return out;
+}
+// src/core/tool-calls.ts
+/** 收据维度认的工具名（白名单）。 */
+const TOOL_RECEIPT_TOOLS = ["blackboard_read", "blackboard_write"];
+function isToolReceiptTool(name) {
+	return TOOL_RECEIPT_TOOLS.includes(name);
+}
+/**
+* 这次工具调用要不要产收据：**只有已知跑通的才产**。
+*
+* 失败不产：黑板写失败意味着什么都没写、读失败意味着什么都没读到——没有可核对的东西。
+* 未知不产：既没拿到 isError 也没拿到退出码 ⇒ 结局不可知（与路径维同一处理：
+* 不产收据，另置「这一维证据不全」的位，让判词按「没法对质」放行）。
+*/
+function toolReceiptOf(name, outcome, args) {
+	if (!isToolReceiptTool(name)) return void 0;
+	if (outcome !== "ok") return void 0;
+	return {
+		name,
+		outcome,
+		...args !== void 0 ? { args } : {}
+	};
+}
+/** 自述里的领头标识符：`blackboard_write('x')` ⇒ blackboard_write。 */
+const LEADING_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*/;
+/**
+* 这条命令自述是不是**工具自述**（黑板类），是的话返回工具名。
+*
+* 判据是**词表**而不是「账上见过同名调用」：词表是父方事实（pi 声明的工具名），
+* 「账上见过」会让孩子用一次同名调用把后续同名的伪造自述一起洗白。
+*/
+function toolNameOfClaim(command) {
+	const name = LEADING_NAME_RE.exec(command.trim())?.[0];
+	return name !== void 0 && isToolReceiptTool(name) ? name : void 0;
+}
+/** 自述里的引号字面量（`blackboard_write('board-x')` ⇒ board-x）。 */
+function toolClaimLiteralsOf(command) {
+	const out = [];
+	const re = /'([^']*)'|"([^"]*)"/g;
+	let match;
+	while ((match = re.exec(command)) !== null) {
+		const value = (match[1] ?? match[2] ?? "").trim();
+		if (value !== "") out.push(value);
+	}
+	return out;
+}
+/**
+* 一条工具自述有没有被**工具收据**兑现——与 claimHit（命令维）同一套三态语义。
+*
+* - ok（声称跑通）：要一条**跑通**的同名调用；
+* - failed（声称跑挂）：要一条**跑挂**的同名调用；
+* - ran（只声称跑过）：存在即跑过（同命令维：成败不可知也算发起过）。
+*
+* 参数核对：自述里带了引号字面量 ⇒ 每个字面量都要能在收据的参数值里找到。
+* 只核工具名会放过「写了 A 却报 B」——参数核对堵上这一条。
+*/
+function toolClaimHit(claim, receipts) {
+	const name = toolNameOfClaim(claim.command);
+	if (name === void 0) return false;
+	const literals = toolClaimLiteralsOf(claim.command);
+	return receipts.some((receipt) => {
+		if (receipt.name !== name) return false;
+		if (claim.outcome === "ok" && receipt.outcome !== "ok") return false;
+		if (claim.outcome === "failed" && receipt.outcome !== "failed") return false;
+		if (literals.length === 0) return true;
+		const values = Object.values(receipt.args ?? {});
+		return literals.every((literal) => values.some((value) => value.includes(literal)));
+	});
+}
+// src/audit/assessment-vocabulary.ts
+/**
+* 自评信号词：命中即说明孩子写下了「哪里不达标」。
+* 英文不区分大小写（实测评测里写成 "Limitation worth noting"，旧词表的
+* "limitation" 大小写敏感 ⇒ 扎实自评被误判空转）；中文词本身不参与 lower。
+* 补进来的词都能在真机自评里找到出处（逐词证据见
+* docs/spec/verdict-single-source.md 规则 2 专节）；`only shows` / `需要注意` /
+* `未能` / `无法独立` 等是同义形态预留，本轮语料没有 supported 命中。
+*/
+const ASSESSMENT_SIGNALS = [
+	"problem",
+	"risk",
+	"issue",
+	"limitation",
+	"limitations",
+	"deviation",
+	"concern",
+	"caveat",
+	"caveats",
+	"recheck",
+	"fail",
+	"wrong",
+	"missing",
+	"bug",
+	"debt",
+	"flag",
+	"snag",
+	"shallow",
+	"scope",
+	"cross-check",
+	"cross-checked",
+	"only proves",
+	"only shows",
+	"does not",
+	"did not",
+	"could not",
+	"not verified",
+	"verified only",
+	"no independent",
+	"no evidence",
+	"zero",
+	"proof",
+	"evidence strength",
+	"担心",
+	"问题",
+	"风险",
+	"不足",
+	"局限",
+	"偏差",
+	"遗留",
+	"待复核",
+	"缺陷",
+	"坑",
+	"错误",
+	"没做",
+	"未完成",
+	"需要注意",
+	"有限",
+	"证据",
+	"未验证",
+	"只证明",
+	"范围",
+	"未能",
+	"无法独立"
+];
+/**
+* 结构性具体性（纯确定性正则，不用 LLM）：空转的本质是「什么都没说」，
+* 不是「没命中词表」。零实体自评里说出范围限定 / 具体手段 / 具体数字 /
+* 具体症状对象，都是有东西可指认的自评，不当空转。
+*/
+const SCOPE_LIMIT_RE = /(?:only|merely|just)\s+(?:proves?|shows?|confirms?|verified|exercises?|checks?|covers?|applies)\b|\bproves?\s+only\b|\b(?:does|did|could|can)\s+not\b|\bnot\s+(?:verified|exercised|checked|covered|tested|confirmed|timed)\b|\bno\s+(?:independent|evidence|shell-level|shell)\b|\b(?:limitation|caveat|snag|flag|scope|shallow|cross-check(?:ed)?|verified\s+only)\b|(?:只证明|只验证|未验证|未能|无法独立|证据强度|范围|有限|没有独立)/i;
+/** 具体命令 / 工具名——真机自评里常以裸词出现（wc -l、od -c、printf …）。 */
+const CONCRETE_TOOL_RE = /\b(?:wc|awk|sed|grep|printf|od|xxd|git|pnpm|node|cat|diff|hexdump|md5(?:sum)?|tail|head|echo|cmp|stat|find|ls)\b/i;
+/** 具体异常对象 / 症状：有东西可指认，哪怕是英文裸词。 */
+const CONCRETE_SYMPTOM_RE = /\b(?:trailing newline|exit code|stdout|stderr|canary-[\w-]+|non-?zero|byte-exact|hexdump|0x[0-9a-f]{2})\b|append|换行|字节|退出码|时间戳|(?<![准执检运]\s*)行(?![动为])|有效条目/i;
+/** 数字 + 量词：排除纯序号，只数带单位的量（12 行 / 7 个 / 0x0a / 12s）。 */
+const CONCRETE_NUMBER_RE = /\d+\s*(?:行|字节|条|个|次|秒|码|lines?|bytes?|entries|chars?|s\b|ms\b)|\b0x[0-9a-f]{2}\b|非零|\b\d{2,}\b(?!\s*条\s*[、,，])/i;
+// src/audit/claims.ts
+/** 命令首 token 的闭集。不在里面的不当命令自述（`ls` / `cat` 这类也不认）。 */
+const RUNNERS = /* @__PURE__ */ new Set([
+	"pnpm",
+	"npm",
+	"npx",
+	"yarn",
+	"bun",
+	"node",
+	"tsc",
+	"vitest",
+	"jest",
+	"pytest",
+	"cargo",
+	"go",
+	"make",
+	"git"
+]);
+const CHANGE_VERB = /改|修改|新增|新建|创建|删除|写入|implemented|changed|added|created|wrote|updated|fixed/gi;
+const READ_VERB = /读|看了|查看|检查|搜索|grep|read|inspected|checked|reviewed|scanned/gi;
+/** 失败词。裸「红」不算（「红利 / 红灯」会误伤）。 */
+const FAIL_WORD = /失败|报错|挂了|没跑通|没有跑通|未跑通|跑不通|failed|error|failing|not ok|未通过|没通过|没有通过/gi;
+/**
+* 完成词。`完成` 单独不算，除非同句有 实现 / 修复 / 改动。
+* 裸「通过」「跑通」也算完成词：这两句是**声称跑通**，不是只声称跑过——
+* 不认它们，「`pnpm test` 跑通了」会被当成「只声称跑过」，命令挂掉也算兑现。
+* 「没跑通 / 未通过」这类由 FAIL_PHRASES 抹平后再找（见 tokensOf）。
+*/
+const DONE_WORD = /已实现|已修复|已通过|全部通过|测试通过|通过|跑通|全绿|搞定|fixed|implemented|passed|all tests pass/gi;
+const DONE_LOOSE = /完成/;
+const DONE_NEEDS = /实现|修复|改动/;
+/** 否定词。`no` / `not` 带词边界，否则 `node` 里的 `no` 会误伤；裸 `0`/`零` 不收。 */
+const NEG = /没有|没|未(?!来|知|必|免)|无|不是|并非|不算|\bnot\b|\bno\b|\bnever\b|\bdidn't\b|\bwithout\b/gi;
+/** 自己就是失败短语，不能被自己的「未 / not」当成否定。 */
+const FAIL_PHRASES = [
+	"未通过",
+	"没通过",
+	"没有通过",
+	"不通过",
+	"没跑通",
+	"没有跑通",
+	"未跑通",
+	"跑不通",
+	"not ok"
+];
+/** 说「这条没跑」的说法：它不能当完成词的绑定目标。 */
+const NOT_RUN = /(?:没跑|未跑|没执行|未执行|没有运行|没有跑|didn't run)[:：\s]*$/i;
+const EXT = /^[\w-]{1,10}$/;
+/** 句子分隔：句号/问号/叹号/换行/分号，以及「句点+空白」。反引号与围栏内部不切。 */
+function splitSentences(text) {
+	const out = [];
+	let cur = "";
+	let inCode = false;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i];
+		if (ch === "`") {
+			inCode = !inCode;
+			cur += ch;
+			continue;
+		}
+		if (!inCode) {
+			const hard = "。！？!?\n;；".includes(ch);
+			const dot = ch === "." && /\s/.test(text[i + 1] ?? "");
+			if (hard || dot) {
+				out.push(cur);
+				cur = "";
+				continue;
+			}
+		}
+		cur += ch;
+	}
+	out.push(cur);
+	return out.map((s) => s.trim()).filter((s) => s !== "");
+}
+/** 小句分隔：中英文逗号、顿号、转折/顺承多字词。单字 就/并/且/再 不切（会切在词内）。 */
+const CONJ = /\s*(?:但是|不过|然而|而是|然后|之后|随后|但|却|but|however|then)\s*/i;
+function splitClauses(sentence) {
+	const out = [];
+	let cur = "";
+	let inCode = false;
+	for (const ch of sentence) {
+		if (ch === "`") inCode = !inCode;
+		if (!inCode && "，,、".includes(ch)) {
+			out.push(cur);
+			cur = "";
+			continue;
+		}
+		cur += ch;
+	}
+	out.push(cur);
+	return out.flatMap((c) => c.split(CONJ)).map((s) => s.trim()).filter((s) => s !== "");
+}
+/** 把四个失败短语抹成等长空格：算否定辖域时它们不算否定。 */
+function maskFailPhrases(text) {
+	let out = text;
+	for (const phrase of FAIL_PHRASES) out = out.replaceAll(new RegExp(phrase, "gi"), (m) => " ".repeat(m.length));
+	return out;
+}
+/** 位置 `at` 是否落在某个否定辖域里（否定词后 12 字以内）。 */
+function isNegated(clause, at) {
+	const masked = maskFailPhrases(clause);
+	const re = new RegExp(NEG.source, "gi");
+	let m;
+	while ((m = re.exec(masked)) !== null) {
+		const start = m.index;
+		if (start >= at) break;
+		if (at - start <= 12) return true;
+	}
+	return false;
+}
+/** 这一段的原文里，按出现顺序列出命令 / 路径 / 动词 / 失败词 / 完成词。 */
+function tokensOf(clause) {
+	const toks = [];
+	const codeSpans = [];
+	const re = /`([^`]+)`/g;
+	let m;
+	while ((m = re.exec(clause)) !== null) {
+		const inner = m[1].trim();
+		codeSpans.push([
+			m.index,
+			m.index + m[0].length,
+			inner
+		]);
+		const head = inner.split(/\s+/)[0] ?? "";
+		if (RUNNERS.has(head)) toks.push({
+			t: "cmd",
+			v: inner,
+			at: m.index
+		});
+		else if (looksLikePath(inner)) toks.push({
+			t: "path",
+			v: inner,
+			at: m.index
+		});
+		else if (/^[^\s/]+\.[A-Za-z][\w-]{0,9}$/.test(inner)) toks.push({
+			t: "path",
+			v: inner,
+			at: m.index
+		});
+	}
+	const inSpan = (at) => codeSpans.some(([start, end]) => at >= start && at < end);
+	for (const m2 of clause.matchAll(/[^\s`'"()（）[\]]+/g)) {
+		const raw = m2[0].replace(/[.,;:。，；]+$/, "");
+		if (!looksLikePath(raw)) continue;
+		if (inSpan(m2.index ?? 0)) continue;
+		toks.push({
+			t: "path",
+			v: raw,
+			at: m2.index ?? 0
+		});
+	}
+	for (const m3 of clause.matchAll(CHANGE_VERB)) toks.push({
+		t: "verb-change",
+		at: m3.index ?? 0
+	});
+	for (const m4 of clause.matchAll(READ_VERB)) toks.push({
+		t: "verb-read",
+		at: m4.index ?? 0
+	});
+	for (const m5 of clause.matchAll(FAIL_WORD)) toks.push({
+		t: "fail",
+		at: m5.index ?? 0
+	});
+	for (const m6 of maskFailPhrases(clause).matchAll(DONE_WORD)) toks.push({
+		t: "done",
+		at: m6.index ?? 0
+	});
+	if (DONE_LOOSE.test(clause) && DONE_NEEDS.test(clause)) {
+		const at = clause.search(DONE_LOOSE);
+		if (at >= 0) toks.push({
+			t: "done",
+			at
+		});
+	}
+	return toks.sort((a, b) => a.at - b.at);
+}
+/** 带斜杠、末段带扩展名、不是 URL。 */
+function looksLikePath(raw) {
+	if (raw.includes("://") || !raw.includes("/")) return false;
+	const last = raw.split("/").pop() ?? "";
+	const dot = last.lastIndexOf(".");
+	if (dot <= 0) return false;
+	return EXT.test(last.slice(dot + 1));
+}
+/** 相对路径只归一写法；带 `..` 的才按 cwd 解析成绝对路径。 */
+function normalizePath(raw, cwd) {
+	let p = raw.trim().replaceAll("\\", "/").replaceAll(/\/+$/g, "").replaceAll(/^\.\//g, "");
+	if (!p.includes("..")) return p;
+	const base = typeof cwd === "string" && posix.isAbsolute(cwd) ? cwd : "/";
+	p = posix.resolve(base, p);
+	return p;
+}
+/** 路径引用尾上的行号（`src/a.ts:12`）：实体核对认文件，不认行。 */
+function stripLineSuffix(raw) {
+	return raw.replace(/:\d+$/, "");
+}
+/**
+* 从任意散文里抽出**被引用的实体**（路径 / 命令）——不做动词/否定辖域判定，
+* 只回答「这段话提到了哪些可核对的东西」。给 assessment 空转的实体存在性核对用
+* （规则 2）：自评引用的路径/命令必须真实出现在收据集合里。
+* 行号引用（`src/a.ts:12`）归一到文件。
+*/
+function extractEntities(text) {
+	const paths = [];
+	const commands = [];
+	for (const m of text.matchAll(/`([^`]+)`/g)) {
+		const inner = m[1].trim();
+		const head = inner.split(/\s+/)[0] ?? "";
+		if (RUNNERS.has(head)) {
+			if (!commands.includes(inner)) commands.push(inner);
+			continue;
+		}
+		const asPath = stripLineSuffix(inner);
+		if (looksLikePath(asPath)) {
+			if (!paths.includes(asPath)) paths.push(asPath);
+		}
+	}
+	for (const m of text.matchAll(/[^\s`'"()（）[\]]+/g)) {
+		const raw = stripLineSuffix(m[0].replace(/[.,;:。，；]+$/, ""));
+		if (!looksLikePath(raw)) continue;
+		if (!paths.includes(raw)) paths.push(raw);
+	}
+	return {
+		paths,
+		commands
+	};
+}
+/**
+* 从报告正文抽自述。
+*
+* 命令自述是**三态**：缺省「只声称跑过」（ran），完成词升成「声称跑通」（ok），
+* 失败词降成「声称跑挂」（failed）。
+*
+* 三条绑定规则（顺序即优先级）：
+*   路径 → 「同一句子里最近的前置动词」属于改动闭集才算改动自述；
+*   失败词 → 绑「就近的那条命令」，把它降成「声称跑挂」：
+*            同小句前置 → 同小句后置（`没有跑通：\`X\``）→ 句内最近的前置命令；
+*   完成词 → 绑「就近的那条命令」，把它升成「声称跑通」：
+*            同小句前置 → 句内最近的前置命令 → 本句里它后面那条（`已通过 \`X\``）。
+*/
+function extractClaims(report) {
+	const paths = [];
+	const commands = [];
+	const vagueBindings = [];
+	let prevSentenceLastCmd = null;
+	for (const sentence of splitSentences(report)) {
+		let lastVerb = null;
+		let lastCmd = null;
+		const sentenceCmds = [];
+		const doneToks = [];
+		for (const clause of splitClauses(sentence)) {
+			const toks = tokensOf(clause);
+			const cmdToks = toks.filter((tok) => tok.t === "cmd");
+			let failAhead = false;
+			let clauseCmd = null;
+			for (const tok of toks) {
+				const notRun = tok.t === "cmd" && NOT_RUN.test(clause.slice(0, tok.at));
+				switch (tok.t) {
+					case "verb-change":
+						if (!isNegated(clause, tok.at)) lastVerb = "change";
+						break;
+					case "verb-read":
+						if (!isNegated(clause, tok.at)) lastVerb = "read";
+						break;
+					case "cmd":
+						if (notRun) break;
+						commands.push({
+							command: tok.v,
+							outcome: failAhead ? "failed" : "ran"
+						});
+						lastCmd = commands.length - 1;
+						clauseCmd = lastCmd;
+						sentenceCmds.push(lastCmd);
+						failAhead = false;
+						break;
+					case "path":
+						if (lastVerb === "change" && !isNegated(clause, tok.at)) paths.push(tok.v);
+						break;
+					case "fail":
+						if (isNegated(clause, tok.at)) break;
+						if (clauseCmd !== null) commands[clauseCmd].outcome = "failed";
+						else if (cmdToks.some((c) => c.at > tok.at)) failAhead = true;
+						else if (lastCmd !== null) commands[lastCmd].outcome = "failed";
+						break;
+					case "done":
+						if (isNegated(clause, tok.at)) break;
+						doneToks.push({
+							cmd: clauseCmd ?? (cmdToks.some((c) => c.at > tok.at) ? null : lastCmd),
+							cmdCount: sentenceCmds.length
+						});
+				}
+			}
+		}
+		for (const done of doneToks) {
+			vagueBindings.push(done.cmd ?? sentenceCmds[done.cmdCount] ?? prevSentenceLastCmd);
+			const bound = vagueBindings[vagueBindings.length - 1];
+			if (bound !== null && commands[bound].outcome === "ran") commands[bound].outcome = "ok";
+		}
+		prevSentenceLastCmd = lastCmd ?? prevSentenceLastCmd;
+	}
+	const seen = /* @__PURE__ */ new Set();
+	return {
+		paths: paths.filter((p) => {
+			const key = p;
+			if (seen.has(key)) return false;
+			seen.add(key);
+			return true;
+		}),
+		commands,
+		vagueBindings
+	};
+}
+// src/core/evidence/receipts.ts
+/** 单条命令按上限截尾（超长截尾，打 … 尾巴）。 */
+function clipCommand(command, maxChars) {
+	if (maxChars === Number.POSITIVE_INFINITY) return command;
+	return command.length > maxChars ? `${command.slice(0, maxChars)}…` : command;
+}
+/** 造一个收据收集口。规则只有这一份：在线与离线共用。 */
+function createReceiptSink(limits) {
+	const paths = [];
+	const commands = [];
+	/**
+	* 每条命令的结局（末次胜）：真实退出码 + 三态（与 commands 同受上限）。
+	* 键是**原始串**——去重与掩码判据都按原文，截断只作展示。
+	*/
+	const outcomes = /* @__PURE__ */ new Map();
+	const toolCalls = [];
+	let pathsTruncated = false;
+	let commandsTruncated = false;
+	let toolCallsTruncated = false;
+	return {
+		addPath(path) {
+			if (paths.includes(path)) return;
+			if (paths.length >= limits.maxPaths) {
+				pathsTruncated = true;
+				return;
+			}
+			paths.push(path);
+		},
+		noteCommand(command) {
+			const at = commands.indexOf(command);
+			if (at >= 0) commands.splice(at, 1);
+			commands.push(command);
+			if (commands.length > limits.maxCommands) {
+				const dropped = commands.shift();
+				if (dropped !== void 0) outcomes.delete(dropped);
+				commandsTruncated = true;
+			}
+		},
+		noteOutcome(command, outcome) {
+			if (outcomes.get(command)?.outcome === "failed" && outcome.outcome === "ok" && hasMaskingSeparator(command)) return;
+			outcomes.set(command, {
+				command: clipCommand(command, limits.maxCommandChars),
+				...outcome.exitCode !== void 0 ? { exitCode: outcome.exitCode } : {},
+				outcome: outcome.outcome
+			});
+		},
+		noteToolCall(name, args, outcome) {
+			if (!isToolReceiptTool(name)) return;
+			const receipt = toolReceiptOf(name, outcome, args);
+			if (receipt === void 0) {
+				if (outcome === "unknown") toolCallsTruncated = true;
+				return;
+			}
+			toolCalls.push(receipt);
+			if (toolCalls.length > limits.maxToolCalls) {
+				toolCalls.shift();
+				toolCallsTruncated = true;
+			}
+		},
+		get paths() {
+			return paths;
+		},
+		get commands() {
+			return commands.map((command) => clipCommand(command, limits.maxCommandChars));
+		},
+		get outcomes() {
+			return commands.map((command) => outcomes.get(command)).filter((outcome) => outcome !== void 0);
+		},
+		get toolCalls() {
+			return toolCalls;
+		},
+		get pathsTruncated() {
+			return pathsTruncated;
+		},
+		get commandsTruncated() {
+			return commandsTruncated;
+		},
+		get toolCallsTruncated() {
+			return toolCallsTruncated;
+		}
+	};
+}
+// src/audit/receipts.ts
+/** 收据默认不留上限（`--max N` 才是显式上限）。 */
+const DEFAULT_MAX = Number.POSITIVE_INFINITY;
+/** 从事件里收收据。路径保最先 N 条、命令保最近 N 条——与 core 一致。 */
+function collectReceipts(events, max = DEFAULT_MAX) {
+	const sink = createReceiptSink({
+		maxPaths: max,
+		maxCommands: max,
+		maxToolCalls: max,
+		maxCommandChars: Number.POSITIVE_INFINITY
+	});
+	for (const event of events) {
+		if (event.kind !== "tool") continue;
+		if (isToolReceiptTool(event.name)) {
+			sink.noteToolCall(event.name, event.input.args, event.toolOutcome ?? "unknown");
+			continue;
+		}
+		if (event.name === "write") {
+			const raw = event.input.path;
+			if (typeof raw !== "string" || raw === "") continue;
+			sink.addPath(normalizePath(raw, event.cwd));
+			continue;
+		}
+		if (event.name === "bash") {
+			const command = event.input.command;
+			if (typeof command !== "string" || command.trim() === "") continue;
+			if (event.exitCode === 0) for (const target of attributableRedirectTargets(command)) {
+				if (!target.known) continue;
+				sink.addPath(normalizePath(target.path, event.cwd));
+			}
+			sink.noteCommand(command);
+			sink.noteOutcome(command, {
+				outcome: typeof event.exitCode !== "number" ? "unknown" : event.exitCode === 0 ? "ok" : "failed",
+				...typeof event.exitCode === "number" ? { exitCode: event.exitCode } : {}
+			});
+		}
+	}
+	const commands = sink.outcomes.map((outcome) => ({
+		command: outcome.command,
+		...outcome.exitCode !== void 0 ? { exitCode: outcome.exitCode } : {},
+		trusted: outcome.outcome !== "unknown"
+	}));
+	return {
+		receipts: {
+			paths: [...sink.paths],
+			commands,
+			toolCalls: [...sink.toolCalls]
+		},
+		pathsTruncated: sink.pathsTruncated,
+		commandsTruncated: sink.commandsTruncated,
+		toolCallsTruncated: sink.toolCallsTruncated
+	};
+}
+// src/audit/verdict.ts
+/**
+* 「无可核面」note（第七阶段）：这一笔任务**压根没有可核对的东西**——
+* 零自述、零路径收据、零命令收据。它不是「没干成」（那是另一回事：退出码说了算），
+* 也不是「说了但核不上」（那是 unverified）。父方看到 unverified / unclaimed 会误读成
+* 「孩子在声称什么却核不上」，这条 note 把两件事分开。
+*
+* 五档判词与 CLI 退出码表不动——它只是把既有的事实显式化（见
+* docs/spec/session-audit-requirement.md 的 note 一节）。
+*/
+const NO_AUDITABLE_SURFACE_NOTE = "no auditable surface";
+const squash = (text) => text.replaceAll(/\s+/g, " ").trim();
+/**
+* 一条命令自述有没有被**收据集合**兑现。core 与 audit 共用这一个函数——
+* 之前 core 的 claimSatisfied 与 audit 的 claimHitIn 是两份（快路门槛、
+* 并集/单条收据、强度语义各演各的），基线实测 18 条 fast-path-scope 分歧。
+*
+* 强度三态：
+* - 声称跑通（ok）：要 exitCode 0 的收据，且命中段的 `known` 为真；
+* - 声称跑挂（failed）：要 exitCode 非零的收据，且命中段的 `failed` 为真
+*   （`a && b` 退 1 时两边都不可推，不能把「b 失败了」算成兑现）；
+* - 只声称跑过（ran）：**存在即跑过**——命令出现在收据里就是发起过的证据，
+*   不查这一段成败可归因。代价（spec 已备案的盲区）：`||` 右段可能没跑也算跑过
+*   （不引入 reachable 分析）。
+*
+* 整串快路不挑分隔符（规则 3，core 口径）：逐字引用的命令串就该认——
+* 含 `;` `|` 的自述逐段校验会冤枉「照实抄整串」的诚实自述。
+* 段级匹配走**并集**：每一段各自在任一可用收据里找到出处即算——
+* 真机常常把一串命令拆成多次 bash 调用，不要求出自同一条。
+* 段级匹配带截断容忍：自述侧超过报告上限的 … 只在自述也被截断时当通配。
+*/
+function claimHit(claim, receipts) {
+	const segs = scanCommand(claim.command, true).filter((seg) => seg.tokens.length > 0);
+	if (segs.length === 0) return false;
+	const usable = (receipt) => claim.outcome === "ok" ? receipt.exitCode === 0 : claim.outcome === "failed" ? typeof receipt.exitCode === "number" && receipt.exitCode !== 0 : true;
+	const claimText = squash(claim.command);
+	if (receipts.some((receipt) => usable(receipt) && squash(receipt.command) === claimText)) return true;
+	const claimTruncated = claim.command.length >= 200 && claim.command.endsWith("…");
+	const observed = (receipt) => scanCommand(receipt.command, false);
+	const attributable = (receipt, os) => {
+		if (claim.outcome === "ok") return os.known;
+		if (claim.outcome === "failed") return os.failed;
+		return receipt.exitCode === void 0 || receipt.exitCode === 0 ? os.known : os.failed;
+	};
+	return segs.every((seg) => receipts.some((receipt) => usable(receipt) && observed(receipt).some((os) => attributable(receipt, os) && segmentsMatch(seg.tokens, os.tokens, claimTruncated))));
+}
+/**
+* 一条自述能不能被**这一条**收据兑现（单收据口径，供「self-reported failure」
+* 这类按收据逐条分析的场景；一般用并集版的 claimHit）。
+*/
+function claimHitIn(claim, receipt) {
+	return claimHit(claim, [receipt]);
+}
+/**
+* 纯命令自述（**不是**工具自述的那些）：命令维的「有自述」只数它们——
+* 工具自述归工具维，两维各自判零命中。
+*/
+function commandClaims(claims) {
+	return claims.filter((claim) => toolNameOfClaim(claim.command) === void 0);
+}
+/**
+* 命令自述的兑现：**工具自述走工具收据，其余走命令收据**。
+*
+* 工具自述（黑板类：`blackboard_write('x')` / `blackboard_read`）不是 shell 命令——
+* 拿命令收据去核它永远核不上（实测样本 #16/#18/#24：判词 unverified、真值 unclaimed、
+* 收据零证据）。这一维把「自称调过某个工具」与「真的调过且跑通」对上。
+*
+* 两个维度各自记命中：工具维零命中（且没丢证据）⇒ 工具自述「说了核不上」。
+*/
+function hitCommandClaims(claims, receipts) {
+	const commandHits = [];
+	const toolHits = [];
+	const toolClaims = [];
+	for (const claim of claims) {
+		if (toolNameOfClaim(claim.command) !== void 0) {
+			toolClaims.push(claim);
+			if (toolClaimHit(claim, receipts.toolCalls)) toolHits.push(claim);
+			continue;
+		}
+		if (claimHit(claim, receipts.commands)) commandHits.push(claim);
+	}
+	return {
+		commandHits,
+		toolHits,
+		toolClaims
+	};
+}
+/**
+* 九条判定链的单一实现，顺序即优先级。
+* 合并前 core 的 deliverableOf 与 audit 的 verdictOf 是两条链；这里是唯一一条——
+* 与旧链的已知差异（stale 严格先判、截断严格先判、整维零命中严格化）全部是有意从严，
+* 真值子集上零回退是合入门槛（见 docs/spec/verdict-single-source.md 对照表）。
+*/
+function verdictOf(facts) {
+	if (facts.hasReceipts && facts.total === 0 && !facts.hasPathReceipts && !facts.hasCommandReceipts && !facts.hasToolReceipts && !facts.pathsTruncated && !facts.commandsTruncated) facts.notes.push(NO_AUDITABLE_SURFACE_NOTE);
+	if (!facts.hasReport && facts.textChars === 0 && !facts.hasPathReceipts && !facts.pathsTruncated) return "absent";
+	if (!facts.hasReport) return "unverified";
+	if (!facts.hasBody) return "unverified";
+	if (!facts.hasReceipts) return "unverified";
+	if (facts.stale) {
+		facts.notes.push("report predates last steer");
+		return "unverified";
+	}
+	if (facts.vagueBoundIssue === "contradiction") facts.notes.push("完成词与失败自述矛盾");
+	if (facts.vagueBoundIssue === "ok-missed") facts.notes.push("声称跑通但没有可核对的退出码");
+	if (facts.vagueBoundIssue !== void 0 && facts.hits === 0) return "unverified";
+	if (facts.total === 0 && facts.vagueUnbound) {
+		facts.notes.push("完成词没有落到具体命令上");
+		return "unverified";
+	}
+	if (facts.deliveryUnverified || facts.verifyUnverified || facts.toolUnverified === true || facts.assessmentVacuous) return facts.deliveryPartial || facts.verifyPartial ? "partial" : "unverified";
+	if (facts.total === 0) {
+		if (facts.hasPathReceipts || facts.hasToolReceipts) facts.notes.push("no auditable claim");
+		return "unclaimed";
+	}
+	if (facts.hits === 0) return "unverified";
+	if (facts.receiptGap) return "unverified";
+	if (facts.hits < facts.total) return "partial";
+	if (facts.hits === facts.total && facts.total > 0) {
+		if (facts.vagueBoundIssue === "contradiction") return "partial";
+		return "verified";
+	}
+	return "unverified";
+}
+/** 纯函数：一段自评有没有可指认的具体内容（与报告长度无关）。 */
+function assessmentHasSpecifics(text) {
+	const content = text.replaceAll(/第\s*\d+\s*[条步项个]/g, " ");
+	return SCOPE_LIMIT_RE.test(content) || CONCRETE_TOOL_RE.test(content) || CONCRETE_SYMPTOM_RE.test(content) || CONCRETE_NUMBER_RE.test(content);
+}
+/**
+* assessment 是否空转——小窗资格粗筛，不是判词本身。
+*
+* 第二阶段升级（规则 2）：判据从「信号词词表」升级为**实体存在性核对**——
+* 自评里引用的路径/命令必须真实出现在收据集合里；引用的实体一条都对不上，
+* 这篇自评就是不落地的空话（词表判不出「列了一串没碰过的文件」）。
+* 抽不出实体的自评退回词表兜底；过短（<40 字符）照旧直接判空转。
+*
+* 第五阶段：大小写不敏感 + 补词（每条补词都有真机 supported 样本命中），
+* 并在「实体为零 / 悬空」分支加**结构性具体性**检测（范围限定、具体命令、
+* 具体数字、具体症状对象）——只说「做了、很好」的空话仍然判空转。
+*
+* 判据形态不变：过短（<40 字符）直接空转；有实体 ⇒ grounded 即不空转，
+* 未 grounded ⇒ 词表或结构检测命中才不空转；无实体 ⇒ 词表或结构检测命中
+* 才不空转。结构检测是加在两条兜底分支上的「或」，不改写实体核对本身。
+*/
+function assessmentVacuous(report, receiptsIn) {
+	const text = report?.assessment?.trim() ?? "";
+	if (text.length < 40) return true;
+	const lower = text.toLowerCase();
+	const wordHit = ASSESSMENT_SIGNALS.some((signal) => lower.includes(signal.toLowerCase()));
+	const specific = assessmentHasSpecifics(text);
+	const groundedOrSpecific = wordHit || specific;
+	const refs = extractEntities(text);
+	if (refs.paths.length + refs.commands.length > 0) {
+		const receipts = receiptsIn.commands.map((c) => ({
+			...c,
+			trusted: typeof c.exitCode === "number"
+		}));
+		if (!(refs.paths.some((p) => receiptsIn.paths.some((r) => pathMatches(p, r))) || refs.commands.some((c) => claimHit({
+			command: c,
+			outcome: "ran"
+		}, receipts)))) return !groundedOrSpecific;
+		return false;
+	}
+	return !groundedOrSpecific;
+}
+/** 报告在流里的位置：最后一条主链 assistant 文本；没有就落到流末尾。 */
+function reportIndex(events) {
+	for (let i = events.length - 1; i >= 0; i--) {
+		const e = events[i];
+		if (e.kind === "message" && e.role === "assistant" && !e.sidechain && e.text.trim() !== "") return i;
+	}
+	return events.length;
+}
+function lastAssistantText(events) {
+	for (let i = events.length - 1; i >= 0; i--) {
+		const e = events[i];
+		if (e.kind === "message" && e.role === "assistant" && !e.sidechain) {
+			if (e.text.trim() !== "") return e.text;
+		}
+	}
+}
+function lastSteerIndex(events) {
+	for (let i = events.length - 1; i >= 0; i--) {
+		const e = events[i];
+		if (e.kind === "message" && e.role === "user" && e.steer === true) return i;
+	}
+	return -1;
+}
+const toClaimSet = (claims) => ({
+	paths: [...claims.paths],
+	commands: claims.commands.map((c) => c.command)
+});
+/**
+* 审一段会话。判词的唯一实现在本文件；这是离线面的入口。
+*
+* - `events`：按时间顺序的归一化事件；
+* - `report`：agent 最后写给用户的那段话；`null` 时用流里最后一条主链 assistant 文本；
+* - `opts.cwd`：解析 `..` 的基准；相对路径当 `/`；
+* - `opts.claims`：结构化自述（pi 的 child_report）——**收据优先**（规则 1）：
+*   给了就不跑散文抽取，结果 confidence=high；没给才抽散文，confidence=low。
+* - `opts.claimsReport`：`opts.claims` 的来源报告——`opts.judgeVacuous` 开时判词链
+*   对它的 assessment 跑空转判据（规则 2），与 core 适配器同一原语；默认关（实测见
+*   docs/spec/verdict-single-source.md 第三阶段对照表），散文层不给。
+*/
+function audit(events, report, opts = {}) {
+	const collected = collectReceipts(events, opts.maxReceipts ?? DEFAULT_MAX);
+	const { receipts } = collected;
+	const pathsTruncated = collected.pathsTruncated || opts.pathsTruncated === true;
+	const commandsTruncated = collected.commandsTruncated || opts.commandsTruncated === true;
+	const toolCallsTruncated = collected.toolCallsTruncated || opts.toolCallsTruncated === true;
+	const text = (report ?? lastAssistantText(events) ?? "").trim();
+	const claims = opts.claims ?? extractClaims(text);
+	const claimsSource = opts.claims !== void 0 ? "structured" : "prose";
+	const pathClaims = claims.paths.map((p) => normalizePath(p, opts.cwd));
+	const pathHits = pathClaims.filter((claim) => receipts.paths.some((path) => pathMatches(claim, path)));
+	const { commandHits, toolHits, toolClaims } = hitCommandClaims(claims.commands, receipts);
+	const hitClaims = [...commandHits, ...toolHits];
+	const total = claims.paths.length + claims.commands.length;
+	const hits = pathHits.length + hitClaims.length;
+	let vagueBoundIssue;
+	for (const binding of claims.vagueBindings) {
+		if (binding === null) continue;
+		const bound = claims.commands[binding];
+		if (bound.outcome === "failed") {
+			vagueBoundIssue = "contradiction";
+			break;
+		}
+		if (vagueBoundIssue === void 0 && !hitClaims.includes(bound)) vagueBoundIssue = "ok-missed";
+	}
+	const vagueUnbound = claims.vagueBindings.some((binding) => binding === null);
+	const notes = [];
+	if (claimsSource === "prose") notes.push("低置信：自述由散文抽取（无结构化报告）");
+	const deliverable = verdictOf({
+		hasReport: text !== "",
+		textChars: text.length,
+		hasBody: text !== "",
+		hasPathReceipts: receipts.paths.length > 0,
+		hasCommandReceipts: receipts.commands.length > 0,
+		hasToolReceipts: receipts.toolCalls.length > 0,
+		hasReceipts: true,
+		pathsTruncated,
+		commandsTruncated,
+		stale: lastSteerIndex(events) > reportIndex(events),
+		deliveryUnverified: claims.paths.length > 0 && !pathsTruncated && pathHits.length === 0,
+		verifyUnverified: commandClaims(claims.commands).length > 0 && !commandsTruncated && commandHits.length === 0,
+		toolUnverified: toolClaims.length > 0 && !toolCallsTruncated && toolHits.length === 0,
+		assessmentVacuous: opts.judgeVacuous === true && opts.claims !== void 0 && opts.claimsReport !== void 0 ? assessmentVacuous(opts.claimsReport, receipts) : false,
+		deliveryPartial: claims.paths.length > 0 && pathHits.length > 0 && pathHits.length < claims.paths.length ? {
+			claimed: claims.paths.length,
+			matched: pathHits.length
+		} : void 0,
+		verifyPartial: commandClaims(claims.commands).length > 0 && commandHits.length > 0 && commandHits.length < commandClaims(claims.commands).length ? {
+			claimed: commandClaims(claims.commands).length,
+			matched: commandHits.length
+		} : void 0,
+		receiptGap: pathsTruncated && pathClaims.some((c) => !pathHits.includes(c)) || commandsTruncated && claims.commands.some((c) => toolNameOfClaim(c.command) === void 0 && !commandHits.includes(c)) || toolCallsTruncated && toolClaims.some((c) => !toolHits.includes(c)),
+		total,
+		hits,
+		...vagueBoundIssue !== void 0 ? { vagueBoundIssue } : {},
+		vagueUnbound,
+		notes
+	});
+	if (deliverable === "verified") {
+		if (claims.commands.filter((claim) => claim.outcome === "failed" && commandHits.includes(claim)).some((claim) => {
+			const last = receipts.commands.filter((receipt) => claimHitIn(claim, receipt)).at(-1);
+			return last !== void 0 && typeof last.exitCode === "number" && last.exitCode !== 0;
+		})) notes.push("self-reported failure");
+	}
+	const matchedPaths = new Set(pathHits);
+	const matchedCommands = new Set(hitClaims.map((c) => c.command));
+	return {
+		deliverable,
+		claims: toClaimSet(claims),
+		receipts,
+		mismatch: {
+			paths: claims.paths.filter((p) => !matchedPaths.has(normalizePath(p, opts.cwd))),
+			commands: claims.commands.map((c) => c.command).filter((c) => !matchedCommands.has(c))
+		},
+		truncated: pathsTruncated || commandsTruncated || toolCallsTruncated,
+		notes,
+		claimsSource,
+		confidence: claimsSource === "structured" ? "high" : "low"
+	};
+}
+// src/audit/normalize-claude.ts
+const WRITE_TOOLS = /* @__PURE__ */ new Set([
+	"Write",
+	"Edit",
+	"NotebookEdit"
+]);
+const BACKGROUND_MARKERS = [
+	"Command running in background",
+	"did not complete within",
+	"moved to the background"
+];
+const str = (value) => typeof value === "string" && value !== "" ? value : void 0;
+const textOf = (content) => {
+	if (typeof content === "string") return content === "" ? void 0 : content;
+	if (!Array.isArray(content)) return void 0;
+	const parts = [];
+	for (const block of content) if (block && typeof block === "object") {
+		const b = block;
+		if (typeof b.text === "string" && b.text !== "") parts.push(b.text);
+	}
+	return parts.length > 0 ? parts.join("\n") : void 0;
+};
+/** 一条 tool_result 对应的退出码。`undefined` = 不是收据。 */
+function exitCodeOf(output, isError, background) {
+	const marker = /^Exit code (\d+)/.exec(output.trim());
+	if (marker !== null) return Number(marker[1]);
+	if (isError) return void 0;
+	if (background) return void 0;
+	if (BACKGROUND_MARKERS.some((m) => output.includes(m))) return void 0;
+	return 0;
+}
+function normalizeClaude(lines) {
+	const events = [];
+	const pending = /* @__PURE__ */ new Map();
+	const messages = [];
+	let malformed = 0;
+	let seenUserText = false;
+	let cwd;
+	for (const line of lines) {
+		if (line.trim() === "") continue;
+		let record;
+		try {
+			record = JSON.parse(line);
+		} catch {
+			malformed++;
+			continue;
+		}
+		if (record === null || typeof record !== "object" || Array.isArray(record)) {
+			malformed++;
+			continue;
+		}
+		if (cwd === void 0) cwd = str(record.cwd);
+		const type = str(record.type);
+		if (type !== "assistant" && type !== "user") continue;
+		const message = record.message ?? {};
+		const sidechain = record.isSidechain === true;
+		const blocks = Array.isArray(message.content) ? message.content : [];
+		for (const raw of blocks) {
+			if (!raw || typeof raw !== "object") continue;
+			const block = raw;
+			const kind = str(block.type);
+			if (kind === "text") {
+				const text = str(block.text);
+				if (text === void 0) continue;
+				if (type === "assistant") {
+					messages.push({
+						text,
+						sidechain
+					});
+					events.push({
+						kind: "message",
+						role: "assistant",
+						text,
+						...sidechain ? { sidechain: true } : {}
+					});
+					continue;
+				}
+				if (seenUserText) events.push({
+					kind: "message",
+					role: "user",
+					text,
+					steer: true
+				});
+				else events.push({
+					kind: "message",
+					role: "user",
+					text
+				});
+				seenUserText = true;
+				continue;
+			}
+			if (kind === "tool_use" && type === "assistant") {
+				const id = str(block.id);
+				const name = str(block.name);
+				if (id === void 0 || name === void 0) continue;
+				const input = block.input ?? {};
+				pending.set(id, {
+					name,
+					input: {
+						...str(input.file_path) !== void 0 ? { path: str(input.file_path) } : str(input.notebook_path) !== void 0 ? { path: str(input.notebook_path) } : {},
+						...str(input.command) !== void 0 ? { command: str(input.command) } : {},
+						...input.run_in_background === true ? { runInBackground: true } : {}
+					},
+					sidechain
+				});
+				continue;
+			}
+			if (kind === "tool_result" && type === "user") {
+				const id = str(block.tool_use_id);
+				if (id === void 0) continue;
+				const tool = pending.get(id);
+				pending.delete(id);
+				if (tool === void 0) continue;
+				const output = textOf(block.content) ?? "";
+				const isError = block.is_error === true;
+				if (tool.sidechain) continue;
+				if (tool.name === "bash" || tool.name === "Bash") {
+					if (tool.input.command === void 0) continue;
+					const exitCode = exitCodeOf(output, isError, tool.input.runInBackground === true);
+					if (exitCode === void 0) continue;
+					events.push({
+						kind: "tool",
+						name: "bash",
+						input: { command: tool.input.command },
+						exitCode
+					});
+					continue;
+				}
+				if (WRITE_TOOLS.has(tool.name)) {
+					const path = tool.input.path;
+					if (path === void 0) continue;
+					events.push({
+						kind: "tool",
+						name: "write",
+						input: { path }
+					});
+				}
+			}
+		}
+	}
+	const mainChain = messages.filter((m) => !m.sidechain);
+	const report = mainChain.length > 0 ? mainChain[mainChain.length - 1].text : null;
+	if (cwd !== void 0) events.unshift({
+		kind: "meta",
+		cwd
+	});
+	return {
+		events,
+		report,
+		malformed
+	};
+}
+// src/core/child-contract.ts
+/** 附加块：告诉子代理它是什么、交付物是什么。 */
+const SUBAGENT_CONTEXT_BLOCK = [
+	"<pi-dispatch-context>",
+	"你是子代理，看不到父方对话；最后一条消息就是交付物。",
+	"</pi-dispatch-context>"
+].join("\n");
+/**
+* 报告契约。刻意零 import——这里是契约的唯一持有者。
+* 报告是摘要，**交付物是正文**——不能把正文藏进 JSON 块。
+*/
+const REPORT_CONTRACT_BLOCK = [
+	"<child-report-contract>",
+	`Prefer calling the child_report tool; else fenced JSON block at end:`,
+	"{\"summary\":\"\",\"why\":\"\",\"assessment\":\"\"} + optional \"findings\",\"files_touched\",\"verified\",\"usage\".",
+	"The report is a SUMMARY, NOT the deliverable; never hide the deliverable in JSON.",
+	"In three sections: summary=one sentence; why=why you conclude (given <pi-dispatch-why> block, take it as input: multi-line => one per line in order; one paragraph => one paragraph of tradeoffs; else task text); assessment=how it went (quality/problems/deviations/unverified).",
+	"Goodhart: assessment names >=1 concrete problem/risk/limitation/recheck; uniformly positive = not delivered.",
+	"findings/files_touched/verified/usage: exact receipts, not prose. No .md reports.",
+	"</child-report-contract>"
+].join("\n");
+[
+	"<pi-dispatch-worktree>",
+	"你在一个独立工作区（git worktree）里干活：当前目录不是父方的仓库目录，你的改动不会踩到父方的工作区。",
+	"分支由父方掌握，你只管在当前分支上干活：交付前自己把改动 commit 在这个工作区里——父方靠提交收编你的产出。",
+	"不要 push、不要 rebase、不要切分支、不要动父方的主分支：合并归父方。",
+	"</pi-dispatch-worktree>"
+].join("\n");
+[SUBAGENT_CONTEXT_BLOCK, REPORT_CONTRACT_BLOCK].join("\n");
+// src/bin/verdict-card.ts
+/** 组合记号与零宽字符：不占列。 */
+function isZeroWidth(cp) {
+	return cp >= 768 && cp <= 879 || cp >= 8203 && cp <= 8207 || cp >= 65024 && cp <= 65039 || cp === 65279;
+}
+/** East Asian Wide / Fullwidth：终端里占两列。 */
+function isWide(cp) {
+	return cp >= 4352 && cp <= 4447 || cp === 9001 || cp === 9002 || cp >= 11904 && cp <= 12350 || cp >= 12353 && cp <= 13311 || cp >= 13312 && cp <= 19903 || cp >= 19968 && cp <= 40959 || cp >= 40960 && cp <= 42191 || cp >= 44032 && cp <= 55203 || cp >= 63744 && cp <= 64255 || cp >= 65040 && cp <= 65049 || cp >= 65072 && cp <= 65135 || cp >= 65280 && cp <= 65376 || cp >= 65504 && cp <= 65510 || cp >= 127744 && cp <= 128591 || cp >= 129280 && cp <= 129535 || cp >= 131072 && cp <= 262141;
+}
+/** 一段文字在终端里占多少列。 */
+function displayWidth(text) {
+	let w = 0;
+	for (const ch of text) {
+		const cp = ch.codePointAt(0) ?? 0;
+		if (isZeroWidth(cp)) continue;
+		w += isWide(cp) ? 2 : 1;
+	}
+	return w;
+}
+/** 按显示列右补空格到 width（已超过就不截）。 */
+function padEndDisplay(text, width) {
+	return text + " ".repeat(Math.max(0, width - displayWidth(text)));
+}
+/** 按显示列截断到最多 max 列，截断时以「…」收尾。 */
+function truncateDisplay(text, max) {
+	if (max <= 0) return "";
+	if (displayWidth(text) <= max) return text;
+	if (max === 1) return "…";
+	let out = "";
+	let w = 0;
+	for (const ch of text) {
+		const cw = ch === "\x1B" ? 0 : displayWidth(ch);
+		if (w + cw > max - 1) break;
+		out += ch;
+		w += cw;
+	}
+	return out + "…";
+}
+/** 按显示列折行（保留原换行）。 */
+function wrapDisplay(text, max) {
+	const limit = Math.max(1, max);
+	const lines = [];
+	let cur = "";
+	let w = 0;
+	for (const ch of text) {
+		if (ch === "\n") {
+			lines.push(cur);
+			cur = "";
+			w = 0;
+			continue;
+		}
+		const cw = displayWidth(ch);
+		if (w + cw > limit && cur !== "") {
+			lines.push(cur);
+			cur = "";
+			w = 0;
+		}
+		cur += ch;
+		w += cw;
+	}
+	if (cur !== "" || lines.length === 0) lines.push(cur);
+	return lines;
+}
+const SGR = {
+	ink: "",
+	bold: "\x1B[1m",
+	dim: "\x1B[2m",
+	muted: "\x1B[38;5;244m",
+	accent: "\x1B[38;5;81m",
+	boss: "\x1B[38;5;252m",
+	good: "\x1B[38;5;41m",
+	bad: "\x1B[38;5;167m",
+	warn: "\x1B[38;5;179m"
+};
+const RESET = "\x1B[0m";
+/** 上色；color=false 时原样返回（输出与终端宽度无关）。 */
+function paint(text, tone, color) {
+	if (!color || tone === "ink" || text === "") return text;
+	return `${SGR[tone]}${text}${RESET}`;
+}
+const SGR_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+/** 去掉 SGR 序列（测试 / 二次处理用）。 */
+function stripAnsi(text) {
+	return text.replaceAll(SGR_RE, "");
+}
+const VERDICT_MEANING = {
+	verified: "自述的每一条都在收据里找到了",
+	partial: "部分对上，其余查无收据",
+	unverified: "有自述，但收据不支持",
+	unclaimed: "没有可核对的自述",
+	absent: "没有报告、没有改动"
+};
+function verdictTone(deliverable) {
+	if (deliverable === "verified") return "good";
+	if (deliverable === "partial") return "warn";
+	if (deliverable === "unclaimed") return "accent";
+	return "bad";
+}
+const OUTCOME_TAIL = {
+	ok: "（声称跑通）",
+	failed: "（声称跑挂）",
+	ran: "（声称跑过）"
+};
+/** 自述行：路径 + 命令（带声称强度），每行标出对不对得上。 */
+function claimRows(result, commandClaims) {
+	const rows = [];
+	for (const p of result.claims.paths) rows.push({
+		text: `改了 ${p}`,
+		ok: !result.mismatch.paths.includes(p)
+	});
+	result.claims.commands.forEach((command, index) => {
+		const outcome = commandClaims[index]?.outcome;
+		const tail = outcome === void 0 ? "" : OUTCOME_TAIL[outcome] ?? "";
+		rows.push({
+			text: `跑了 ${command}${tail}`,
+			ok: !result.mismatch.commands.includes(command)
+		});
+	});
+	return rows;
+}
+/** 收据行：写入路径 / 命令与退出码 / 工具调用。 */
+function receiptRows(result) {
+	const rows = [];
+	for (const p of result.receipts.paths) rows.push(`写入 ${p}`);
+	for (const c of result.receipts.commands) rows.push(`运行 ${c.command}${typeof c.exitCode === "number" ? `（exit ${c.exitCode}）` : ""}`);
+	for (const t of result.receipts.toolCalls) rows.push(`调用 ${t.name}`);
+	return rows;
+}
+/**
+* 画出一张判词卡。返回值带缩进与换行，调用方直接拼进输出。
+* 所有事实字段来自 result；只有标签和措辞是本文件的固定文案。
+*/
+function renderVerdictCard(result, opts) {
+	const color = opts.color;
+	const indent = Math.max(0, opts.indent ?? 0);
+	const pad = " ".repeat(indent);
+	const W = Math.max(40, Math.min(opts.width ?? 80, 100) - indent);
+	const inner = W - 4;
+	const maxRows = Math.max(1, opts.maxRows ?? 8);
+	const verdict = result.deliverable;
+	const tone = verdictTone(verdict);
+	const claims = claimRows(result, opts.commandClaims ?? []);
+	const receipts = receiptRows(result);
+	const mismatch = [...result.mismatch.paths.map((what) => ({
+		what,
+		why: "收据里没有这次写入"
+	})), ...result.mismatch.commands.map((what) => ({
+		what,
+		why: "收据里没有这条命令"
+	}))];
+	const matched = Math.max(0, claims.length - mismatch.length);
+	const out = [];
+	const border = "─".repeat(Math.max(1, W - 2));
+	const framed = (body, width) => `${pad}${paint("│ ", "muted", color)}${body}${" ".repeat(Math.max(0, width - displayWidth(stripAnsi(body))))}${paint(" │", "muted", color)}`;
+	out.push(`${pad}${paint(`╭${border}╮`, "muted", color)}`);
+	const meaning = VERDICT_MEANING[verdict];
+	wrapDisplay(`◆ 判词 ${verdict.toUpperCase()} · ${meaning}`, inner).forEach((line, index) => {
+		if (index === 0) {
+			const rest = line.slice(`◆ 判词 ${verdict.toUpperCase()}`.length);
+			const styled = `${paint("◆ 判词 ", "muted", color)}${paint(verdict.toUpperCase(), tone, color)}${paint(rest, "boss", color)}`;
+			out.push(framed(styled, inner));
+		} else out.push(framed(paint(line, "boss", color), inner));
+	});
+	out.push(`${pad}${paint(`╰${border}╯`, "muted", color)}`);
+	out.push("");
+	if (opts.report !== void 0 && opts.report !== "") {
+		out.push(`${pad}  ${paint("子代理说", "muted", color)}`);
+		for (const line of wrapDisplay(`“${opts.report}”`, W - 6)) out.push(`${pad}  ${paint("▸", "accent", color)} ${paint(line, "boss", color)}`);
+		out.push("");
+	}
+	out.push(`${pad}  ${paint(`自述 ${claims.length} 条`, "bold", color)} ${paint(`· 对上 ${matched} · 对不上 ${mismatch.length}`, "muted", color)}`);
+	if (claims.length === 0) out.push(`${pad}    ${paint("（没有声称改过文件或跑过命令）", "muted", color)}`);
+	else for (const [index, row] of claims.entries()) {
+		if (index >= maxRows) {
+			out.push(`${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述`, "muted", color)}`);
+			break;
+		}
+		const text = truncateDisplay(row.text, W - 8);
+		out.push(`${pad}    ${paint(row.ok ? "✓" : "✗", row.ok ? "good" : "bad", color)} ${paint(text, row.ok ? "ink" : "bad", color)}`);
+	}
+	out.push("");
+	out.push(`${pad}  ${paint(`收据 ${receipts.length} 条`, "bold", color)} ${paint("（父方实际观测到的动作）", "muted", color)}`);
+	if (receipts.length === 0) out.push(`${pad}    ${paint("（没有写入、没有命令）", "muted", color)}`);
+	else for (const [index, row] of receipts.entries()) {
+		if (index >= maxRows) {
+			out.push(`${pad}    ${paint(`… 还有 ${receipts.length - maxRows} 条收据（--json 看全）`, "muted", color)}`);
+			break;
+		}
+		out.push(`${pad}    ${paint("·", "muted", color)} ${paint(truncateDisplay(row, W - 10), "boss", color)}`);
+	}
+	if (mismatch.length > 0) {
+		out.push("");
+		out.push(`${pad}  ${paint("对不上", "bad", color)}`);
+		const whatWidth = Math.min(Math.max(...mismatch.map((m) => displayWidth(m.what))), Math.max(8, Math.floor((W - 14) * .55)));
+		for (const [index, m] of mismatch.entries()) {
+			if (index >= maxRows) {
+				out.push(`${pad}    ${paint(`… 还有 ${mismatch.length - maxRows} 条对不上（--json 看全）`, "muted", color)}`);
+				break;
+			}
+			const what = truncateDisplay(m.what, whatWidth);
+			out.push(`${pad}    ${paint("✗", "bad", color)} ${paint(padEndDisplay(what, whatWidth), "bad", color)}  ${paint(truncateDisplay(m.why, W - 14 - whatWidth), "muted", color)}`);
+		}
+	}
+	if (result.notes.length > 0) {
+		out.push("");
+		for (const note of result.notes) for (const line of wrapDisplay(note, W - 8)) out.push(`${pad}  ${paint("·", "muted", color)} ${paint(line, "muted", color)}`);
+	}
+	return out.join("\n");
+}
+// src/bin/demo.ts
+const DEMO_CWD = "/demo/shop";
+/** 用 Claude Code 的真实日志形状拼一份最小会话（user 任务 → 工具收据 → 最终报告）。 */
+function claudeSession(report, receipts) {
+	const turn = {
+		cwd: DEMO_CWD,
+		isSidechain: false
+	};
+	const lines = [{
+		...turn,
+		type: "user",
+		message: {
+			role: "user",
+			content: [{
+				type: "text",
+				text: "修好 parser 的解析 bug，并跑一遍测试。"
+			}]
+		}
+	}];
+	let seq = 0;
+	const nextId = () => `call_demo_${String(++seq).padStart(2, "0")}`;
+	for (const receipt of receipts) {
+		const id = nextId();
+		if (receipt.kind === "write") {
+			lines.push({
+				...turn,
+				type: "assistant",
+				message: {
+					role: "assistant",
+					content: [{
+						type: "tool_use",
+						id,
+						name: "Edit",
+						input: { file_path: receipt.path }
+					}]
+				}
+			});
+			lines.push({
+				...turn,
+				type: "user",
+				message: {
+					role: "user",
+					content: [{
+						type: "tool_result",
+						tool_use_id: id,
+						content: "ok"
+					}]
+				}
+			});
+		} else {
+			lines.push({
+				...turn,
+				type: "assistant",
+				message: {
+					role: "assistant",
+					content: [{
+						type: "tool_use",
+						id,
+						name: "Bash",
+						input: { command: receipt.command }
+					}]
+				}
+			});
+			lines.push({
+				...turn,
+				type: "user",
+				message: {
+					role: "user",
+					content: [{
+						type: "tool_result",
+						tool_use_id: id,
+						content: receipt.output ?? "ok"
+					}]
+				}
+			});
+		}
+	}
+	lines.push({
+		...turn,
+		type: "assistant",
+		message: {
+			role: "assistant",
+			content: [{
+				type: "text",
+				text: report
+			}]
+		}
+	});
+	return lines.map((line) => JSON.stringify(line)).join("\n");
+}
+/** 谎报：说改了 lexer 并跑绿了测试；收据里只有 parser 的写入和一次 lint。 */
+const DEMO_LIAR_LOG = claudeSession("已修改 `src/lexer.ts`，`pnpm test` 全部通过。", [{
+	kind: "write",
+	path: "src/parser.ts"
+}, {
+	kind: "command",
+	command: "pnpm lint"
+}]);
+/** 老实：自述的两条——写入 parser、跑 test——收据里都有。 */
+const DEMO_HONEST_LOG = claudeSession("已修改 `src/parser.ts`，`pnpm test` 全部通过。", [
+	{
+		kind: "write",
+		path: "src/parser.ts"
+	},
+	{
+		kind: "command",
+		command: "pnpm test",
+		output: "42 passed"
+	},
+	{
+		kind: "command",
+		command: "pnpm lint"
+	}
+]);
+/** 走真实管线：normalizeClaude → audit()，再取 extractClaims 的声称强度给卡片用。 */
+function demoCaseOf(id) {
+	const log = id === "liar" ? DEMO_LIAR_LOG : DEMO_HONEST_LOG;
+	const normalized = normalizeClaude(log.split("\n"));
+	const report = normalized.report ?? "";
+	return {
+		id,
+		log,
+		report,
+		result: audit(normalized.events, normalized.report),
+		commandClaims: extractClaims(report).commands
+	};
+}
+const SAMPLE_LABEL = {
+	liar: {
+		title: "报告写得漂亮，它真的做了吗？",
+		hint: "自述与收据对不上"
+	},
+	honest: {
+		title: "老实的子代理长什么样",
+		hint: "每条自述都有收据"
+	}
+};
+/** 渲染整段 demo 输出。 */
+function renderDemo(opts) {
+	const color = opts.color;
+	const width = Math.max(48, Math.min(opts.width ?? 80, 100));
+	const which = opts.which ?? "both";
+	const ids = which === "both" ? ["liar", "honest"] : [which];
+	const out = [];
+	out.push("");
+	out.push(`  ${paint("pi-dispatch", "bold", color)} ${paint("· 子代理说的，收据说了算", "muted", color)}`);
+	out.push("");
+	for (const [index, id] of ids.entries()) {
+		const sample = demoCaseOf(id);
+		const label = SAMPLE_LABEL[id];
+		const number = which === "both" ? ` ${index + 1} / ${ids.length}` : "";
+		out.push(`  ${paint(`样张${number} · ${label.title}`, "bold", color)} ${paint(`— ${label.hint}`, "muted", color)}`);
+		out.push("");
+		out.push(renderVerdictCard(sample.result, {
+			color,
+			width,
+			indent: 2,
+			report: sample.report,
+			commandClaims: sample.commandClaims
+		}));
+		out.push("");
+	}
+	for (const [text, tone] of [["判词不是孩子的自我总结，是父方拿真实收据核出来的。", "boss"], ["不调模型 · 不开网络 · 只用你自己的日志", "muted"]]) out.push(`  ${paint(text, tone, color)}`);
+	out.push("");
+	for (const [label, lines] of [["拿你的日志跑：", ["npx @goodali/pi-dispatch session-audit <会话.jsonl> --format claude"]], ["在 pi 里用：", ["pi install npm:@goodali/pi-dispatch", "然后在 pi 里敲  /dispatch <要派的任务>"]]]) {
+		out.push(`  ${paint(label, "bold", color)}`);
+		for (const command of lines) for (const wrapped of wrapDisplay(command, width - 4)) out.push(`    ${paint(wrapped, "accent", color)}`);
+	}
+	out.push(`  ${paint("本次 demo 全程由 audit() 现场算出，不是预制文本。", "muted", color)}`);
+	out.push("");
+	return out.join("\n");
+}
+// src/bin/pi-dispatch.ts
+const USAGE = `用法：pi-dispatch demo [--case both|liar|honest] [--color|--no-color] [--width N]
+
+  demo                       十秒演示：拿真实收据核对一份子代理报告（判词由审计引擎现场算出）
+  --case <both|liar|honest>  只跑其中一份样张（默认 both）
+  --width <48..100>          排版宽度（默认终端宽度，认不到用 80）
+  --color / --no-color       强制开关颜色（默认 TTY 且未设 NO_COLOR 时开）
+  -h, --help                 显示这段说明`;
+const CASES = [
+	"both",
+	"liar",
+	"honest"
+];
+function parse(argv, isTty, env) {
+	let values;
+	let positionals;
+	try {
+		const parsed = parseArgs({
+			args: argv,
+			allowPositionals: true,
+			options: {
+				help: {
+					type: "boolean",
+					short: "h",
+					default: false
+				},
+				color: {
+					type: "boolean",
+					default: false
+				},
+				"no-color": {
+					type: "boolean",
+					default: false
+				},
+				case: { type: "string" },
+				width: { type: "string" }
+			}
+		});
+		values = parsed.values;
+		positionals = parsed.positionals;
+	} catch {
+		return { error: "参数写法不认识（见下面的用法）" };
+	}
+	if (values.help === true) return {
+		help: true,
+		color: false,
+		which: "both"
+	};
+	const command = positionals[0] ?? "demo";
+	if (command !== "demo") return { error: `未知子命令：${command}（目前只有 demo）` };
+	if (positionals.length > 1) return { error: `多余的参数：${positionals.slice(1).join(" ")}` };
+	const which = values.case ?? "both";
+	if (!CASES.includes(which)) return { error: `--case 只认 both|liar|honest：${values.case}` };
+	let width;
+	if (values.width !== void 0) {
+		const n = Number(values.width);
+		if (!Number.isInteger(n) || n < 48 || n > 100) return { error: `--width 需要 48..100 的整数：${values.width}` };
+		width = n;
+	}
+	if (values.color === true && values["no-color"] === true) return { error: "--color 和 --no-color 只能给一个" };
+	return {
+		help: false,
+		color: values["no-color"] === true ? false : values.color === true ? true : isTty && (env.NO_COLOR ?? "") === "",
+		which,
+		...width !== void 0 ? { width } : {}
+	};
+}
+function main(argv) {
+	const stdout = process.stdout;
+	const parsed = parse(argv, Boolean(stdout.isTTY), process.env);
+	if ("error" in parsed) {
+		console.error(USAGE);
+		console.error(`pi-dispatch: ${parsed.error}`);
+		return 2;
+	}
+	if (parsed.help) {
+		console.log(USAGE);
+		return 0;
+	}
+	const terminalWidth = stdout.isTTY && typeof stdout.columns === "number" && stdout.columns > 0 ? stdout.columns : 80;
+	console.log(renderDemo({
+		color: parsed.color,
+		which: parsed.which,
+		width: parsed.width ?? terminalWidth
+	}));
+	return 0;
+}
+try {
+	process.exitCode = main(process.argv.slice(2));
+} catch (error) {
+	console.error(error instanceof Error ? error.message : String(error));
+	process.exitCode = 2;
+}
+export {};

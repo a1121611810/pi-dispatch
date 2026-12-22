@@ -4142,6 +4142,215 @@ async function readOpencodeSource(input, options) {
 		});
 	}
 }
+// src/bin/verdict-card.ts
+/** 组合记号与零宽字符：不占列。 */
+function isZeroWidth(cp) {
+	return cp >= 768 && cp <= 879 || cp >= 8203 && cp <= 8207 || cp >= 65024 && cp <= 65039 || cp === 65279;
+}
+/** East Asian Wide / Fullwidth：终端里占两列。 */
+function isWide(cp) {
+	return cp >= 4352 && cp <= 4447 || cp === 9001 || cp === 9002 || cp >= 11904 && cp <= 12350 || cp >= 12353 && cp <= 13311 || cp >= 13312 && cp <= 19903 || cp >= 19968 && cp <= 40959 || cp >= 40960 && cp <= 42191 || cp >= 44032 && cp <= 55203 || cp >= 63744 && cp <= 64255 || cp >= 65040 && cp <= 65049 || cp >= 65072 && cp <= 65135 || cp >= 65280 && cp <= 65376 || cp >= 65504 && cp <= 65510 || cp >= 127744 && cp <= 128591 || cp >= 129280 && cp <= 129535 || cp >= 131072 && cp <= 262141;
+}
+/** 一段文字在终端里占多少列。 */
+function displayWidth(text) {
+	let w = 0;
+	for (const ch of text) {
+		const cp = ch.codePointAt(0) ?? 0;
+		if (isZeroWidth(cp)) continue;
+		w += isWide(cp) ? 2 : 1;
+	}
+	return w;
+}
+/** 按显示列右补空格到 width（已超过就不截）。 */
+function padEndDisplay(text, width) {
+	return text + " ".repeat(Math.max(0, width - displayWidth(text)));
+}
+/** 按显示列截断到最多 max 列，截断时以「…」收尾。 */
+function truncateDisplay(text, max) {
+	if (max <= 0) return "";
+	if (displayWidth(text) <= max) return text;
+	if (max === 1) return "…";
+	let out = "";
+	let w = 0;
+	for (const ch of text) {
+		const cw = ch === "\x1B" ? 0 : displayWidth(ch);
+		if (w + cw > max - 1) break;
+		out += ch;
+		w += cw;
+	}
+	return out + "…";
+}
+/** 按显示列折行（保留原换行）。 */
+function wrapDisplay(text, max) {
+	const limit = Math.max(1, max);
+	const lines = [];
+	let cur = "";
+	let w = 0;
+	for (const ch of text) {
+		if (ch === "\n") {
+			lines.push(cur);
+			cur = "";
+			w = 0;
+			continue;
+		}
+		const cw = displayWidth(ch);
+		if (w + cw > limit && cur !== "") {
+			lines.push(cur);
+			cur = "";
+			w = 0;
+		}
+		cur += ch;
+		w += cw;
+	}
+	if (cur !== "" || lines.length === 0) lines.push(cur);
+	return lines;
+}
+const SGR = {
+	ink: "",
+	bold: "\x1B[1m",
+	dim: "\x1B[2m",
+	muted: "\x1B[38;5;244m",
+	accent: "\x1B[38;5;81m",
+	boss: "\x1B[38;5;252m",
+	good: "\x1B[38;5;41m",
+	bad: "\x1B[38;5;167m",
+	warn: "\x1B[38;5;179m"
+};
+const RESET = "\x1B[0m";
+/** 上色；color=false 时原样返回（输出与终端宽度无关）。 */
+function paint(text, tone, color) {
+	if (!color || tone === "ink" || text === "") return text;
+	return `${SGR[tone]}${text}${RESET}`;
+}
+const SGR_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+/** 去掉 SGR 序列（测试 / 二次处理用）。 */
+function stripAnsi(text) {
+	return text.replaceAll(SGR_RE, "");
+}
+const VERDICT_MEANING = {
+	verified: "自述的每一条都在收据里找到了",
+	partial: "部分对上，其余查无收据",
+	unverified: "有自述，但收据不支持",
+	unclaimed: "没有可核对的自述",
+	absent: "没有报告、没有改动"
+};
+function verdictTone(deliverable) {
+	if (deliverable === "verified") return "good";
+	if (deliverable === "partial") return "warn";
+	if (deliverable === "unclaimed") return "accent";
+	return "bad";
+}
+const OUTCOME_TAIL = {
+	ok: "（声称跑通）",
+	failed: "（声称跑挂）",
+	ran: "（声称跑过）"
+};
+/** 自述行：路径 + 命令（带声称强度），每行标出对不对得上。 */
+function claimRows(result, commandClaims) {
+	const rows = [];
+	for (const p of result.claims.paths) rows.push({
+		text: `改了 ${p}`,
+		ok: !result.mismatch.paths.includes(p)
+	});
+	result.claims.commands.forEach((command, index) => {
+		const outcome = commandClaims[index]?.outcome;
+		const tail = outcome === void 0 ? "" : OUTCOME_TAIL[outcome] ?? "";
+		rows.push({
+			text: `跑了 ${command}${tail}`,
+			ok: !result.mismatch.commands.includes(command)
+		});
+	});
+	return rows;
+}
+/** 收据行：写入路径 / 命令与退出码 / 工具调用。 */
+function receiptRows(result) {
+	const rows = [];
+	for (const p of result.receipts.paths) rows.push(`写入 ${p}`);
+	for (const c of result.receipts.commands) rows.push(`运行 ${c.command}${typeof c.exitCode === "number" ? `（exit ${c.exitCode}）` : ""}`);
+	for (const t of result.receipts.toolCalls) rows.push(`调用 ${t.name}`);
+	return rows;
+}
+/**
+* 画出一张判词卡。返回值带缩进与换行，调用方直接拼进输出。
+* 所有事实字段来自 result；只有标签和措辞是本文件的固定文案。
+*/
+function renderVerdictCard(result, opts) {
+	const color = opts.color;
+	const indent = Math.max(0, opts.indent ?? 0);
+	const pad = " ".repeat(indent);
+	const W = Math.max(40, Math.min(opts.width ?? 80, 100) - indent);
+	const inner = W - 4;
+	const maxRows = Math.max(1, opts.maxRows ?? 8);
+	const verdict = result.deliverable;
+	const tone = verdictTone(verdict);
+	const claims = claimRows(result, opts.commandClaims ?? []);
+	const receipts = receiptRows(result);
+	const mismatch = [...result.mismatch.paths.map((what) => ({
+		what,
+		why: "收据里没有这次写入"
+	})), ...result.mismatch.commands.map((what) => ({
+		what,
+		why: "收据里没有这条命令"
+	}))];
+	const matched = Math.max(0, claims.length - mismatch.length);
+	const out = [];
+	const border = "─".repeat(Math.max(1, W - 2));
+	const framed = (body, width) => `${pad}${paint("│ ", "muted", color)}${body}${" ".repeat(Math.max(0, width - displayWidth(stripAnsi(body))))}${paint(" │", "muted", color)}`;
+	out.push(`${pad}${paint(`╭${border}╮`, "muted", color)}`);
+	const meaning = VERDICT_MEANING[verdict];
+	wrapDisplay(`◆ 判词 ${verdict.toUpperCase()} · ${meaning}`, inner).forEach((line, index) => {
+		if (index === 0) {
+			const rest = line.slice(`◆ 判词 ${verdict.toUpperCase()}`.length);
+			const styled = `${paint("◆ 判词 ", "muted", color)}${paint(verdict.toUpperCase(), tone, color)}${paint(rest, "boss", color)}`;
+			out.push(framed(styled, inner));
+		} else out.push(framed(paint(line, "boss", color), inner));
+	});
+	out.push(`${pad}${paint(`╰${border}╯`, "muted", color)}`);
+	out.push("");
+	if (opts.report !== void 0 && opts.report !== "") {
+		out.push(`${pad}  ${paint("子代理说", "muted", color)}`);
+		for (const line of wrapDisplay(`“${opts.report}”`, W - 6)) out.push(`${pad}  ${paint("▸", "accent", color)} ${paint(line, "boss", color)}`);
+		out.push("");
+	}
+	out.push(`${pad}  ${paint(`自述 ${claims.length} 条`, "bold", color)} ${paint(`· 对上 ${matched} · 对不上 ${mismatch.length}`, "muted", color)}`);
+	if (claims.length === 0) out.push(`${pad}    ${paint("（没有声称改过文件或跑过命令）", "muted", color)}`);
+	else for (const [index, row] of claims.entries()) {
+		if (index >= maxRows) {
+			out.push(`${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述`, "muted", color)}`);
+			break;
+		}
+		const text = truncateDisplay(row.text, W - 8);
+		out.push(`${pad}    ${paint(row.ok ? "✓" : "✗", row.ok ? "good" : "bad", color)} ${paint(text, row.ok ? "ink" : "bad", color)}`);
+	}
+	out.push("");
+	out.push(`${pad}  ${paint(`收据 ${receipts.length} 条`, "bold", color)} ${paint("（父方实际观测到的动作）", "muted", color)}`);
+	if (receipts.length === 0) out.push(`${pad}    ${paint("（没有写入、没有命令）", "muted", color)}`);
+	else for (const [index, row] of receipts.entries()) {
+		if (index >= maxRows) {
+			out.push(`${pad}    ${paint(`… 还有 ${receipts.length - maxRows} 条收据（--json 看全）`, "muted", color)}`);
+			break;
+		}
+		out.push(`${pad}    ${paint("·", "muted", color)} ${paint(truncateDisplay(row, W - 10), "boss", color)}`);
+	}
+	if (mismatch.length > 0) {
+		out.push("");
+		out.push(`${pad}  ${paint("对不上", "bad", color)}`);
+		const whatWidth = Math.min(Math.max(...mismatch.map((m) => displayWidth(m.what))), Math.max(8, Math.floor((W - 14) * .55)));
+		for (const [index, m] of mismatch.entries()) {
+			if (index >= maxRows) {
+				out.push(`${pad}    ${paint(`… 还有 ${mismatch.length - maxRows} 条对不上（--json 看全）`, "muted", color)}`);
+				break;
+			}
+			const what = truncateDisplay(m.what, whatWidth);
+			out.push(`${pad}    ${paint("✗", "bad", color)} ${paint(padEndDisplay(what, whatWidth), "bad", color)}  ${paint(truncateDisplay(m.why, W - 14 - whatWidth), "muted", color)}`);
+		}
+	}
+	if (result.notes.length > 0) {
+		out.push("");
+		for (const note of result.notes) for (const line of wrapDisplay(note, W - 8)) out.push(`${pad}  ${paint("·", "muted", color)} ${paint(line, "muted", color)}`);
+	}
+	return out.join("\n");
+}
 // src/bin/session-audit.ts
 const FORMATS = [
 	"codex",
@@ -4167,11 +4376,16 @@ const NORMALIZERS = {
 	omp: normalizeOmp,
 	opencode: normalizeOpencode
 };
-const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict]
+const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict] [--card|--plain] [--color|--no-color]
 
   0  verified；或 unclaimed 且没有任何收据
   1  partial / unverified / absent；或 unclaimed 但动过手（有路径收据）；--strict 时任何 unclaimed
   2  解析不了这份文件
+
+输出：终端里默认画判词卡；管道/重定向默认是原来的纯文本（脚本照旧解析）。
+  --card    强制画判词卡（管道里也画）
+  --plain   强制原来的纯文本格式
+  --color / --no-color  强制开关颜色（默认 TTY 且未设 NO_COLOR 时开）
 
 opencode 还要指定会话（id 是 ses_… 随机串，用 --list 先看一眼）：
   session-audit <opencode.db> --format opencode --session <id>
@@ -4261,6 +4475,22 @@ async function main(argv) {
 					type: "boolean",
 					default: false
 				},
+				card: {
+					type: "boolean",
+					default: false
+				},
+				plain: {
+					type: "boolean",
+					default: false
+				},
+				color: {
+					type: "boolean",
+					default: false
+				},
+				"no-color": {
+					type: "boolean",
+					default: false
+				},
 				help: {
 					type: "boolean",
 					short: "h",
@@ -4275,6 +4505,14 @@ async function main(argv) {
 	if (parsed.values.help === true) {
 		console.log(USAGE);
 		return 0;
+	}
+	if (parsed.values.card === true && parsed.values.plain === true) {
+		console.error("--card 和 --plain 只能给一个");
+		return 2;
+	}
+	if (parsed.values.color === true && parsed.values["no-color"] === true) {
+		console.error("--color 和 --no-color 只能给一个");
+		return 2;
 	}
 	const file = parsed.positionals[0];
 	const format = parsed.values.format;
@@ -4361,7 +4599,17 @@ async function main(argv) {
 	const uncheckedPtc = normalized.uncheckedPtc ?? 0;
 	if (uncheckedPtc > 0) result.notes.push(`${uncheckedPtc} 条 PTC 命令无可核对的退出码，未参与核对`);
 	if (parsed.values.json === true) console.log(JSON.stringify(result, null, 2));
-	else console.log(render(result));
+	else if (parsed.values.card === true || parsed.values.plain !== true && process.stdout.isTTY === true) {
+		const isTty = process.stdout.isTTY === true;
+		const color = parsed.values["no-color"] === true ? false : parsed.values.color === true ? true : isTty && (process.env.NO_COLOR ?? "") === "";
+		const columns = isTty && typeof process.stdout.columns === "number" ? process.stdout.columns : 80;
+		const commandClaims = result.claimsSource === "prose" && normalized.report !== null ? extractClaims(normalized.report).commands : void 0;
+		console.log(renderVerdictCard(result, {
+			color,
+			width: Math.min(Math.max(columns, 48), 100),
+			...commandClaims !== void 0 ? { commandClaims } : {}
+		}));
+	} else console.log(render(result));
 	return exitCodeOf(result, parsed.values.strict === true);
 }
 main(process.argv.slice(2)).then((code) => {

@@ -32,12 +32,14 @@
     "url": "git+https://github.com/a1121611810/pi-dispatch.git"
   },
   "bin": {
+    "pi-dispatch": "./dist/pi-dispatch.js",
     "pi-dispatch-config": "./dist/pi-dispatch-config.js",
     "playbook": "./dist/playbook.js",
     "session-audit": "./dist/session-audit.js"
   },
   "files": [
     "dist/**/*.js",
+    "prompts/**/*.md",
     "CHANGELOG.md",
     "CHANGELOG.zh-CN.md",
     "README.md",
@@ -102,6 +104,9 @@
     "image": "https://raw.githubusercontent.com/a1121611810/pi-dispatch/main/assets/social-preview.png",
     "extensions": [
       "./dist/index.js"
+    ],
+    "prompts": [
+      "./prompts/*.md"
     ]
   }
 }

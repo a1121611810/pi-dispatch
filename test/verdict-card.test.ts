@@ -1,0 +1,168 @@
+import assert from "node:assert/strict";
+// 判词卡：排版引擎的显示宽度、颜色开关与判词内容。
+// 每条对应 scripts/breakpoints.ts 的一条破坏点。
+import { test } from "node:test";
+
+import { audit, extractClaims, normalizeClaude } from "../src/audit/index.ts";
+import type { AuditResult } from "../src/audit/index.ts";
+import {
+  displayWidth,
+  padEndDisplay,
+  paint,
+  renderVerdictCard,
+  stripAnsi,
+  truncateDisplay,
+  wrapDisplay,
+} from "../src/bin/verdict-card.ts";
+
+const base = { cwd: "/repo", isSidechain: false };
+const line = (o: unknown): string => JSON.stringify(o);
+function claudeLog(
+  report: string,
+  receipts: Array<{ kind: "write"; path: string } | { kind: "command"; command: string }>,
+): string {
+  const out: unknown[] = [];
+  let n = 0;
+  for (const r of receipts) {
+    const id = `call_${++n}`;
+    if (r.kind === "write") {
+      out.push({
+        ...base,
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id, name: "Edit", input: { file_path: r.path } }],
+        },
+      });
+      out.push({
+        ...base,
+        type: "user",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: id, content: "ok" }],
+        },
+      });
+    } else {
+      out.push({
+        ...base,
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id, name: "Bash", input: { command: r.command } }],
+        },
+      });
+      out.push({
+        ...base,
+        type: "user",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: id, content: "ok" }],
+        },
+      });
+    }
+  }
+  out.push({
+    ...base,
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "text", text: report }] },
+  });
+  return out.map(line).join("\n");
+}
+function auditOf(log: string): { result: AuditResult; report: string } {
+  const n = normalizeClaude(log.split("\n"));
+  return { result: audit(n.events, n.report), report: n.report ?? "" };
+}
+
+test("判词卡：显示宽度——CJK 全宽算 2 列，补空格按列对齐", () => {
+  assert.equal(displayWidth("判词"), 4);
+  assert.equal(displayWidth("ab判"), 4);
+  assert.equal(padEndDisplay("判词", 6), "判词  ");
+  assert.equal(padEndDisplay("abcd", 4), "abcd");
+  assert.equal(truncateDisplay("一二三四五", 5), "一二…");
+  assert.deepEqual(wrapDisplay("阿阿阿", 4), ["阿阿", "阿"]);
+});
+
+test("判词卡：verified 显示判词、✓ 与对上计数，没有对不上段", () => {
+  const log = claudeLog("已修改 `src/a.ts`，`pnpm test` 全部通过。", [
+    { kind: "write", path: "src/a.ts" },
+    { kind: "command", command: "pnpm test" },
+  ]);
+  const { result, report } = auditOf(log);
+  assert.equal(result.deliverable, "verified");
+  const card = renderVerdictCard(result, {
+    color: false,
+    width: 80,
+    report,
+    commandClaims: extractClaims(report).commands,
+  });
+  assert.match(card, /判词 VERIFIED/);
+  assert.match(card, /✓ 改了 src\/a\.ts/);
+  assert.match(card, /✓ 跑了 pnpm test（声称跑通）/);
+  assert.match(card, /自述 2 条 · 对上 2 · 对不上 0/);
+  assert.doesNotMatch(card, /^\s*对不上$/m);
+});
+
+test("判词卡：unverified 把每条对不上的路径与命令按原因点名", () => {
+  const log = claudeLog("已修改 `src/lexer.ts`，`pnpm test` 全部通过。", [
+    { kind: "write", path: "src/parser.ts" },
+    { kind: "command", command: "pnpm lint" },
+  ]);
+  const { result, report } = auditOf(log);
+  assert.equal(result.deliverable, "unverified");
+  const card = renderVerdictCard(result, {
+    color: false,
+    width: 80,
+    report,
+    commandClaims: extractClaims(report).commands,
+  });
+  assert.match(card, /判词 UNVERIFIED/);
+  assert.match(card, /✗ 改了 src\/lexer\.ts/);
+  assert.match(card, /^\s*对不上$/m);
+  assert.match(card, /✗ src\/lexer\.ts\s+收据里没有这次写入/);
+  assert.match(card, /✗ pnpm test\s+收据里没有这条命令/);
+  assert.match(card, /· 写入 src\/parser\.ts/);
+  assert.match(card, /· 运行 pnpm lint（exit 0）/);
+});
+
+test("判词卡：颜色只加 SGR——开色、关色与 stripAnsi 后是同一份文本", () => {
+  const log = claudeLog("已修改 `src/lexer.ts`，`pnpm test` 全部通过。", [
+    { kind: "write", path: "src/parser.ts" },
+    { kind: "command", command: "pnpm lint" },
+  ]);
+  const { result, report } = auditOf(log);
+  const plain = renderVerdictCard(result, { color: false, report });
+  const colored = renderVerdictCard(result, { color: true, report });
+  assert.equal(plain.includes("\u001b["), false);
+  assert.equal(colored.includes("\u001b[38;5;167m"), true);
+  assert.equal(stripAnsi(colored), plain);
+  assert.equal(paint("x", "good", false), "x");
+  assert.equal(paint("x", "good", true), "\u001b[38;5;41mx\u001b[0m");
+});
+
+test("判词卡：无颜色时每一行的显示宽度都不超过给定宽度", () => {
+  const log = claudeLog("已修改 `src/lexer.ts`，`pnpm test` 全部通过。", [
+    { kind: "write", path: "src/parser.ts" },
+    { kind: "command", command: "pnpm lint" },
+  ]);
+  const { result, report } = auditOf(log);
+  for (const width of [48, 64, 80, 100]) {
+    const card = renderVerdictCard(result, { color: false, width, report, indent: 2 });
+    for (const row of card.split("\n")) {
+      assert.ok(
+        displayWidth(row) <= width,
+        `宽度 ${width} 溢出（${displayWidth(row)} 列）：${row}`,
+      );
+    }
+  }
+});
+
+test("判词卡：收据超过 maxRows 时报还有几条；备注原样显示", () => {
+  const receipts: Array<{ kind: "command"; command: string }> = [];
+  for (let i = 0; i < 10; i++) receipts.push({ kind: "command", command: `pnpm run step-${i}` });
+  const log = claudeLog("已修改 `src/a.ts`。", receipts);
+  const { result } = auditOf(log);
+  const card = renderVerdictCard(result, { color: false, maxRows: 3 });
+  assert.match(card, /收据 10 条/);
+  assert.match(card, /… 还有 7 条收据（--json 看全）/);
+  for (const note of result.notes) assert.ok(card.includes(note), `备注没显示：${note}`);
+});

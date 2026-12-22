@@ -18,7 +18,7 @@ const pkgName = pkg.name as string;
 const pkgFiles = pkg.files as string[];
 const scripts = pkg.scripts as Record<string, string>;
 const repository = pkg.repository as { url: string };
-const pi = (pkg.pi ?? {}) as { extensions?: string[] };
+const pi = (pkg.pi ?? {}) as { extensions?: string[]; prompts?: string[] };
 const slug = /github\.com[/:]([^/]+)\/([^/.]+)/.exec(repository.url);
 
 test("打包：README 不用 npm 上的同名包（那个名字是别人的项目）", () => {
@@ -101,6 +101,26 @@ test("打包：bin 指向 dist 里真实存在、带 shebang 的入口", () => {
   const entry = new URL(bin["session-audit"]!.replace(/^\.\//, ""), root);
   const text = readFileSync(entry, "utf8");
   assert.match(text.split("\n")[0] ?? "", /^#!\/usr\/bin\/env node$/, "首行必须是 shebang");
+  assert.equal(bin["pi-dispatch"], "./dist/pi-dispatch.js", "门面 CLI 的 bin 要叫 pi-dispatch");
+  const facade = readFileSync(new URL("dist/pi-dispatch.js", root), "utf8");
+  assert.match(
+    facade.split("\n")[0] ?? "",
+    /^#!\/usr\/bin\/env node$/,
+    "门面 CLI 首行必须是 shebang",
+  );
+});
+
+test("打包：/dispatch 提示词随包安装（files + pi.prompts）", () => {
+  // 装完就能在 pi 里敲 /dispatch：模板文件不在包里或 manifest 没报，用户只能靠 README 手拼。
+  assert.ok(
+    pkgFiles.some((f) => f === "prompts/**/*.md" || f === "prompts"),
+    "prompts 必须进 files，否则 npm pack 后模板不存在",
+  );
+  assert.deepEqual(pi.prompts, ["./prompts/*.md"]);
+  const prompt = readFileSync(new URL("prompts/dispatch.md", root), "utf8");
+  assert.match(prompt, /description: .*pi-dispatch/);
+  assert.match(prompt, /dispatch_task/);
+  assert.match(prompt, /deliverable/);
 });
 
 test("打包：审计库面有子路径导出", () => {

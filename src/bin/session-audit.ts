@@ -10,6 +10,7 @@ import { parseArgs } from "node:util";
 
 import {
   audit,
+  extractClaims,
   normalizeClaude,
   normalizeCodex,
   normalizeKimi,
@@ -26,6 +27,7 @@ import { extractReportFromText } from "../core/child-contract.ts";
 import { childFailureOf, failureNote } from "../core/child-failure.ts";
 import type { ChildReport } from "../core/delivery-types.ts";
 import { readOpencodeSource } from "./opencode-source.ts";
+import { renderVerdictCard } from "./verdict-card.ts";
 
 const FORMATS = [
   "codex",
@@ -57,11 +59,16 @@ const NORMALIZERS: Record<Format, Normalizer> = {
   opencode: normalizeOpencode,
 };
 
-const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict]
+const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict] [--card|--plain] [--color|--no-color]
 
   0  verified；或 unclaimed 且没有任何收据
   1  partial / unverified / absent；或 unclaimed 但动过手（有路径收据）；--strict 时任何 unclaimed
   2  解析不了这份文件
+
+输出：终端里默认画判词卡；管道/重定向默认是原来的纯文本（脚本照旧解析）。
+  --card    强制画判词卡（管道里也画）
+  --plain   强制原来的纯文本格式
+  --color / --no-color  强制开关颜色（默认 TTY 且未设 NO_COLOR 时开）
 
 opencode 还要指定会话（id 是 ses_… 随机串，用 --list 先看一眼）：
   session-audit <opencode.db> --format opencode --session <id>
@@ -158,6 +165,10 @@ async function main(argv: string[]): Promise<number> {
         strict: { type: "boolean", default: false },
         session: { type: "string" },
         list: { type: "boolean", default: false },
+        card: { type: "boolean", default: false },
+        plain: { type: "boolean", default: false },
+        color: { type: "boolean", default: false },
+        "no-color": { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
     });
@@ -168,6 +179,14 @@ async function main(argv: string[]): Promise<number> {
   if (parsed.values.help === true) {
     console.log(USAGE);
     return 0;
+  }
+  if (parsed.values.card === true && parsed.values.plain === true) {
+    console.error("--card 和 --plain 只能给一个");
+    return 2;
+  }
+  if (parsed.values.color === true && parsed.values["no-color"] === true) {
+    console.error("--color 和 --no-color 只能给一个");
+    return 2;
   }
 
   const file = parsed.positionals[0];
@@ -336,7 +355,32 @@ async function main(argv: string[]): Promise<number> {
     result.notes.push(`${uncheckedPtc} 条 PTC 命令无可核对的退出码，未参与核对`);
 
   if (parsed.values.json === true) console.log(JSON.stringify(result, null, 2));
-  else console.log(render(result));
+  else if (
+    parsed.values.card === true ||
+    (parsed.values.plain !== true && process.stdout.isTTY === true)
+  ) {
+    // 判词卡只换皮：判词、对不上、备注全来自上面的 result；退出码走下面同一行。
+    const isTty = process.stdout.isTTY === true;
+    const color =
+      parsed.values["no-color"] === true
+        ? false
+        : parsed.values.color === true
+          ? true
+          : isTty && (process.env.NO_COLOR ?? "") === "";
+    const columns =
+      isTty && typeof process.stdout.columns === "number" ? process.stdout.columns : 80;
+    const commandClaims =
+      result.claimsSource === "prose" && normalized.report !== null
+        ? extractClaims(normalized.report).commands
+        : undefined;
+    console.log(
+      renderVerdictCard(result, {
+        color,
+        width: Math.min(Math.max(columns, 48), 100),
+        ...(commandClaims !== undefined ? { commandClaims } : {}),
+      }),
+    );
+  } else console.log(render(result));
   return exitCodeOf(result, parsed.values.strict === true);
 }
 

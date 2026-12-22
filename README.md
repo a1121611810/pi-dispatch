@@ -27,6 +27,21 @@ Audit (after the fact, anywhere)
   CLI: session-audit          library: @goodali/pi-dispatch/audit
 ```
 
+## See it in ten seconds
+
+```bash
+npx @goodali/pi-dispatch demo
+```
+
+No model call, no network. It feeds two real Claude-Code-shaped session logs through the bundled
+audit engine: one report claims it changed the lexer file and passed `pnpm test`, but the receipts
+show only a write to the parser file and one `pnpm lint` run — so it stamps the report `UNVERIFIED`,
+then shows an honest report for contrast. Every verdict is computed live by `audit()`, not painted on.
+
+After `pi install`, type `/dispatch <task>` in a pi session: the prompt template ships with the
+package and tells the model how to call `dispatch_task` and how to report the `deliverable`
+verdict from the receipts when it finishes.
+
 ## Install
 
 Either one installs the same build:
@@ -48,6 +63,10 @@ Use the scoped name. `pi-dispatch` on npm is a different project by another auth
 
 pi does not report an extension whose entry point is missing — it skips it silently. Confirm the
 extension actually loaded:
+(In pi, type `/dispatch fix the typos in the README` — it dispatches and checks the deliverable
+against receipts when the child finishes.)
+
+Or use a one-shot host directly:
 
 ```bash
 pi -p "dispatch a task and give me its taskId"
@@ -159,6 +178,10 @@ language-neutral form.
 - `--max N` — keep only the first N path receipts and the last N command and tool-call receipts
   (default: keep all).
 - `--json` — the full record; `--strict` — treat `unclaimed` as a failure.
+- `--card` / `--plain` — a terminal draws a verdict card by default (verdict banner, ✓/✗ claim
+  rows, mismatch list); piped or redirected output stays the original plain text. `--card` forces
+  the card, `--plain` forces the old format. `--color` / `--no-color` control ANSI color (on by
+  default on a TTY unless `NO_COLOR` is set). Exit codes and verdicts do not change.
 
 `pi-session` reads pi's own main-session transcript (`~/.pi/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl`): the `message` entries supply the prose, and the `dispatch:turn` custom entries this extension appends once per turn supply the receipts it actually observed (`paths`, `commands` with the real `exitCode` when one existed) plus that turn's parallelism counters. Replaying a transcript written before that hook finds no receipts at all — an old session can come out `unclaimed` or `unverified`, never `verified`.
 

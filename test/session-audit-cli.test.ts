@@ -657,3 +657,41 @@ test("CLI：孩子会话带 why 块 ⇒ 报 why 覆盖（问了几条、答了�
     assert.match(result.stdout, /why 覆盖：2 问，答了 1 问（未答第 2 条）/);
   });
 });
+
+test("CLI：终端卡是加出来的——--card 画卡且退出码不变，--plain 与管道默认输出逐字节相同", () => {
+  const lines = [claude("assistant", [{ type: "text", text: "改了 `src/b.ts`。" }])];
+  withFixture(lines, (path) => {
+    const piped = run([path, "--format", "claude"]);
+    assert.equal(piped.status, 1);
+    assert.match(piped.stdout, /^判词 unverified/);
+    const plain = run([path, "--format", "claude", "--plain"]);
+    assert.equal(plain.status, 1);
+    assert.equal(plain.stdout, piped.stdout, "管道默认与 --plain 必须是同一份旧格式");
+    const card = run([path, "--format", "claude", "--card", "--no-color"]);
+    assert.equal(card.status, 1, "--card 不改变退出码");
+    assert.match(card.stdout, /╭─+╮/);
+    assert.match(card.stdout, /判词 UNVERIFIED/);
+    assert.match(card.stdout, /对不上/);
+    assert.match(card.stdout, /✗ src\/b\.ts\s+收据里没有这次写入/);
+    assert.equal(card.stdout.includes("\u001b["), false);
+  });
+});
+
+test("CLI：verified 的卡保持退出 0；--card --color 带 ANSI；互斥旗标退 2", () => {
+  const lines = [
+    claude("assistant", [
+      { type: "tool_use", id: "t1", name: "Edit", input: { file_path: "/repo/src/a.ts" } },
+    ]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t1", content: "ok" }]),
+    claude("assistant", [{ type: "text", text: "改了 `src/a.ts`。" }]),
+  ];
+  withFixture(lines, (path) => {
+    const card = run([path, "--format", "claude", "--card", "--no-color"]);
+    assert.equal(card.status, 0);
+    assert.match(card.stdout, /判词 VERIFIED/);
+    const colored = run([path, "--format", "claude", "--card", "--color"]);
+    assert.equal(colored.stdout.includes("\u001b[38;5;41m"), true);
+    assert.equal(run([path, "--format", "claude", "--card", "--plain"]).status, 2);
+    assert.equal(run([path, "--format", "claude", "--color", "--no-color"]).status, 2);
+  });
+});

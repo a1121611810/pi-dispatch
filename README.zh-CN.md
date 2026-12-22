@@ -28,6 +28,19 @@
   命令：session-audit          库：@goodali/pi-dispatch/audit
 ```
 
+## 先看一眼（10 秒）
+
+```bash
+npx @goodali/pi-dispatch demo
+```
+
+不调模型、不开网络。它拿两份真实的 Claude Code 形状会话日志，现场对一份「改了 lexer、说 `pnpm test`
+全部通过」的报告逐条查收据——收据里只有对 parser 的写入和一次 `pnpm lint`，于是当场盖下 `UNVERIFIED`，
+再给一份老实交付做对照。判词由包里的审计引擎现场算出，不是预制文案。
+
+装进 pi 之后，直接在会话里敲 `/dispatch <任务>`：提示词模板随包安装，把「怎么调 `dispatch_task`、
+跑完怎么照实转述 `deliverable` 判词」一次讲给模型。
+
 ## 安装
 
 两种装法装到的是同一份产物：
@@ -48,6 +61,9 @@ git 装法跟 `main` 走，末尾加 `@v0.10.0` 就钉住版本。npm 装法加 
 用带 scope 的名字。npm 上的裸名 `pi-dispatch` 是另一个作者的项目。
 
 pi 找不到扩展入口时不报错，只是静默跳过。装完确认一下确实加载了：
+（在 pi 里敲 `/dispatch 把 README 的错别字改一下`，它派活、跑完按收据跟你核对交付。）
+
+另一个办法是直接用一次性宿主：
 
 ```bash
 pi -p "派一个任务，把它的 taskId 给我"
@@ -136,6 +152,7 @@ npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 - `--cwd DIR` —— 解析自述里相对路径的基准；
 - `--max N` —— 只留最先 N 条路径收据、最近 N 条命令收据与工具调用收据（默认全留）；
 - `--json` —— 完整记录；`--strict` —— 把 `unclaimed` 也当失败。
+- `--card` / `--plain` —— 终端里默认画判词卡（`╭─ 判词 UNVERIFIED …` 带 ✓/✗ 与对不上明细），管道或重定向默认还是原来的纯文本；`--card` 强制画卡，`--plain` 强制旧格式。`--color` / `--no-color` 控制 ANSI 颜色（默认 TTY 且未设 `NO_COLOR` 时开）。退出码与判词不变。
 
 `pi-session` 读 pi 自己的主会话 transcript（`~/.pi/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`）：`message` 条目给正文，本扩展每回合在 `turn_end` 追加的 `dispatch:turn` custom 条目给真正观测到的收据（`paths`、`commands`——有真实退出码才写 `exitCode`）和当回合的并发计数。回放早于这个钩子的历史会话拿不到任何收据：旧会话可以是 `unclaimed` 或 `unverified`，不会是 `verified`。
 
