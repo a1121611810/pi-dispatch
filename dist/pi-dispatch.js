@@ -1510,8 +1510,8 @@ function stripAnsi(text) {
 }
 const VERDICT_MEANING = {
 	verified: "自述的每一条都在收据里找到了",
-	partial: "只通过了一部分核对，原因见计数与备注",
-	unverified: "没有通过收据核对，原因见计数与备注",
+	partial: "只通过了一部分核对",
+	unverified: "核对没有通过",
 	unclaimed: "没有可核对的自述",
 	absent: "没有报告、也没有改动"
 };

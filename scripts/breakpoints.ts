@@ -7805,11 +7805,20 @@ const CASES: Breakpoint[] = [
   {
     feature: "判词卡：横幅对 partial/unverified 只说结论，不替引擎编原因",
     file: "src/bin/verdict-card.ts",
-    from: '  unverified: "没有通过收据核对，原因见计数与备注",',
+    from: '  unverified: "核对没有通过",',
     to: '  unverified: "有自述，但收据不支持",',
     test: "test/verdict-card.test.ts",
     red: "判词卡：横幅不替引擎编原因——零自述的 unverified 与矛盾 partial 都用中性描述",
     why: "零自述的 unverified 横幅写成「有自述」⇒ 横幅和下一行「自述 0 条」自相矛盾",
+  },
+  {
+    feature: "判词卡：中性结论在 48 列横幅里整句显示",
+    file: "src/bin/verdict-card.ts",
+    from: '  unverified: "核对没有通过",',
+    to: '  unverified: "",',
+    test: "test/verdict-card.test.ts",
+    red: "判词卡：中性结论在 48 列横幅里整句显示",
+    why: "横幅结论被清空/放不下 ⇒ 窄终端只剩判词，读者不知道为什么没通过",
   },
 ];
 

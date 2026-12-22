@@ -192,8 +192,8 @@ const VERDICT_MEANING: Record<Deliverable, string> = {
   verified: "自述的每一条都在收据里找到了",
   // partial / unverified 的成因不止一种（矛盾、零自述、截断、空转……）：横幅只说结论，
   // 原因交给下面的逐条计数和引擎备注，不替引擎编故事。
-  partial: "只通过了一部分核对，原因见计数与备注",
-  unverified: "没有通过收据核对，原因见计数与备注",
+  partial: "只通过了一部分核对",
+  unverified: "核对没有通过",
   unclaimed: "没有可核对的自述",
   absent: "没有报告、也没有改动",
 };

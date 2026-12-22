@@ -243,7 +243,7 @@ test("判词卡：横幅不替引擎编原因——零自述的 unverified 与�
   const emptyCard = renderVerdictCard(empty, { color: false, width: 80 });
   assert.match(emptyCard, /自述 0 条/);
   assert.doesNotMatch(emptyCard, /有自述/);
-  assert.match(emptyCard, /没有通过收据核对/);
+  assert.match(emptyCard, /核对没有通过/);
   const contradiction = audit(
     [
       { kind: "tool", name: "write", input: { path: "src/a.ts" } },
@@ -257,6 +257,12 @@ test("判词卡：横幅不替引擎编原因——零自述的 unverified 与�
   assert.doesNotMatch(partialCard, /其余查无收据/);
   assert.match(partialCard, /只通过了一部分核对/);
   assert.match(partialCard, /完成词与失败自述矛盾/);
+});
+test("判词卡：中性结论在 48 列横幅里整句显示", () => {
+  const empty = audit([{ kind: "tool", name: "write", input: { path: "src/a.ts" } }], null);
+  const card = renderVerdictCard(empty, { color: false, width: 48 });
+  assert.match(card, /◆ 判词 UNVERIFIED · 核对没有通过/);
+  for (const row of card.split("\n")) assert.ok(displayWidth(row) <= 48);
 });
 test("判词卡：--theme light 换浅底深字色，关色仍逐字相同", () => {
   const log = claudeLog("已修改 `src/lexer.ts`，`pnpm test` 全部通过。", [
