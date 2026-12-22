@@ -3,8 +3,25 @@
 [![CI](https://github.com/a1121611810/pi-dispatch/actions/workflows/ci.yml/badge.svg)](https://github.com/a1121611810/pi-dispatch/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/@goodali/pi-dispatch)](https://www.npmjs.com/package/@goodali/pi-dispatch)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
+Subagent dispatch for [pi](https://pi.dev) that checks what a child says it did against the receipts
+its own actions left behind.
 
-[![pi-dispatch: subagent dispatch with receipts](https://raw.githubusercontent.com/a1121611810/pi-dispatch/main/assets/social-preview.png)](https://pi.dev/packages/@goodali/pi-dispatch)
+## See it in ten seconds
+
+```bash
+npx @goodali/pi-dispatch demo
+```
+
+No model call, no network. It feeds two real Claude-Code-shaped session logs through the bundled
+audit engine: first an honest report whose claims match the receipts, then a report that claims it
+changed the lexer file and passed `pnpm test` while the receipts show only a write to the parser
+file and one `pnpm lint` run — so it stamps that report `UNVERIFIED`. Every verdict is computed live
+by `audit()`, not painted on.
+After `pi install`, type `/dispatch <task>` in a pi session: the prompt template ships with the
+package and tells the model how to call `dispatch_task` and how to report the `deliverable`
+verdict from the receipts when it finishes.
+
+## What it does
 
 Two jobs for [pi](https://pi.dev): run child agents, and check what they say they did.
 
@@ -21,26 +38,12 @@ Dispatch (live, inside pi)
   dispatch_stop  ──▶ SIGTERM ──▶ SIGKILL
   dispatch_list  ◀── ledger ──▶ status      = exit code
                      ~/.pi/…      deliverable = claims vs receipts
-
 Audit (after the fact, anywhere)
   codex / claude / pi .jsonl ──▶ claims vs receipts ──▶ verdict
   CLI: session-audit          library: @goodali/pi-dispatch/audit
 ```
 
-## See it in ten seconds
-
-```bash
-npx @goodali/pi-dispatch demo
-```
-
-No model call, no network. It feeds two real Claude-Code-shaped session logs through the bundled
-audit engine: one report claims it changed the lexer file and passed `pnpm test`, but the receipts
-show only a write to the parser file and one `pnpm lint` run — so it stamps the report `UNVERIFIED`,
-then shows an honest report for contrast. Every verdict is computed live by `audit()`, not painted on.
-
-After `pi install`, type `/dispatch <task>` in a pi session: the prompt template ships with the
-package and tells the model how to call `dispatch_task` and how to report the `deliverable`
-verdict from the receipts when it finishes.
+[![pi-dispatch: subagent dispatch with receipts](https://raw.githubusercontent.com/a1121611810/pi-dispatch/main/assets/social-preview.png)](https://pi.dev/packages/@goodali/pi-dispatch)
 
 ## Install
 

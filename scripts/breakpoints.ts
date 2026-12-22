@@ -7712,6 +7712,24 @@ const CASES: Breakpoint[] = [
     red: "CLI：判词卡支持 --width 与 --theme light；非法值退 2",
     why: "--width 被忽略 ⇒ 管道里 --card 永远只有 80 列，窄终端/宽屏都排不好",
   },
+  {
+    feature: "demo：UNVERIFIED 样张排在最后，24 行终端最后一屏仍见判词与两条对不上",
+    file: "src/bin/demo.ts",
+    from: '  return which === "both" ? ["honest", "liar"] : [which];',
+    to: '  return which === "both" ? ["liar", "honest"] : [which];',
+    test: "test/demo-cli.test.ts",
+    red: "demo：普通 24 行终端滚到底时，UNVERIFIED 判词和两条对不上仍在最后一屏",
+    why: "谎报样张排在最前 ⇒ 24 行终端滚到底只看到老实判词，最打动人的红判词被滚走",
+  },
+  {
+    feature: "判词卡：窄宽度横幅放不下副标题时只留判词",
+    file: "src/bin/verdict-card.ts",
+    from: "  const headLines = wrapDisplay(displayWidth(headPlain) <= inner ? headPlain : shortHead, inner);",
+    to: "  const headLines = wrapDisplay(headPlain, inner);",
+    test: "test/demo-cli.test.ts",
+    red: "demo：窄宽度下每行都不超过宽度，样张标题与页脚会折行",
+    why: "窄终端仍硬塞整句副标题 ⇒ 把「找到了」劈开，词尾孤零零落在下一行行首",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */

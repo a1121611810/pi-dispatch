@@ -80,12 +80,12 @@ test("demo：--json 输出真实审计结果（走真实 audit）", () => {
   };
   assert.deepEqual(
     parsed.cases.map((c) => c.id),
-    ["liar", "honest"],
+    ["honest", "liar"],
   );
-  assert.equal(parsed.cases[0]?.result.deliverable, "unverified");
-  assert.deepEqual(parsed.cases[0]?.result.mismatch.commands, ["pnpm test"]);
-  assert.match(parsed.cases[0]?.report ?? "", /src\/lexer\.ts/);
-  assert.equal(parsed.cases[1]?.result.deliverable, "verified");
+  assert.equal(parsed.cases[0]?.result.deliverable, "verified");
+  assert.equal(parsed.cases[1]?.result.deliverable, "unverified");
+  assert.deepEqual(parsed.cases[1]?.result.mismatch.commands, ["pnpm test"]);
+  assert.match(parsed.cases[1]?.report ?? "", /src\/lexer\.ts/);
   const honestOnly = JSON.parse(run(["demo", "--json", "--case", "honest"]).stdout) as {
     cases: unknown[];
   };
@@ -117,6 +117,11 @@ test("demo：窄宽度下每行都不超过宽度，样张标题与页脚会折�
     assert.ok(displayWidth(row) <= 48, `宽度 48 溢出（${displayWidth(row)} 列）：${row}`);
   }
   assert.match(text, /— 自述与收据对不上/);
+  assert.match(
+    text,
+    /│ ◆ 判词 VERIFIED {2,}│/,
+    "窄宽度下副标题放不下时横幅只留判词，不把词尾折到下一行",
+  );
   assert.match(text, /本次 demo 全程由 audit\(\) 现场算出/);
   assert.equal(
     text.split("\n").some((line) => line.trimEnd().endsWith("<")),
@@ -129,12 +134,13 @@ test("demo：窄宽度下每行都不超过宽度，样张标题与页脚会折�
     assert.ok(displayWidth(stripAnsi(row)) <= 48, `上色后溢出：${stripAnsi(row)}`);
 });
 
-test("demo：常规终端里两个判词同屏可见（不靠滚动才看到第二个）", () => {
+test("demo：普通 24 行终端滚到底时，UNVERIFIED 判词和两条对不上仍在最后一屏", () => {
   const out = run(["--no-color"]);
   assert.equal(out.status, 0);
   const lines = out.stdout.split("\n");
-  const first = lines.findIndex((line) => line.includes("判词 UNVERIFIED"));
-  const second = lines.findIndex((line) => line.includes("判词 VERIFIED"));
-  assert.ok(first >= 0 && second >= 0, "两个判词都应出现");
-  assert.ok(second < 24, `第二个判词落在第 ${second + 1} 行，24 行终端里看不到`);
+  const tail = lines.slice(-24).join("\n");
+  assert.match(tail, /判词 UNVERIFIED/);
+  assert.match(tail, /✗ 改了 src\/lexer\.ts\s+收据里没有这次写入/);
+  assert.match(tail, /✗ 跑了 pnpm test（声称跑通）\s+收据里没有这条命令/);
+  assert.match(lines.slice(0, 24).join("\n"), /判词 VERIFIED/);
 });

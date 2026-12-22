@@ -3,10 +3,23 @@
 [![CI](https://github.com/a1121611810/pi-dispatch/actions/workflows/ci.yml/badge.svg)](https://github.com/a1121611810/pi-dispatch/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/@goodali/pi-dispatch)](https://www.npmjs.com/package/@goodali/pi-dispatch)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
-
 [English](./README.md) · 简体中文
+给 [pi](https://pi.dev) 做子代理派发，并核对子代理说的话和它自己动作留下的收据。
 
-[![pi-dispatch：带收据的子代理派发](https://raw.githubusercontent.com/a1121611810/pi-dispatch/main/assets/social-preview.png)](https://pi.dev/packages/@goodali/pi-dispatch)
+## 先看一眼（10 秒）
+
+```bash
+npx @goodali/pi-dispatch demo
+```
+
+不调模型、不开网络。它拿两份真实的 Claude Code 形状会话日志，现场过包里的审计引擎：先是一份
+老实交付，自述每条都有收据；再是一份「改了 lexer、说 `pnpm test` 全部通过」的报告，而收据里
+只有对 parser 的写入和一次 `pnpm lint`——于是当场盖下 `UNVERIFIED`。判词由 `audit()` 现场算出，
+不是预制文案。
+装进 pi 之后，直接在会话里敲 `/dispatch <任务>`：提示词模板随包安装，把「怎么调 `dispatch_task`、
+跑完怎么照实转述 `deliverable` 判词」一次讲给模型。
+
+## 它做什么
 
 给 [pi](https://pi.dev) 做两件事：跑子代理，以及核对子代理说的话。
 
@@ -22,24 +35,12 @@
   dispatch_stop  ──▶ SIGTERM ──▶ SIGKILL
   dispatch_list  ◀── 账本 ──▶ status      = 退出码
                      ~/.pi/…    deliverable = 自述 vs 收据
-
 查（事后，任何地方）
   codex / claude / pi 的 .jsonl ──▶ 自述 vs 收据 ──▶ 判词
   命令：session-audit          库：@goodali/pi-dispatch/audit
 ```
 
-## 先看一眼（10 秒）
-
-```bash
-npx @goodali/pi-dispatch demo
-```
-
-不调模型、不开网络。它拿两份真实的 Claude Code 形状会话日志，现场对一份「改了 lexer、说 `pnpm test`
-全部通过」的报告逐条查收据——收据里只有对 parser 的写入和一次 `pnpm lint`，于是当场盖下 `UNVERIFIED`，
-再给一份老实交付做对照。判词由包里的审计引擎现场算出，不是预制文案。
-
-装进 pi 之后，直接在会话里敲 `/dispatch <任务>`：提示词模板随包安装，把「怎么调 `dispatch_task`、
-跑完怎么照实转述 `deliverable` 判词」一次讲给模型。
+[![pi-dispatch：带收据的子代理派发](https://raw.githubusercontent.com/a1121611810/pi-dispatch/main/assets/social-preview.png)](https://pi.dev/packages/@goodali/pi-dispatch)
 
 ## 安装
 

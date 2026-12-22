@@ -133,7 +133,7 @@ export interface DemoOptions {
 
 /** --case 选中的样张，按展示顺序。 */
 function idsOf(which: DemoSelection): DemoId[] {
-  return which === "both" ? ["liar", "honest"] : [which];
+  return which === "both" ? ["honest", "liar"] : [which];
 }
 
 /** demo --json：把样张的真实审计结果原样交出去，给脚本/CI 用。 */

@@ -1573,7 +1573,9 @@ function renderVerdictCard(result, opts) {
 	const framed = (body, width) => `${pad}${paint("│ ", tone, color, theme)}${body}${" ".repeat(Math.max(0, width - displayWidth(stripAnsi(body))))}${paint(" │", tone, color, theme)}`;
 	out.push(`${pad}${paint(`╭${border}╮`, tone, color, theme)}`);
 	const meaning = VERDICT_MEANING[verdict];
-	wrapDisplay(`◆ 判词 ${verdict.toUpperCase()} · ${meaning}`, inner).forEach((line, index) => {
+	const shortHead = `◆ 判词 ${verdict.toUpperCase()}`;
+	const headPlain = `${shortHead} · ${meaning}`;
+	wrapDisplay(displayWidth(headPlain) <= inner ? headPlain : shortHead, inner).forEach((line, index) => {
 		if (index === 0) {
 			const rest = line.slice(`◆ 判词 ${verdict.toUpperCase()}`.length);
 			const styled = `${paint("◆ 判词 ", "muted", color, theme)}${paint(verdict.toUpperCase(), tone, color, theme)}${paint(rest, "boss", color, theme)}`;
@@ -1754,7 +1756,7 @@ function demoCaseOf(id) {
 }
 /** --case 选中的样张，按展示顺序。 */
 function idsOf(which) {
-	return which === "both" ? ["liar", "honest"] : [which];
+	return which === "both" ? ["honest", "liar"] : [which];
 }
 /** demo --json：把样张的真实审计结果原样交出去，给脚本/CI 用。 */
 function demoJson(which = "both") {

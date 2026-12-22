@@ -289,8 +289,9 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
   // 判词横幅：整张卡唯一的大色块。
   out.push(`${pad}${paint(`╭${border}╮`, tone, color, theme)}`);
   const meaning = VERDICT_MEANING[verdict];
-  const headPlain = `◆ 判词 ${verdict.toUpperCase()} · ${meaning}`;
-  const headLines = wrapDisplay(headPlain, inner);
+  const shortHead = `◆ 判词 ${verdict.toUpperCase()}`;
+  const headPlain = `${shortHead} · ${meaning}`;
+  const headLines = wrapDisplay(displayWidth(headPlain) <= inner ? headPlain : shortHead, inner);
   headLines.forEach((line, index) => {
     if (index === 0) {
       const rest = line.slice(`◆ 判词 ${verdict.toUpperCase()}`.length);
