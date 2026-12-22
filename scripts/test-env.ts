@@ -25,6 +25,8 @@ export const INHERITED_DISPATCH_VARS = [
   "PI_DISPATCH_BLACKBOARD_DIR",
   "PI_DISPATCH_BLACKBOARD_ID",
   "PI_DISPATCH_STEER_FILE",
+  "PI_DISPATCH_AST_EDIT",
+  "PI_DISPATCH_WRITE_GATE",
 ] as const;
 
 /** 干净环境：复制一份，删掉继承来的测试上下文与派发深度；其余原样。 */

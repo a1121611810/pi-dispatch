@@ -13,6 +13,18 @@ import {
   whyCoverageOf,
 } from "../audit/verdict-core.ts";
 import { assessmentVacuous } from "../audit/verdict.ts";
+import {
+  acceptanceCheckOf,
+  acceptanceFeedback,
+  acceptanceReportOf,
+  DEFAULT_ACCEPTANCE_MAX_ROUNDS,
+  DEFAULT_VERIFY_TIMEOUT_MS,
+  defaultVerifyRunner,
+  verifyChecksOf,
+  type AcceptanceCheck,
+  type AcceptanceReport,
+  type VerifyRunner,
+} from "./acceptance.ts";
 import { ChildActivityTracker, DEFAULT_STALL_MS, STALL_CHECK_INTERVAL_MS } from "./activity.ts";
 import { BlackboardStore, type BlackboardOwner, type BlackboardRead } from "./blackboard.ts";
 import type { BudgetReceipt } from "./budget-types.ts";
@@ -55,7 +67,7 @@ import { isReportStale, parseSteerLines, planSteer, reconcileSteerReceipts } fro
 import { Storage } from "./storage.ts";
 import { isSafeTaskId } from "./storage/paths.ts";
 import { isPidAlive, processStartMs } from "./storage/probe.ts";
-import type { DispatchInput, HostMode, SteerOutcome } from "./task-types.ts";
+import type { DispatchInput, DoneWhenCheck, HostMode, SteerOutcome } from "./task-types.ts";
 import { isTerminal } from "./task-types.ts";
 import type { ThinkingReceipt } from "./thinking-types.ts";
 import { findThinkingModel, resolveThinkingLevel, type ThinkingModelInfo } from "./thinking.ts";
@@ -135,6 +147,17 @@ export interface EngineDeps {
    * 它是**数据**不是机器读：适配层从 ctx.modelRegistry 摊成纯数据传进来。
    */
   thinkingCatalog?: () => readonly ThinkingModelInfo[];
+  /**
+   * ast_edit 工具的孩子侧开关与上限（config 的 astEdit 段解析后）。
+   * 缺省不开：孩子环境里没有 PI_DISPATCH_AST_EDIT，也不注册这个工具。
+   */
+  astEdit?: { enabled: boolean; maxFiles: number; maxCharsPerFile: number };
+  /** 孩子侧写后语法校验门开关（config writeGate.enabled；缺省关，由适配层按代码默认传）。 */
+  writeGate?: boolean;
+  /** 父方验收返工的最大轮数（config acceptance.maxRounds，默认 1；0 = 只验收不返工）。 */
+  acceptanceMaxRounds?: number;
+  /** 父方验收的 verify 执行器（测试注入假 runner；缺省 /bin/sh 真跑）。 */
+  verifyRunner?: VerifyRunner;
 }
 
 const DEFAULT_STOP_GRACE_MS = 5_000;
@@ -284,27 +307,33 @@ export async function prepareIsolationFor(
   };
 }
 
-/** 深度 + 编号：孩子知道自己 depth 与父任务 id；继承来的黑板 env 一律擦掉（G5）。 */
+/** 深度 + 编号：孩子知道自己 depth 与父任务 id；继承来的黑板/转向/ast_edit env 一律擦掉（G5）。 */
 export function childEnvFor(
   baseEnv: NodeJS.ProcessEnv,
   taskId: string,
   blackboard?: { boardId: string; path: string },
   steerFile?: string,
+  astEdit?: { maxFiles: number; maxCharsPerFile: number },
+  writeGate?: boolean,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...baseEnv,
     PI_DISPATCH_DEPTH: String(Number(baseEnv.PI_DISPATCH_DEPTH ?? 0) + 1),
     PI_DISPATCH_TASK_ID: taskId,
   };
-  // 继承来的黑板/转向 env 一律擦掉：这块会话没开就不该有对应目录
+  // 继承来的黑板/转向/ast_edit env 一律擦掉：这块会话没开就不该有对应目录/开关
   delete env.PI_DISPATCH_BLACKBOARD_DIR;
   delete env.PI_DISPATCH_BLACKBOARD_ID;
   delete env.PI_DISPATCH_STEER_FILE;
+  delete env.PI_DISPATCH_AST_EDIT;
+  delete env.PI_DISPATCH_WRITE_GATE;
   if (blackboard) {
     env.PI_DISPATCH_BLACKBOARD_DIR = blackboard.path;
     env.PI_DISPATCH_BLACKBOARD_ID = blackboard.boardId;
   }
   if (steerFile) env.PI_DISPATCH_STEER_FILE = steerFile;
+  if (astEdit) env.PI_DISPATCH_AST_EDIT = JSON.stringify(astEdit);
+  if (writeGate) env.PI_DISPATCH_WRITE_GATE = "1";
   return env;
 }
 
@@ -401,6 +430,13 @@ export function boardIsActive(
   return ownerIsActive(owner, probes);
 }
 
+/** 一轮孩子尝试的结果（验收返工循环用）。 */
+type AttemptOutcome = {
+  readonly exitCode: number;
+  readonly failure: ReturnType<typeof childFailureOf>;
+  readonly detail: string | undefined;
+};
+
 export class TaskEngine {
   readonly #registry: TaskRegistry;
   readonly #gates: Gate[];
@@ -423,6 +459,14 @@ export class TaskEngine {
   readonly #repoRoot?: string;
   readonly #owner: { pid: number; startMs: number };
   readonly #thinkingCatalog?: () => readonly ThinkingModelInfo[];
+  /** ast_edit 的孩子侧开关与上限（缺省关）。 */
+  readonly #astEdit?: { enabled: boolean; maxFiles: number; maxCharsPerFile: number };
+  /** 孩子侧写后语法校验门开关。 */
+  readonly #writeGate: boolean;
+  /** 父方验收返工最大轮数。 */
+  readonly #acceptanceMaxRounds: number;
+  /** 父方验收的 verify 执行器。 */
+  readonly #verifyRunner: VerifyRunner;
   /** 受理时解析出的思考档位后缀（拼进 --model 的 :<档位>）。key = taskId。 */
   readonly #thinkingSuffixes = new Map<string, string | undefined>();
   /** 受理时读到的 playbook 文本（任务终态即清）。记录里只留回执，文本只为拼 argv。 */
@@ -473,6 +517,10 @@ export class TaskEngine {
     this.#allowScriptsDefault = cfg.allowScriptsDefault;
     this.#hostMode = cfg.hostMode;
     this.#thinkingCatalog = deps.thinkingCatalog;
+    this.#astEdit = deps.astEdit;
+    this.#writeGate = deps.writeGate === true;
+    this.#acceptanceMaxRounds = deps.acceptanceMaxRounds ?? DEFAULT_ACCEPTANCE_MAX_ROUNDS;
+    this.#verifyRunner = deps.verifyRunner ?? defaultVerifyRunner;
     this.#sessionModel = deps.sessionModel;
     this.#childHasExtension = deps.childHasExtension === true;
     this.#now = cfg.now;
@@ -1039,8 +1087,9 @@ export class TaskEngine {
     input: DispatchInput,
     taskId: string,
     worktree: { path: string } | undefined,
+    acceptanceFeedbackText?: string,
   ): ChildHandle {
-    const argv = this.#buildArgv(input, taskId);
+    const argv = this.#buildArgv(input, taskId, acceptanceFeedbackText);
     const env = this.#childEnv(taskId, input);
     const spec: ChildSpec = { argv, env };
     // 隔离时把 cwd 指到 worktree；默认关时 spec 里连 cwd 键都不出现。
@@ -1049,7 +1098,7 @@ export class TaskEngine {
   }
 
   /** 派发意图（core 的语义）→ 宿主拼命令行。 */
-  #buildArgv(input: DispatchInput, taskId: string): string[] {
+  #buildArgv(input: DispatchInput, taskId: string, acceptanceFeedbackText?: string): string[] {
     // 受理时解析好的档位（已按模型目录校验/降级）；没解析过就用调用给的原值。
     const resolved = this.#thinkingSuffixes.get(taskId);
     const thinkingLevel = this.#thinkingSuffixes.has(taskId)
@@ -1068,6 +1117,8 @@ export class TaskEngine {
       blackboard: input.blackboard,
       // 验收标准只在给了非空清单时带键（默认时 request 形状不变）。
       ...(input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {}),
+      // 返工反馈只在返工轮带键（首轮不出现）。
+      ...(acceptanceFeedbackText ? { acceptanceFeedback: acceptanceFeedbackText } : {}),
     };
     return this.#host.buildArgv(request);
   }
@@ -1221,14 +1272,116 @@ export class TaskEngine {
       taskId,
       input.blackboard === true ? board : undefined,
       this.#storage?.steerPath(taskId),
+      this.#astEdit?.enabled === true
+        ? { maxFiles: this.#astEdit.maxFiles, maxCharsPerFile: this.#astEdit.maxCharsPerFile }
+        : undefined,
+      this.#writeGate,
     );
   }
 
   /**
-   * 盯住已经起好的孩子：超时 / 卡住 / 收四样 / 定终态。
+   * 盯住任务直到终态：跑孩子 → 成功且有 verify 时父方实跑验收 → 失败按 maxRounds 自动返工
+   * （同 taskId / 同 worktree / 同 doneWhen，user message 带失败反馈块）→ 定终态。
    * 不返回结果：一次性宿主等的是 #awaitTerminal，最终结果由 #resultFromRecord 现算。
    */
   async #pump(taskId: string, input: DispatchInput, child: ChildHandle): Promise<void> {
+    let rounds = 0;
+    let acceptance: AcceptanceReport | undefined;
+    let currentChild = child;
+    let outcome = await this.#runAttempt(taskId, input, currentChild);
+    for (;;) {
+      const record = this.#registry.get(taskId);
+      // 被叫停 / 已终态 / 失败任务 / 没有带 verify 的 doneWhen：都不进验收返工
+      if (!record || record.status !== "running") break;
+      if (outcome.failure || outcome.exitCode !== 0) break;
+      const checks = verifyChecksOf(input.doneWhen);
+      if (checks.length === 0) break;
+      const results = await this.#runVerifyChecks(record, checks);
+      acceptance = acceptanceReportOf(results, rounds);
+      if (acceptance.passed) break;
+      if (rounds >= this.#acceptanceMaxRounds) break;
+      const next = await this.#spawnReworkChild(taskId, input, acceptanceFeedback(results));
+      if (!next) break;
+      rounds += 1;
+      // 在飞实况落账（与终态 acceptance.rounds 同口径但用途不同：这个给人看面板）
+      await this.#registry.submit({ kind: "attach-rework", id: taskId, rounds });
+      currentChild = next;
+      outcome = await this.#runAttempt(taskId, input, currentChild);
+    }
+    if (acceptance) {
+      await this.#registry.submit({ kind: "attach-acceptance", id: taskId, acceptance });
+    }
+    const result = await this.#registry.submit({
+      kind: "resolve-exit",
+      id: taskId,
+      exitCode: outcome.exitCode,
+      detail: outcome.detail,
+      // 宿主报的错（provider 错误码与消息）：pi 报错时进程仍以 0 退出——
+      // 没有这一项，「孩子没跑起来」会被记成 succeeded + absent（父方分不出来）。
+      ...(outcome.failure ? { failure: outcome.failure } : {}),
+    });
+    // 终态落库后才还座位（先定终态，后还座位——顺序不能反）
+    this.#notifyTerminal(result.record);
+    this.#evictAndPurge("runtime");
+  }
+
+  /** 父方在任务自己的工作目录跑 verify（worktree 隔离就在 worktree，否则项目根）；逐条记退出码与输出尾。 */
+  async #runVerifyChecks(
+    record: TaskRecord,
+    checks: readonly DoneWhenCheck[],
+  ): Promise<AcceptanceCheck[]> {
+    const cwd =
+      record.isolation === "worktree" && record.worktree !== undefined
+        ? record.worktree.path
+        : (this.#repoRoot ?? process.cwd());
+    const results: AcceptanceCheck[] = [];
+    for (const check of checks) {
+      const command = check.verify ?? "";
+      let result;
+      try {
+        result = await this.#verifyRunner(command, { cwd, timeoutMs: DEFAULT_VERIFY_TIMEOUT_MS });
+      } catch (error) {
+        result = {
+          exitCode: -1,
+          output: "",
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+      results.push(acceptanceCheckOf(check, result));
+    }
+    return results;
+  }
+
+  /** 返工：同 taskId / 同 worktree / 同 doneWhen 再起一个孩子；起不来返回 undefined。 */
+  async #spawnReworkChild(
+    taskId: string,
+    input: DispatchInput,
+    feedback: string,
+  ): Promise<ChildHandle | undefined> {
+    if (this.#teardown) return undefined;
+    await this.#acquireLaunchSlot();
+    try {
+      if (this.#teardown) return undefined;
+      const record = this.#registry.get(taskId);
+      if (!record || record.status !== "running") return undefined;
+      const worktree = record.worktree ? { path: record.worktree.path } : undefined;
+      if (input.isolation === "worktree" && worktree === undefined) return undefined;
+      const child = this.#spawnChild(input, taskId, worktree, feedback);
+      this.#children.set(taskId, child);
+      return child;
+    } catch {
+      return undefined;
+    } finally {
+      this.#releaseLaunchSlot();
+    }
+  }
+
+  /** 盯住已起好的一个孩子：超时 / 卡住 / 收四样 / 附报告与产出，返回这次尝试的结果给验收环节。 */
+  async #runAttempt(
+    taskId: string,
+    input: DispatchInput,
+    child: ChildHandle,
+  ): Promise<AttemptOutcome> {
     const timeoutMs =
       typeof input.timeoutMs === "number" && input.timeoutMs > 0 ? input.timeoutMs : undefined;
     const timer = timeoutMs
@@ -1406,18 +1559,7 @@ export class TaskEngine {
     // 若那时还没放，一次性宿主会读到空正文（实测 race）。
     // 只有一次性宿主会读它；长驻模式不存，否则每个任务的正文会永久留在内存。
     if (this.#hostMode === "one-shot") this.#finalTexts.set(taskId, finalText);
-    const result = await this.#registry.submit({
-      kind: "resolve-exit",
-      id: taskId,
-      exitCode,
-      detail: exitDetail(exitCode, stderrTail),
-      // 宿主报的错（provider 错误码与消息）：pi 报错时进程仍以 0 退出——
-      // 没有这一项，「孩子没跑起来」会被记成 succeeded + absent（父方分不出来）。
-      ...(failure ? { failure } : {}),
-    });
-    // 终态落库后才还座位（先定终态，后还座位——顺序不能反）
-    this.#notifyTerminal(result.record);
-    this.#evictAndPurge("runtime");
+    return { exitCode, failure, detail: exitDetail(exitCode, stderrTail) };
   }
 
   #resultFromRecord(
@@ -1467,6 +1609,8 @@ export class TaskEngine {
       verifyPartial: record.verifyPartial,
       // 验收标准的核验报告（一次性宿主拿得到这一份；长驻宿主走终态通知）。
       ...(record.doneWhenChecks ? { doneWhenChecks: record.doneWhenChecks } : {}),
+      // 父方验收的实跑报告（只在有带 verify 的 doneWhen 时带出）。
+      ...(record.acceptance ? { acceptance: record.acceptance } : {}),
       // why 覆盖判定的事实：父方问了几个、孩子答了几条。
       ...(record.whyCoverage ? { whyCoverage: record.whyCoverage } : {}),
       ...(record.whyDupCriteria ? { whyDupCriteria: record.whyDupCriteria } : {}),

@@ -6,9 +6,24 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
 
+import {
+  AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE,
+  AST_EDIT_DEFAULT_MAX_FILES,
+  AST_EDIT_DESCRIPTION,
+  AST_EDIT_ENV,
+  AST_EDIT_PARAMETERS,
+  AST_EDIT_TOOL_NAME,
+  createAstEditSession,
+  type AstEditSession,
+} from "./ast-edit/tool.ts";
 import { sessionReceiptsOf, turnReceiptsOf, type ToolEndFact } from "./audit/session-receipts.ts";
 import { NO_AUDITABLE_SURFACE_NOTE } from "./audit/verdict.ts";
 import { changelogTransformer } from "./changelog.ts";
+import {
+  DEFAULT_ACCEPTANCE_MAX_ROUNDS,
+  checkPassed,
+  type AcceptanceReport,
+} from "./core/acceptance.ts";
 import { BLACKBOARD_READ, BLACKBOARD_WRITE, BlackboardStore } from "./core/blackboard.ts";
 import { cacheWarmingDecision } from "./core/cache-warming.ts";
 import { CHILD_REPORT_TOOL_NAME } from "./core/child-contract.ts";
@@ -50,6 +65,14 @@ import {
   resolvePlaybookCap,
 } from "./playbook/refresh.ts";
 import { attachTuiSurface, currentOwner, runSteerCommand } from "./tui.ts";
+import {
+  DEFAULT_WRITE_GATE_ENABLED,
+  WRITE_GATE_ENV,
+  checkWriteResult,
+  rememberBashCall,
+  rememberWriteCall,
+  type WriteGateState,
+} from "./write-gate/gate.ts";
 
 // pi 适配层：注册工具、装事件、投递通知。
 // 不写任何业务规则——业务规则全在 src/core/。
@@ -348,6 +371,12 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
   } catch {
     // 老版本 pi 不认识这个事件 ⇒ 不炸（不影响派发）
   }
+  // 写后语法校验门：孩子进程（depth>0）且父方开了 config writeGate（env 带开关）才挂。
+  try {
+    if (depth > 0) registerWriteGate(pi);
+  } catch {
+    // 老版本 pi 不认识 tool_call / tool_result 事件 ⇒ 不炸（不影响派发）
+  }
 
   // 注册必须发生在 session_start——factory 阶段 getActiveTools() 是 throw 的桩。
   pi.on("session_start", (_event, ctx) => {
@@ -359,6 +388,7 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
     if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
       registerChildReportTool(pi);
       registerBlackboardTools(pi);
+      registerAstEditTool(pi);
       offSteerInbox?.();
       offSteerInbox = registerSteerInbox(pi, steerCursor);
       return;
@@ -436,6 +466,13 @@ export function startSession(
       ? { archiveTtlDays: engineConfig.archiveTtlDays }
       : {}),
     ...(engineConfig.poolOptions !== undefined ? { poolOptions: engineConfig.poolOptions } : {}),
+    astEdit: {
+      enabled: engineConfig.astEditEnabled === true,
+      maxFiles: engineConfig.astEditMaxFiles ?? AST_EDIT_DEFAULT_MAX_FILES,
+      maxCharsPerFile: engineConfig.astEditMaxCharsPerFile ?? AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE,
+    },
+    writeGate: engineConfig.writeGateEnabled ?? DEFAULT_WRITE_GATE_ENABLED,
+    acceptanceMaxRounds: engineConfig.acceptanceMaxRounds ?? DEFAULT_ACCEPTANCE_MAX_ROUNDS,
     registry: new TaskRegistry(),
     storage,
     hostMode: toHostMode(ctx.mode),
@@ -618,6 +655,8 @@ export function deliver(pi: ExtensionAPI, notifications: NotificationCenter): vo
           n.budgetExhausted ? "｜预算到点（降级交付）" : "",
           // 验收标准的核验结果：只报事实，父方自己决定怎么办。
           n.doneWhenChecks ? doneWhenHint(n.doneWhenChecks) : "",
+          // 父方验收（自己实跑 verify 命令）的结果：过没过、返工几轮。
+          n.acceptance ? acceptanceHint(n.acceptance) : "",
           // why 覆盖：父方问了几个、孩子答了几条；没答的点名第几条。
           n.whyCoverage ? whyCoverageHint(n.whyCoverage) : "",
           // 判据重复：既在 why 又在 doneWhen——只提醒，不拒单。
@@ -773,6 +812,11 @@ const CONFIG_CODE_DEFAULTS: Readonly<Record<string, unknown>> = {
   "playbook.maxChars": DEFAULT_CAP.maxChars,
   "read.maxChars": READ_DEFAULT_MAX_CHARS,
   "read.contextLines": READ_DEFAULT_CONTEXT_LINES,
+  "astEdit.enabled": false,
+  "astEdit.maxFiles": AST_EDIT_DEFAULT_MAX_FILES,
+  "astEdit.maxCharsPerFile": AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE,
+  "writeGate.enabled": DEFAULT_WRITE_GATE_ENABLED,
+  "acceptance.maxRounds": DEFAULT_ACCEPTANCE_MAX_ROUNDS,
 };
 
 /**
@@ -924,6 +968,7 @@ function registerTools(
           playbook: r.playbook,
           ...(r.doneWhen && r.doneWhen.length > 0 ? { doneWhen: r.doneWhen } : {}),
           ...(r.doneWhenChecks ? { doneWhenChecks: r.doneWhenChecks } : {}),
+          ...(r.acceptance ? { acceptance: r.acceptance } : {}),
           ...(r.whyCoverage ? { whyCoverage: r.whyCoverage } : {}),
           ...(r.whyDupCriteria && r.whyDupCriteria.length > 0
             ? { whyDupCriteria: r.whyDupCriteria }
@@ -1235,6 +1280,68 @@ function registerSteerInbox(
     steerShutdownInstalled.add(pi);
   }
   return off;
+}
+
+/** 父方验收的提示（一行）：过没过、几项检查、返工几轮。 */
+export function acceptanceHint(acceptance: AcceptanceReport): string {
+  const failed = acceptance.checks.filter((check) => !checkPassed(check)).length;
+  if (acceptance.passed) {
+    return `｜父方验收 通过（${acceptance.checks.length} 项，返工 ${acceptance.rounds} 轮）`;
+  }
+  return `｜父方验收 未通过（${failed}/${acceptance.checks.length} 项失败，返工 ${acceptance.rounds} 轮）`;
+}
+
+/**
+ * 孩子的写后语法校验门：edit/write 成功后 parse 目标文件，坏语法就回滚并把 tool_result
+ * 改写成错误。只有孩子进程（depth>0）且 env 带开关（父方 config writeGate.enabled）才挂。
+ */
+export function registerWriteGate(pi: ExtensionAPI): void {
+  if (process.env[WRITE_GATE_ENV] !== "1") return;
+  const pending: WriteGateState = new Map();
+  pi.on("tool_call", (event) => {
+    rememberWriteCall(pending, event, process.cwd());
+    rememberBashCall(pending, event, process.cwd());
+  });
+  pi.on("tool_result", (event) => checkWriteResult(pending, event));
+}
+
+/** 孩子的 ast_edit：只有父方在 config 的 astEdit 段开了（env 带开关）才注册。 */
+const astEditSessions = new WeakMap<object, AstEditSession>();
+
+function registerAstEditTool(pi: ExtensionAPI): void {
+  const raw = process.env[AST_EDIT_ENV];
+  if (!raw) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return;
+  const cfg = parsed as Record<string, unknown>;
+  const positiveInt = (value: unknown, fallback: number): number =>
+    typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback;
+  let session = astEditSessions.get(pi);
+  if (!session) {
+    session = createAstEditSession({
+      cwd: process.cwd(),
+      maxFiles: positiveInt(cfg.maxFiles, AST_EDIT_DEFAULT_MAX_FILES),
+      maxCharsPerFile: positiveInt(cfg.maxCharsPerFile, AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE),
+    });
+    astEditSessions.set(pi, session);
+  }
+  const active = session;
+  pi.registerTool({
+    name: AST_EDIT_TOOL_NAME,
+    label: "AST 重写",
+    description: AST_EDIT_DESCRIPTION,
+    parameters: AST_EDIT_PARAMETERS as never,
+    execute: (_id, args) =>
+      Promise.resolve({
+        content: [{ type: "text", text: JSON.stringify(active.execute(args)) }],
+        details: undefined,
+      }),
+  });
 }
 
 /** 孩子的黑板工具：只有开了黑板（env 里有板目录）才注册——默认关时孩子的工具表不变。 */

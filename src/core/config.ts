@@ -21,6 +21,9 @@ export const MAX_PLAYBOOK_ENTRIES = 200;
 export const MAX_PLAYBOOK_CHARS = 20_000;
 export const MAX_READ_CHARS = 1_000_000;
 export const MAX_READ_CONTEXT_LINES = 1_000;
+export const MAX_AST_EDIT_FILES = 10_000;
+export const MAX_AST_EDIT_CHARS_PER_FILE = 2_000_000;
+export const MAX_ACCEPTANCE_ROUNDS = 3;
 
 export const CONFIG_DEFAULTS = {
   pool: DEFAULT_POOL_OPTIONS,
@@ -52,6 +55,20 @@ export interface DispatchConfig {
     readonly maxChars?: number;
     readonly contextLines?: number;
   };
+  /** ast_edit（孩子侧 AST 结构化重写）：默认关，开了才给孩子注册这个工具。 */
+  readonly astEdit?: {
+    readonly enabled?: boolean;
+    readonly maxFiles?: number;
+    readonly maxCharsPerFile?: number;
+  };
+  /** 孩子侧写后语法校验门（edit/write 后 parse，出错回滚）：默认开。 */
+  readonly writeGate?: {
+    readonly enabled?: boolean;
+  };
+  /** 父方验收返工：孩子成功后父方跑 verify 命令；失败自动返工，最多重跑 maxRounds 轮（0..3，默认 1）。 */
+  readonly acceptance?: {
+    readonly maxRounds?: number;
+  };
 }
 
 export interface ResolvedConfig {
@@ -69,6 +86,11 @@ export interface ResolvedConfig {
   readonly playbookMaxChars?: number;
   readonly readMaxChars?: number;
   readonly readContextLines?: number;
+  readonly astEditEnabled?: boolean;
+  readonly astEditMaxFiles?: number;
+  readonly astEditMaxCharsPerFile?: number;
+  readonly writeGateEnabled?: boolean;
+  readonly acceptanceMaxRounds?: number;
 }
 
 export type ConfigError = {
@@ -106,12 +128,18 @@ const BOUNDED_RULES = {
   "playbook.maxChars": { min: 1, max: MAX_PLAYBOOK_CHARS },
   "read.maxChars": { min: 1, max: MAX_READ_CHARS },
   "read.contextLines": { min: 0, max: MAX_READ_CONTEXT_LINES },
+  "astEdit.maxFiles": { min: 1, max: MAX_AST_EDIT_FILES },
+  "astEdit.maxCharsPerFile": { min: 1, max: MAX_AST_EDIT_CHARS_PER_FILE },
+  "acceptance.maxRounds": { min: 0, max: MAX_ACCEPTANCE_ROUNDS },
 } as const;
 
 type BoundedField = keyof typeof BOUNDED_RULES;
 
 const PLAYBOOK_FIELDS = ["maxEntries", "maxChars"] as const;
 const READ_FIELDS = ["maxChars", "contextLines"] as const;
+const AST_EDIT_FIELDS = ["enabled", "maxFiles", "maxCharsPerFile"] as const;
+const WRITE_GATE_FIELDS = ["enabled"] as const;
+const ACCEPTANCE_FIELDS = ["maxRounds"] as const;
 
 function describePath(path: ConfigPath): string {
   return path.file;
@@ -192,6 +220,45 @@ function validateBoundedSection(
   }
 }
 
+/** writeGate 小节：enabled 是布尔。 */
+function validateWriteGateSection(raw: unknown, errors: ConfigError[], path: ConfigPath): void {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    errors.push({
+      field: "writeGate",
+      message: `invalid config writeGate: non-object; expected object; file ${describePath(path)}`,
+    });
+    return;
+  }
+  const value = raw as Record<string, unknown>;
+  validateObject(value, "writeGate", WRITE_GATE_FIELDS, errors, path);
+  if (value.enabled !== undefined) {
+    const error = checkBoolean(value.enabled, "writeGate.enabled", path);
+    if (error !== undefined) errors.push({ field: "writeGate.enabled", message: error });
+  }
+}
+
+/** ast_edit 小节：enabled 是布尔，两个上限是有界整数。 */
+function validateAstEditSection(raw: unknown, errors: ConfigError[], path: ConfigPath): void {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    errors.push({
+      field: "astEdit",
+      message: `invalid config astEdit: non-object; expected object; file ${describePath(path)}`,
+    });
+    return;
+  }
+  const value = raw as Record<string, unknown>;
+  validateObject(value, "astEdit", AST_EDIT_FIELDS, errors, path);
+  if (value.enabled !== undefined) {
+    const error = checkBoolean(value.enabled, "astEdit.enabled", path);
+    if (error !== undefined) errors.push({ field: "astEdit.enabled", message: error });
+  }
+  for (const name of ["maxFiles", "maxCharsPerFile"] as const) {
+    if (value[name] === undefined) continue;
+    const error = checkBounded(value[name], `astEdit.${name}`, path);
+    if (error !== undefined) errors.push({ field: `astEdit.${name}`, message: error });
+  }
+}
+
 function validateUsageBudget(raw: unknown, path: ConfigPath): ConfigError[] {
   const errors: ConfigError[] = [];
   const field = "defaults.usageBudget";
@@ -251,7 +318,13 @@ function validateUsageBudget(raw: unknown, path: ConfigPath): ConfigError[] {
 
 function validate(raw: Record<string, unknown>, path: ConfigPath): ConfigError[] {
   const errors: ConfigError[] = [];
-  validateObject(raw, "", ["version", "engine", "defaults", "playbook", "read"], errors, path);
+  validateObject(
+    raw,
+    "",
+    ["version", "engine", "defaults", "playbook", "read", "astEdit", "writeGate", "acceptance"],
+    errors,
+    path,
+  );
   if (raw.version !== 1) {
     errors.push({
       field: "version",
@@ -382,6 +455,15 @@ function validate(raw: Record<string, unknown>, path: ConfigPath): ConfigError[]
   if (raw.read !== undefined) {
     validateBoundedSection(raw.read, "read", READ_FIELDS, errors, path);
   }
+  if (raw.astEdit !== undefined) {
+    validateAstEditSection(raw.astEdit, errors, path);
+  }
+  if (raw.writeGate !== undefined) {
+    validateWriteGateSection(raw.writeGate, errors, path);
+  }
+  if (raw.acceptance !== undefined) {
+    validateBoundedSection(raw.acceptance, "acceptance", ACCEPTANCE_FIELDS, errors, path);
+  }
   return errors;
 }
 
@@ -415,12 +497,27 @@ export function mergeConfigs(
     globalConfig.read !== undefined || projectConfig.read !== undefined
       ? { ...globalConfig.read, ...projectConfig.read }
       : undefined;
+  const astEdit =
+    globalConfig.astEdit !== undefined || projectConfig.astEdit !== undefined
+      ? { ...globalConfig.astEdit, ...projectConfig.astEdit }
+      : undefined;
+  const writeGate =
+    globalConfig.writeGate !== undefined || projectConfig.writeGate !== undefined
+      ? { ...globalConfig.writeGate, ...projectConfig.writeGate }
+      : undefined;
+  const acceptance =
+    globalConfig.acceptance !== undefined || projectConfig.acceptance !== undefined
+      ? { ...globalConfig.acceptance, ...projectConfig.acceptance }
+      : undefined;
   return {
     version: 1,
     ...(engine !== undefined ? { engine } : {}),
     ...(defaults !== undefined ? { defaults } : {}),
     ...(playbook !== undefined ? { playbook } : {}),
     ...(read !== undefined ? { read } : {}),
+    ...(astEdit !== undefined ? { astEdit } : {}),
+    ...(writeGate !== undefined ? { writeGate } : {}),
+    ...(acceptance !== undefined ? { acceptance } : {}),
   };
 }
 
@@ -458,6 +555,17 @@ export function resolveConfig(config: DispatchConfig | undefined): ResolvedConfi
     ...(config.read?.maxChars !== undefined ? { readMaxChars: config.read.maxChars } : {}),
     ...(config.read?.contextLines !== undefined
       ? { readContextLines: config.read.contextLines }
+      : {}),
+    ...(config.astEdit?.enabled !== undefined ? { astEditEnabled: config.astEdit.enabled } : {}),
+    ...(config.astEdit?.maxFiles !== undefined ? { astEditMaxFiles: config.astEdit.maxFiles } : {}),
+    ...(config.astEdit?.maxCharsPerFile !== undefined
+      ? { astEditMaxCharsPerFile: config.astEdit.maxCharsPerFile }
+      : {}),
+    ...(config.writeGate?.enabled !== undefined
+      ? { writeGateEnabled: config.writeGate.enabled }
+      : {}),
+    ...(config.acceptance?.maxRounds !== undefined
+      ? { acceptanceMaxRounds: config.acceptance.maxRounds }
       : {}),
   };
 }

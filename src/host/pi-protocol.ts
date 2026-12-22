@@ -90,10 +90,11 @@ export const CHILD_REPORT_SCHEMA = {
 export const READ_ONLY_TOOLS: readonly string[] = ["read", "grep", "find", "ls"];
 
 /**
- * 会改文件的工具（pi 内置只有这两个）。收据只认白名单——
+ * 会改文件的工具（pi 内置的 edit / write + 本扩展给孩子装的 ast_edit）。收据只认白名单——
  * 黑名单会把「任何带 path 参数的调用」都当改文件，`child_report` 多传个 path 就能伪造收据。
+ * 名单里的每个工具都必须在 PATH_ARGS_OF 有路径参数落点（scripts/ast-tools-gate.ts 判）。
  */
-export const WRITE_TOOLS: readonly string[] = ["edit", "write"];
+export const WRITE_TOOLS: readonly string[] = ["edit", "write", "ast_edit"];
 
 export interface BuildArgvOptions {
   task: string;
@@ -114,6 +115,8 @@ export interface BuildArgvOptions {
   playbook?: string;
   /** 验收标准（逐条判据 + 可选的验证命令）。给了就在 user message 里加验收标准块。 */
   doneWhen?: readonly DoneWhenCheck[];
+  /** 父方验收失败反馈（返工轮）。给了就在 user message 里加失败反馈块。 */
+  acceptanceFeedback?: string;
   /** 会话当前模型（调用没给时的回落）。 */
   sessionModel?: string;
   /** pi 版本——--no-mcp 只在 1.1.0 之后有。 */
@@ -204,6 +207,8 @@ export function buildPiArgv(options: BuildArgvOptions): string[] {
  * 只读档位的工具名单；非 strict 不收窄——收窄会把 bash/edit/write 全砍掉。
  * allowScripts 时读集里必须含 codemode，否则「能力进来了也调不到」
  * （实测：--tools 白名单会砍掉没列进去的扩展工具）。
+ * ast_edit 也列在白名单里：strict 档的 --tools 会把它砍掉（没开 astEdit 时孩子没注册
+ * 这个工具，列个不存在的名字不激活任何东西）。
  * 黑板是唯一的例外：strict 档也放行黑板那两个工具——只读子代理要能跟兄弟交换信息。
  */
 function strictToolsArgv(options: BuildArgvOptions): string[] {
@@ -211,6 +216,7 @@ function strictToolsArgv(options: BuildArgvOptions): string[] {
   const tools = [
     ...READ_ONLY_TOOLS,
     CHILD_REPORT_TOOL_NAME,
+    "ast_edit",
     ...(options.allowScripts ? ["codemode"] : []),
     ...(options.blackboard ? [BLACKBOARD_READ, BLACKBOARD_WRITE] : []),
   ];
@@ -263,7 +269,7 @@ interface StreamAcc {
    * 失败的调用不算「碰过」——不然 5 次全失败的 edit、跑挂的 `pnpm test` 都能凑出自述对上。
    * end 事件带 toolCallId 但不带 args，所以收据只能在 start 时暂存、end 时再定去留。
    */
-  pendingWrites: Map<string, { path?: string; command?: string }>;
+  pendingWrites: Map<string, { paths?: string[]; command?: string }>;
   /**
    * 已发起但还没收到 end 的**工具调用**（黑板类）：toolCallId → 工具名 + 参数。
    * 与 pendingWrites 同一套「start 暂存、end 定去留」——失败的调用不产收据。
@@ -364,17 +370,35 @@ export function declaredToolNames(sections: unknown): string[] {
  * 这是一次写类工具调用要记的路径（读类工具与 bash 不给路径）。
  * 读类工具（read/grep/find/ls）不算——读过不等于改过，否则「自述改了 N 个文件」
  * 只要把那 N 个文件读一遍就能对上（实测可洗白）。
+ * 白名单而不是黑名单：黑名单只排读类工具，于是**任何**带 `path` 参数的工具调用成功
+ * 都会被当成「改过文件」——`child_report` 多传一个 `path` 就能凭空造一条收据换到
+ * 「已核对」（实测可达）。每个写类工具的路径参数形状钉在 PATH_ARGS_OF（与 WRITE_TOOLS 对齐）。
+ * `sed -i` 这类 bash 副作用没有 args.path，进不了路径收据——重定向收据只认
+ * `>` / `>>` / `tee`，`sed -i` 本身仍是已知盲区。
  */
-function writablePath(toolName: string, args: { path?: unknown } | undefined): string | undefined {
-  // 白名单而不是黑名单。黑名单只排读类工具，于是**任何**带 `path` 参数的工具调用成功
-  // 都会被当成「改过文件」——`child_report` 多传一个 `path` 就能凭空造一条收据换到
-  // 「已核对」（实测可达）。pi 内置的写类工具只有 edit / write。
-  // `sed -i` 这类 bash 副作用没有 args.path，进不了路径收据——重定向收据只认
-  // `>` / `>>` / `tee`，`sed -i` 本身仍是已知盲区。
-  if (!WRITE_TOOLS.includes(toolName)) return undefined;
-  const path = args?.path;
-  if (typeof path !== "string" || !path) return undefined;
-  return path;
+const PATH_ARGS_OF: Record<string, (args: { path?: unknown; paths?: unknown }) => string[]> = {
+  edit: (args) => singlePath(args.path),
+  write: (args) => singlePath(args.path),
+  ast_edit: (args) => pathList(args.paths),
+};
+
+function singlePath(value: unknown): string[] {
+  return typeof value === "string" && value !== "" ? [value] : [];
+}
+
+function pathList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string" && item !== "");
+}
+
+function writablePaths(
+  toolName: string,
+  args: { path?: unknown; paths?: unknown } | undefined,
+): string[] {
+  if (!WRITE_TOOLS.includes(toolName)) return [];
+  const extract = PATH_ARGS_OF[toolName];
+  if (extract === undefined) return [];
+  return extract(args ?? {});
 }
 
 /**
@@ -466,18 +490,18 @@ function takeToolEvent(event: StreamEvent, acc: StreamAcc): void {
     const name = typeof event.toolName === "string" ? event.toolName : "unknown";
     acc.tools[name] = (acc.tools[name] ?? 0) + 1;
     const callId = typeof event.toolCallId === "string" ? event.toolCallId : undefined;
-    const path = writablePath(name, event.args);
+    const paths = writablePaths(name, event.args);
     const command = commandOf(name, event.args);
     // 没有 toolCallId 就配不上 end，不知道这次调用成没成 ⇒ 不落账；
     // 但要记下「这一维有东西没核到」，否则收据凭空变少、判词会把诚实孩子判成没支撑。
     if (callId === undefined) {
-      if (path !== undefined) acc.lostPath = true;
+      if (paths.length > 0) acc.lostPath = true;
       if (command !== undefined) acc.lostCommand = true;
       if (isToolReceiptTool(name)) acc.lostToolCall = true;
     }
-    if (callId !== undefined && (path !== undefined || command !== undefined)) {
+    if (callId !== undefined && (paths.length > 0 || command !== undefined)) {
       acc.pendingWrites.set(callId, {
-        ...(path !== undefined ? { path } : {}),
+        ...(paths.length > 0 ? { paths } : {}),
         ...(command !== undefined ? { command } : {}),
       });
     }
@@ -507,9 +531,10 @@ function takeToolEvent(event: StreamEvent, acc: StreamAcc): void {
     // 路径：只有**已知跑通**才算改到东西。
     // 结局未知（既没退出码也没 isError）不是成功——但也不能当失败：那一维的证据是缺的，
     // 记 lostPath ⇒ 判词按「没法对质」放行，而不是误判「对不上」冤枉诚实孩子。
-    if (pending.path !== undefined) {
-      if (outcome.outcome === "ok") recordPath(pending.path, acc);
-      else if (outcome.outcome === "unknown") acc.lostPath = true;
+    if (pending.paths !== undefined) {
+      if (outcome.outcome === "ok") {
+        for (const path of pending.paths) recordPath(path, acc);
+      } else if (outcome.outcome === "unknown") acc.lostPath = true;
     }
     // 命令：跑过就是跑过——失败也记账，但要带上结局。
     // 整条丢掉的话，诚实报告「我跑了 pnpm test，它 exit 1」的孩子会被判成谎报；
@@ -749,7 +774,7 @@ function finishAcc(acc: StreamAcc): ParsedChildStream {
   let danglingCommand = false;
   let danglingToolCall = false;
   for (const pending of acc.pendingWrites.values()) {
-    if (pending.path !== undefined) danglingPath = true;
+    if (pending.paths !== undefined) danglingPath = true;
     if (pending.command !== undefined) danglingCommand = true;
   }
   // 工具调用（黑板类）：有 start 没 end ⇒ 结局不可知 ⇒ 那一维证据不全。

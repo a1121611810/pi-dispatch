@@ -270,6 +270,9 @@ Two optional JSON files, read once per session:
   },
   "playbook": { "maxEntries": 20, "maxChars": 2000 },
   "read": { "maxChars": 8192, "contextLines": 20 },
+  "astEdit": { "enabled": false, "maxFiles": 1000, "maxCharsPerFile": 200000 },
+  "writeGate": { "enabled": true },
+  "acceptance": { "maxRounds": 1 },
   "defaults": {
     "readOnly": "strict",
     "projectContext": "none",
@@ -280,12 +283,21 @@ Two optional JSON files, read once per session:
 }
 ```
 
-Every field is optional. `engine`, `playbook`, and `read` hold the code defaults. `defaults` has
-none: those values are examples — a dispatch picks one up only when the field is set, and the parent's
-own parameter still wins. Unknown fields and out-of-range values are rejected — a broken config fails
-closed instead of quietly falling back to the defaults. The hard limits live in code:
+Every field is optional. `engine`, `playbook`, `read`, `astEdit`, `writeGate`, and `acceptance` hold
+code defaults (`astEdit.enabled` is false by default, `writeGate.enabled` is true, `acceptance.maxRounds`
+is 1). `defaults` has none: those values are examples — a dispatch picks one up only when the field is set,
+and the parent's own parameter still wins. Unknown fields and out-of-range values are rejected — a broken
+config fails closed instead of quietly falling back to the defaults. The hard limits live in code:
 `playbook.maxEntries` ≤ 200, `playbook.maxChars` ≤ 20000, `read.maxChars` ≤ 1000000,
-`read.contextLines` ≤ 1000.
+`read.contextLines` ≤ 1000, `astEdit.maxFiles` ≤ 10000, `astEdit.maxCharsPerFile` ≤ 2000000, and
+`acceptance.maxRounds` is in 0..3.
+
+- `astEdit` (`enabled`, `maxFiles` default 1000, `maxCharsPerFile` default 200000) controls the child-only
+  `ast_edit` tool. Default off: children only get `ast_edit` when `astEdit.enabled` is true.
+- `writeGate` (`enabled`, default true) is the child-side post-write syntax gate. On by default for children;
+  set `writeGate.enabled` to false to turn it off. It is passed to children over the environment (no new argv flags).
+- `acceptance.maxRounds` (default 1, range 0..3) caps how many times the parent reworks a child automatically after
+  parent-run verification fails. `0` verifies without reworking.
 
 `dispatch_config` is read-only: it reports every resolved field, where the value came from (global /
 project / code default), and any config errors. A broken config still registers the tool — that is how
@@ -363,8 +375,63 @@ the evidence. The terminal notification then reports, per criterion: the command
 receipts were truncated (`unknown`). A criterion without a `verify` command is reported as
 `manual` — a machine cannot check it, the parent decides.
 
-This reports facts. It does not decide pass or fail, does not re-run anything, and does not send
-the work back: what to do about a missed criterion is the parent's call.
+The receipt comparison reports facts. It does not decide pass or fail and does not re-run anything — what
+to do about a missed criterion is still the parent's call.
+
+**Parent verification and automatic rework.** Separately from the receipt check, if the child finishes
+successfully and at least one `doneWhen` entry has a `verify` command, the parent engine itself runs those
+commands (in a shell, no model tokens spent) in the task's own working directory (the worktree for isolated
+dispatches, otherwise the project root), recording each exit code and the tail of its output (at most 2,000
+characters). The result is stored as `acceptance` (`{ passed, rounds, checks }`) on the record and in the
+terminal notification and `dispatch_list`, and the notification says whether parent verification passed.
+
+If any `verify` command fails (non-zero exit code, timeout, or cannot be started), the engine starts another
+child for the same task, in the same worktree and with the same `doneWhen`, with a
+`<pi-dispatch-acceptance-feedback>` block in its user message naming the failed commands, their exit codes,
+and their output tails. The number of rework rounds is capped by `acceptance.maxRounds` (default 1;
+`0` runs verification without reworking, allowed range 0–3). When every command passes, `acceptance.passed`
+is `true` and the original terminal semantics are unchanged (`status` is `succeeded`, `doneWhenChecks` kept).
+When the rounds run out and checks still fail, `acceptance.passed` is `false` and the task stops at its terminal
+state (a child that exited 0 keeps `status` `succeeded` — acceptance is a separate fact, not a status override).
+Criteria without `verify`, tasks without `doneWhen`, and failed children never trigger verification or rework.
+
+## Child code tools (`ast_edit`) and the write gate
+
+**Write gate (on by default for children).** In child processes (`depth > 0`) with `writeGate.enabled`, the
+extension hooks pi's `tool_call` and `tool_result` events. For `edit` and `write`, it records the target
+file's content before the call and, after a successful result, parses the file back with ast-grep for its
+extension: if the tree has syntax `ERROR` nodes, it rolls the file back (deleting it if it did not exist before)
+and replaces the tool result with an `isError` message asking the child to re-read and retry. For `bash`, it
+takes a snapshot of code files in the working directory before the call (supported source extensions only;
+hidden directories plus `node_modules` and `dist` are skipped; at most 512 KiB per file and 2,000 files — over-limit
+files are skipped and the snapshot records `truncated`), then rescans after a successful result and checks
+only new or changed code files. Syntax-broken files are rolled back to their snapshot content (newly created
+ones are deleted) and the result becomes an error asking the child to use `edit`. Unchanged files are not
+parsed, deleted files are not restored (deletion is not a syntax error), and unsupported extensions such as
+`.md` and `.json` are skipped. `ast_edit` has its own post-rewrite parse check.
+
+**ast_edit (off by default).** When `astEdit.enabled` is true, children get `ast_edit` for AST-structured
+rewrites via ast-grep. It is a two-stage tool:
+
+1. **Preview (nothing written to disk).** Pass `ops` (a list of `{ pat, out }` patterns using ast-grep syntax and
+   `$X` metavariables; `out` uses matched text for each `$X`, and an empty `out` deletes the node) and `paths`
+   (files, directories, or globs inside the working directory — paths outside it are rejected and directory/glob
+   expansion respects `.gitignore`). By default the response is a compact summary with `{ path, replaced, samples }`
+   per file (1–2 single-line before/after samples, each line capped at about 160 characters) and a total sample
+   budget; when the budget omits samples it sets `samplesTruncated`. Pass `diff: true` to also get line-level diffs
+   (changed lines ±1 line of context; capped at 2,000 characters per file and 16,000 characters total, marked
+   `…truncated` when cut).
+2. **Apply.** Call `ast_edit` again with `resolve` (a short reason string). Before writing, the tool re-runs the same
+   rewrites and compares `replaced` counts per file; if they changed it refuses with `stalePreview` and writes
+   nothing. A successful `resolve` returns `{ ok, phase: "applied", resolve, writtenCount, replaced }`.
+
+Overlapping edit ranges (`ambiguous`), patterns that do not compile (`pattern-invalid`), and rewrites that
+fail to parse afterwards (`parse-error`) are rejected before anything is written. Identity rewrites count in
+`replaced`. The rewrites work on JavaScript/TypeScript/TSX and other languages `@ast-grep/napi` supports by extension.
+
+**TUI in-flight rework counter.** In `tui` mode, a task that is currently reworking shows a compact `返工第N轮`
+(round N) hint on its in-flight widget line (`reworkRounds` on the record); first-run tasks, queued tasks, and
+terminal tasks show no hint, and once terminal it shows up as `acceptance.rounds` instead.
 
 ## Usage budget (`usageBudget`)
 

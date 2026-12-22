@@ -5,6 +5,19 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+### 未发布
+
+#### 新增
+
+- 孩子侧 `ast_edit` 工具（基于 `@ast-grep/napi` 的 AST 结构化重写）。只有 `astEdit.enabled` 为 true（默认 false）时才在孩子进程里注册，开关与上限经环境变量从配置传给孩子。pattern 用 ast-grep 语法与 `$X` 元变量（用命中节点文本代入），`out` 为空串表示删除节点。两阶段执行：第一次调用只预览、不落盘（每文件摘要带 1–2 条单行前后对照示例，单行截长与总量都有预算；传 `diff: true` 才给有单文件与总量上限的行级 diff），第二次带 `resolve` 才写盘——写前重跑同一批改写并逐文件比对 `replaced` 计数，不一致报 `stalePreview` 拒绝。区间重叠（`ambiguous`）、非法 pattern（`pattern-invalid`）与写后解析失败（`parse-error`）都会在写盘前拒绝；目标解析遵循 `.gitignore`、拒绝越出工作目录的路径，并有 `maxFiles` 上限。`ast_edit` 调用也产路径收据，并留在 `strict` 只读档的 `--tools` 白名单里。
+- 孩子侧写后语法校验门（`writeGate.enabled`，默认 true），只对 `depth > 0` 的孩子挂载，开关经环境变量传递：对 `edit` 与 `write`，调用前记下原内容、成功返回后 parse 写出文件，ast-grep 报语法错误时回滚（新建的文件删掉）并把结果改成 `isError`。对 `bash`，命令前快照代码文件（跳过隐藏目录、`node_modules` 与 `dist`，带单文件大小与文件数上限并在快照里记 `truncated`），成功返回后重扫，把新写或改动的坏语法文件回滚，未变化的文件和删除不动。发生回滚都把结果改写成带说明的 `isError`。
+- 父方验收与自动返工：孩子以退出码 0 结束后，若 `doneWhen` 至少有一条带 `verify` 命令，引擎自己用 shell（不花模型 token）在任务工作目录（隔离时是 worktree，否则项目根）逐条实跑，把退出码与截尾输出写成 `acceptance`（`{ passed, rounds, checks }`）记在记录、结果、列表与终态通知里。失败就针对同一单、同一 worktree、同一 `doneWhen` 再起一个孩子，user message 带失败反馈块；返工上限由配置 `acceptance.maxRounds` 控制（默认 1，范围 0..3；`0` 表示只验收不返工）。
+- TUI 在飞面板在返工轮进行中时给正在跑的任务加简短提示 `返工第N轮`（取自记录的 `reworkRounds`）；终态的 `acceptance.rounds` 字段口径不变。
+
+#### 变更
+
+- `doneWhen` 不再只是收据比对：基于命令收据的 `doneWhenChecks` 报告保持原样、仍然只报事实，但在成功且有 `verify` 命令的任务上，父方会额外实跑验收并可能自动返工（见上）。没有 `verify` 命令的判据、没有 `doneWhen` 的任务和失败的孩子不受影响。
+
 ## [0.10.0] - 2026-12-21
 
 ### 新增

@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { blankComments, listSrcFiles } from "./helpers/import-graph.ts";
+import { blankComments, buildGraph, listSrcFiles } from "./helpers/import-graph.ts";
 
 const repoRoot = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 
@@ -80,4 +80,15 @@ test("引擎只跟宿主端口打交道（不直接碰 pi 的适配层）", () =
     /\bbuildPiArgv\b|\bcreateStreamParser\b|\bparseChildStream\b|\bsupportsNoMcp\b/,
     "引擎不许直接调用 pi 的适配层函数——它只该说「派这个孩子」",
   );
+});
+
+test("core 不 import 宿主工具面 src/ast-edit/（工具面是宿主层，core 只收数据）", () => {
+  const graph = buildGraph(repoRoot);
+  const offenders = graph.edges.filter(
+    (edge) =>
+      edge.from.startsWith("src/core/") &&
+      edge.to !== undefined &&
+      edge.to.startsWith("src/ast-edit/"),
+  );
+  assert.deepEqual(offenders, [], "src/core/ 不许 import src/ast-edit/");
 });

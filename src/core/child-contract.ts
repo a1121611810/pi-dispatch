@@ -92,6 +92,8 @@ export function buildUserMessage(options: {
   isolation?: Isolation;
   playbook?: string;
   doneWhen?: readonly DoneWhenCheck[];
+  /** 父方验收失败反馈（返工轮）：哪条命令失败 + 输出尾；首轮不传。 */
+  acceptanceFeedback?: string;
 }): string {
   return [
     options.playbook
@@ -103,6 +105,9 @@ export function buildUserMessage(options: {
       : "",
     options.doneWhen && options.doneWhen.length > 0
       ? `<pi-dispatch-done-when>\n${DONE_WHEN_BLOCK_HEADER}\n${options.doneWhen.map((check) => `- ${escapeXmlText(doneWhenLine(check))}`).join("\n")}\n</pi-dispatch-done-when>`
+      : "",
+    options.acceptanceFeedback
+      ? `<pi-dispatch-acceptance-feedback>\n父方验收未通过（上一轮）：下面这些 verify 命令失败，请修复后重新交付。\n${escapeXmlText(options.acceptanceFeedback)}\n</pi-dispatch-acceptance-feedback>`
       : "",
     options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : "",
   ]

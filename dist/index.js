@@ -1,12 +1,779 @@
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as nodePath from "node:path";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { VERSION } from "@earendil-works/pi-coding-agent";
+import { Lang, parse } from "@ast-grep/napi";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:os";
 import { createGunzip, gunzipSync, gzipSync } from "node:zlib";
+// src/ast-edit/paths.ts
+const EXT_LANGS = {
+	".ts": Lang.TypeScript,
+	".mts": Lang.TypeScript,
+	".cts": Lang.TypeScript,
+	".tsx": Lang.Tsx,
+	".js": Lang.JavaScript,
+	".mjs": Lang.JavaScript,
+	".cjs": Lang.JavaScript,
+	".jsx": Lang.JavaScript,
+	".css": Lang.Css,
+	".html": Lang.Html,
+	".htm": Lang.Html
+};
+/** 扩展名 → ast-grep 语言；不认识的返回 undefined。 */
+function langOfPath(path) {
+	const dot = path.lastIndexOf(".");
+	if (dot < 0) return void 0;
+	return EXT_LANGS[path.slice(dot).toLowerCase()];
+}
+const GLOB_META = /[*?{}[\]]/;
+/** 这段路径像不像 glob（带通配符）。 */
+function isGlob(pattern) {
+	return GLOB_META.test(pattern);
+}
+/** 一行 .gitignore → 规则；注释与空行返回 undefined。 */
+function parseIgnoreLine(line, base) {
+	let text = line.replace(/\r$/, "").trim();
+	if (text === "" || text.startsWith("#")) return void 0;
+	let negate = false;
+	if (text.startsWith("!")) {
+		negate = true;
+		text = text.slice(1);
+	}
+	let dirOnly = false;
+	if (text.endsWith("/")) {
+		dirOnly = true;
+		text = text.slice(0, -1);
+	}
+	let anchored = false;
+	if (text.startsWith("/")) {
+		anchored = true;
+		text = text.slice(1);
+	} else if (text.includes("/")) anchored = true;
+	if (text === "") return void 0;
+	const pattern = anchored ? text : `**/${text}`;
+	return {
+		base,
+		negate,
+		dirOnly,
+		pattern
+	};
+}
+/** 读一个目录的 .gitignore 并追加规则。 */
+function loadIgnoreFile(dirAbs, base, rules) {
+	const file = resolve(dirAbs, ".gitignore");
+	if (!existsSync(file)) return;
+	let text = "";
+	try {
+		text = readFileSync(file, "utf8");
+	} catch {
+		return;
+	}
+	for (const line of text.split("\n")) {
+		const rule = parseIgnoreLine(line, base);
+		if (rule) rules.push(rule);
+	}
+}
+/** 路径（相对 cwd，posix）在现有规则下是否被忽略；后匹配的规则覆盖先匹配的（取反生效）。 */
+function isIgnored(relPath, isDir, rules) {
+	let ignored = false;
+	for (const rule of rules) {
+		if (rule.base !== "") {
+			if (!relPath.startsWith(`${rule.base}/`)) continue;
+		}
+		if (matchesRule(rule.base === "" ? relPath : relPath.slice(rule.base.length + 1), isDir, rule)) ignored = !rule.negate;
+	}
+	return ignored;
+}
+function matchesRule(local, isDir, rule) {
+	if (rule.dirOnly) {
+		const parts = local.split("/");
+		const limit = isDir ? parts.length : parts.length - 1;
+		return parts.slice(0, limit).some((_, index) => matchesGlob(parts.slice(0, index + 1).join("/"), rule.pattern));
+	}
+	return matchesGlob(local, rule.pattern);
+}
+const MAX_SCAN_ENTRIES = 1e5;
+/** 手走目录：应用 .gitignore，跳过 .git 与符号链接；条目数撞上限就报错。 */
+function walkFiles(root, maxEntries = MAX_SCAN_ENTRIES) {
+	const files = [];
+	const rules = [];
+	let visited = 0;
+	const walk = (dirAbs, base) => {
+		loadIgnoreFile(dirAbs, base, rules);
+		let entries;
+		try {
+			entries = readdirSync(dirAbs, { withFileTypes: true });
+		} catch {
+			return true;
+		}
+		for (const entry of entries) {
+			visited += 1;
+			if (visited > maxEntries) return false;
+			if (entry.name === ".git") continue;
+			if (entry.isSymbolicLink()) continue;
+			const rel = base === "" ? entry.name : `${base}/${entry.name}`;
+			if (entry.isDirectory()) {
+				if (isIgnored(rel, true, rules)) continue;
+				if (!walk(resolve(dirAbs, entry.name), rel)) return false;
+			} else if (entry.isFile()) {
+				if (isIgnored(rel, false, rules)) continue;
+				files.push(rel);
+			}
+		}
+		return true;
+	};
+	if (!walk(root, "")) return {
+		ok: false,
+		message: `目录扫描超过上限 ${maxEntries} 个条目`
+	};
+	return {
+		ok: true,
+		files: files.sort()
+	};
+}
+/** git 仓库里的文件清单（gitignore 感知由 git 自己判）；不是 git 仓库返回 undefined。 */
+function gitFiles(root) {
+	let out = "";
+	try {
+		out = execFileSync("git", [
+			"ls-files",
+			"--cached",
+			"--others",
+			"--exclude-standard",
+			"-z"
+		], {
+			cwd: root,
+			encoding: "utf8",
+			stdio: [
+				"ignore",
+				"pipe",
+				"ignore"
+			],
+			maxBuffer: Number.MAX_SAFE_INTEGER
+		});
+	} catch {
+		return;
+	}
+	return out.split("\0").filter((name) => name !== "");
+}
+/**
+* 把 paths 参数解析成去重排序的文件清单（cwd 相对、posix 分隔）。
+* 文件直给按原样收；目录与 glob 展开时只收支持的语言文件（gitignore 忽略掉的不算）。
+*/
+function resolveTargets(cwd, patterns, maxFiles, maxScanEntries = MAX_SCAN_ENTRIES) {
+	const root = resolve(cwd);
+	const seen = /* @__PURE__ */ new Set();
+	let universe;
+	let universeError;
+	const listUniverse = () => {
+		if (universe !== void 0) return universe;
+		const git = gitFiles(root);
+		if (git !== void 0) {
+			if (git.length > maxScanEntries) {
+				universeError = `目录扫描超过上限 ${maxScanEntries} 个条目`;
+				universe = [];
+				return universe;
+			}
+			universe = git.filter((rel) => {
+				try {
+					return lstatSync(resolve(root, rel)).isFile();
+				} catch {
+					return false;
+				}
+			});
+			return universe;
+		}
+		const walked = walkFiles(root, maxScanEntries);
+		if (!walked.ok) {
+			universeError = walked.message;
+			universe = [];
+			return universe;
+		}
+		universe = walked.files;
+		return universe;
+	};
+	for (const raw of patterns) {
+		const pattern = raw.trim();
+		if (pattern === "") return {
+			ok: false,
+			reason: "not-found",
+			message: "空路径"
+		};
+		const abs = resolve(root, pattern);
+		const rel = relative(root, abs);
+		if (rel.startsWith("..") || isAbsolute(rel)) return {
+			ok: false,
+			reason: "outside-cwd",
+			message: `路径在 cwd 之外：${raw}`
+		};
+		const relPosix = rel.split(sep).join("/");
+		if (isGlob(pattern)) {
+			const all = listUniverse();
+			if (universeError !== void 0) return {
+				ok: false,
+				reason: "scan-limit",
+				message: universeError
+			};
+			const matched = all.filter((file) => matchesGlob(file, relPosix) && langOfPath(file) !== void 0);
+			if (matched.length === 0) return {
+				ok: false,
+				reason: "not-found",
+				message: `glob 没有命中支持的文件：${raw}`
+			};
+			for (const file of matched) seen.add(file);
+			continue;
+		}
+		if (!existsSync(abs)) return {
+			ok: false,
+			reason: "not-found",
+			message: `路径不存在：${raw}`
+		};
+		const info = statSync(abs);
+		if (info.isDirectory()) {
+			const all = listUniverse();
+			if (universeError !== void 0) return {
+				ok: false,
+				reason: "scan-limit",
+				message: universeError
+			};
+			const prefix = relPosix === "" ? "" : `${relPosix}/`;
+			const matched = all.filter((file) => file.startsWith(prefix) && langOfPath(file) !== void 0);
+			if (matched.length === 0) return {
+				ok: false,
+				reason: "not-found",
+				message: `目录里没有支持的文件：${raw}`
+			};
+			for (const file of matched) seen.add(file);
+			continue;
+		}
+		if (langOfPath(relPosix) === void 0) return {
+			ok: false,
+			reason: "unsupported",
+			message: `不支持的文件类型：${raw}`
+		};
+		if (!info.isFile()) return {
+			ok: false,
+			reason: "unsupported",
+			message: `不是普通文件或目录：${raw}`
+		};
+		seen.add(relPosix);
+	}
+	const files = [...seen].sort();
+	if (files.length > maxFiles) return {
+		ok: false,
+		reason: "too-many-files",
+		message: `目标文件 ${files.length} 个，超过 maxFiles=${maxFiles}`
+	};
+	return {
+		ok: true,
+		files
+	};
+}
+// src/ast-edit/rewrite.ts
+/** 子树里有没有 tree-sitter 的 ERROR 节点（解析失败的事实，不看措辞）。 */
+function hasError(root) {
+	return root.findAll({ rule: { kind: "ERROR" } }).length > 0;
+}
+/**
+* pattern 能不能编译成 ast-grep 模式。
+*
+* napi 对非法 pattern 不抛错——findAll 静默返回 0 命中，跟「合法但没匹配」长得一样。
+* 所以自己判：把元变量换成合法标识符（ast-grep 内部也是这么干的），单独 parse 一遍，
+* 出 ERROR 就是编不出来。
+*/
+function patternIsValid(lang, pattern) {
+	if (pattern.trim() === "") return false;
+	const placeholder = pattern.replaceAll(/\$\$\$|\$\$|\$([A-Za-z_][A-Za-z0-9_]*)/g, (_m, name) => name ? `µ${name}` : "µ");
+	try {
+		const root = parse(lang, placeholder).root();
+		return root.text().trim() !== "" && !hasError(root);
+	} catch {
+		return false;
+	}
+}
+function matchText(node, name) {
+	const matched = node.getMatch(name);
+	if (matched === null) return "";
+	return matched.text();
+}
+/** 把 out 里的 $NAME 换成命中节点该元变量的文本；截不到的当空串（验红闸会兜住坏语法）。 */
+function fillMetavars(node, out) {
+	return out.replaceAll(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_m, name) => matchText(node, name));
+}
+/**
+* 对一段文本执行一批重写。
+*
+* 语义：
+*   - pattern 编不出来 ⇒ pattern-invalid；
+*   - 所有 op 加起来零命中 ⇒ no-match；
+*   - 两个编辑区间相交 ⇒ ambiguous（拒绝猜谁的优先级）；
+*   - 写回后重新 parse 出 ERROR ⇒ parse-error（校验闸）；
+*   - identity rewrite（out 拼出来跟原节点一字不差）也计入 replaced——不静默跳过。
+*/
+function rewriteText(lang, text, ops) {
+	if (ops.length === 0) return {
+		ok: false,
+		reason: "no-match",
+		detail: "没有给出 ops"
+	};
+	for (const op of ops) if (!patternIsValid(lang, op.pat)) return {
+		ok: false,
+		reason: "pattern-invalid",
+		detail: `pattern 编译失败：${op.pat}`
+	};
+	const root = parse(lang, text).root();
+	const edits = [];
+	let replaced = 0;
+	for (const op of ops) for (const node of root.findAll(op.pat)) {
+		edits.push(node.replace(fillMetavars(node, op.out)));
+		replaced += 1;
+	}
+	if (replaced === 0) return {
+		ok: false,
+		reason: "no-match",
+		detail: "pattern 没有命中任何节点"
+	};
+	if (edits.some((edit, index) => edits.slice(index + 1).some((other) => edit.startPos < other.endPos && other.startPos < edit.endPos))) return {
+		ok: false,
+		reason: "ambiguous",
+		detail: "两个编辑区间相交"
+	};
+	const nextText = root.commitEdits(edits);
+	if (hasError(parse(lang, nextText).root())) return {
+		ok: false,
+		reason: "parse-error",
+		detail: "重写结果解析出 ERROR 节点"
+	};
+	return {
+		ok: true,
+		text: nextText,
+		replaced
+	};
+}
+// src/ast-edit/tool.ts
+const AST_EDIT_TOOL_NAME = "ast_edit";
+/** 孩子进程里带这个 env 才有 ast_edit 工具（内容是 JSON：{maxFiles, maxCharsPerFile}）。 */
+const AST_EDIT_ENV = "PI_DISPATCH_AST_EDIT";
+const AST_EDIT_DEFAULT_MAX_FILES = 1e3;
+const AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE = 2e5;
+/** 工具描述（≤200 字符）：两阶段语义 + diff 开关。 */
+const AST_EDIT_DESCRIPTION = "AST 结构化重写（ast-grep）。两阶段：先给 ops+paths 预览不落盘（默认只回摘要，diff:true 回行级 diff）；确认后带 resolve 再调一次才写盘，写前重跑，命中数变了报 stalePreview 拒绝。";
+const AST_EDIT_PARAMETERS = {
+	type: "object",
+	properties: {
+		ops: {
+			type: "array",
+			description: "重写操作：pat 是 ast-grep 模式（$X 元变量），out 是替换文本（$X 代入命中文本，空串删除节点）。",
+			items: {
+				type: "object",
+				properties: {
+					pat: {
+						type: "string",
+						description: "ast-grep 模式，如 const $A = $B。"
+					},
+					out: {
+						type: "string",
+						description: "替换文本；$X 元变量；空串表示删除。"
+					}
+				},
+				required: ["pat", "out"]
+			}
+		},
+		paths: {
+			type: "array",
+			description: "文件、目录或 glob（相对 cwd，cwd 之外被拒，目录/glob 遵循 .gitignore）。",
+			items: { type: "string" }
+		},
+		diff: {
+			type: "boolean",
+			description: "true 才回行级 diff（只列变化行 ± 上下文；有单文件与总量字符上限，截断标 …truncated）。"
+		},
+		resolve: {
+			type: "string",
+			description: "第二阶段：先预览，确认后带 resolve 再调一次才写盘（写前重跑核对命中数）。"
+		}
+	},
+	required: []
+};
+const MAX_FILE_DIFF_CHARS = 2e3;
+const MAX_TOTAL_DIFF_CHARS = 16e3;
+const TRUNCATED_MARK = "…truncated";
+const CONTEXT_LINES = 1;
+const MAX_SAMPLES_PER_FILE = 2;
+const MAX_SAMPLE_LINE_CHARS = 160;
+/** 默认摘要里所有文件 samples 的总字符预算（按文件数均分，保证 40 文件响应 ≤ ~6k）。 */
+const TOTAL_SAMPLE_CHARS = 3e3;
+/** Myers 行级 diff：返回 del/add/same 操作序列；不会丢行、不会多行（测试用 LCS 最小编辑数对账）。 */
+function diffLines(a, b) {
+	const n = a.length;
+	const m = b.length;
+	if (n === 0) return b.map((text) => ({
+		kind: "add",
+		text
+	}));
+	if (m === 0) return a.map((text) => ({
+		kind: "del",
+		text
+	}));
+	const max = n + m;
+	const offset = max;
+	const v = new Int32Array(2 * max + 2);
+	const trace = [];
+	outer: for (let d = 0; d <= max; d += 1) {
+		trace.push(v.slice());
+		for (let k = -d; k <= d; k += 2) {
+			let x;
+			if (k === -d || k !== d && v[offset + k - 1] < v[offset + k + 1]) x = v[offset + k + 1];
+			else x = v[offset + k - 1] + 1;
+			let y = x - k;
+			while (a[x] !== void 0 && a[x] === b[y]) {
+				x += 1;
+				y += 1;
+			}
+			v[offset + k] = x;
+			if (x >= n && y >= m) break outer;
+		}
+	}
+	const out = [];
+	let x = n;
+	let y = m;
+	for (let d = trace.length - 1; d > 0; d -= 1) {
+		const prev = trace[d];
+		const k = x - y;
+		let prevK;
+		if (k === -d || k !== d && prev[offset + k - 1] < prev[offset + k + 1]) prevK = k + 1;
+		else prevK = k - 1;
+		const prevX = prev[offset + prevK];
+		const prevY = prevX - prevK;
+		while (x > prevX && y > prevY) {
+			out.push({
+				kind: "same",
+				text: a[x - 1]
+			});
+			x -= 1;
+			y -= 1;
+		}
+		if (x === prevX) {
+			out.push({
+				kind: "add",
+				text: b[y - 1]
+			});
+			y -= 1;
+		} else {
+			out.push({
+				kind: "del",
+				text: a[x - 1]
+			});
+			x -= 1;
+		}
+	}
+	for (let i = x - 1; i >= 0; i -= 1) out.push({
+		kind: "same",
+		text: a[i]
+	});
+	return out.reverse();
+}
+/** 行级预览 diff：只列变化行（± CONTEXT_LINES 行上下文），不贴整份文件；没变化返回空串。 */
+function previewDiff(before, after) {
+	if (before === after) return "";
+	const ops = diffLines(before.split("\n"), after.split("\n"));
+	const keep = /* @__PURE__ */ new Set();
+	ops.forEach((op, index) => {
+		if (op.kind === "same") return;
+		const from = Math.max(0, index - CONTEXT_LINES);
+		const to = Math.min(ops.length, index + CONTEXT_LINES + 1);
+		for (let j = from; j < to; j += 1) keep.add(j);
+	});
+	const out = [];
+	let inHunk = false;
+	ops.forEach((op, index) => {
+		if (!keep.has(index)) {
+			inHunk = false;
+			return;
+		}
+		if (!inHunk) {
+			out.push("@@");
+			inHunk = true;
+		}
+		const prefix = op.kind === "same" ? " " : op.kind === "del" ? "-" : "+";
+		out.push(`${prefix}${op.text}`);
+	});
+	return out.join("\n");
+}
+function clipDiff(text, limit) {
+	if (text.length <= limit) return {
+		text,
+		truncated: false
+	};
+	const keep = Math.max(0, limit - 10);
+	return {
+		text: `${text.slice(0, keep)}${TRUNCATED_MARK}`,
+		truncated: true
+	};
+}
+/** 单行示例截到 ≤160 字符：超长把尾部换成 …（总长仍不超过上限）。 */
+function clipSampleLine(line) {
+	if (line.length <= MAX_SAMPLE_LINE_CHARS) return line;
+	return `${line.slice(0, 159)}…`;
+}
+/** 取 1–2 条单行改动示例：按 diff 变化块把删行/增行成对（缺的一侧填空串）。 */
+function samplePairs(before, after) {
+	const ops = diffLines(before.split("\n"), after.split("\n"));
+	const samples = [];
+	let dels = [];
+	let adds = [];
+	const flush = () => {
+		const count = Math.min(Math.max(dels.length, adds.length), MAX_SAMPLES_PER_FILE - samples.length);
+		for (let i = 0; i < count; i += 1) {
+			const oldLine = clipSampleLine(i < dels.length ? dels[i] : "");
+			const newLine = clipSampleLine(i < adds.length ? adds[i] : "");
+			if (oldLine === "" && newLine === "") continue;
+			samples.push({
+				before: oldLine,
+				after: newLine
+			});
+		}
+		dels = [];
+		adds = [];
+	};
+	for (const op of ops) {
+		if (op.kind === "del") {
+			dels.push(op.text);
+			continue;
+		}
+		if (op.kind === "add") {
+			adds.push(op.text);
+			continue;
+		}
+		flush();
+	}
+	flush();
+	return samples;
+}
+/** 预览响应：默认 {path, replaced, samples} 摘要（samples 每文件有预算）；wantDiff 才挂行级 diff。 */
+function previewFiles(files, wantDiff) {
+	let samplesTruncated = false;
+	if (wantDiff) {
+		let budget = MAX_TOTAL_DIFF_CHARS;
+		let diffTruncated = false;
+		return {
+			files: files.map((file) => {
+				const clipped = clipDiff(previewDiff(file.before, file.after), Math.min(MAX_FILE_DIFF_CHARS, budget));
+				budget -= clipped.text.length;
+				if (clipped.truncated) diffTruncated = true;
+				return {
+					path: file.path,
+					replaced: file.replaced,
+					diff: clipped.text
+				};
+			}),
+			diffTruncated,
+			samplesTruncated
+		};
+	}
+	const perFileBudget = Math.floor(TOTAL_SAMPLE_CHARS / files.length);
+	return {
+		files: files.map((file) => {
+			const candidates = samplePairs(file.before, file.after);
+			const selected = [];
+			for (const sample of candidates) {
+				const next = [...selected, sample];
+				if (JSON.stringify(next).length <= perFileBudget) selected.push(sample);
+				else break;
+			}
+			if (selected.length < candidates.length) samplesTruncated = true;
+			return {
+				path: file.path,
+				replaced: file.replaced,
+				samples: selected
+			};
+		}),
+		diffTruncated: false,
+		samplesTruncated
+	};
+}
+/** 只读阶段：解析目标、读文件、跑 rewrite、生成预览；不落盘。 */
+function planAstEdit(runtime, ops, paths) {
+	const targets = resolveTargets(runtime.cwd, paths, runtime.maxFiles);
+	if (!targets.ok) return {
+		ok: false,
+		reason: targets.reason,
+		message: targets.message
+	};
+	const files = [];
+	let replaced = 0;
+	for (const rel of targets.files) {
+		const absPath = resolve(runtime.cwd, rel);
+		const lang = langOfPath(rel);
+		if (lang === void 0) continue;
+		let before = "";
+		try {
+			const size = statSync(absPath).size;
+			if (size > runtime.maxCharsPerFile) return {
+				ok: false,
+				reason: "too-large",
+				message: `${rel} 大小 ${size} 字节，超过 maxCharsPerFile=${runtime.maxCharsPerFile}`
+			};
+			before = readFileSync(absPath, "utf8");
+		} catch (error) {
+			return {
+				ok: false,
+				reason: "read-error",
+				message: `读不了 ${rel}：${error.message}`
+			};
+		}
+		const result = rewriteText(lang, before, ops);
+		if (!result.ok) {
+			if (result.reason === "no-match") continue;
+			return {
+				ok: false,
+				reason: result.reason,
+				message: `${result.detail}：${rel}`
+			};
+		}
+		files.push({
+			path: rel,
+			absPath,
+			lang,
+			before,
+			after: result.text,
+			replaced: result.replaced
+		});
+		replaced += result.replaced;
+	}
+	if (files.length === 0) return {
+		ok: false,
+		reason: "no-match",
+		message: "没有任何目标文件命中这些 op"
+	};
+	return {
+		ok: true,
+		proposal: {
+			ops,
+			files,
+			replaced
+		}
+	};
+}
+/** 第二阶段：重跑同一批 rewrite 比对 replaced 计数；全对上才写盘（任一不一致整批不写）。 */
+function applyAstEdit(proposal) {
+	const writes = [];
+	let replaced = 0;
+	for (const file of proposal.files) {
+		let current = "";
+		try {
+			current = readFileSync(file.absPath, "utf8");
+		} catch {
+			return {
+				ok: false,
+				reason: "stalePreview",
+				message: `文件读不到：${file.path}`
+			};
+		}
+		const fresh = rewriteText(file.lang, current, proposal.ops);
+		if (!fresh.ok) return {
+			ok: false,
+			reason: "stalePreview",
+			message: `重跑失败（${fresh.reason}）：${file.path}`
+		};
+		if (fresh.replaced !== file.replaced) return {
+			ok: false,
+			reason: "stalePreview",
+			message: `预览过期：${file.path} 重跑命中 ${fresh.replaced} 处，预览时是 ${file.replaced} 处`
+		};
+		writes.push({
+			file,
+			text: fresh.text
+		});
+		replaced += fresh.replaced;
+	}
+	for (const write of writes) writeFileSync(write.file.absPath, write.text, "utf8");
+	return {
+		ok: true,
+		written: proposal.files.map((file) => file.path),
+		replaced
+	};
+}
+function parseOps(raw) {
+	if (!Array.isArray(raw) || raw.length === 0) return void 0;
+	const ops = [];
+	for (const item of raw) {
+		if (item === null || typeof item !== "object" || Array.isArray(item)) return void 0;
+		const record = item;
+		if (typeof record.pat !== "string" || record.pat.trim() === "" || typeof record.out !== "string") return;
+		ops.push({
+			pat: record.pat,
+			out: record.out
+		});
+	}
+	return ops;
+}
+function parsePaths(raw) {
+	if (!Array.isArray(raw) || raw.length === 0) return void 0;
+	const paths = [];
+	for (const item of raw) {
+		if (typeof item !== "string" || item.trim() === "") return void 0;
+		paths.push(item);
+	}
+	return paths;
+}
+/** 会话级状态机：预览挂起 → resolve 写盘；同一会话只挂一个待确认 proposal。 */
+function createAstEditSession(runtime) {
+	let pending;
+	return { execute(rawArgs) {
+		const args = rawArgs !== null && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
+		const resolveReason = args.resolve;
+		if (typeof resolveReason === "string" && resolveReason.trim() !== "") {
+			if (pending === void 0) return {
+				ok: false,
+				reason: "no-proposal",
+				message: "没有待确认的预览：先不带 resolve 调一次 ast_edit"
+			};
+			const applied = applyAstEdit(pending);
+			if (!applied.ok) return { ...applied };
+			pending = void 0;
+			return {
+				ok: true,
+				phase: "applied",
+				resolve: resolveReason,
+				writtenCount: applied.written.length,
+				replaced: applied.replaced
+			};
+		}
+		const ops = parseOps(args.ops);
+		if (ops === void 0) return {
+			ok: false,
+			reason: "bad-args",
+			message: "ops 必须是非空数组，每项 { pat: string, out: string }"
+		};
+		const paths = parsePaths(args.paths);
+		if (paths === void 0) return {
+			ok: false,
+			reason: "bad-args",
+			message: "paths 必须是非空字符串数组"
+		};
+		const planned = planAstEdit(runtime, ops, paths);
+		if (!planned.ok) return {
+			ok: false,
+			reason: planned.reason,
+			message: planned.message
+		};
+		pending = planned.proposal;
+		const preview = previewFiles(planned.proposal.files, args.diff === true);
+		return {
+			ok: true,
+			phase: "preview",
+			replaced: planned.proposal.replaced,
+			files: preview.files,
+			...preview.diffTruncated ? { diffTruncated: true } : {},
+			...preview.samplesTruncated ? { samplesTruncated: true } : {},
+			hint: "预览未落盘：确认后带 resolve 再调一次 ast_edit 写盘（diff:true 才回行级 diff）"
+		};
+	} };
+}
 // src/core/match.ts
 /**
 * 交付核对：自述的路径和收据里的路径是不是同一个文件。
@@ -1234,6 +2001,85 @@ function changelogTransformer(markdown, ctx) {
 	if (resolveLang() !== "zh") return markdown;
 	return localizeChangelogMarkdown(markdown, zhSections(), OWN_PACKAGE_NAME);
 }
+// src/core/acceptance.ts
+const VERIFY_OUTPUT_TAIL_CHARS = 2e3;
+const DEFAULT_VERIFY_TIMEOUT_MS = 12e4;
+/** doneWhen 里带 verify 命令的条目（验收只跑这些；无 verify 的只能人工看）。 */
+function verifyChecksOf(doneWhen) {
+	if (doneWhen === void 0) return [];
+	return doneWhen.filter((check) => typeof check.verify === "string" && check.verify.trim() !== "");
+}
+/** 输出截尾：只留最后 maxChars 字符（默认 2000）。 */
+function outputTailOf(output, maxChars = VERIFY_OUTPUT_TAIL_CHARS) {
+	return output.slice(Math.max(0, output.length - maxChars));
+}
+function checkPassed(check) {
+	return check.exitCode === 0 && check.timedOut !== true;
+}
+/** VerifyRunner 的结果 → 记录里的 check（criterion 从 doneWhen 条目带过来）。 */
+function acceptanceCheckOf(check, result) {
+	return {
+		criterion: check.criterion,
+		command: typeof check.verify === "string" ? check.verify : "",
+		exitCode: result.exitCode,
+		outputTail: outputTailOf(result.output),
+		...result.timedOut ? { timedOut: true } : {},
+		...result.error !== void 0 ? { error: result.error } : {}
+	};
+}
+function acceptanceReportOf(checks, rounds) {
+	return {
+		passed: checks.every(checkPassed),
+		rounds,
+		checks
+	};
+}
+/** 返工提示块正文：哪条命令失败（退出码/超时/起不来）+ 输出尾。 */
+function acceptanceFeedback(checks) {
+	return checks.filter((check) => !checkPassed(check)).map((check) => {
+		const reason = check.timedOut ? "超时" : check.error !== void 0 ? `无法运行（${check.error}）` : `退出码 ${check.exitCode}`;
+		const tail = check.outputTail.trim() === "" ? "（无输出）" : check.outputTail;
+		return `- 命令 ${check.command} 失败：${reason}\n输出尾部：\n${tail}`;
+	}).join("\n");
+}
+/** 真跑 verify：/bin/sh -c 在任务工作目录里跑，输出收尾，超时先 SIGTERM 再 SIGKILL。 */
+const defaultVerifyRunner = (command, options) => new Promise((resolveRun) => {
+	const child = spawn("/bin/sh", ["-c", command], {
+		cwd: options.cwd,
+		stdio: [
+			"ignore",
+			"pipe",
+			"pipe"
+		]
+	});
+	let output = "";
+	let timedOut = false;
+	const append = (chunk) => {
+		output = `${output}${chunk}`.slice(-8e3);
+	};
+	child.stdout.on("data", (chunk) => append(String(chunk)));
+	child.stderr.on("data", (chunk) => append(String(chunk)));
+	const timer = setTimeout(() => {
+		timedOut = true;
+		child.kill("SIGTERM");
+		setTimeout(() => child.kill("SIGKILL"), 1e3).unref();
+	}, options.timeoutMs);
+	timer.unref();
+	const finish = (exitCode, error) => {
+		clearTimeout(timer);
+		resolveRun({
+			exitCode: timedOut ? -1 : exitCode,
+			output,
+			...timedOut ? { timedOut: true } : {},
+			...error !== void 0 ? { error } : {}
+		});
+	};
+	child.on("error", (error) => finish(-1, error.message));
+	child.on("close", (code, signal) => {
+		if (code !== null) finish(code);
+		else finish(-1, signal !== null ? `signal ${signal}` : void 0);
+	});
+});
 // src/core/cache-warming.ts
 /** 预热决策：depth > 0 ⇒ 停；depth === 0 ⇒ 不表态（undefined）。 */
 function cacheWarmingDecision(depth) {
@@ -1339,6 +2185,7 @@ function buildUserMessage(options) {
 		options.task,
 		options.why ? `${WHY_BLOCK_HEADER}\n<pi-dispatch-why>${escapeXmlText(options.why)}</pi-dispatch-why>` : "",
 		options.doneWhen && options.doneWhen.length > 0 ? `<pi-dispatch-done-when>\n${DONE_WHEN_BLOCK_HEADER}\n${options.doneWhen.map((check) => `- ${escapeXmlText(doneWhenLine(check))}`).join("\n")}\n</pi-dispatch-done-when>` : "",
+		options.acceptanceFeedback ? `<pi-dispatch-acceptance-feedback>\n父方验收未通过（上一轮）：下面这些 verify 命令失败，请修复后重新交付。\n${escapeXmlText(options.acceptanceFeedback)}\n</pi-dispatch-acceptance-feedback>` : "",
 		options.isolation === "worktree" ? WORKTREE_CONTRACT_BLOCK : ""
 	].filter(Boolean).join("\n\n");
 }
@@ -1760,6 +2607,8 @@ const MAX_CONFIG_BYTES = 65536;
 const MAX_PLAYBOOK_CHARS = 2e4;
 const MAX_READ_CHARS = 1e6;
 const MAX_READ_CONTEXT_LINES = 1e3;
+const MAX_AST_EDIT_FILES = 1e4;
+const MAX_AST_EDIT_CHARS_PER_FILE = 2e6;
 const CONFIG_DEFAULTS = { pool: DEFAULT_POOL_OPTIONS };
 const NUMBER_RULES = {
 	stallMs: {
@@ -1800,10 +2649,29 @@ const BOUNDED_RULES = {
 	"read.contextLines": {
 		min: 0,
 		max: MAX_READ_CONTEXT_LINES
+	},
+	"astEdit.maxFiles": {
+		min: 1,
+		max: MAX_AST_EDIT_FILES
+	},
+	"astEdit.maxCharsPerFile": {
+		min: 1,
+		max: MAX_AST_EDIT_CHARS_PER_FILE
+	},
+	"acceptance.maxRounds": {
+		min: 0,
+		max: 3
 	}
 };
 const PLAYBOOK_FIELDS = ["maxEntries", "maxChars"];
 const READ_FIELDS = ["maxChars", "contextLines"];
+const AST_EDIT_FIELDS = [
+	"enabled",
+	"maxFiles",
+	"maxCharsPerFile"
+];
+const WRITE_GATE_FIELDS = ["enabled"];
+const ACCEPTANCE_FIELDS = ["maxRounds"];
 function describePath(path) {
 	return path.file;
 }
@@ -1847,6 +2715,52 @@ function validateBoundedSection(raw, section, names, errors, path) {
 		const error = checkBounded(observed, `${section}.${name}`, path);
 		if (error !== void 0) errors.push({
 			field: `${section}.${name}`,
+			message: error
+		});
+	}
+}
+/** writeGate 小节：enabled 是布尔。 */
+function validateWriteGateSection(raw, errors, path) {
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+		errors.push({
+			field: "writeGate",
+			message: `invalid config writeGate: non-object; expected object; file ${describePath(path)}`
+		});
+		return;
+	}
+	const value = raw;
+	validateObject(value, "writeGate", WRITE_GATE_FIELDS, errors, path);
+	if (value.enabled !== void 0) {
+		const error = checkBoolean(value.enabled, "writeGate.enabled", path);
+		if (error !== void 0) errors.push({
+			field: "writeGate.enabled",
+			message: error
+		});
+	}
+}
+/** ast_edit 小节：enabled 是布尔，两个上限是有界整数。 */
+function validateAstEditSection(raw, errors, path) {
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+		errors.push({
+			field: "astEdit",
+			message: `invalid config astEdit: non-object; expected object; file ${describePath(path)}`
+		});
+		return;
+	}
+	const value = raw;
+	validateObject(value, "astEdit", AST_EDIT_FIELDS, errors, path);
+	if (value.enabled !== void 0) {
+		const error = checkBoolean(value.enabled, "astEdit.enabled", path);
+		if (error !== void 0) errors.push({
+			field: "astEdit.enabled",
+			message: error
+		});
+	}
+	for (const name of ["maxFiles", "maxCharsPerFile"]) {
+		if (value[name] === void 0) continue;
+		const error = checkBounded(value[name], `astEdit.${name}`, path);
+		if (error !== void 0) errors.push({
+			field: `astEdit.${name}`,
 			message: error
 		});
 	}
@@ -1895,7 +2809,10 @@ function validate(raw, path) {
 		"engine",
 		"defaults",
 		"playbook",
-		"read"
+		"read",
+		"astEdit",
+		"writeGate",
+		"acceptance"
 	], errors, path);
 	if (raw.version !== 1) errors.push({
 		field: "version",
@@ -2000,6 +2917,9 @@ function validate(raw, path) {
 	}
 	if (raw.playbook !== void 0) validateBoundedSection(raw.playbook, "playbook", PLAYBOOK_FIELDS, errors, path);
 	if (raw.read !== void 0) validateBoundedSection(raw.read, "read", READ_FIELDS, errors, path);
+	if (raw.astEdit !== void 0) validateAstEditSection(raw.astEdit, errors, path);
+	if (raw.writeGate !== void 0) validateWriteGateSection(raw.writeGate, errors, path);
+	if (raw.acceptance !== void 0) validateBoundedSection(raw.acceptance, "acceptance", ACCEPTANCE_FIELDS, errors, path);
 	return errors;
 }
 function mergeConfigs(globalConfig, projectConfig) {
@@ -2027,12 +2947,27 @@ function mergeConfigs(globalConfig, projectConfig) {
 		...globalConfig.read,
 		...projectConfig.read
 	} : void 0;
+	const astEdit = globalConfig.astEdit !== void 0 || projectConfig.astEdit !== void 0 ? {
+		...globalConfig.astEdit,
+		...projectConfig.astEdit
+	} : void 0;
+	const writeGate = globalConfig.writeGate !== void 0 || projectConfig.writeGate !== void 0 ? {
+		...globalConfig.writeGate,
+		...projectConfig.writeGate
+	} : void 0;
+	const acceptance = globalConfig.acceptance !== void 0 || projectConfig.acceptance !== void 0 ? {
+		...globalConfig.acceptance,
+		...projectConfig.acceptance
+	} : void 0;
 	return {
 		version: 1,
 		...engine !== void 0 ? { engine } : {},
 		...defaults !== void 0 ? { defaults } : {},
 		...playbook !== void 0 ? { playbook } : {},
-		...read !== void 0 ? { read } : {}
+		...read !== void 0 ? { read } : {},
+		...astEdit !== void 0 ? { astEdit } : {},
+		...writeGate !== void 0 ? { writeGate } : {},
+		...acceptance !== void 0 ? { acceptance } : {}
 	};
 }
 function resolveConfig(config) {
@@ -2054,7 +2989,12 @@ function resolveConfig(config) {
 		...config.playbook?.maxEntries !== void 0 ? { playbookMaxEntries: config.playbook.maxEntries } : {},
 		...config.playbook?.maxChars !== void 0 ? { playbookMaxChars: config.playbook.maxChars } : {},
 		...config.read?.maxChars !== void 0 ? { readMaxChars: config.read.maxChars } : {},
-		...config.read?.contextLines !== void 0 ? { readContextLines: config.read.contextLines } : {}
+		...config.read?.contextLines !== void 0 ? { readContextLines: config.read.contextLines } : {},
+		...config.astEdit?.enabled !== void 0 ? { astEditEnabled: config.astEdit.enabled } : {},
+		...config.astEdit?.maxFiles !== void 0 ? { astEditMaxFiles: config.astEdit.maxFiles } : {},
+		...config.astEdit?.maxCharsPerFile !== void 0 ? { astEditMaxCharsPerFile: config.astEdit.maxCharsPerFile } : {},
+		...config.writeGate?.enabled !== void 0 ? { writeGateEnabled: config.writeGate.enabled } : {},
+		...config.acceptance?.maxRounds !== void 0 ? { acceptanceMaxRounds: config.acceptance.maxRounds } : {}
 	};
 }
 /** 配置对象的叶子（标量）路径。 */
@@ -4301,8 +5241,8 @@ async function prepareIsolationFor(git, repoRoot, record) {
 		}
 	};
 }
-/** 深度 + 编号：孩子知道自己 depth 与父任务 id；继承来的黑板 env 一律擦掉（G5）。 */
-function childEnvFor(baseEnv, taskId, blackboard, steerFile) {
+/** 深度 + 编号：孩子知道自己 depth 与父任务 id；继承来的黑板/转向/ast_edit env 一律擦掉（G5）。 */
+function childEnvFor(baseEnv, taskId, blackboard, steerFile, astEdit, writeGate) {
 	const env = {
 		...baseEnv,
 		PI_DISPATCH_DEPTH: String(Number(baseEnv.PI_DISPATCH_DEPTH ?? 0) + 1),
@@ -4311,11 +5251,15 @@ function childEnvFor(baseEnv, taskId, blackboard, steerFile) {
 	delete env.PI_DISPATCH_BLACKBOARD_DIR;
 	delete env.PI_DISPATCH_BLACKBOARD_ID;
 	delete env.PI_DISPATCH_STEER_FILE;
+	delete env.PI_DISPATCH_AST_EDIT;
+	delete env.PI_DISPATCH_WRITE_GATE;
 	if (blackboard) {
 		env.PI_DISPATCH_BLACKBOARD_DIR = blackboard.path;
 		env.PI_DISPATCH_BLACKBOARD_ID = blackboard.boardId;
 	}
 	if (steerFile) env.PI_DISPATCH_STEER_FILE = steerFile;
+	if (astEdit) env.PI_DISPATCH_AST_EDIT = JSON.stringify(astEdit);
+	if (writeGate) env.PI_DISPATCH_WRITE_GATE = "1";
 	return env;
 }
 /**
@@ -4414,6 +5358,14 @@ var TaskEngine = class {
 	#repoRoot;
 	#owner;
 	#thinkingCatalog;
+	/** ast_edit 的孩子侧开关与上限（缺省关）。 */
+	#astEdit;
+	/** 孩子侧写后语法校验门开关。 */
+	#writeGate;
+	/** 父方验收返工最大轮数。 */
+	#acceptanceMaxRounds;
+	/** 父方验收的 verify 执行器。 */
+	#verifyRunner;
 	/** 受理时解析出的思考档位后缀（拼进 --model 的 :<档位>）。key = taskId。 */
 	#thinkingSuffixes = /* @__PURE__ */ new Map();
 	/** 受理时读到的 playbook 文本（任务终态即清）。记录里只留回执，文本只为拼 argv。 */
@@ -4466,6 +5418,10 @@ var TaskEngine = class {
 		this.#allowScriptsDefault = cfg.allowScriptsDefault;
 		this.#hostMode = cfg.hostMode;
 		this.#thinkingCatalog = deps.thinkingCatalog;
+		this.#astEdit = deps.astEdit;
+		this.#writeGate = deps.writeGate === true;
+		this.#acceptanceMaxRounds = deps.acceptanceMaxRounds ?? 1;
+		this.#verifyRunner = deps.verifyRunner ?? defaultVerifyRunner;
 		this.#sessionModel = deps.sessionModel;
 		this.#childHasExtension = deps.childHasExtension === true;
 		this.#now = cfg.now;
@@ -4930,16 +5886,16 @@ var TaskEngine = class {
 	* 起孩子：隔离时把 cwd 指到 worktree；默认关时 spec 里连 cwd 键都不出现。
 	* 命令行由宿主拼（core 只给意图），环境与工作目录是 core 自己的事。
 	*/
-	#spawnChild(input, taskId, worktree) {
+	#spawnChild(input, taskId, worktree, acceptanceFeedbackText) {
 		const spec = {
-			argv: this.#buildArgv(input, taskId),
+			argv: this.#buildArgv(input, taskId, acceptanceFeedbackText),
 			env: this.#childEnv(taskId, input)
 		};
 		if (worktree) spec.cwd = worktree.path;
 		return this.#host.launch(spec);
 	}
 	/** 派发意图（core 的语义）→ 宿主拼命令行。 */
-	#buildArgv(input, taskId) {
+	#buildArgv(input, taskId, acceptanceFeedbackText) {
 		const resolved = this.#thinkingSuffixes.get(taskId);
 		const thinkingLevel = this.#thinkingSuffixes.has(taskId) ? resolved : input.thinkingLevel ?? void 0;
 		const request = {
@@ -4953,7 +5909,8 @@ var TaskEngine = class {
 			allowScripts: input.allowScripts,
 			isolation: input.isolation,
 			blackboard: input.blackboard,
-			...input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {}
+			...input.doneWhen && input.doneWhen.length > 0 ? { doneWhen: input.doneWhen } : {},
+			...acceptanceFeedbackText ? { acceptanceFeedback: acceptanceFeedbackText } : {}
 		};
 		return this.#host.buildArgv(request);
 	}
@@ -5076,13 +6033,101 @@ var TaskEngine = class {
 	/** 深度 + 编号：孩子知道自己 depth 与父任务 id。 */
 	#childEnv(taskId, input) {
 		const board = this.#registry.get(taskId)?.blackboard;
-		return childEnvFor(process.env, taskId, input.blackboard === true ? board : void 0, this.#storage?.steerPath(taskId));
+		return childEnvFor(process.env, taskId, input.blackboard === true ? board : void 0, this.#storage?.steerPath(taskId), this.#astEdit?.enabled === true ? {
+			maxFiles: this.#astEdit.maxFiles,
+			maxCharsPerFile: this.#astEdit.maxCharsPerFile
+		} : void 0, this.#writeGate);
 	}
 	/**
-	* 盯住已经起好的孩子：超时 / 卡住 / 收四样 / 定终态。
+	* 盯住任务直到终态：跑孩子 → 成功且有 verify 时父方实跑验收 → 失败按 maxRounds 自动返工
+	* （同 taskId / 同 worktree / 同 doneWhen，user message 带失败反馈块）→ 定终态。
 	* 不返回结果：一次性宿主等的是 #awaitTerminal，最终结果由 #resultFromRecord 现算。
 	*/
 	async #pump(taskId, input, child) {
+		let rounds = 0;
+		let acceptance;
+		let currentChild = child;
+		let outcome = await this.#runAttempt(taskId, input, currentChild);
+		for (;;) {
+			const record = this.#registry.get(taskId);
+			if (!record || record.status !== "running") break;
+			if (outcome.failure || outcome.exitCode !== 0) break;
+			const checks = verifyChecksOf(input.doneWhen);
+			if (checks.length === 0) break;
+			const results = await this.#runVerifyChecks(record, checks);
+			acceptance = acceptanceReportOf(results, rounds);
+			if (acceptance.passed) break;
+			if (rounds >= this.#acceptanceMaxRounds) break;
+			const next = await this.#spawnReworkChild(taskId, input, acceptanceFeedback(results));
+			if (!next) break;
+			rounds += 1;
+			await this.#registry.submit({
+				kind: "attach-rework",
+				id: taskId,
+				rounds
+			});
+			currentChild = next;
+			outcome = await this.#runAttempt(taskId, input, currentChild);
+		}
+		if (acceptance) await this.#registry.submit({
+			kind: "attach-acceptance",
+			id: taskId,
+			acceptance
+		});
+		const result = await this.#registry.submit({
+			kind: "resolve-exit",
+			id: taskId,
+			exitCode: outcome.exitCode,
+			detail: outcome.detail,
+			...outcome.failure ? { failure: outcome.failure } : {}
+		});
+		this.#notifyTerminal(result.record);
+		this.#evictAndPurge("runtime");
+	}
+	/** 父方在任务自己的工作目录跑 verify（worktree 隔离就在 worktree，否则项目根）；逐条记退出码与输出尾。 */
+	async #runVerifyChecks(record, checks) {
+		const cwd = record.isolation === "worktree" && record.worktree !== void 0 ? record.worktree.path : this.#repoRoot ?? process.cwd();
+		const results = [];
+		for (const check of checks) {
+			const command = check.verify ?? "";
+			let result;
+			try {
+				result = await this.#verifyRunner(command, {
+					cwd,
+					timeoutMs: DEFAULT_VERIFY_TIMEOUT_MS
+				});
+			} catch (error) {
+				result = {
+					exitCode: -1,
+					output: "",
+					error: error instanceof Error ? error.message : String(error)
+				};
+			}
+			results.push(acceptanceCheckOf(check, result));
+		}
+		return results;
+	}
+	/** 返工：同 taskId / 同 worktree / 同 doneWhen 再起一个孩子；起不来返回 undefined。 */
+	async #spawnReworkChild(taskId, input, feedback) {
+		if (this.#teardown) return void 0;
+		await this.#acquireLaunchSlot();
+		try {
+			if (this.#teardown) return void 0;
+			const record = this.#registry.get(taskId);
+			if (!record || record.status !== "running") return void 0;
+			const worktree = record.worktree ? { path: record.worktree.path } : void 0;
+			if (input.isolation === "worktree" && worktree === void 0) return void 0;
+			const child = this.#spawnChild(input, taskId, worktree, feedback);
+			this.#children.set(taskId, child);
+			return child;
+		} catch {
+			return;
+		} finally {
+			this.#releaseLaunchSlot();
+		}
+	}
+	/** 盯住已起好的一个孩子：超时 / 卡住 / 收四样 / 附报告与产出，返回这次尝试的结果给验收环节。 */
+	async #runAttempt(taskId, input, child) {
 		const timeoutMs = typeof input.timeoutMs === "number" && input.timeoutMs > 0 ? input.timeoutMs : void 0;
 		const timer = timeoutMs ? setTimeout(() => {
 			this.stop(taskId, `timeout after ${timeoutMs}ms`).catch(() => {});
@@ -5217,15 +6262,11 @@ var TaskEngine = class {
 			truncated: outputTruncated
 		});
 		if (this.#hostMode === "one-shot") this.#finalTexts.set(taskId, finalText);
-		const result = await this.#registry.submit({
-			kind: "resolve-exit",
-			id: taskId,
+		return {
 			exitCode,
-			detail: exitDetail(exitCode, stderrTail),
-			...failure ? { failure } : {}
-		});
-		this.#notifyTerminal(result.record);
-		this.#evictAndPurge("runtime");
+			failure,
+			detail: exitDetail(exitCode, stderrTail)
+		};
 	}
 	#resultFromRecord(taskId, input, record, text) {
 		const startedAt = record.startedAt ?? 0;
@@ -5255,6 +6296,7 @@ var TaskEngine = class {
 			deliveryPartial: record.deliveryPartial,
 			verifyPartial: record.verifyPartial,
 			...record.doneWhenChecks ? { doneWhenChecks: record.doneWhenChecks } : {},
+			...record.acceptance ? { acceptance: record.acceptance } : {},
 			...record.whyCoverage ? { whyCoverage: record.whyCoverage } : {},
 			...record.whyDupCriteria ? { whyDupCriteria: record.whyDupCriteria } : {},
 			...record.whyUnverifiedCommands ? { whyUnverifiedCommands: record.whyUnverifiedCommands } : {},
@@ -5532,6 +6574,7 @@ var NotificationCenter = class {
 				...next.budgetExhausted ? { budgetExhausted: true } : {},
 				...next.thinking ? { thinking: next.thinking } : {},
 				...next.doneWhenChecks ? { doneWhenChecks: next.doneWhenChecks } : {},
+				...next.acceptance ? { acceptance: next.acceptance } : {},
 				...next.whyCoverage ? { whyCoverage: next.whyCoverage } : {},
 				...next.whyDupCriteria && next.whyDupCriteria.length > 0 ? { dupCriteria: next.whyDupCriteria } : {},
 				...next.whyUnverifiedCommands && next.whyUnverifiedCommands.length > 0 ? { whyUnverifiedCommands: next.whyUnverifiedCommands } : {}
@@ -5851,6 +6894,44 @@ var TaskRegistry = class {
 				}
 				return next;
 			}
+			case "attach-acceptance": {
+				const current = this.#require(command.id);
+				if (isTerminal(current.status)) return {
+					record: current,
+					fromStatus: current.status,
+					changed: false
+				};
+				const next = {
+					...current,
+					acceptance: command.acceptance
+				};
+				this.#records.set(command.id, next);
+				this.#emit(next, current);
+				return {
+					record: next,
+					fromStatus: current.status,
+					changed: true
+				};
+			}
+			case "attach-rework": {
+				const current = this.#require(command.id);
+				if (isTerminal(current.status)) return {
+					record: current,
+					fromStatus: current.status,
+					changed: false
+				};
+				const next = {
+					...current,
+					reworkRounds: command.rounds
+				};
+				this.#records.set(command.id, next);
+				this.#emit(next, current);
+				return {
+					record: next,
+					fromStatus: current.status,
+					changed: true
+				};
+			}
 			case "attach-output": {
 				const current = this.#require(command.id);
 				if (isTerminal(current.status)) return {
@@ -6015,10 +7096,15 @@ const READ_ONLY_TOOLS = [
 	"ls"
 ];
 /**
-* 会改文件的工具（pi 内置只有这两个）。收据只认白名单——
+* 会改文件的工具（pi 内置的 edit / write + 本扩展给孩子装的 ast_edit）。收据只认白名单——
 * 黑名单会把「任何带 path 参数的调用」都当改文件，`child_report` 多传个 path 就能伪造收据。
+* 名单里的每个工具都必须在 PATH_ARGS_OF 有路径参数落点（scripts/ast-tools-gate.ts 判）。
 */
-const WRITE_TOOLS = ["edit", "write"];
+const WRITE_TOOLS = [
+	"edit",
+	"write",
+	"ast_edit"
+];
 /**
 * --no-mcp 出现于 pi 1.1.0；解不出版本按不支持处理（发了会报错）。
 */
@@ -6094,6 +7180,8 @@ function buildPiArgv(options) {
 * 只读档位的工具名单；非 strict 不收窄——收窄会把 bash/edit/write 全砍掉。
 * allowScripts 时读集里必须含 codemode，否则「能力进来了也调不到」
 * （实测：--tools 白名单会砍掉没列进去的扩展工具）。
+* ast_edit 也列在白名单里：strict 档的 --tools 会把它砍掉（没开 astEdit 时孩子没注册
+* 这个工具，列个不存在的名字不激活任何东西）。
 * 黑板是唯一的例外：strict 档也放行黑板那两个工具——只读子代理要能跟兄弟交换信息。
 */
 function strictToolsArgv(options) {
@@ -6101,6 +7189,7 @@ function strictToolsArgv(options) {
 	return ["--tools", [
 		...READ_ONLY_TOOLS,
 		CHILD_REPORT_TOOL_NAME,
+		"ast_edit",
 		...options.allowScripts ? ["codemode"] : [],
 		...options.blackboard ? [BLACKBOARD_READ, BLACKBOARD_WRITE] : []
 	].join(",")];
@@ -6159,12 +7248,29 @@ function declaredToolNames(sections) {
 * 这是一次写类工具调用要记的路径（读类工具与 bash 不给路径）。
 * 读类工具（read/grep/find/ls）不算——读过不等于改过，否则「自述改了 N 个文件」
 * 只要把那 N 个文件读一遍就能对上（实测可洗白）。
+* 白名单而不是黑名单：黑名单只排读类工具，于是**任何**带 `path` 参数的工具调用成功
+* 都会被当成「改过文件」——`child_report` 多传一个 `path` 就能凭空造一条收据换到
+* 「已核对」（实测可达）。每个写类工具的路径参数形状钉在 PATH_ARGS_OF（与 WRITE_TOOLS 对齐）。
+* `sed -i` 这类 bash 副作用没有 args.path，进不了路径收据——重定向收据只认
+* `>` / `>>` / `tee`，`sed -i` 本身仍是已知盲区。
 */
-function writablePath(toolName, args) {
-	if (!WRITE_TOOLS.includes(toolName)) return void 0;
-	const path = args?.path;
-	if (typeof path !== "string" || !path) return void 0;
-	return path;
+const PATH_ARGS_OF = {
+	edit: (args) => singlePath(args.path),
+	write: (args) => singlePath(args.path),
+	ast_edit: (args) => pathList(args.paths)
+};
+function singlePath(value) {
+	return typeof value === "string" && value !== "" ? [value] : [];
+}
+function pathList(value) {
+	if (!Array.isArray(value)) return [];
+	return value.filter((item) => typeof item === "string" && item !== "");
+}
+function writablePaths(toolName, args) {
+	if (!WRITE_TOOLS.includes(toolName)) return [];
+	const extract = PATH_ARGS_OF[toolName];
+	if (extract === void 0) return [];
+	return extract(args ?? {});
 }
 /**
 * 记一条改过的路径。到上限就丢并置 truncated。
@@ -6228,15 +7334,15 @@ function takeToolEvent(event, acc) {
 		const name = typeof event.toolName === "string" ? event.toolName : "unknown";
 		acc.tools[name] = (acc.tools[name] ?? 0) + 1;
 		const callId = typeof event.toolCallId === "string" ? event.toolCallId : void 0;
-		const path = writablePath(name, event.args);
+		const paths = writablePaths(name, event.args);
 		const command = commandOf(name, event.args);
 		if (callId === void 0) {
-			if (path !== void 0) acc.lostPath = true;
+			if (paths.length > 0) acc.lostPath = true;
 			if (command !== void 0) acc.lostCommand = true;
 			if (isToolReceiptTool(name)) acc.lostToolCall = true;
 		}
-		if (callId !== void 0 && (path !== void 0 || command !== void 0)) acc.pendingWrites.set(callId, {
-			...path !== void 0 ? { path } : {},
+		if (callId !== void 0 && (paths.length > 0 || command !== void 0)) acc.pendingWrites.set(callId, {
+			...paths.length > 0 ? { paths } : {},
 			...command !== void 0 ? { command } : {}
 		});
 		if (isToolReceiptTool(name) && callId !== void 0) acc.pendingTools.set(callId, {
@@ -6259,8 +7365,8 @@ function takeToolEvent(event, acc) {
 		const pending = acc.pendingWrites.get(callId);
 		if (pending === void 0) return;
 		acc.pendingWrites.delete(callId);
-		if (pending.path !== void 0) {
-			if (outcome.outcome === "ok") recordPath(pending.path, acc);
+		if (pending.paths !== void 0) {
+			if (outcome.outcome === "ok") for (const path of pending.paths) recordPath(path, acc);
 			else if (outcome.outcome === "unknown") acc.lostPath = true;
 		}
 		if (pending.command !== void 0) {
@@ -6451,7 +7557,7 @@ function finishAcc(acc) {
 	let danglingCommand = false;
 	let danglingToolCall = false;
 	for (const pending of acc.pendingWrites.values()) {
-		if (pending.path !== void 0) danglingPath = true;
+		if (pending.paths !== void 0) danglingPath = true;
 		if (pending.command !== void 0) danglingCommand = true;
 	}
 	if (acc.pendingTools.size > 0) danglingToolCall = true;
@@ -6578,6 +7684,7 @@ function piChildHost(options = {}) {
 			why: request.why,
 			playbook: request.playbook,
 			doneWhen: request.doneWhen,
+			acceptanceFeedback: request.acceptanceFeedback,
 			model: request.model,
 			thinkingLevel: request.thinkingLevel,
 			readOnly: request.readOnly,
@@ -6956,6 +8063,7 @@ function costHint(record) {
 	const hints = [];
 	if (record.budgetExhausted) hints.push("预算到点");
 	if (record.thinking?.adjusted && record.thinking.requested && record.thinking.effective) hints.push(`档位 ${record.thinking.requested}→${record.thinking.effective}`);
+	if (record.status === "running" && (record.reworkRounds === void 0 ? 0 : record.reworkRounds) > 0) hints.push(`返工第${record.reworkRounds}轮`);
 	return hints.length > 0 ? `｜${hints.join("｜")}` : "";
 }
 /** 汇总行：在飞（含收队中）/排队 + 本会话终态四计数。 */
@@ -7076,6 +8184,190 @@ function attachTuiSurface(opts) {
 			opts.ui.setWidget(TUI_WIDGET_KEY, void 0);
 			opts.ui.setStatus(TUI_STATUS_KEY, void 0);
 		} catch {}
+	};
+}
+/** bash 快照的扫描上限（单文件字节 / 文件个数）。 */
+const BASH_SNAPSHOT_MAX_FILE_BYTES = 524288;
+const BASH_SNAPSHOT_MAX_FILES = 2e3;
+const SKIP_DIRS = /* @__PURE__ */ new Set(["node_modules", "dist"]);
+/** 语法坏了没有：重新 parse，有 ERROR 节点就是坏（不看措辞）。 */
+function hasSyntaxError(text, lang) {
+	return parse(lang, text).root().findAll({ rule: { kind: "ERROR" } }).length > 0;
+}
+function isWriteTool(toolName) {
+	return toolName === "edit" || toolName === "write";
+}
+/** tool_call：按 toolCallId 记下 edit/write 目标文件的改前内容。 */
+function rememberWriteCall(state, event, cwd) {
+	if (typeof event.toolCallId !== "string" || event.toolCallId === "") return;
+	if (!isWriteTool(event.toolName)) return;
+	const input = event.input;
+	if (input === null || typeof input !== "object" || Array.isArray(input)) return;
+	const rawPath = input.path;
+	if (typeof rawPath !== "string" || rawPath === "") return;
+	const absPath = resolve(cwd, rawPath);
+	let before;
+	try {
+		before = readFileSync(absPath, "utf8");
+	} catch (error) {
+		if (error.code === "ENOENT") before = null;
+		else return;
+	}
+	state.set(event.toolCallId, {
+		kind: "write",
+		path: rawPath,
+		absPath,
+		before
+	});
+}
+function resolveSnapshotLimits(limits) {
+	return {
+		maxFileBytes: limits.maxFileBytes === void 0 ? BASH_SNAPSHOT_MAX_FILE_BYTES : limits.maxFileBytes,
+		maxFiles: limits.maxFiles === void 0 ? BASH_SNAPSHOT_MAX_FILES : limits.maxFiles
+	};
+}
+/**
+* 递归快照 cwd 里的代码文件（扩展名走 langOfPath）：
+* 跳过隐藏目录与 node_modules / dist，跳过符号链接、非代码文件、超过单文件上限的文件；
+* 文件数撞上限时置 truncated 并停止扫描。
+*/
+function snapshotCodeFiles(cwd, limits = {}) {
+	const resolved = resolveSnapshotLimits(limits);
+	const files = /* @__PURE__ */ new Map();
+	let truncated = false;
+	const walk = (dirAbs, relBase) => {
+		if (truncated) return;
+		let entries;
+		try {
+			entries = readdirSync(dirAbs, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		const byName = new Map(entries.map((entry) => [entry.name, entry]));
+		for (const name of [...byName.keys()].sort()) {
+			const entry = byName.get(name);
+			if (entry === void 0) continue;
+			if (truncated) return;
+			if (entry.isSymbolicLink()) continue;
+			const rel = relBase === "" ? name : `${relBase}/${name}`;
+			if (entry.isDirectory()) {
+				if (name.startsWith(".") || SKIP_DIRS.has(name)) continue;
+				walk(resolve(dirAbs, name), rel);
+				continue;
+			}
+			if (!entry.isFile()) continue;
+			if (langOfPath(rel) === void 0) continue;
+			if (files.size >= resolved.maxFiles) {
+				truncated = true;
+				return;
+			}
+			const absPath = resolve(dirAbs, name);
+			try {
+				if (statSync(absPath).size > resolved.maxFileBytes) continue;
+				files.set(rel, readFileSync(absPath, "utf8"));
+			} catch {
+				continue;
+			}
+		}
+	};
+	walk(cwd, "");
+	return {
+		files,
+		truncated,
+		limits: resolved
+	};
+}
+/** tool_call：bash 调用前快照 cwd 里的代码文件，按 toolCallId 挂起。 */
+function rememberBashCall(state, event, cwd, limits = {}) {
+	if (typeof event.toolCallId !== "string" || event.toolCallId === "") return;
+	if (event.toolName !== "bash") return;
+	state.set(event.toolCallId, {
+		kind: "bash",
+		root: cwd,
+		snapshot: snapshotCodeFiles(cwd, limits)
+	});
+}
+function bashRollbackMessage(rel, error) {
+	return error === void 0 ? `bash 调用把 ${rel} 写成语法错误，已回滚该文件到调用前内容；请用 edit 工具做这处修改` : `bash 调用把 ${rel} 写成语法错误，但回滚失败（${error.message}）；请用 edit 工具修复`;
+}
+/**
+* bash 的 tool_result：重扫对比快照；新增/变化的代码文件 parse 出错就回滚（新增删除）。
+* 未变化的不 parse；删除不动；没有回滚返回 undefined（结果原样保留）。
+*/
+function checkBashResult(root, before, fs = {}) {
+	const after = snapshotCodeFiles(root, before.limits);
+	const messages = [];
+	for (const [rel, content] of after.files) {
+		const old = before.files.get(rel);
+		if (old === content) continue;
+		const lang = langOfPath(rel);
+		if (lang === void 0) continue;
+		if (!hasSyntaxError(content, lang)) continue;
+		const absPath = resolve(root, rel);
+		try {
+			if (old === void 0) (fs.removeFile === void 0 ? (target) => rmSync(target) : fs.removeFile)(absPath);
+			else (fs.writeFile === void 0 ? (target, value) => writeFileSync(target, value, "utf8") : fs.writeFile)(absPath, old);
+			messages.push(bashRollbackMessage(rel));
+		} catch (error) {
+			messages.push(bashRollbackMessage(rel, error));
+		}
+	}
+	if (messages.length === 0) return void 0;
+	return {
+		content: [{
+			type: "text",
+			text: messages.join("\n")
+		}],
+		isError: true
+	};
+}
+/**
+* tool_result：成功的 edit/write 之后检查写出的文件。
+* 坏语法 ⇒ 回滚该文件，返回替换用的 tool_result 覆盖（isError=true）。
+* 其他情况返回 undefined（保持原结果）。返回里不含 structuredContent —— pi 按它自己的
+* 契约「只换 content 不带 structuredContent 就丢 structuredContent」，不留旧残留。
+*/
+function checkWriteResult(state, event, fs = {}) {
+	if (typeof event.toolCallId !== "string") return void 0;
+	const pending = state.get(event.toolCallId);
+	if (pending === void 0) return void 0;
+	state.delete(event.toolCallId);
+	if (pending.kind === "bash") {
+		if (event.toolName !== "bash") return void 0;
+		if (event.isError === true) return void 0;
+		return checkBashResult(pending.root, pending.snapshot, fs);
+	}
+	if (!isWriteTool(event.toolName)) return void 0;
+	if (event.isError === true) return void 0;
+	const lang = langOfPath(pending.absPath);
+	if (lang === void 0) return void 0;
+	const read = fs.readFile === void 0 ? (absPath) => readFileSync(absPath, "utf8") : fs.readFile;
+	let text;
+	try {
+		text = read(pending.absPath);
+	} catch {
+		return;
+	}
+	if (!hasSyntaxError(text, lang)) return void 0;
+	const base = `写后语法校验失败：${pending.path} 解析出错，已回滚这次写入；请重读该文件后重试`;
+	try {
+		if (pending.before === null) (fs.removeFile === void 0 ? (absPath) => rmSync(absPath, { force: true }) : fs.removeFile)(pending.absPath);
+		else (fs.writeFile === void 0 ? (absPath, value) => writeFileSync(absPath, value, "utf8") : fs.writeFile)(pending.absPath, pending.before);
+	} catch (error) {
+		return {
+			content: [{
+				type: "text",
+				text: `${base}（但回滚失败：${error.message}）`
+			}],
+			isError: true
+		};
+	}
+	return {
+		content: [{
+			type: "text",
+			text: base
+		}],
+		isError: true
 	};
 }
 // src/index.ts
@@ -7314,6 +8606,9 @@ function piDispatchEntry(pi) {
 	try {
 		if (depth > 0) pi.on("cache_warming_decision", () => cacheWarmingDecision(depth));
 	} catch {}
+	try {
+		if (depth > 0) registerWriteGate(pi);
+	} catch {}
 	pi.on("session_start", (_event, ctx) => {
 		cleanup?.();
 		engine?.shutdown();
@@ -7321,6 +8616,7 @@ function piDispatchEntry(pi) {
 		if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
 			registerChildReportTool(pi);
 			registerBlackboardTools(pi);
+			registerAstEditTool(pi);
 			offSteerInbox?.();
 			offSteerInbox = registerSteerInbox(pi, steerCursor);
 			return;
@@ -7367,6 +8663,13 @@ function startSession(pi, ctx) {
 		...engineConfig.terminalKeep !== void 0 ? { terminalKeep: engineConfig.terminalKeep } : {},
 		...engineConfig.archiveTtlDays !== void 0 ? { archiveTtlDays: engineConfig.archiveTtlDays } : {},
 		...engineConfig.poolOptions !== void 0 ? { poolOptions: engineConfig.poolOptions } : {},
+		astEdit: {
+			enabled: engineConfig.astEditEnabled === true,
+			maxFiles: engineConfig.astEditMaxFiles ?? 1e3,
+			maxCharsPerFile: engineConfig.astEditMaxCharsPerFile ?? 2e5
+		},
+		writeGate: engineConfig.writeGateEnabled ?? true,
+		acceptanceMaxRounds: engineConfig.acceptanceMaxRounds ?? 1,
 		registry: new TaskRegistry(),
 		storage,
 		hostMode: toHostMode(ctx.mode),
@@ -7530,6 +8833,7 @@ function deliver(pi, notifications) {
 				n.steers ? steerHint(n.steers) : "",
 				n.budgetExhausted ? "｜预算到点（降级交付）" : "",
 				n.doneWhenChecks ? doneWhenHint(n.doneWhenChecks) : "",
+				n.acceptance ? acceptanceHint(n.acceptance) : "",
 				n.whyCoverage ? whyCoverageHint(n.whyCoverage) : "",
 				n.dupCriteria && n.dupCriteria.length > 0 ? dupCriteriaHint(n.dupCriteria) : "",
 				n.whyUnverifiedCommands && n.whyUnverifiedCommands.length > 0 ? whyUnverifiedHint(n.whyUnverifiedCommands) : "",
@@ -7639,7 +8943,12 @@ const CONFIG_CODE_DEFAULTS = {
 	"playbook.maxEntries": DEFAULT_CAP.maxEntries,
 	"playbook.maxChars": DEFAULT_CAP.maxChars,
 	"read.maxChars": READ_DEFAULT_MAX_CHARS,
-	"read.contextLines": 20
+	"read.contextLines": 20,
+	"astEdit.enabled": false,
+	"astEdit.maxFiles": AST_EDIT_DEFAULT_MAX_FILES,
+	"astEdit.maxCharsPerFile": AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE,
+	"writeGate.enabled": true,
+	"acceptance.maxRounds": 1
 };
 /**
 * 读配置：全局 <存储根>/config.json + 项目桶 <存储根>/<桶>/config.json。
@@ -7761,6 +9070,7 @@ function registerTools(pi, current, projectRoot, hostMode, config) {
 				playbook: r.playbook,
 				...r.doneWhen && r.doneWhen.length > 0 ? { doneWhen: r.doneWhen } : {},
 				...r.doneWhenChecks ? { doneWhenChecks: r.doneWhenChecks } : {},
+				...r.acceptance ? { acceptance: r.acceptance } : {},
 				...r.whyCoverage ? { whyCoverage: r.whyCoverage } : {},
 				...r.whyDupCriteria && r.whyDupCriteria.length > 0 ? { whyDupCriteria: r.whyDupCriteria } : {},
 				...r.whyUnverifiedCommands && r.whyUnverifiedCommands.length > 0 ? { whyUnverifiedCommands: r.whyUnverifiedCommands } : {},
@@ -8059,6 +9369,63 @@ function registerSteerInbox(pi, cursor) {
 	}
 	return off;
 }
+/** 父方验收的提示（一行）：过没过、几项检查、返工几轮。 */
+function acceptanceHint(acceptance) {
+	const failed = acceptance.checks.filter((check) => !checkPassed(check)).length;
+	if (acceptance.passed) return `｜父方验收 通过（${acceptance.checks.length} 项，返工 ${acceptance.rounds} 轮）`;
+	return `｜父方验收 未通过（${failed}/${acceptance.checks.length} 项失败，返工 ${acceptance.rounds} 轮）`;
+}
+/**
+* 孩子的写后语法校验门：edit/write 成功后 parse 目标文件，坏语法就回滚并把 tool_result
+* 改写成错误。只有孩子进程（depth>0）且 env 带开关（父方 config writeGate.enabled）才挂。
+*/
+function registerWriteGate(pi) {
+	if (process.env["PI_DISPATCH_WRITE_GATE"] !== "1") return;
+	const pending = /* @__PURE__ */ new Map();
+	pi.on("tool_call", (event) => {
+		rememberWriteCall(pending, event, process.cwd());
+		rememberBashCall(pending, event, process.cwd());
+	});
+	pi.on("tool_result", (event) => checkWriteResult(pending, event));
+}
+/** 孩子的 ast_edit：只有父方在 config 的 astEdit 段开了（env 带开关）才注册。 */
+const astEditSessions = /* @__PURE__ */ new WeakMap();
+function registerAstEditTool(pi) {
+	const raw = process.env[AST_EDIT_ENV];
+	if (!raw) return;
+	let parsed;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return;
+	}
+	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return;
+	const cfg = parsed;
+	const positiveInt = (value, fallback) => typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback;
+	let session = astEditSessions.get(pi);
+	if (!session) {
+		session = createAstEditSession({
+			cwd: process.cwd(),
+			maxFiles: positiveInt(cfg.maxFiles, AST_EDIT_DEFAULT_MAX_FILES),
+			maxCharsPerFile: positiveInt(cfg.maxCharsPerFile, AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE)
+		});
+		astEditSessions.set(pi, session);
+	}
+	const active = session;
+	pi.registerTool({
+		name: AST_EDIT_TOOL_NAME,
+		label: "AST 重写",
+		description: AST_EDIT_DESCRIPTION,
+		parameters: AST_EDIT_PARAMETERS,
+		execute: (_id, args) => Promise.resolve({
+			content: [{
+				type: "text",
+				text: JSON.stringify(active.execute(args))
+			}],
+			details: void 0
+		})
+	});
+}
 /** 孩子的黑板工具：只有开了黑板（env 里有板目录）才注册——默认关时孩子的工具表不变。 */
 function registerBlackboardTools(pi) {
 	const dir = process.env.PI_DISPATCH_BLACKBOARD_DIR;
@@ -8136,4 +9503,4 @@ function safe(fn) {
 		return;
 	}
 }
-export { READ_DEFAULT_CONTEXT_LINES, READ_DEFAULT_MAX_CHARS, anchoredRead, piDispatchEntry as default, deliver, doneWhenHint, dupCriteriaHint, excerptDeliverable, isGitRepoAt, lineHash, registerSteerCommand, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode, whyCoverageHint, whyUnverifiedHint };
+export { READ_DEFAULT_CONTEXT_LINES, READ_DEFAULT_MAX_CHARS, acceptanceHint, anchoredRead, piDispatchEntry as default, deliver, doneWhenHint, dupCriteriaHint, excerptDeliverable, isGitRepoAt, lineHash, registerSteerCommand, registerWriteGate, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode, whyCoverageHint, whyUnverifiedHint };

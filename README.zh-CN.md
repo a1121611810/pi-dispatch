@@ -227,6 +227,9 @@ _包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前�
   },
   "playbook": { "maxEntries": 20, "maxChars": 2000 },
   "read": { "maxChars": 8192, "contextLines": 20 },
+  "astEdit": { "enabled": false, "maxFiles": 1000, "maxCharsPerFile": 200000 },
+  "writeGate": { "enabled": true },
+  "acceptance": { "maxRounds": 1 },
   "defaults": {
     "readOnly": "strict",
     "projectContext": "none",
@@ -237,10 +240,18 @@ _包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前�
 }
 ```
 
-每个字段都可省。`engine`、`playbook`、`read` 三段是代码默认；`defaults` 段没有代码默认——里面的值只是
-示例：派发时字段写了才用，父方自己给的参数仍然优先。未知字段与越界的值一律拒绝——坏配置 fail-closed
-（不回退默认、不进引擎），但工具照常注册。硬上限写在代码里：`playbook.maxEntries` ≤ 200、
-`playbook.maxChars` ≤ 20000、`read.maxChars` ≤ 1000000、`read.contextLines` ≤ 1000。
+每个字段都可省。`engine`、`playbook`、`read`、`astEdit`、`writeGate`、`acceptance` 几段有代码默认
+（`astEdit.enabled` 默认 false，`writeGate.enabled` 默认 true，`acceptance.maxRounds` 默认 1）；`defaults` 段没有
+代码默认——里面的值只是示例：派发时字段写了才用，父方自己给的参数仍然优先。未知字段与越界的值一律拒绝——坏配置
+fail-closed（不回退默认、不进引擎），但工具照常注册。硬上限写在代码里：`playbook.maxEntries` ≤ 200、
+`playbook.maxChars` ≤ 20000、`read.maxChars` ≤ 1000000、`read.contextLines` ≤ 1000、`astEdit.maxFiles` ≤ 10000、
+`astEdit.maxCharsPerFile` ≤ 2000000，且 `acceptance.maxRounds` 范围是 0..3。
+
+- `astEdit`（`enabled`、`maxFiles` 默认 1000、`maxCharsPerFile` 默认 200000）控制孩子侧的 `ast_edit` 工具。
+  默认关：只有 `astEdit.enabled` 为 true 时孩子才装 `ast_edit`。
+- `writeGate`（`enabled`，默认 true）是孩子侧写后语法校验门。默认对孩子开；要关就写 `writeGate.enabled` 为 false。
+  开关经 env 传给子代理（不加新的命令行旗标）。
+- `acceptance.maxRounds`（默认 1，范围 0..3）限制父方验收失败后自动返工的最大轮数。`0` 表示只验收、不返工。
 
 `pi-dispatch-config` 是终端 CLI，不是会话工具：写配置是高权限、低频操作，不让父方/子代理误改。值按 JSON 解析（`300000`、`true`、`{"maxUsd":5}`）。
 
@@ -292,7 +303,46 @@ _包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前�
 终态通知逐条回报：跑通（`hit`）、跑了但挂了（`failed`）、压根没跑（`missing`）、收据被截断
 没法核（`unknown`）。没给 `verify` 的判据报 `manual`——机器核不了，归父方判。
 
-这条只报事实：不判 pass/fail，不重跑，也不把活打回去——没命中的判据怎么办由父方决定。
+收据比对这条只报事实：不判 pass/fail，不重跑——没命中的判据怎么办仍由父方决定。
+
+**父方验收与自动返工。** 除了收据比对外，孩子成功结束后，如果 `doneWhen` 里至少有一条带 `verify` 命令，
+父方引擎自己会（用 shell 跑，不花模型 token）在任务自己的工作目录（worktree 隔离就是那个 worktree，否则
+项目根）逐条真跑这些命令，记下退出码与输出尾（最多 2,000 字符）。结果写成记录上的 `acceptance`
+（`{ passed, rounds, checks }`），随终态通知回报，也能在 `dispatch_list` 里查到；通知里会写明父方验收过没过。
+
+任一 `verify` 命令失败（退出码非 0、超时或起不来）时，引擎会自动起一个孩子重干同一单：同一个 taskId、同一个
+worktree、同一份 `doneWhen`，user message 里带 `<pi-dispatch-acceptance-feedback>` 失败反馈块（哪条命令失败、
+退出码/超时、输出尾）。返工轮数由 `acceptance.maxRounds` 限制（默认 1；`0` 表示只验收不返工，范围 0–3）。全绿时
+`acceptance.passed` 为 `true`，原终态语义不变（`status` 仍是 `succeeded`，`doneWhenChecks` 保留）。返工轮数用完
+仍有失败时，记下 `acceptance.passed` 为 `false` 并停在终态（退出码为 0 的孩子 `status` 仍是 `succeeded`——验收结论
+是单独的事实，不覆盖状态）。不带 `verify` 的判据、没有 `doneWhen` 的单、失败的孩子都不会触发验收或返工。
+
+## 孩子侧代码工具（`ast_edit`）与写后语法门
+
+**写后语法门（默认对孩子开）。** 在孩子进程（`depth > 0`）且 `writeGate.enabled` 开着时，扩展挂 pi 的
+`tool_call` 与 `tool_result` 事件。`edit` 和 `write`：调用前记下目标文件的改前内容，成功返回后用 ast-grep 按扩展名
+重新 parse；若语法树有 `ERROR` 节点，就把文件回滚（改前不存在就删掉），并把工具结果改写成 `isError` 提示孩子重读
+重试。`bash`：调用前对工作目录做一次代码文件快照（只收支持的源码扩展名；跳过隐藏目录、`node_modules` 与 `dist`；
+单文件最多 512 KiB、最多 2,000 个文件——超出的跳过并在快照里记 `truncated`），成功返回后重扫对比，只检查新增或内容
+变化的代码文件；出语法错误的恢复到快照内容（新建的删掉），并把结果改成 `isError` 提示改用 `edit`。没变化的文件不
+parse、被删除的文件不恢复（删除不是语法错误）、`.md` 与 `.json` 这类不支持的扩展名跳过。`ast_edit` 自带写后 parse 验红。
+
+**`ast_edit`（默认关）。** 设 `astEdit.enabled: true` 后孩子得到基于 ast-grep 的 `ast_edit` AST 结构化重写工具。它是两阶段的：
+
+1. **预览（不落盘）。** 传 `ops`（`{ pat, out }` 列表，用 ast-grep 模式与 `$X` 元变量；`$X` 用命中节点的文本代入，
+   `out` 为空串表示删除节点）和 `paths`（工作目录内的文件、目录或 glob——目录之外的拒绝，目录/glob 遵循
+   `.gitignore`）。默认只回摘要：每个文件给 `{ path, replaced, samples }`（1–2 条单行 before/after 示例，每行截到约
+   160 字符）并受总示例预算约束，因预算省略示例时置 `samplesTruncated`。传 `diff: true` 才额外给行级 diff（变化行
+   ±1 行上下文；单文件 2,000 字符、总量 16,000 字符上限，截断标 `…truncated`）。
+2. **写盘。** 第二次调用带 `resolve`（一小段理由字符串）。写前工具会重跑同一批 rewrite 并逐文件比对 `replaced`
+   计数，不一致就以 `stalePreview` 拒绝且不写任何文件。成功的 `resolve` 返回
+   `{ ok, phase: "applied", resolve, writtenCount, replaced }`。
+
+重叠编辑区间（`ambiguous`）、编译失败的 pattern（`pattern-invalid`）、重写后解析失败（`parse-error`）都会在写盘
+前拒绝。identity 改写也计入 `replaced`。按扩展名支持 `@ast-grep/napi` 认的语言（JS / TS / TSX 等）。
+
+**TUI 在飞返工计数。** `tui` 模式下，正在返工的任务在在飞面板行尾带简短的 `返工第N轮` 提示（记录上的
+`reworkRounds`）；首轮、排队和已结束的任务都不显示这个提示，结束后在 `acceptance.rounds` 里看结果。
 
 ## 用量预算（`usageBudget`）
 

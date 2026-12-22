@@ -11,7 +11,7 @@ export default defineConfig([
   {
     input: "src/index.ts",
     platform: "node",
-    external: [/^@earendil-works\//],
+    external: [/^@earendil-works\//, "@ast-grep/napi"],
     output: { file: "dist/index.js", format: "esm" },
   },
   {

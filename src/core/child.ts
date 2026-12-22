@@ -129,6 +129,8 @@ export interface ChildLaunchRequest {
   allowScripts?: boolean;
   isolation?: Isolation;
   blackboard?: boolean;
+  /** 父方验收失败反馈（返工轮）：进孩子 user message 的反馈块。 */
+  acceptanceFeedback?: string;
 }
 
 /**
