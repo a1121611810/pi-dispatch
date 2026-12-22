@@ -4,6 +4,19 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+### Unreleased
+
+#### Added
+
+- Child-side `ast_edit` tool for AST-structured rewrites built on `@ast-grep/napi`. It is registered only in child processes when `astEdit.enabled` is true (default false), and its switches and caps travel from config over an environment variable. Patterns use ast-grep syntax with `$X` metavariables filled from matched nodes; an empty `out` deletes the node. Rewrites run in two stages: the first call previews without writing anything to disk (a compact per-file summary with 1–2 single-line before/after samples, line-capped and budgeted, plus `diff: true` for line-level diffs capped per file and in total), and a second call with `resolve` applies after re-running and comparing `replaced` counts (`stalePreview` refusal on mismatch). Overlapping ranges (`ambiguous`), invalid patterns (`pattern-invalid`), and broken output syntax (`parse-error`) are rejected before writing; `.gitignore`, path-escape guards, and `maxFiles` limits apply to targets. `ast_edit` calls also produce path receipts and stay available under the `strict` read-only `--tools` whitelist.
+- Child-side post-write syntax gate (`writeGate.enabled`, default true), installed for `depth > 0` children and controlled over an environment variable: for `edit` and `write` it records pre-call content and parses the written file after success, rolling back to the old content (or deleting a newly created file) and marking the tool result as an error when ast-grep reports syntax errors. For `bash` it snapshots code files before the command (skipping hidden directories, `node_modules`, and `dist`, with per-file size and total file-count caps and a `truncated` flag on the snapshot), rescans after success, and rolls back new or changed code files that fail to parse while leaving unchanged files and deletions alone. Each rollback rewrites the result to `isError` with an explanation.
+- Parent-run acceptance and automatic rework: after a child finishes with exit code 0 and its `doneWhen` includes at least one `verify` command, the engine itself runs those commands in a shell (no model tokens) in the task's working directory (the worktree when isolated, otherwise the project root), recording exit codes and bounded output tails as `acceptance` (`{ passed, rounds, checks }`) on the record, result, list view, and terminal notification. On failure it starts another child for the same task, worktree, and `doneWhen` with a failure-feedback block in the user message, bounded by config `acceptance.maxRounds` (default 1, range 0..3; `0` verifies without reworking).
+- The TUI in-flight widget shows a short rework-round hint (`返工第N轮`) on running tasks while a rework round is in flight, backed by the `reworkRounds` record field; the final `acceptance.rounds` field keeps its own meaning.
+
+#### Changed
+
+- `doneWhen` now does more than receipt comparison: the receipt-based `doneWhenChecks` report is unchanged and still reports facts only, but on succeeded tasks with `verify` commands the parent verifies by execution and can automatically rework (see above). Tasks without `verify` commands, tasks without `doneWhen`, and failed children are unaffected.
+
 ## [0.10.0] - 2026-12-21
 
 ### Added
