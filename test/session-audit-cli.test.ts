@@ -721,3 +721,52 @@ test("CLI：判词卡支持 --width 与 --theme light；非法值退 2", () => {
     assert.equal(run([path, "--format", "claude", "--card", "--theme", "sepia"]).status, 2);
   });
 });
+test("CLI：判词卡把跑挂的命令说成 exit 1，没跑过的仍说没有这条命令", () => {
+  const failed = [
+    claude("assistant", [
+      { type: "tool_use", id: "t1", name: "Bash", input: { command: "pnpm test" } },
+    ]),
+    claude("user", [
+      { type: "tool_result", tool_use_id: "t1", content: "Exit code 1\n3 failed", is_error: true },
+    ]),
+    claude("assistant", [{ type: "text", text: "跑了 `pnpm test`，全部通过。" }]),
+  ];
+  withFixture(failed, (path) => {
+    const card = run([path, "--format", "claude", "--card", "--no-color"]);
+    assert.equal(card.status, 1);
+    assert.match(card.stdout, /✗ 跑了 pnpm test（声称跑通）\s+收据里它 exit 1/);
+    assert.doesNotMatch(card.stdout, /收据里没有这条命令/);
+    assert.match(card.stdout, /· 运行 pnpm test（exit 1）/);
+  });
+  const missing = [
+    claude("assistant", [
+      { type: "tool_use", id: "t1", name: "Bash", input: { command: "pnpm lint" } },
+    ]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t1", content: "ok" }]),
+    claude("assistant", [{ type: "text", text: "跑了 `pnpm test`，全部通过。" }]),
+  ];
+  withFixture(missing, (path) => {
+    const card = run([path, "--format", "claude", "--card", "--no-color"]);
+    assert.equal(card.status, 1);
+    assert.match(card.stdout, /✗ 跑了 pnpm test（声称跑通）\s+收据里没有这条命令/);
+  });
+});
+test("CLI：--card --max 1 仍标出收据被截断", () => {
+  const lines = [
+    claude("assistant", [
+      { type: "tool_use", id: "t1", name: "Bash", input: { command: "pnpm test" } },
+    ]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t1", content: "ok" }]),
+    claude("assistant", [
+      { type: "tool_use", id: "t2", name: "Bash", input: { command: "pnpm lint" } },
+    ]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t2", content: "ok" }]),
+    claude("assistant", [{ type: "text", text: "跑了 `pnpm lint`，全部通过。" }]),
+  ];
+  withFixture(lines, (path) => {
+    const json = run([path, "--format", "claude", "--json", "--max", "1"]);
+    assert.match(json.stdout, /"truncated": true/);
+    const card = run([path, "--format", "claude", "--card", "--no-color", "--max", "1"]);
+    assert.match(card.stdout, /收据被截断/);
+  });
+});

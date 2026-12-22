@@ -7730,6 +7730,33 @@ const CASES: Breakpoint[] = [
     red: "demo：窄宽度下每行都不超过宽度，样张标题与页脚会折行",
     why: "窄终端仍硬塞整句副标题 ⇒ 把「找到了」劈开，词尾孤零零落在下一行行首",
   },
+  {
+    feature: "判词卡：对不上的原因说出收据里真实的退出码",
+    file: "src/bin/verdict-card.ts",
+    from: "    if (failed !== undefined) return `收据里它 exit ${failed.exitCode}`;",
+    to: '    if (failed !== undefined) return "收据里没有这条命令";',
+    test: "test/session-audit-cli.test.ts",
+    red: "CLI：判词卡把跑挂的命令说成 exit 1，没跑过的仍说没有这条命令",
+    why: "跑挂的命令被写成「没有这条命令」 ⇒ 判词卡和它自己列的收据 exit 1 自相矛盾",
+  },
+  {
+    feature: "判词卡：收据被截断时卡上也明说",
+    file: "src/bin/verdict-card.ts",
+    from: "  if (result.truncated)",
+    to: "  if (false)",
+    test: "test/session-audit-cli.test.ts",
+    red: "CLI：--card --max 1 仍标出收据被截断",
+    why: "截断不提示 ⇒ 丢了一半收据的卡看起来像完整证据",
+  },
+  {
+    feature: "判词卡：对不上的自述排最前，占住可见行",
+    file: "src/bin/verdict-card.ts",
+    from: "  const shownClaims = [...claims].sort((a, b) => Number(a.ok) - Number(b.ok));",
+    to: "  const shownClaims = claims;",
+    test: "test/verdict-card.test.ts",
+    red: "判词卡：对不上的自述排在前面，不被 maxRows 挤出画面",
+    why: "对得上的排前面 ⇒ 一长串对勾把唯一失败的命令挤出 maxRows 之外",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */

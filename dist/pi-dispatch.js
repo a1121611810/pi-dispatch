@@ -1517,6 +1517,25 @@ const OUTCOME_TAIL = {
 	failed: "（声称跑挂）",
 	ran: "（声称跑过）"
 };
+/**
+* 对不上的命令：说出收据里实际发生了什么，不把「跑挂了」说成「没跑过」。
+* 复合命令只对上一部分时给笼统原因，不武断说整条不在收据里。
+*/
+function commandWhy(result, command, claim) {
+	if (claim === void 0) return "收据不支持这条自述";
+	const receipts = result.receipts.commands.filter((receipt) => claimHit({
+		command,
+		outcome: "ran"
+	}, [receipt]));
+	if (receipts.length === 0) return /[|;&\n]/.test(command) ? "收据不支持这条自述" : "收据里没有这条命令";
+	if (claim.outcome === "ok") {
+		const failed = receipts.find((receipt) => typeof receipt.exitCode === "number" && receipt.exitCode !== 0);
+		if (failed !== void 0) return `收据里它 exit ${failed.exitCode}`;
+		if (receipts.some((receipt) => receipt.exitCode === void 0)) return "收据里没给退出码";
+	}
+	if (claim.outcome === "failed" && receipts.some((receipt) => receipt.exitCode === 0)) return "收据里它 exit 0";
+	return "收据不支持这条自述";
+}
 /** 自述行：路径 + 命令（带声称强度），对不上的把原因写在同行。 */
 function claimRows(result, commandClaims) {
 	const rows = [];
@@ -1530,14 +1549,15 @@ function claimRows(result, commandClaims) {
 		});
 	}
 	result.claims.commands.forEach((command, index) => {
-		const outcome = commandClaims[index]?.outcome;
+		const claim = commandClaims[index];
+		const outcome = claim?.outcome;
 		const tail = outcome === void 0 ? "" : OUTCOME_TAIL[outcome] ?? "";
 		const ok = !result.mismatch.commands.includes(command);
 		rows.push({
 			text: `跑了 ${command}${tail}`,
 			short: `跑了 ${command}`,
 			ok,
-			...ok ? {} : { why: "收据里没有这条命令" }
+			...ok ? {} : { why: commandWhy(result, command, claim) }
 		});
 	});
 	return rows;
@@ -1565,6 +1585,7 @@ function renderVerdictCard(result, opts) {
 	const verdict = result.deliverable;
 	const tone = verdictTone(verdict);
 	const claims = claimRows(result, opts.commandClaims ?? []);
+	const shownClaims = [...claims].sort((a, b) => Number(a.ok) - Number(b.ok));
 	const receipts = receiptRows(result);
 	const mismatchCount = result.mismatch.paths.length + result.mismatch.commands.length;
 	const matched = Math.max(0, claims.length - mismatchCount);
@@ -1598,9 +1619,9 @@ function renderVerdictCard(result, opts) {
 		const failed = claims.filter((c) => !c.ok && c.why !== void 0);
 		const whyCol = failed.reduce((m, c) => Math.max(m, displayWidth(c.why ?? "")), 0);
 		const claimCol = failed.length === 0 ? 0 : Math.max(8, Math.min(failed.reduce((m, c) => Math.max(m, displayWidth(c.text)), 0), W - 8 - whyCol));
-		for (const [index, row] of claims.entries()) {
+		for (const [index, row] of shownClaims.entries()) {
 			if (index >= maxRows) {
-				out.push(`${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述`, "muted", color, theme)}`);
+				out.push(`${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述（--json 看全）`, "muted", color, theme)}`);
 				break;
 			}
 			if (row.ok) {
@@ -1624,6 +1645,7 @@ function renderVerdictCard(result, opts) {
 		}
 		out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateDisplay(row, W - 10), "boss", color, theme)}`);
 	}
+	if (result.truncated) out.push(`${pad}    ${paint("!", "warn", color, theme)} ${paint("收据被截断", "warn", color, theme)}`);
 	for (const note of result.notes) for (const line of wrapDisplay(note, W - 8)) out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(line, "muted", color, theme)}`);
 	return out.join("\n");
 }

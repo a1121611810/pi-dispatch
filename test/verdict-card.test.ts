@@ -20,7 +20,10 @@ const base = { cwd: "/repo", isSidechain: false };
 const line = (o: unknown): string => JSON.stringify(o);
 function claudeLog(
   report: string,
-  receipts: Array<{ kind: "write"; path: string } | { kind: "command"; command: string }>,
+  receipts: Array<
+    | { kind: "write"; path: string }
+    | { kind: "command"; command: string; content?: string; isError?: boolean }
+  >,
 ): string {
   const out: unknown[] = [];
   let n = 0;
@@ -57,7 +60,14 @@ function claudeLog(
         type: "user",
         message: {
           role: "user",
-          content: [{ type: "tool_result", tool_use_id: id, content: "ok" }],
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: id,
+              content: r.content ?? "ok",
+              ...(r.isError ? { is_error: true } : {}),
+            },
+          ],
         },
       });
     }
@@ -172,6 +182,43 @@ test("判词卡：颜色只加 SGR——开色、关色与 stripAnsi 后是同�
   assert.equal(paint("x", "good", false), "x");
   assert.equal(paint("x", "good", true), "\u001b[38;5;41mx\u001b[0m");
 });
+test("判词卡：跑挂的命令说清 exit 1，不谎称没有这条命令", () => {
+  const log = claudeLog("已修改 `src/parser.ts`，`pnpm test` 全部通过。", [
+    { kind: "write", path: "src/parser.ts" },
+    { kind: "command", command: "pnpm test", content: "Exit code 1\n3 failed", isError: true },
+  ]);
+  const { result, report } = auditOf(log);
+  assert.equal(result.deliverable, "unverified");
+  assert.deepEqual(result.mismatch.commands, ["pnpm test"]);
+  const card = renderVerdictCard(result, {
+    color: false,
+    width: 80,
+    report,
+    commandClaims: extractClaims(report).commands,
+  });
+  assert.match(card, /✗ 跑了 pnpm test（声称跑通）\s+收据里它 exit 1/);
+  assert.doesNotMatch(card, /收据里没有这条命令/);
+  assert.match(card, /· 运行 pnpm test（exit 1）/);
+});
+test("判词卡：对不上的自述排在前面，不被 maxRows 挤出画面", () => {
+  const paths = Array.from({ length: 8 }, (_, i) => `src/m${i + 1}.ts`);
+  const report = `已修改 \`${paths.join("`、`")}\`，\`pnpm test\` 全部通过。`;
+  const log = claudeLog(
+    report,
+    paths.map((path) => ({ kind: "write" as const, path })),
+  );
+  const { result } = auditOf(log);
+  assert.equal(result.claims.paths.length, 8);
+  assert.deepEqual(result.mismatch.commands, ["pnpm test"]);
+  const card = renderVerdictCard(result, {
+    color: false,
+    width: 80,
+    report,
+    commandClaims: extractClaims(report).commands,
+  });
+  assert.match(card, /✗ 跑了 pnpm test（声称跑通）\s+收据里没有这条命令/);
+  assert.match(card, /… 还有 1 条自述（--json 看全）/);
+});
 test("判词卡：--theme light 换浅底深字色，关色仍逐字相同", () => {
   const log = claudeLog("已修改 `src/lexer.ts`，`pnpm test` 全部通过。", [
     { kind: "write", path: "src/parser.ts" },
@@ -216,3 +263,5 @@ test("判词卡：收据超过 maxRows 时报还有几条；备注原样显示",
   assert.match(card, /… 还有 7 条收据（--json 看全）/);
   for (const note of result.notes) assert.ok(card.includes(note), `备注没显示：${note}`);
 });
+
+// probe-line

@@ -2,7 +2,12 @@
 //
 // 只做渲染：判词、对不上、收据全由 audit() 算好，这里不复制任何判定规则。
 // 无颜色版本必须仍是可读的纯文本（管道 / NO_COLOR / 测试）；对齐不依赖 ANSI 码。
-import type { AuditResult, ClaimOutcome, CommandClaim } from "../audit/types.ts";
+import {
+  claimHit,
+  type AuditResult,
+  type ClaimOutcome,
+  type CommandClaim,
+} from "../audit/index.ts";
 import type { Deliverable } from "../core/delivery-types.ts";
 
 // ── 显示宽度（CJK 全宽算 2 列）──────────────────────────────────────────────
@@ -211,6 +216,28 @@ interface ClaimRow {
   /** 对不上时的原因（直接跟在自述行后面）。 */
   why?: string;
 }
+/**
+ * 对不上的命令：说出收据里实际发生了什么，不把「跑挂了」说成「没跑过」。
+ * 复合命令只对上一部分时给笼统原因，不武断说整条不在收据里。
+ */
+function commandWhy(result: AuditResult, command: string, claim: CommandClaim | undefined): string {
+  if (claim === undefined) return "收据不支持这条自述";
+  const receipts = result.receipts.commands.filter((receipt) =>
+    claimHit({ command, outcome: "ran" }, [receipt]),
+  );
+  if (receipts.length === 0)
+    return /[|;&\n]/.test(command) ? "收据不支持这条自述" : "收据里没有这条命令";
+  if (claim.outcome === "ok") {
+    const failed = receipts.find(
+      (receipt) => typeof receipt.exitCode === "number" && receipt.exitCode !== 0,
+    );
+    if (failed !== undefined) return `收据里它 exit ${failed.exitCode}`;
+    if (receipts.some((receipt) => receipt.exitCode === undefined)) return "收据里没给退出码";
+  }
+  if (claim.outcome === "failed" && receipts.some((receipt) => receipt.exitCode === 0))
+    return "收据里它 exit 0";
+  return "收据不支持这条自述";
+}
 /** 自述行：路径 + 命令（带声称强度），对不上的把原因写在同行。 */
 function claimRows(result: AuditResult, commandClaims: readonly CommandClaim[]): ClaimRow[] {
   const rows: ClaimRow[] = [];
@@ -224,14 +251,15 @@ function claimRows(result: AuditResult, commandClaims: readonly CommandClaim[]):
     });
   }
   result.claims.commands.forEach((command, index) => {
-    const outcome = commandClaims[index]?.outcome;
+    const claim = commandClaims[index];
+    const outcome = claim?.outcome;
     const tail = outcome === undefined ? "" : (OUTCOME_TAIL[outcome] ?? "");
     const ok = !result.mismatch.commands.includes(command);
     rows.push({
       text: `跑了 ${command}${tail}`,
       short: `跑了 ${command}`,
       ok,
-      ...(ok ? {} : { why: "收据里没有这条命令" }),
+      ...(ok ? {} : { why: commandWhy(result, command, claim) }),
     });
   });
   return rows;
@@ -278,6 +306,8 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
   const verdict = result.deliverable;
   const tone = verdictTone(verdict);
   const claims = claimRows(result, opts.commandClaims ?? []);
+  // 对不上的先占可见行，别让一串对得上的自述把失败那条挤出画面。
+  const shownClaims = [...claims].sort((a, b) => Number(a.ok) - Number(b.ok));
   const receipts = receiptRows(result);
   const mismatchCount = result.mismatch.paths.length + result.mismatch.commands.length;
   const matched = Math.max(0, claims.length - mismatchCount);
@@ -341,10 +371,10 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
               W - 8 - whyCol,
             ),
           );
-    for (const [index, row] of claims.entries()) {
+    for (const [index, row] of shownClaims.entries()) {
       if (index >= maxRows) {
         out.push(
-          `${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述`, "muted", color, theme)}`,
+          `${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述（--json 看全）`, "muted", color, theme)}`,
         );
         break;
       }
@@ -386,6 +416,11 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
     }
   }
 
+  // 收据被截断是事实的一部分：不管列了几行都要说出来，不然残缺的证据看起来像全部。
+  if (result.truncated)
+    out.push(
+      `${pad}    ${paint("!", "warn", color, theme)} ${paint("收据被截断", "warn", color, theme)}`,
+    );
   // 判词备注：原样来自审计引擎，不改写（压成短行，不抢判词的戏）。
   for (const note of result.notes)
     for (const line of wrapDisplay(note, W - 8))
