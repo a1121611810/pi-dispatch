@@ -1600,7 +1600,8 @@ test("适配层：dispatch_task 的 execute 把 doneWhen 透传到孩子 user me
         await def.execute("call_1", {
           taskDescription: "干活",
           why: "为什么",
-          doneWhen: [{ criterion: "门禁全绿", verify: "pnpm test" }],
+          // 用一条瞬时完成的 verify：父方验收闭环会真跑它，不能在这里放长命令。
+          doneWhen: [{ criterion: "门禁全绿", verify: "true" }],
         })
       ).content[0]!.text,
     ) as { taskId?: string };
@@ -1615,7 +1616,7 @@ test("适配层：dispatch_task 的 execute 把 doneWhen 透传到孩子 user me
       [
         "干活",
         "父方的 why 有几行就答几行，一行一条回应、顺序对应（写了一段就讲一段，写了多行就逐行答）；每行讲清父方真正想知道什么（通常是取舍：为什么按现在这样实现、放弃了哪些方案、理由是什么）。why 只装机器判不了的（动机、意图、取舍空间、约束该落在哪一层），能自动执行的规则不写进 why。\n<pi-dispatch-why>为什么</pi-dispatch-why>",
-        "<pi-dispatch-done-when>\n以下判据可机器核对（逐条）：\n- 门禁全绿｜验证：跑 pnpm test\n</pi-dispatch-done-when>",
+        "<pi-dispatch-done-when>\n以下判据可机器核对（逐条）：\n- 门禁全绿｜验证：跑 true\n</pi-dispatch-done-when>",
       ].join("\n\n"),
       "execute 透传的 doneWhen 落到孩子 user message",
     );
