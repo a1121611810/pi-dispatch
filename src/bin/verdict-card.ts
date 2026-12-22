@@ -93,9 +93,11 @@ export function wrapDisplay(text: string, max: number): string[] {
 }
 
 // ── 颜色 ────────────────────────────────────────────────────────────────────
-/** 五个语义色 + 三档亮度；都落在 256 色里，常见深色终端可读。 */
+/** 五个语义色 + 三档亮度；都落在 256 色里。 */
 export type Tone = "ink" | "bold" | "dim" | "muted" | "accent" | "boss" | "good" | "bad" | "warn";
-const SGR: Record<Tone, string> = {
+/** 配色主题：深色终端是默认；浅色终端换一套更深的前景色。 */
+export type Theme = "dark" | "light";
+const SGR_DARK: Record<Tone, string> = {
   ink: "",
   bold: "\u001b[1m",
   dim: "\u001b[2m",
@@ -106,11 +108,23 @@ const SGR: Record<Tone, string> = {
   bad: "\u001b[38;5;167m",
   warn: "\u001b[38;5;179m",
 };
+const SGR_LIGHT: Record<Tone, string> = {
+  ink: "",
+  bold: "\u001b[1m",
+  dim: "\u001b[2m",
+  muted: "\u001b[38;5;240m",
+  accent: "\u001b[38;5;25m",
+  boss: "\u001b[38;5;235m",
+  good: "\u001b[38;5;28m",
+  bad: "\u001b[38;5;160m",
+  warn: "\u001b[38;5;130m",
+};
 const RESET = "\u001b[0m";
 /** 上色；color=false 时原样返回（输出与终端宽度无关）。 */
-export function paint(text: string, tone: Tone, color: boolean): string {
+export function paint(text: string, tone: Tone, color: boolean, theme: Theme = "dark"): string {
   if (!color || tone === "ink" || text === "") return text;
-  return `${SGR[tone]}${text}${RESET}`;
+  const sgr = (theme === "light" ? SGR_LIGHT : SGR_DARK)[tone];
+  return `${sgr}${text}${RESET}`;
 }
 const ESC = String.fromCharCode(27);
 const SGR_RE = new RegExp(`${ESC}\\[[0-9;]*m`, "g");
@@ -180,6 +194,8 @@ export interface CardOptions {
   commandClaims?: readonly CommandClaim[];
   /** 每段最多列几行（默认 8）；多出的报「还有 N 条」。 */
   maxRows?: number;
+  /** 配色主题（默认 dark；浅色终端用 light）。 */
+  theme?: Theme;
 }
 
 /**
@@ -188,6 +204,7 @@ export interface CardOptions {
  */
 export function renderVerdictCard(result: AuditResult, opts: CardOptions): string {
   const color = opts.color;
+  const theme = opts.theme ?? "dark";
   const indent = Math.max(0, opts.indent ?? 0);
   const pad = " ".repeat(indent);
   const W = Math.max(40, Math.min(opts.width ?? 80, 100) - indent);
@@ -205,10 +222,10 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
   const out: string[] = [];
   const border = "─".repeat(Math.max(1, W - 2));
   const framed = (body: string, width: number): string =>
-    `${pad}${paint("│ ", "muted", color)}${body}${" ".repeat(Math.max(0, width - displayWidth(stripAnsi(body))))}${paint(" │", "muted", color)}`;
+    `${pad}${paint("│ ", "muted", color, theme)}${body}${" ".repeat(Math.max(0, width - displayWidth(stripAnsi(body))))}${paint(" │", "muted", color, theme)}`;
 
   // 判词横幅：整张卡唯一的大色块。
-  out.push(`${pad}${paint(`╭${border}╮`, "muted", color)}`);
+  out.push(`${pad}${paint(`╭${border}╮`, "muted", color, theme)}`);
   const meaning = VERDICT_MEANING[verdict];
   const headPlain = `◆ 判词 ${verdict.toUpperCase()} · ${meaning}`;
   const headLines = wrapDisplay(headPlain, inner);
@@ -216,40 +233,44 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
     if (index === 0) {
       const rest = line.slice(`◆ 判词 ${verdict.toUpperCase()}`.length);
       const styled =
-        `${paint("◆ 判词 ", "muted", color)}${paint(verdict.toUpperCase(), tone, color)}` +
-        `${paint(rest, "boss", color)}`;
+        `${paint("◆ 判词 ", "muted", color, theme)}${paint(verdict.toUpperCase(), tone, color, theme)}` +
+        `${paint(rest, "boss", color, theme)}`;
       out.push(framed(styled, inner));
     } else {
-      out.push(framed(paint(line, "boss", color), inner));
+      out.push(framed(paint(line, "boss", color, theme), inner));
     }
   });
-  out.push(`${pad}${paint(`╰${border}╯`, "muted", color)}`);
+  out.push(`${pad}${paint(`╰${border}╯`, "muted", color, theme)}`);
   out.push("");
 
   if (opts.report !== undefined && opts.report !== "") {
-    out.push(`${pad}  ${paint("子代理说", "muted", color)}`);
+    out.push(`${pad}  ${paint("子代理说", "muted", color, theme)}`);
     for (const line of wrapDisplay(`“${opts.report}”`, W - 6))
-      out.push(`${pad}  ${paint("▸", "accent", color)} ${paint(line, "boss", color)}`);
+      out.push(
+        `${pad}  ${paint("▸", "accent", color, theme)} ${paint(line, "boss", color, theme)}`,
+      );
     out.push("");
   }
 
   // 自述。
   out.push(
-    `${pad}  ${paint(`自述 ${claims.length} 条`, "bold", color)} ` +
-      `${paint(`· 对上 ${matched} · 对不上 ${mismatch.length}`, "muted", color)}`,
+    `${pad}  ${paint(`自述 ${claims.length} 条`, "bold", color, theme)} ` +
+      `${paint(`· 对上 ${matched} · 对不上 ${mismatch.length}`, "muted", color, theme)}`,
   );
   if (claims.length === 0) {
-    out.push(`${pad}    ${paint("（没有声称改过文件或跑过命令）", "muted", color)}`);
+    out.push(`${pad}    ${paint("（没有声称改过文件或跑过命令）", "muted", color, theme)}`);
   } else {
     for (const [index, row] of claims.entries()) {
       if (index >= maxRows) {
-        out.push(`${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述`, "muted", color)}`);
+        out.push(
+          `${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述`, "muted", color, theme)}`,
+        );
         break;
       }
       const text = truncateDisplay(row.text, W - 8);
       out.push(
-        `${pad}    ${paint(row.ok ? "✓" : "✗", row.ok ? "good" : "bad", color)} ` +
-          `${paint(text, row.ok ? "ink" : "bad", color)}`,
+        `${pad}    ${paint(row.ok ? "✓" : "✗", row.ok ? "good" : "bad", color, theme)} ` +
+          `${paint(text, row.ok ? "ink" : "bad", color, theme)}`,
       );
     }
   }
@@ -257,20 +278,20 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
 
   // 收据。
   out.push(
-    `${pad}  ${paint(`收据 ${receipts.length} 条`, "bold", color)} ${paint("（父方实际观测到的动作）", "muted", color)}`,
+    `${pad}  ${paint(`收据 ${receipts.length} 条`, "bold", color, theme)} ${paint("（父方实际观测到的动作）", "muted", color, theme)}`,
   );
   if (receipts.length === 0) {
-    out.push(`${pad}    ${paint("（没有写入、没有命令）", "muted", color)}`);
+    out.push(`${pad}    ${paint("（没有写入、没有命令）", "muted", color, theme)}`);
   } else {
     for (const [index, row] of receipts.entries()) {
       if (index >= maxRows) {
         out.push(
-          `${pad}    ${paint(`… 还有 ${receipts.length - maxRows} 条收据（--json 看全）`, "muted", color)}`,
+          `${pad}    ${paint(`… 还有 ${receipts.length - maxRows} 条收据（--json 看全）`, "muted", color, theme)}`,
         );
         break;
       }
       out.push(
-        `${pad}    ${paint("·", "muted", color)} ${paint(truncateDisplay(row, W - 10), "boss", color)}`,
+        `${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateDisplay(row, W - 10), "boss", color, theme)}`,
       );
     }
   }
@@ -278,7 +299,7 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
   // 对不上：整张卡的重点，逐条点名。
   if (mismatch.length > 0) {
     out.push("");
-    out.push(`${pad}  ${paint("对不上", "bad", color)}`);
+    out.push(`${pad}  ${paint("对不上", "bad", color, theme)}`);
     const whatWidth = Math.min(
       Math.max(...mismatch.map((m) => displayWidth(m.what))),
       Math.max(8, Math.floor((W - 14) * 0.55)),
@@ -286,14 +307,14 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
     for (const [index, m] of mismatch.entries()) {
       if (index >= maxRows) {
         out.push(
-          `${pad}    ${paint(`… 还有 ${mismatch.length - maxRows} 条对不上（--json 看全）`, "muted", color)}`,
+          `${pad}    ${paint(`… 还有 ${mismatch.length - maxRows} 条对不上（--json 看全）`, "muted", color, theme)}`,
         );
         break;
       }
       const what = truncateDisplay(m.what, whatWidth);
       out.push(
-        `${pad}    ${paint("✗", "bad", color)} ${paint(padEndDisplay(what, whatWidth), "bad", color)}  ` +
-          `${paint(truncateDisplay(m.why, W - 14 - whatWidth), "muted", color)}`,
+        `${pad}    ${paint("✗", "bad", color, theme)} ${paint(padEndDisplay(what, whatWidth), "bad", color, theme)}  ` +
+          `${paint(truncateDisplay(m.why, W - 14 - whatWidth), "muted", color, theme)}`,
       );
     }
   }
@@ -303,7 +324,9 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
     out.push("");
     for (const note of result.notes)
       for (const line of wrapDisplay(note, W - 8))
-        out.push(`${pad}  ${paint("·", "muted", color)} ${paint(line, "muted", color)}`);
+        out.push(
+          `${pad}  ${paint("·", "muted", color, theme)} ${paint(line, "muted", color, theme)}`,
+        );
   }
   return out.join("\n");
 }

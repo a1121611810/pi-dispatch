@@ -152,7 +152,8 @@ npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 - `--cwd DIR` —— 解析自述里相对路径的基准；
 - `--max N` —— 只留最先 N 条路径收据、最近 N 条命令收据与工具调用收据（默认全留）；
 - `--json` —— 完整记录；`--strict` —— 把 `unclaimed` 也当失败。
-- `--card` / `--plain` —— 终端里默认画判词卡（`╭─ 判词 UNVERIFIED …` 带 ✓/✗ 与对不上明细），管道或重定向默认还是原来的纯文本；`--card` 强制画卡，`--plain` 强制旧格式。`--color` / `--no-color` 控制 ANSI 颜色（默认 TTY 且未设 `NO_COLOR` 时开）。退出码与判词不变。
+- `--card` / `--plain` —— 终端里默认画判词卡（`╭─ 判词 UNVERIFIED …` 带 ✓/✗ 与对不上明细），管道或重定向默认还是原来的纯文本；`--card` 强制画卡，`--plain` 强制旧格式。`--color` / `--no-color` 控制 ANSI 颜色（默认 TTY 且未设 `NO_COLOR` 时开），`--theme dark|light` 换深浅配色，`--width 48..100` 指定卡的排版宽度。退出码与判词不变。
+- `pi-dispatch demo [--case both|liar|honest] [--theme dark|light] [--width N] [--json]` —— 同一张卡用两份内置样张经真实 `audit()` 现场算出；`--json` 把两份审计结果原样输出给脚本/CI。
 
 `pi-session` 读 pi 自己的主会话 transcript（`~/.pi/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`）：`message` 条目给正文，本扩展每回合在 `turn_end` 追加的 `dispatch:turn` custom 条目给真正观测到的收据（`paths`、`commands`——有真实退出码才写 `exitCode`）和当回合的并发计数。回放早于这个钩子的历史会话拿不到任何收据：旧会话可以是 `unclaimed` 或 `unverified`，不会是 `verified`。
 

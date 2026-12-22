@@ -4,23 +4,29 @@
 // 用包里的审计引擎现场对两份样张下判词。退出码：0 成功，2 用法错误。
 import { parseArgs } from "node:util";
 
-import { renderDemo, type DemoSelection } from "./demo.ts";
+import { demoJson, renderDemo, type DemoSelection } from "./demo.ts";
+import type { Theme } from "./verdict-card.ts";
 
-const USAGE = `用法：pi-dispatch demo [--case both|liar|honest] [--color|--no-color] [--width N]
+const USAGE = `用法：pi-dispatch demo [--case both|liar|honest] [--color|--no-color] [--theme dark|light] [--width N] [--json]
 
   demo                       十秒演示：拿真实收据核对一份子代理报告（判词由审计引擎现场算出）
   --case <both|liar|honest>  只跑其中一份样张（默认 both）
   --width <48..100>          排版宽度（默认终端宽度，认不到用 80）
+  --theme <dark|light>       配色主题（默认 dark；浅色终端配 light）
   --color / --no-color       强制开关颜色（默认 TTY 且未设 NO_COLOR 时开）
+  --json                     把样张的真实审计结果原样输出为 JSON（不画卡）
   -h, --help                 显示这段说明`;
 
 const CASES: readonly DemoSelection[] = ["both", "liar", "honest"];
+const THEMES: readonly Theme[] = ["dark", "light"];
 
 interface Parsed {
   help: boolean;
   color: boolean;
   which: DemoSelection;
   width?: number;
+  theme: Theme;
+  json: boolean;
 }
 type ParseResult = Parsed | { error: string };
 
@@ -31,6 +37,8 @@ function parse(argv: string[], isTty: boolean, env: NodeJS.ProcessEnv): ParseRes
     "no-color"?: boolean;
     case?: string;
     width?: string;
+    theme?: string;
+    json?: boolean;
   };
   let positionals: string[];
   try {
@@ -43,6 +51,8 @@ function parse(argv: string[], isTty: boolean, env: NodeJS.ProcessEnv): ParseRes
         "no-color": { type: "boolean", default: false },
         case: { type: "string" },
         width: { type: "string" },
+        theme: { type: "string" },
+        json: { type: "boolean", default: false },
       },
     });
     values = parsed.values;
@@ -50,7 +60,8 @@ function parse(argv: string[], isTty: boolean, env: NodeJS.ProcessEnv): ParseRes
   } catch {
     return { error: "参数写法不认识（见下面的用法）" };
   }
-  if (values.help === true) return { help: true, color: false, which: "both" };
+  if (values.help === true)
+    return { help: true, color: false, which: "both", theme: "dark", json: false };
   const command = positionals[0] ?? "demo";
   if (command !== "demo") return { error: `未知子命令：${command}（目前只有 demo）` };
   if (positionals.length > 1) return { error: `多余的参数：${positionals.slice(1).join(" ")}` };
@@ -63,6 +74,8 @@ function parse(argv: string[], isTty: boolean, env: NodeJS.ProcessEnv): ParseRes
       return { error: `--width 需要 48..100 的整数：${values.width}` };
     width = n;
   }
+  const theme = (values.theme ?? "dark") as Theme;
+  if (!THEMES.includes(theme)) return { error: `--theme 只认 dark|light：${values.theme}` };
   if (values.color === true && values["no-color"] === true)
     return { error: "--color 和 --no-color 只能给一个" };
   const color =
@@ -71,7 +84,14 @@ function parse(argv: string[], isTty: boolean, env: NodeJS.ProcessEnv): ParseRes
       : values.color === true
         ? true
         : isTty && (env.NO_COLOR ?? "") === "";
-  return { help: false, color, which, ...(width !== undefined ? { width } : {}) };
+  return {
+    help: false,
+    color,
+    which,
+    theme,
+    json: values.json === true,
+    ...(width !== undefined ? { width } : {}),
+  };
 }
 
 function main(argv: string[]): number {
@@ -86,6 +106,10 @@ function main(argv: string[]): number {
     console.log(USAGE);
     return 0;
   }
+  if (parsed.json) {
+    console.log(JSON.stringify(demoJson(parsed.which), null, 2));
+    return 0;
+  }
   const terminalWidth =
     stdout.isTTY && typeof stdout.columns === "number" && stdout.columns > 0 ? stdout.columns : 80;
   console.log(
@@ -93,6 +117,7 @@ function main(argv: string[]): number {
       color: parsed.color,
       which: parsed.which,
       width: parsed.width ?? terminalWidth,
+      theme: parsed.theme,
     }),
   );
   return 0;

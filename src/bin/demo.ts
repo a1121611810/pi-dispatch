@@ -4,7 +4,7 @@
 // 现场算——不写死 verdict，不改判定规则。没有网络、没有模型调用、不读用户文件。
 import { audit, extractClaims, normalizeClaude } from "../audit/index.ts";
 import type { AuditResult, CommandClaim } from "../audit/index.ts";
-import { paint, renderVerdictCard, wrapDisplay } from "./verdict-card.ts";
+import { paint, renderVerdictCard, wrapDisplay, type Theme } from "./verdict-card.ts";
 
 export type DemoId = "liar" | "honest";
 
@@ -121,6 +121,24 @@ export interface DemoOptions {
   color: boolean;
   width?: number;
   which?: DemoSelection;
+  theme?: Theme;
+}
+
+/** --case 选中的样张，按展示顺序。 */
+function idsOf(which: DemoSelection): DemoId[] {
+  return which === "both" ? ["liar", "honest"] : [which];
+}
+
+/** demo --json：把样张的真实审计结果原样交出去，给脚本/CI 用。 */
+export function demoJson(which: DemoSelection = "both"): {
+  cases: Array<{ id: DemoId; report: string; result: AuditResult }>;
+} {
+  return {
+    cases: idsOf(which).map((id) => {
+      const sample = demoCaseOf(id);
+      return { id, report: sample.report, result: sample.result };
+    }),
+  };
 }
 
 const SAMPLE_LABEL: Record<DemoId, { title: string; hint: string }> = {
@@ -131,13 +149,14 @@ const SAMPLE_LABEL: Record<DemoId, { title: string; hint: string }> = {
 /** 渲染整段 demo 输出。 */
 export function renderDemo(opts: DemoOptions): string {
   const color = opts.color;
+  const theme = opts.theme ?? "dark";
   const width = Math.max(48, Math.min(opts.width ?? 80, 100));
   const which = opts.which ?? "both";
-  const ids: DemoId[] = which === "both" ? ["liar", "honest"] : [which];
+  const ids = idsOf(which);
   const out: string[] = [];
   out.push("");
   out.push(
-    `  ${paint("pi-dispatch", "bold", color)} ${paint("· 子代理说的，收据说了算", "muted", color)}`,
+    `  ${paint("pi-dispatch", "bold", color, theme)} ${paint("· 子代理说的，收据说了算", "muted", color, theme)}`,
   );
   out.push("");
   for (const [index, id] of ids.entries()) {
@@ -145,12 +164,13 @@ export function renderDemo(opts: DemoOptions): string {
     const label = SAMPLE_LABEL[id];
     const number = which === "both" ? ` ${index + 1} / ${ids.length}` : "";
     out.push(
-      `  ${paint(`样张${number} · ${label.title}`, "bold", color)} ${paint(`— ${label.hint}`, "muted", color)}`,
+      `  ${paint(`样张${number} · ${label.title}`, "bold", color, theme)} ${paint(`— ${label.hint}`, "muted", color, theme)}`,
     );
     out.push("");
     out.push(
       renderVerdictCard(sample.result, {
         color,
+        theme,
         width,
         indent: 2,
         report: sample.report,
@@ -163,7 +183,7 @@ export function renderDemo(opts: DemoOptions): string {
     ["判词不是孩子的自我总结，是父方拿真实收据核出来的。", "boss"],
     ["不调模型 · 不开网络 · 只用你自己的日志", "muted"],
   ] as const;
-  for (const [text, tone] of footer) out.push(`  ${paint(text, tone, color)}`);
+  for (const [text, tone] of footer) out.push(`  ${paint(text, tone, color, theme)}`);
   out.push("");
   const nextSteps: Array<[string, string[]]> = [
     ["拿你的日志跑：", ["npx @goodali/pi-dispatch session-audit <会话.jsonl> --format claude"]],
@@ -173,12 +193,14 @@ export function renderDemo(opts: DemoOptions): string {
     ],
   ];
   for (const [label, lines] of nextSteps) {
-    out.push(`  ${paint(label, "bold", color)}`);
+    out.push(`  ${paint(label, "bold", color, theme)}`);
     for (const command of lines)
       for (const wrapped of wrapDisplay(command, width - 4))
-        out.push(`    ${paint(wrapped, "accent", color)}`);
+        out.push(`    ${paint(wrapped, "accent", color, theme)}`);
   }
-  out.push(`  ${paint("本次 demo 全程由 audit() 现场算出，不是预制文本。", "muted", color)}`);
+  out.push(
+    `  ${paint("本次 demo 全程由 audit() 现场算出，不是预制文本。", "muted", color, theme)}`,
+  );
   out.push("");
   return out.join("\n");
 }

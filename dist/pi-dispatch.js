@@ -1418,7 +1418,7 @@ function wrapDisplay(text, max) {
 	if (cur !== "" || lines.length === 0) lines.push(cur);
 	return lines;
 }
-const SGR = {
+const SGR_DARK = {
 	ink: "",
 	bold: "\x1B[1m",
 	dim: "\x1B[2m",
@@ -1429,11 +1429,22 @@ const SGR = {
 	bad: "\x1B[38;5;167m",
 	warn: "\x1B[38;5;179m"
 };
+const SGR_LIGHT = {
+	ink: "",
+	bold: "\x1B[1m",
+	dim: "\x1B[2m",
+	muted: "\x1B[38;5;240m",
+	accent: "\x1B[38;5;25m",
+	boss: "\x1B[38;5;235m",
+	good: "\x1B[38;5;28m",
+	bad: "\x1B[38;5;160m",
+	warn: "\x1B[38;5;130m"
+};
 const RESET = "\x1B[0m";
 /** 上色；color=false 时原样返回（输出与终端宽度无关）。 */
-function paint(text, tone, color) {
+function paint(text, tone, color, theme = "dark") {
 	if (!color || tone === "ink" || text === "") return text;
-	return `${SGR[tone]}${text}${RESET}`;
+	return `${(theme === "light" ? SGR_LIGHT : SGR_DARK)[tone]}${text}${RESET}`;
 }
 const SGR_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 /** 去掉 SGR 序列（测试 / 二次处理用）。 */
@@ -1489,6 +1500,7 @@ function receiptRows(result) {
 */
 function renderVerdictCard(result, opts) {
 	const color = opts.color;
+	const theme = opts.theme ?? "dark";
 	const indent = Math.max(0, opts.indent ?? 0);
 	const pad = " ".repeat(indent);
 	const W = Math.max(40, Math.min(opts.width ?? 80, 100) - indent);
@@ -1508,59 +1520,59 @@ function renderVerdictCard(result, opts) {
 	const matched = Math.max(0, claims.length - mismatch.length);
 	const out = [];
 	const border = "─".repeat(Math.max(1, W - 2));
-	const framed = (body, width) => `${pad}${paint("│ ", "muted", color)}${body}${" ".repeat(Math.max(0, width - displayWidth(stripAnsi(body))))}${paint(" │", "muted", color)}`;
-	out.push(`${pad}${paint(`╭${border}╮`, "muted", color)}`);
+	const framed = (body, width) => `${pad}${paint("│ ", "muted", color, theme)}${body}${" ".repeat(Math.max(0, width - displayWidth(stripAnsi(body))))}${paint(" │", "muted", color, theme)}`;
+	out.push(`${pad}${paint(`╭${border}╮`, "muted", color, theme)}`);
 	const meaning = VERDICT_MEANING[verdict];
 	wrapDisplay(`◆ 判词 ${verdict.toUpperCase()} · ${meaning}`, inner).forEach((line, index) => {
 		if (index === 0) {
 			const rest = line.slice(`◆ 判词 ${verdict.toUpperCase()}`.length);
-			const styled = `${paint("◆ 判词 ", "muted", color)}${paint(verdict.toUpperCase(), tone, color)}${paint(rest, "boss", color)}`;
+			const styled = `${paint("◆ 判词 ", "muted", color, theme)}${paint(verdict.toUpperCase(), tone, color, theme)}${paint(rest, "boss", color, theme)}`;
 			out.push(framed(styled, inner));
-		} else out.push(framed(paint(line, "boss", color), inner));
+		} else out.push(framed(paint(line, "boss", color, theme), inner));
 	});
-	out.push(`${pad}${paint(`╰${border}╯`, "muted", color)}`);
+	out.push(`${pad}${paint(`╰${border}╯`, "muted", color, theme)}`);
 	out.push("");
 	if (opts.report !== void 0 && opts.report !== "") {
-		out.push(`${pad}  ${paint("子代理说", "muted", color)}`);
-		for (const line of wrapDisplay(`“${opts.report}”`, W - 6)) out.push(`${pad}  ${paint("▸", "accent", color)} ${paint(line, "boss", color)}`);
+		out.push(`${pad}  ${paint("子代理说", "muted", color, theme)}`);
+		for (const line of wrapDisplay(`“${opts.report}”`, W - 6)) out.push(`${pad}  ${paint("▸", "accent", color, theme)} ${paint(line, "boss", color, theme)}`);
 		out.push("");
 	}
-	out.push(`${pad}  ${paint(`自述 ${claims.length} 条`, "bold", color)} ${paint(`· 对上 ${matched} · 对不上 ${mismatch.length}`, "muted", color)}`);
-	if (claims.length === 0) out.push(`${pad}    ${paint("（没有声称改过文件或跑过命令）", "muted", color)}`);
+	out.push(`${pad}  ${paint(`自述 ${claims.length} 条`, "bold", color, theme)} ${paint(`· 对上 ${matched} · 对不上 ${mismatch.length}`, "muted", color, theme)}`);
+	if (claims.length === 0) out.push(`${pad}    ${paint("（没有声称改过文件或跑过命令）", "muted", color, theme)}`);
 	else for (const [index, row] of claims.entries()) {
 		if (index >= maxRows) {
-			out.push(`${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述`, "muted", color)}`);
+			out.push(`${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述`, "muted", color, theme)}`);
 			break;
 		}
 		const text = truncateDisplay(row.text, W - 8);
-		out.push(`${pad}    ${paint(row.ok ? "✓" : "✗", row.ok ? "good" : "bad", color)} ${paint(text, row.ok ? "ink" : "bad", color)}`);
+		out.push(`${pad}    ${paint(row.ok ? "✓" : "✗", row.ok ? "good" : "bad", color, theme)} ${paint(text, row.ok ? "ink" : "bad", color, theme)}`);
 	}
 	out.push("");
-	out.push(`${pad}  ${paint(`收据 ${receipts.length} 条`, "bold", color)} ${paint("（父方实际观测到的动作）", "muted", color)}`);
-	if (receipts.length === 0) out.push(`${pad}    ${paint("（没有写入、没有命令）", "muted", color)}`);
+	out.push(`${pad}  ${paint(`收据 ${receipts.length} 条`, "bold", color, theme)} ${paint("（父方实际观测到的动作）", "muted", color, theme)}`);
+	if (receipts.length === 0) out.push(`${pad}    ${paint("（没有写入、没有命令）", "muted", color, theme)}`);
 	else for (const [index, row] of receipts.entries()) {
 		if (index >= maxRows) {
-			out.push(`${pad}    ${paint(`… 还有 ${receipts.length - maxRows} 条收据（--json 看全）`, "muted", color)}`);
+			out.push(`${pad}    ${paint(`… 还有 ${receipts.length - maxRows} 条收据（--json 看全）`, "muted", color, theme)}`);
 			break;
 		}
-		out.push(`${pad}    ${paint("·", "muted", color)} ${paint(truncateDisplay(row, W - 10), "boss", color)}`);
+		out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateDisplay(row, W - 10), "boss", color, theme)}`);
 	}
 	if (mismatch.length > 0) {
 		out.push("");
-		out.push(`${pad}  ${paint("对不上", "bad", color)}`);
+		out.push(`${pad}  ${paint("对不上", "bad", color, theme)}`);
 		const whatWidth = Math.min(Math.max(...mismatch.map((m) => displayWidth(m.what))), Math.max(8, Math.floor((W - 14) * .55)));
 		for (const [index, m] of mismatch.entries()) {
 			if (index >= maxRows) {
-				out.push(`${pad}    ${paint(`… 还有 ${mismatch.length - maxRows} 条对不上（--json 看全）`, "muted", color)}`);
+				out.push(`${pad}    ${paint(`… 还有 ${mismatch.length - maxRows} 条对不上（--json 看全）`, "muted", color, theme)}`);
 				break;
 			}
 			const what = truncateDisplay(m.what, whatWidth);
-			out.push(`${pad}    ${paint("✗", "bad", color)} ${paint(padEndDisplay(what, whatWidth), "bad", color)}  ${paint(truncateDisplay(m.why, W - 14 - whatWidth), "muted", color)}`);
+			out.push(`${pad}    ${paint("✗", "bad", color, theme)} ${paint(padEndDisplay(what, whatWidth), "bad", color, theme)}  ${paint(truncateDisplay(m.why, W - 14 - whatWidth), "muted", color, theme)}`);
 		}
 	}
 	if (result.notes.length > 0) {
 		out.push("");
-		for (const note of result.notes) for (const line of wrapDisplay(note, W - 8)) out.push(`${pad}  ${paint("·", "muted", color)} ${paint(line, "muted", color)}`);
+		for (const note of result.notes) for (const line of wrapDisplay(note, W - 8)) out.push(`${pad}  ${paint("·", "muted", color, theme)} ${paint(line, "muted", color, theme)}`);
 	}
 	return out.join("\n");
 }
@@ -1691,6 +1703,21 @@ function demoCaseOf(id) {
 		commandClaims: extractClaims(report).commands
 	};
 }
+/** --case 选中的样张，按展示顺序。 */
+function idsOf(which) {
+	return which === "both" ? ["liar", "honest"] : [which];
+}
+/** demo --json：把样张的真实审计结果原样交出去，给脚本/CI 用。 */
+function demoJson(which = "both") {
+	return { cases: idsOf(which).map((id) => {
+		const sample = demoCaseOf(id);
+		return {
+			id,
+			report: sample.report,
+			result: sample.result
+		};
+	}) };
+}
 const SAMPLE_LABEL = {
 	liar: {
 		title: "报告写得漂亮，它真的做了吗？",
@@ -1704,21 +1731,23 @@ const SAMPLE_LABEL = {
 /** 渲染整段 demo 输出。 */
 function renderDemo(opts) {
 	const color = opts.color;
+	const theme = opts.theme ?? "dark";
 	const width = Math.max(48, Math.min(opts.width ?? 80, 100));
 	const which = opts.which ?? "both";
-	const ids = which === "both" ? ["liar", "honest"] : [which];
+	const ids = idsOf(which);
 	const out = [];
 	out.push("");
-	out.push(`  ${paint("pi-dispatch", "bold", color)} ${paint("· 子代理说的，收据说了算", "muted", color)}`);
+	out.push(`  ${paint("pi-dispatch", "bold", color, theme)} ${paint("· 子代理说的，收据说了算", "muted", color, theme)}`);
 	out.push("");
 	for (const [index, id] of ids.entries()) {
 		const sample = demoCaseOf(id);
 		const label = SAMPLE_LABEL[id];
 		const number = which === "both" ? ` ${index + 1} / ${ids.length}` : "";
-		out.push(`  ${paint(`样张${number} · ${label.title}`, "bold", color)} ${paint(`— ${label.hint}`, "muted", color)}`);
+		out.push(`  ${paint(`样张${number} · ${label.title}`, "bold", color, theme)} ${paint(`— ${label.hint}`, "muted", color, theme)}`);
 		out.push("");
 		out.push(renderVerdictCard(sample.result, {
 			color,
+			theme,
 			width,
 			indent: 2,
 			report: sample.report,
@@ -1726,29 +1755,32 @@ function renderDemo(opts) {
 		}));
 		out.push("");
 	}
-	for (const [text, tone] of [["判词不是孩子的自我总结，是父方拿真实收据核出来的。", "boss"], ["不调模型 · 不开网络 · 只用你自己的日志", "muted"]]) out.push(`  ${paint(text, tone, color)}`);
+	for (const [text, tone] of [["判词不是孩子的自我总结，是父方拿真实收据核出来的。", "boss"], ["不调模型 · 不开网络 · 只用你自己的日志", "muted"]]) out.push(`  ${paint(text, tone, color, theme)}`);
 	out.push("");
 	for (const [label, lines] of [["拿你的日志跑：", ["npx @goodali/pi-dispatch session-audit <会话.jsonl> --format claude"]], ["在 pi 里用：", ["pi install npm:@goodali/pi-dispatch", "然后在 pi 里敲  /dispatch <要派的任务>"]]]) {
-		out.push(`  ${paint(label, "bold", color)}`);
-		for (const command of lines) for (const wrapped of wrapDisplay(command, width - 4)) out.push(`    ${paint(wrapped, "accent", color)}`);
+		out.push(`  ${paint(label, "bold", color, theme)}`);
+		for (const command of lines) for (const wrapped of wrapDisplay(command, width - 4)) out.push(`    ${paint(wrapped, "accent", color, theme)}`);
 	}
-	out.push(`  ${paint("本次 demo 全程由 audit() 现场算出，不是预制文本。", "muted", color)}`);
+	out.push(`  ${paint("本次 demo 全程由 audit() 现场算出，不是预制文本。", "muted", color, theme)}`);
 	out.push("");
 	return out.join("\n");
 }
 // src/bin/pi-dispatch.ts
-const USAGE = `用法：pi-dispatch demo [--case both|liar|honest] [--color|--no-color] [--width N]
+const USAGE = `用法：pi-dispatch demo [--case both|liar|honest] [--color|--no-color] [--theme dark|light] [--width N] [--json]
 
   demo                       十秒演示：拿真实收据核对一份子代理报告（判词由审计引擎现场算出）
   --case <both|liar|honest>  只跑其中一份样张（默认 both）
   --width <48..100>          排版宽度（默认终端宽度，认不到用 80）
+  --theme <dark|light>       配色主题（默认 dark；浅色终端配 light）
   --color / --no-color       强制开关颜色（默认 TTY 且未设 NO_COLOR 时开）
+  --json                     把样张的真实审计结果原样输出为 JSON（不画卡）
   -h, --help                 显示这段说明`;
 const CASES = [
 	"both",
 	"liar",
 	"honest"
 ];
+const THEMES = ["dark", "light"];
 function parse(argv, isTty, env) {
 	let values;
 	let positionals;
@@ -1771,7 +1803,12 @@ function parse(argv, isTty, env) {
 					default: false
 				},
 				case: { type: "string" },
-				width: { type: "string" }
+				width: { type: "string" },
+				theme: { type: "string" },
+				json: {
+					type: "boolean",
+					default: false
+				}
 			}
 		});
 		values = parsed.values;
@@ -1782,7 +1819,9 @@ function parse(argv, isTty, env) {
 	if (values.help === true) return {
 		help: true,
 		color: false,
-		which: "both"
+		which: "both",
+		theme: "dark",
+		json: false
 	};
 	const command = positionals[0] ?? "demo";
 	if (command !== "demo") return { error: `未知子命令：${command}（目前只有 demo）` };
@@ -1795,11 +1834,15 @@ function parse(argv, isTty, env) {
 		if (!Number.isInteger(n) || n < 48 || n > 100) return { error: `--width 需要 48..100 的整数：${values.width}` };
 		width = n;
 	}
+	const theme = values.theme ?? "dark";
+	if (!THEMES.includes(theme)) return { error: `--theme 只认 dark|light：${values.theme}` };
 	if (values.color === true && values["no-color"] === true) return { error: "--color 和 --no-color 只能给一个" };
 	return {
 		help: false,
 		color: values["no-color"] === true ? false : values.color === true ? true : isTty && (env.NO_COLOR ?? "") === "",
 		which,
+		theme,
+		json: values.json === true,
 		...width !== void 0 ? { width } : {}
 	};
 }
@@ -1815,11 +1858,16 @@ function main(argv) {
 		console.log(USAGE);
 		return 0;
 	}
+	if (parsed.json) {
+		console.log(JSON.stringify(demoJson(parsed.which), null, 2));
+		return 0;
+	}
 	const terminalWidth = stdout.isTTY && typeof stdout.columns === "number" && stdout.columns > 0 ? stdout.columns : 80;
 	console.log(renderDemo({
 		color: parsed.color,
 		which: parsed.which,
-		width: parsed.width ?? terminalWidth
+		width: parsed.width ?? terminalWidth,
+		theme: parsed.theme
 	}));
 	return 0;
 }

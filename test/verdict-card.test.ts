@@ -138,6 +138,22 @@ test("判词卡：颜色只加 SGR——开色、关色与 stripAnsi 后是同�
   assert.equal(paint("x", "good", false), "x");
   assert.equal(paint("x", "good", true), "\u001b[38;5;41mx\u001b[0m");
 });
+test("判词卡：--theme light 换浅底深字色，关色仍逐字相同", () => {
+  const log = claudeLog("已修改 `src/lexer.ts`，`pnpm test` 全部通过。", [
+    { kind: "write", path: "src/parser.ts" },
+    { kind: "command", command: "pnpm lint" },
+  ]);
+  const { result, report } = auditOf(log);
+  const plain = renderVerdictCard(result, { color: false, theme: "light", report });
+  const light = renderVerdictCard(result, { color: true, theme: "light", report });
+  const dark = renderVerdictCard(result, { color: true, report });
+  assert.equal(light.includes("\u001b[38;5;160m"), true, "light 的 bad 色应是 160");
+  assert.equal(light.includes("\u001b[38;5;167m"), false, "light 不该用深底的 167");
+  assert.equal(dark.includes("\u001b[38;5;167m"), true);
+  assert.equal(light.includes("\u001b[38;5;25m"), true, "light 的 accent 色应是 25");
+  assert.equal(stripAnsi(light), plain);
+  assert.equal(paint("x", "good", true, "light"), "\u001b[38;5;28mx\u001b[0m");
+});
 
 test("判词卡：无颜色时每一行的显示宽度都不超过给定宽度", () => {
   const log = claudeLog("已修改 `src/lexer.ts`，`pnpm test` 全部通过。", [

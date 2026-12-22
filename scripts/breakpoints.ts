@@ -7625,7 +7625,7 @@ const CASES: Breakpoint[] = [
   {
     feature: "判词卡：颜色只是 SGR，关色后内容逐字相同",
     file: "src/bin/verdict-card.ts",
-    from: "  return `${SGR[tone]}${text}${RESET}`;",
+    from: "  return `${sgr}${text}${RESET}`;",
     to: "  return `${text}${RESET}`;",
     test: "test/verdict-card.test.ts",
     red: "判词卡：颜色只加 SGR——开色、关色与 stripAnsi 后是同一份文本",
@@ -7657,6 +7657,33 @@ const CASES: Breakpoint[] = [
     test: "test/session-audit-cli.test.ts",
     red: "CLI：终端卡是加出来的——--card 画卡且退出码不变，--plain 与管道默认输出逐字节相同",
     why: "--card 被忽略 ⇒ 管道/CI 里要看判词卡仍只能拿到旧纯文本",
+  },
+  {
+    feature: "判词卡：--theme light 换浅底深字配色",
+    file: "src/bin/verdict-card.ts",
+    from: '  const sgr = (theme === "light" ? SGR_LIGHT : SGR_DARK)[tone];',
+    to: "  const sgr = SGR_DARK[tone];",
+    test: "test/verdict-card.test.ts",
+    red: "判词卡：--theme light 换浅底深字色，关色仍逐字相同",
+    why: "light 主题被忽略 ⇒ 浅色终端里仍用深底配色，灰字发虚看不清",
+  },
+  {
+    feature: "demo：--json 输出真实审计结果",
+    file: "src/bin/pi-dispatch.ts",
+    from: "  if (parsed.json) {",
+    to: "  if (false) {",
+    test: "test/demo-cli.test.ts",
+    red: "demo：--json 输出真实审计结果（走真实 audit）",
+    why: "--json 被忽略 ⇒ 脚本/CI 只能去解析带框线的终端文本",
+  },
+  {
+    feature: "session-audit CLI：--width 控制判词卡排版宽度",
+    file: "src/bin/session-audit.ts",
+    from: "        width: cardWidth ?? Math.min(Math.max(columns, 48), 100),",
+    to: "        width: Math.min(Math.max(columns, 48), 100),",
+    test: "test/session-audit-cli.test.ts",
+    red: "CLI：判词卡支持 --width 与 --theme light；非法值退 2",
+    why: "--width 被忽略 ⇒ 管道里 --card 永远只有 80 列，窄终端/宽屏都排不好",
   },
 ];
 

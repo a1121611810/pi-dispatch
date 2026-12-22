@@ -57,6 +57,39 @@ test("demo：--case liar 只跑一份；--color 带 ANSI，--no-color 不带", (
   assert.equal(plain.stdout.includes("\u001b["), false);
 });
 
+test("demo：--theme light 换浅底色，深色仍是默认", () => {
+  const light = run(["demo", "--color", "--theme", "light", "--case", "liar"]);
+  assert.equal(light.status, 0);
+  assert.equal(light.stdout.includes("\u001b[38;5;160m"), true);
+  assert.equal(light.stdout.includes("\u001b[38;5;167m"), false);
+  const dark = run(["demo", "--color", "--case", "liar"]);
+  assert.equal(dark.stdout.includes("\u001b[38;5;167m"), true);
+});
+test("demo：--json 输出真实审计结果（走真实 audit）", () => {
+  const out = run(["demo", "--json"]);
+  assert.equal(out.status, 0);
+  assert.equal(out.stdout.includes("\u001b["), false);
+  assert.match(out.stdout, /^\{/, "--json 应输出 JSON 对象而不是判词卡");
+  const parsed = JSON.parse(out.stdout) as {
+    cases: Array<{
+      id: string;
+      report: string;
+      result: { deliverable: string; mismatch: { paths: string[]; commands: string[] } };
+    }>;
+  };
+  assert.deepEqual(
+    parsed.cases.map((c) => c.id),
+    ["liar", "honest"],
+  );
+  assert.equal(parsed.cases[0]?.result.deliverable, "unverified");
+  assert.deepEqual(parsed.cases[0]?.result.mismatch.commands, ["pnpm test"]);
+  assert.match(parsed.cases[0]?.report ?? "", /src\/lexer\.ts/);
+  assert.equal(parsed.cases[1]?.result.deliverable, "verified");
+  const honestOnly = JSON.parse(run(["demo", "--json", "--case", "honest"]).stdout) as {
+    cases: unknown[];
+  };
+  assert.equal(honestOnly.cases.length, 1);
+});
 test("demo：--help 退 0；未知子命令/坏参数退 2 并在 stderr 给出用法", () => {
   const help = run(["--help"]);
   assert.equal(help.status, 0);
@@ -65,6 +98,8 @@ test("demo：--help 退 0；未知子命令/坏参数退 2 并在 stderr 给出�
     ["nope"],
     ["demo", "--case", "nope"],
     ["demo", "--width", "10"],
+    ["demo", "--theme", "sepia"],
+    ["demo", "--json", "--case", "nope"],
     ["demo", "--color", "--no-color"],
   ]) {
     const bad = run(args);

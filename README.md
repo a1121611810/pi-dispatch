@@ -181,7 +181,11 @@ language-neutral form.
 - `--card` / `--plain` — a terminal draws a verdict card by default (verdict banner, ✓/✗ claim
   rows, mismatch list); piped or redirected output stays the original plain text. `--card` forces
   the card, `--plain` forces the old format. `--color` / `--no-color` control ANSI color (on by
-  default on a TTY unless `NO_COLOR` is set). Exit codes and verdicts do not change.
+  default on a TTY unless `NO_COLOR` is set), `--theme dark|light` picks the palette, and
+  `--width 48..100` sets the card width. Exit codes and verdicts do not change.
+- `pi-dispatch demo [--case both|liar|honest] [--theme dark|light] [--width N] [--json]` — the
+  same card rendered from two built-in sample logs with real `audit()`. `--json` prints the two
+  audit results as JSON for scripts and CI.
 
 `pi-session` reads pi's own main-session transcript (`~/.pi/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl`): the `message` entries supply the prose, and the `dispatch:turn` custom entries this extension appends once per turn supply the receipts it actually observed (`paths`, `commands` with the real `exitCode` when one existed) plus that turn's parallelism counters. Replaying a transcript written before that hook finds no receipts at all — an old session can come out `unclaimed` or `unverified`, never `verified`.
 

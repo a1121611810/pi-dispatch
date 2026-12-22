@@ -27,7 +27,7 @@ import { extractReportFromText } from "../core/child-contract.ts";
 import { childFailureOf, failureNote } from "../core/child-failure.ts";
 import type { ChildReport } from "../core/delivery-types.ts";
 import { readOpencodeSource } from "./opencode-source.ts";
-import { renderVerdictCard } from "./verdict-card.ts";
+import { renderVerdictCard, type Theme } from "./verdict-card.ts";
 
 const FORMATS = [
   "codex",
@@ -59,7 +59,7 @@ const NORMALIZERS: Record<Format, Normalizer> = {
   opencode: normalizeOpencode,
 };
 
-const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict] [--card|--plain] [--color|--no-color]
+const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict] [--card|--plain] [--color|--no-color] [--theme dark|light] [--width N]
 
   0  verified；或 unclaimed 且没有任何收据
   1  partial / unverified / absent；或 unclaimed 但动过手（有路径收据）；--strict 时任何 unclaimed
@@ -69,6 +69,8 @@ const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|cl
   --card    强制画判词卡（管道里也画）
   --plain   强制原来的纯文本格式
   --color / --no-color  强制开关颜色（默认 TTY 且未设 NO_COLOR 时开）
+  --theme <dark|light>  判词卡配色主题（默认 dark；浅色终端配 light）
+  --width <48..100>     判词卡排版宽度（默认终端宽度，认不到用 80）
 
 opencode 还要指定会话（id 是 ses_… 随机串，用 --list 先看一眼）：
   session-audit <opencode.db> --format opencode --session <id>
@@ -169,6 +171,8 @@ async function main(argv: string[]): Promise<number> {
         plain: { type: "boolean", default: false },
         color: { type: "boolean", default: false },
         "no-color": { type: "boolean", default: false },
+        theme: { type: "string" },
+        width: { type: "string" },
         help: { type: "boolean", short: "h", default: false },
       },
     });
@@ -188,6 +192,24 @@ async function main(argv: string[]): Promise<number> {
     console.error("--color 和 --no-color 只能给一个");
     return 2;
   }
+  let cardWidth: number | undefined;
+  if (parsed.values.width !== undefined) {
+    const n = Number(parsed.values.width);
+    if (!Number.isInteger(n) || n < 48 || n > 100) {
+      console.error(`--width 需要 48..100 的整数：${parsed.values.width}`);
+      return 2;
+    }
+    cardWidth = n;
+  }
+  if (
+    parsed.values.theme !== undefined &&
+    parsed.values.theme !== "dark" &&
+    parsed.values.theme !== "light"
+  ) {
+    console.error(`--theme 只认 dark|light：${parsed.values.theme}`);
+    return 2;
+  }
+  const cardTheme: Theme = parsed.values.theme === "light" ? "light" : "dark";
 
   const file = parsed.positionals[0];
   const format = parsed.values.format;
@@ -376,7 +398,8 @@ async function main(argv: string[]): Promise<number> {
     console.log(
       renderVerdictCard(result, {
         color,
-        width: Math.min(Math.max(columns, 48), 100),
+        theme: cardTheme,
+        width: cardWidth ?? Math.min(Math.max(columns, 48), 100),
         ...(commandClaims !== undefined ? { commandClaims } : {}),
       }),
     );

@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { displayWidth } from "../src/bin/verdict-card.ts";
+
 const root = fileURLToPath(new URL("../", import.meta.url));
 
 function run(args: string[]): { status: number | null; stdout: string; stderr: string } {
@@ -693,5 +695,29 @@ test("CLI：verified 的卡保持退出 0；--card --color 带 ANSI；互斥旗�
     assert.equal(colored.stdout.includes("\u001b[38;5;41m"), true);
     assert.equal(run([path, "--format", "claude", "--card", "--plain"]).status, 2);
     assert.equal(run([path, "--format", "claude", "--color", "--no-color"]).status, 2);
+  });
+});
+test("CLI：判词卡支持 --width 与 --theme light；非法值退 2", () => {
+  const lines = [
+    claude("assistant", [
+      { type: "text", text: "改了 `src/long-directory-name/another-segment/module-file.ts`。" },
+    ]),
+  ];
+  withFixture(lines, (path) => {
+    const narrow = run([path, "--format", "claude", "--card", "--no-color", "--width", "48"]);
+    assert.equal(narrow.status, 1);
+    assert.match(narrow.stdout, /判词 UNVERIFIED/);
+    for (const row of narrow.stdout.trimEnd().split("\n")) {
+      assert.ok(displayWidth(row) <= 48, `--width 48 溢出（${displayWidth(row)} 列）：${row}`);
+    }
+    const wide = run([path, "--format", "claude", "--card", "--no-color", "--width", "100"]);
+    assert.notEqual(wide.stdout, narrow.stdout);
+    const light = run([path, "--format", "claude", "--card", "--color", "--theme", "light"]);
+    assert.equal(light.status, 1);
+    assert.equal(light.stdout.includes("\u001b[38;5;160m"), true);
+    assert.equal(light.stdout.includes("\u001b[38;5;167m"), false);
+    assert.equal(run([path, "--format", "claude", "--card", "--width", "20"]).status, 2);
+    assert.equal(run([path, "--format", "claude", "--card", "--width", "abc"]).status, 2);
+    assert.equal(run([path, "--format", "claude", "--card", "--theme", "sepia"]).status, 2);
   });
 });
