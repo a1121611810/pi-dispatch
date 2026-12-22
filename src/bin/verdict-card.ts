@@ -222,10 +222,10 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
   const out: string[] = [];
   const border = "─".repeat(Math.max(1, W - 2));
   const framed = (body: string, width: number): string =>
-    `${pad}${paint("│ ", "muted", color, theme)}${body}${" ".repeat(Math.max(0, width - displayWidth(stripAnsi(body))))}${paint(" │", "muted", color, theme)}`;
+    `${pad}${paint("│ ", tone, color, theme)}${body}${" ".repeat(Math.max(0, width - displayWidth(stripAnsi(body))))}${paint(" │", tone, color, theme)}`;
 
   // 判词横幅：整张卡唯一的大色块。
-  out.push(`${pad}${paint(`╭${border}╮`, "muted", color, theme)}`);
+  out.push(`${pad}${paint(`╭${border}╮`, tone, color, theme)}`);
   const meaning = VERDICT_MEANING[verdict];
   const headPlain = `◆ 判词 ${verdict.toUpperCase()} · ${meaning}`;
   const headLines = wrapDisplay(headPlain, inner);
@@ -240,7 +240,7 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
       out.push(framed(paint(line, "boss", color, theme), inner));
     }
   });
-  out.push(`${pad}${paint(`╰${border}╯`, "muted", color, theme)}`);
+  out.push(`${pad}${paint(`╰${border}╯`, tone, color, theme)}`);
   out.push("");
 
   if (opts.report !== undefined && opts.report !== "") {
@@ -276,29 +276,8 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
   }
   out.push("");
 
-  // 收据。
-  out.push(
-    `${pad}  ${paint(`收据 ${receipts.length} 条`, "bold", color, theme)} ${paint("（父方实际观测到的动作）", "muted", color, theme)}`,
-  );
-  if (receipts.length === 0) {
-    out.push(`${pad}    ${paint("（没有写入、没有命令）", "muted", color, theme)}`);
-  } else {
-    for (const [index, row] of receipts.entries()) {
-      if (index >= maxRows) {
-        out.push(
-          `${pad}    ${paint(`… 还有 ${receipts.length - maxRows} 条收据（--json 看全）`, "muted", color, theme)}`,
-        );
-        break;
-      }
-      out.push(
-        `${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateDisplay(row, W - 10), "boss", color, theme)}`,
-      );
-    }
-  }
-
-  // 对不上：整张卡的重点，逐条点名。
+  // 对不上：整张卡的重点，逐条点名（紧跟自述，先给结论再看收据）。
   if (mismatch.length > 0) {
-    out.push("");
     out.push(`${pad}  ${paint("对不上", "bad", color, theme)}`);
     const whatWidth = Math.min(
       Math.max(...mismatch.map((m) => displayWidth(m.what))),
@@ -317,15 +296,36 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
           `${paint(truncateDisplay(m.why, W - 14 - whatWidth), "muted", color, theme)}`,
       );
     }
+    out.push("");
+  }
+
+  // 收据。
+  out.push(
+    `${pad}  ${paint(`收据 ${receipts.length} 条`, "bold", color, theme)}${paint("（父方实际观测到的动作）", "muted", color, theme)}`,
+  );
+  if (receipts.length === 0) {
+    out.push(`${pad}    ${paint("（没有写入、没有命令）", "muted", color, theme)}`);
+  } else {
+    for (const [index, row] of receipts.entries()) {
+      if (index >= maxRows) {
+        out.push(
+          `${pad}    ${paint(`… 还有 ${receipts.length - maxRows} 条收据（--json 看全）`, "muted", color, theme)}`,
+        );
+        break;
+      }
+      out.push(
+        `${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateDisplay(row, W - 10), "boss", color, theme)}`,
+      );
+    }
   }
 
   // 判词备注：原样来自审计引擎，不改写。
   if (result.notes.length > 0) {
-    out.push("");
+    out.push(`${pad}  ${paint("备注", "bold", color, theme)}`);
     for (const note of result.notes)
-      for (const line of wrapDisplay(note, W - 8))
+      for (const line of wrapDisplay(note, W - 10))
         out.push(
-          `${pad}  ${paint("·", "muted", color, theme)} ${paint(line, "muted", color, theme)}`,
+          `${pad}    ${paint("·", "muted", color, theme)} ${paint(line, "muted", color, theme)}`,
         );
   }
   return out.join("\n");

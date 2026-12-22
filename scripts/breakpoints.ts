@@ -7650,6 +7650,15 @@ const CASES: Breakpoint[] = [
     why: "无参数不落到 demo ⇒ 装完直接敲命令得到的是用法报错",
   },
   {
+    feature: "demo：窄宽度下样张标题与页脚折行",
+    file: "src/bin/demo.ts",
+    from: "    if (4 + displayWidth(titleText) + 1 + displayWidth(hintText) <= width) {",
+    to: "    if (true) {",
+    test: "test/demo-cli.test.ts",
+    red: "demo：窄宽度下每行都不超过宽度，样张标题与页脚会折行",
+    why: "标题不按列宽折行 ⇒ 48 列终端里样张标题与页脚冲出右边、被终端硬断",
+  },
+  {
     feature: "session-audit CLI：--card 强制画判词卡",
     file: "src/bin/session-audit.ts",
     from: "    parsed.values.card === true ||",

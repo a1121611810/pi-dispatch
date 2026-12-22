@@ -53,7 +53,7 @@ pi install npm:@goodali/pi-dispatch
 pi install git:github.com/a1121611810/pi-dispatch
 ```
 
-只查日志的话不用装扩展：`npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex`
+只查日志的话不用装扩展：`npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex`
 直接跑。
 
 git 装法跟 `main` 走，末尾加 `@v0.10.0` 就钉住版本。npm 装法加 `@0.10.0`。
@@ -144,7 +144,7 @@ message——是带判词依据的线索，不是命令。文件不变，块逐�
 `dispatch_list` 只能审 pi 自己派出去的孩子。同一套判定也能离线跑在原始日志上，审那些不是 pi 起的会话：
 
 ```bash
-npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex
+npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 # 判词 verified    自述 2 路径 / 1 命令   收据 2 路径 / 3 命令
 ```
 

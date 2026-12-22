@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { DEMO_HONEST_LOG, DEMO_LIAR_LOG, demoCaseOf, renderDemo } from "../src/bin/demo.ts";
+import { displayWidth, stripAnsi } from "../src/bin/verdict-card.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 function run(args: string[]): { status: number | null; stdout: string; stderr: string } {
@@ -40,7 +41,7 @@ test("demo：默认输出两份样张、对不上明细与下一步命令，纯�
   assert.match(out.stdout, /判词 VERIFIED/);
   assert.match(out.stdout, /✗ src\/lexer\.ts\s+收据里没有这次写入/);
   assert.match(out.stdout, /✗ pnpm test\s+收据里没有这条命令/);
-  assert.match(out.stdout, /npx @goodali\/pi-dispatch session-audit/);
+  assert.match(out.stdout, /npx -p @goodali\/pi-dispatch session-audit/);
   assert.match(out.stdout, /\/dispatch/);
   assert.equal(out.stdout.includes("\u001b["), false);
 });
@@ -109,8 +110,15 @@ test("demo：--help 退 0；未知子命令/坏参数退 2 并在 stderr 给出�
   }
 });
 
-test("demo：renderDemo 在窄宽度下仍把命令折行，不靠 ANSI 计宽", () => {
-  const text = renderDemo({ color: true, width: 48 });
-  assert.match(text, /npx @goodali\/pi-dispatch session-audit/);
-  assert.equal(text.includes("\u001b["), true);
+test("demo：窄宽度下每行都不超过宽度，样张标题与页脚会折行", () => {
+  const text = renderDemo({ color: false, width: 48 });
+  for (const row of text.split("\n")) {
+    assert.ok(displayWidth(row) <= 48, `宽度 48 溢出（${displayWidth(row)} 列）：${row}`);
+  }
+  assert.match(text, /— 自述与收据对不上/);
+  assert.match(text, /本次 demo 全程由 audit\(\) 现场算出/);
+  const colored = renderDemo({ color: true, width: 48 });
+  assert.equal(colored.includes("\u001b["), true);
+  for (const row of colored.split("\n"))
+    assert.ok(displayWidth(stripAnsi(row)) <= 48, `上色后溢出：${stripAnsi(row)}`);
 });

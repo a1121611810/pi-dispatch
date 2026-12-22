@@ -54,7 +54,7 @@ pi install npm:@goodali/pi-dispatch
 pi install git:github.com/a1121611810/pi-dispatch
 ```
 
-Auditing needs neither: `npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex`
+Auditing needs neither: `npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex`
 runs straight from the package.
 
 The git form tracks `main`; append `@v0.10.0` to pin. The npm form takes `@0.10.0`.
@@ -165,7 +165,7 @@ below keeps every one unless you ask for a cap.
 raw session log, for runs that happened elsewhere:
 
 ```bash
-npx @goodali/pi-dispatch session-audit ./session.jsonl --format codex --json
+npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex --json
 # {"deliverable":"verified","claims":{"paths":["src/a.ts"],"commands":["pnpm test"]},
 #  "receipts":{...},"mismatch":{"paths":[],"commands":[]},"truncated":false,"notes":[]}
 ```

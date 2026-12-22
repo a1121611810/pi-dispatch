@@ -4,7 +4,7 @@
 // 现场算——不写死 verdict，不改判定规则。没有网络、没有模型调用、不读用户文件。
 import { audit, extractClaims, normalizeClaude } from "../audit/index.ts";
 import type { AuditResult, CommandClaim } from "../audit/index.ts";
-import { paint, renderVerdictCard, wrapDisplay, type Theme } from "./verdict-card.ts";
+import { displayWidth, paint, renderVerdictCard, wrapDisplay, type Theme } from "./verdict-card.ts";
 
 export type DemoId = "liar" | "honest";
 
@@ -163,9 +163,17 @@ export function renderDemo(opts: DemoOptions): string {
     const sample = demoCaseOf(id);
     const label = SAMPLE_LABEL[id];
     const number = which === "both" ? ` ${index + 1} / ${ids.length}` : "";
-    out.push(
-      `  ${paint(`样张${number} · ${label.title}`, "bold", color, theme)} ${paint(`— ${label.hint}`, "muted", color, theme)}`,
-    );
+    const titleText = `样张${number} · ${label.title}`;
+    const hintText = `— ${label.hint}`;
+    if (4 + displayWidth(titleText) + 1 + displayWidth(hintText) <= width) {
+      out.push(
+        `  ${paint(titleText, "bold", color, theme)} ${paint(hintText, "muted", color, theme)}`,
+      );
+    } else {
+      out.push(`  ${paint(titleText, "bold", color, theme)}`);
+      for (const line of wrapDisplay(hintText, width - 4))
+        out.push(`    ${paint(line, "muted", color, theme)}`);
+    }
     out.push("");
     out.push(
       renderVerdictCard(sample.result, {
@@ -183,10 +191,12 @@ export function renderDemo(opts: DemoOptions): string {
     ["判词不是孩子的自我总结，是父方拿真实收据核出来的。", "boss"],
     ["不调模型 · 不开网络 · 只用你自己的日志", "muted"],
   ] as const;
-  for (const [text, tone] of footer) out.push(`  ${paint(text, tone, color, theme)}`);
+  for (const [text, tone] of footer)
+    for (const line of wrapDisplay(text, width - 4))
+      out.push(`  ${paint(line, tone, color, theme)}`);
   out.push("");
   const nextSteps: Array<[string, string[]]> = [
-    ["拿你的日志跑：", ["npx @goodali/pi-dispatch session-audit <会话.jsonl> --format claude"]],
+    ["拿你的日志跑：", ["npx -p @goodali/pi-dispatch session-audit <会话.jsonl> --format claude"]],
     [
       "在 pi 里用：",
       ["pi install npm:@goodali/pi-dispatch", "然后在 pi 里敲  /dispatch <要派的任务>"],
@@ -198,9 +208,8 @@ export function renderDemo(opts: DemoOptions): string {
       for (const wrapped of wrapDisplay(command, width - 4))
         out.push(`    ${paint(wrapped, "accent", color, theme)}`);
   }
-  out.push(
-    `  ${paint("本次 demo 全程由 audit() 现场算出，不是预制文本。", "muted", color, theme)}`,
-  );
+  for (const line of wrapDisplay("本次 demo 全程由 audit() 现场算出，不是预制文本。", width - 4))
+    out.push(`  ${paint(line, "muted", color, theme)}`);
   out.push("");
   return out.join("\n");
 }
