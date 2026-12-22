@@ -7614,6 +7614,15 @@ const CASES: Breakpoint[] = [
     why: "中文按 1 列算 ⇒ 对白加空格的译文框在终端里右边框错位",
   },
   {
+    feature: "判词卡：折行不把行内代码劈两半",
+    file: "src/bin/verdict-card.ts",
+    from: '      if (cur.split("`").length % 2 === 0) {',
+    to: "      if (false) {",
+    test: "test/verdict-card.test.ts",
+    red: "判词卡：折行不把行内代码劈两半",
+    why: "行内代码按字符硬断 ⇒ 48 列引用里 `pnpm test` 变成 pnpm te / st 两半",
+  },
+  {
     feature: "判词卡：对不上的原因直接跟在自述同行",
     file: "src/bin/verdict-card.ts",
     from: '      ...(ok ? {} : { why: "收据里没有这次写入" }),',

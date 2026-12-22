@@ -83,6 +83,16 @@ export function wrapDisplay(text: string, max: number): string[] {
     }
     const cw = displayWidth(ch);
     if (w + cw > limit && cur !== "") {
+      // 行内代码不劈两半：没闭合的反引号连同后面整段挪到下一行。
+      if (cur.split("`").length % 2 === 0) {
+        const open = cur.lastIndexOf("`");
+        if (open > 0) {
+          lines.push(cur.slice(0, open));
+          cur = cur.slice(open) + ch;
+          w = displayWidth(cur);
+          continue;
+        }
+      }
       if (CLOSING_PUNCT.has(ch)) {
         const chars = [...cur];
         if (chars.length > 1) {

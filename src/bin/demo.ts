@@ -181,7 +181,6 @@ export function renderDemo(opts: DemoOptions): string {
       for (const line of wrapDisplay(hintText, width - 4))
         out.push(`    ${paint(line, "muted", color, theme)}`);
     }
-    out.push("");
     out.push(
       renderVerdictCard(sample.result, {
         color,

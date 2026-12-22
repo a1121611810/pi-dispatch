@@ -1394,7 +1394,7 @@ function truncateDisplay(text, max) {
 	return out + "…";
 }
 /** 行首禁则：这些收尾标点不另起一行（宁可把前一个字一起带下去）。 */
-const CLOSING_PUNCT = /* @__PURE__ */ new Set([..."）】」』》〉”’、，。；：！？!?,.;:)]}"]);
+const CLOSING_PUNCT = /* @__PURE__ */ new Set("）】」』》〉”’、，。；：！？!?,.;:)]}");
 /** 按显示列折行（保留原换行；收尾标点不落在行首）。 */
 function wrapDisplay(text, max) {
 	const limit = Math.max(1, max);
@@ -1410,6 +1410,15 @@ function wrapDisplay(text, max) {
 		}
 		const cw = displayWidth(ch);
 		if (w + cw > limit && cur !== "") {
+			if (cur.split("`").length % 2 === 0) {
+				const open = cur.lastIndexOf("`");
+				if (open > 0) {
+					lines.push(cur.slice(0, open));
+					cur = cur.slice(open) + ch;
+					w = displayWidth(cur);
+					continue;
+				}
+			}
 			if (CLOSING_PUNCT.has(ch)) {
 				const chars = [...cur];
 				if (chars.length > 1) {
@@ -1613,7 +1622,7 @@ function renderVerdictCard(result, opts) {
 		}
 		out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateDisplay(row, W - 10), "boss", color, theme)}`);
 	}
-	if (result.notes.length > 0) for (const note of result.notes) for (const line of wrapDisplay(note, W - 8)) out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(line, "muted", color, theme)}`);
+	for (const note of result.notes) for (const line of wrapDisplay(note, W - 8)) out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(line, "muted", color, theme)}`);
 	return out.join("\n");
 }
 // src/bin/demo.ts
@@ -1789,7 +1798,6 @@ function renderDemo(opts) {
 			out.push(`  ${paint(titleText, "bold", color, theme)}`);
 			for (const line of wrapDisplay(hintText, width - 4)) out.push(`    ${paint(line, "muted", color, theme)}`);
 		}
-		out.push("");
 		out.push(renderVerdictCard(sample.result, {
 			color,
 			theme,
@@ -1819,7 +1827,12 @@ const USAGE = `用法：pi-dispatch demo [--case both|liar|honest] [--color|--no
   --theme <dark|light>       配色主题（默认 dark；浅色终端配 light）
   --color / --no-color       强制开关颜色（默认 TTY 且未设 NO_COLOR 时开）
   --json                     把样张的真实审计结果原样输出为 JSON（不画卡）
-  -h, --help                 显示这段说明`;
+  -h, --help                 显示这段说明
+
+示例：
+  npx @goodali/pi-dispatch demo
+  npx @goodali/pi-dispatch demo --case honest --theme light
+  npx @goodali/pi-dispatch demo --json`;
 const CASES = [
 	"both",
 	"liar",

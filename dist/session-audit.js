@@ -4181,7 +4181,7 @@ function truncateDisplay(text, max) {
 	return out + "…";
 }
 /** 行首禁则：这些收尾标点不另起一行（宁可把前一个字一起带下去）。 */
-const CLOSING_PUNCT = /* @__PURE__ */ new Set([..."）】」』》〉”’、，。；：！？!?,.;:)]}"]);
+const CLOSING_PUNCT = /* @__PURE__ */ new Set("）】」』》〉”’、，。；：！？!?,.;:)]}");
 /** 按显示列折行（保留原换行；收尾标点不落在行首）。 */
 function wrapDisplay(text, max) {
 	const limit = Math.max(1, max);
@@ -4197,6 +4197,15 @@ function wrapDisplay(text, max) {
 		}
 		const cw = displayWidth(ch);
 		if (w + cw > limit && cur !== "") {
+			if (cur.split("`").length % 2 === 0) {
+				const open = cur.lastIndexOf("`");
+				if (open > 0) {
+					lines.push(cur.slice(0, open));
+					cur = cur.slice(open) + ch;
+					w = displayWidth(cur);
+					continue;
+				}
+			}
 			if (CLOSING_PUNCT.has(ch)) {
 				const chars = [...cur];
 				if (chars.length > 1) {
@@ -4374,7 +4383,7 @@ function renderVerdictCard(result, opts) {
 		}
 		out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateDisplay(row, W - 10), "boss", color, theme)}`);
 	}
-	if (result.notes.length > 0) for (const note of result.notes) for (const line of wrapDisplay(note, W - 8)) out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(line, "muted", color, theme)}`);
+	for (const note of result.notes) for (const line of wrapDisplay(note, W - 8)) out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(line, "muted", color, theme)}`);
 	return out.join("\n");
 }
 // src/bin/session-audit.ts
@@ -4418,7 +4427,11 @@ const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|cl
 opencode 还要指定会话（id 是 ses_… 随机串，用 --list 先看一眼）：
   session-audit <opencode.db> --format opencode --session <id>
   session-audit <opencode.db> --format opencode --session latest
-  session-audit <opencode.db> --format opencode --list`;
+  session-audit <opencode.db> --format opencode --list
+
+示例：
+  session-audit ./session.jsonl --format claude
+  session-audit ./session.jsonl --format claude --card --width 64 --theme light`;
 /**
 * kimi 的日志在会话目录四层下面：`<session>/agents/main/wire.jsonl`。
 * 只拼主代理这一条，绝不 glob `agents/agent-*`——那是子代理侧链，并进来就成了另一份账。

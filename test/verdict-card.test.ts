@@ -106,6 +106,15 @@ test("判词卡：折行不让收尾标点落在行首；命令只在空格处�
   for (const row of lines) assert.ok(displayWidth(row) <= 44, `命令溢出：${row}`);
 });
 
+test("判词卡：折行不把行内代码劈两半", () => {
+  const quote = "已修改 `src/lexer.ts`，`pnpm test` 全部通过。”";
+  const rows = wrapDisplay(quote, 32);
+  assert.equal(rows.join(""), quote);
+  for (const row of rows) {
+    assert.ok(displayWidth(row) <= 32, `溢出：${row}`);
+    assert.equal(row.split("`").length % 2, 1, `行内代码被劈开：${row}`);
+  }
+});
 test("判词卡：verified 显示判词、✓ 与对上计数，没有对不上段", () => {
   const log = claudeLog("已修改 `src/a.ts`，`pnpm test` 全部通过。", [
     { kind: "write", path: "src/a.ts" },

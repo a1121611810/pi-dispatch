@@ -95,6 +95,7 @@ test("demo：--help 退 0；未知子命令/坏参数退 2 并在 stderr 给出�
   const help = run(["--help"]);
   assert.equal(help.status, 0);
   assert.match(help.stdout, /pi-dispatch demo/);
+  assert.match(help.stdout, /示例/);
   for (const args of [
     ["nope"],
     ["demo", "--case", "nope"],

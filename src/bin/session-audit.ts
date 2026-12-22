@@ -75,7 +75,11 @@ const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|cl
 opencode 还要指定会话（id 是 ses_… 随机串，用 --list 先看一眼）：
   session-audit <opencode.db> --format opencode --session <id>
   session-audit <opencode.db> --format opencode --session latest
-  session-audit <opencode.db> --format opencode --list`;
+  session-audit <opencode.db> --format opencode --list
+
+示例：
+  session-audit ./session.jsonl --format claude
+  session-audit ./session.jsonl --format claude --card --width 64 --theme light`;
 
 /**
  * kimi 的日志在会话目录四层下面：`<session>/agents/main/wire.jsonl`。

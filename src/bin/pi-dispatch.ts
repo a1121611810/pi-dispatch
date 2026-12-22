@@ -15,7 +15,12 @@ const USAGE = `用法：pi-dispatch demo [--case both|liar|honest] [--color|--no
   --theme <dark|light>       配色主题（默认 dark；浅色终端配 light）
   --color / --no-color       强制开关颜色（默认 TTY 且未设 NO_COLOR 时开）
   --json                     把样张的真实审计结果原样输出为 JSON（不画卡）
-  -h, --help                 显示这段说明`;
+  -h, --help                 显示这段说明
+
+示例：
+  npx @goodali/pi-dispatch demo
+  npx @goodali/pi-dispatch demo --case honest --theme light
+  npx @goodali/pi-dispatch demo --json`;
 
 const CASES: readonly DemoSelection[] = ["both", "liar", "honest"];
 const THEMES: readonly Theme[] = ["dark", "light"];
