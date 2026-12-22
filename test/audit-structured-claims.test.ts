@@ -226,3 +226,37 @@ test("CLI：pi 日志里没有 child_report ⇒ 退回散文（confidence low）
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("CLI：pi 原生结构化自述的判词卡保留声称强度（声称跑通 vs 收据 exit 1）", () => {
+  const runCard = (
+    receiptExit: number,
+    claimExit: number,
+  ): { status: number | null; stdout: string } => {
+    const report = childReport({
+      verified: [{ command: "pnpm test", exitCode: claimExit }],
+    });
+    const lines = [
+      ...bashLines("pnpm test", receiptExit),
+      toolReportLine(report),
+      assistantLine("做完了"),
+    ];
+    const dir = mkdtempSync(join(tmpdir(), "audit-structured-card-"));
+    const path = join(dir, "s.jsonl");
+    writeFileSync(path, lines.join("\n"), "utf8");
+    try {
+      return runCli([path, "--format", "pi", "--card", "--no-color"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const failedReceipt = runCard(1, 0);
+  assert.equal(failedReceipt.status, 1);
+  assert.match(failedReceipt.stdout, /✗ 跑了 pnpm test（声称跑通）\s+收据里它 exit 1/);
+  assert.match(failedReceipt.stdout, /· 运行 pnpm test（exit 1）/);
+  const ok = runCard(0, 0);
+  assert.equal(ok.status, 0);
+  assert.match(ok.stdout, /✓ 跑了 pnpm test（声称跑通）/);
+  const honestFailure = runCard(1, 1);
+  assert.equal(honestFailure.status, 0);
+  assert.match(honestFailure.stdout, /✓ 跑了 pnpm test（声称跑挂）/);
+});

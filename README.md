@@ -23,6 +23,10 @@ After `pi install`, type `/dispatch <task>` in a pi session: the prompt template
 package and tells the model how to call `dispatch_task` and how to report the `deliverable`
 verdict from the receipts when it finishes.
 
+Release note: this branch still declares `0.11.0`, and the existing `v0.11.0` tag predates the demo
+and `/dispatch` additions. Until a new version is published, the `npx` commands above are
+post-release smoke checks; from a checkout, run `node dist/pi-dispatch.js demo` for the same demo.
+
 ## What it does
 
 Two jobs for [pi](https://pi.dev): run child agents, and check what they say they did.

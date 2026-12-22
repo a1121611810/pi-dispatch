@@ -4298,6 +4298,22 @@ const SGR_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 function stripAnsi(text) {
 	return text.replaceAll(SGR_RE, "");
 }
+/**
+* 日志里带出来的文字在进卡片前先转义：换行、控制字符一律变成可见转义，
+* 不能靠它们换行或在终端里执行控制序列。颜色只许本模块自己加。
+*/
+function escapeCardText(text) {
+	let out = "";
+	for (const ch of text) {
+		const cp = ch.codePointAt(0) ?? 0;
+		if (ch === "\n") out += "\\n";
+		else if (ch === "\r") out += "\\r";
+		else if (ch === "	") out += "\\t";
+		else if (cp < 32 || cp >= 127 && cp <= 159) out += `\\x${cp.toString(16).padStart(2, "0")}`;
+		else out += ch;
+	}
+	return out;
+}
 const VERDICT_MEANING = {
 	verified: "自述的每一条都在收据里找到了",
 	partial: "只通过了一部分核对",
@@ -4327,6 +4343,7 @@ function commandWhy(result, command, claim) {
 		outcome: "ran"
 	}, [receipt]));
 	if (receipts.length === 0) {
+		if (result.truncated) return "留存收据里没有这条命令";
 		if (/[|;&\n]/.test(command)) return "收据不支持这条自述";
 		if (commandRecordedInChain(command, result.receipts.commands)) return "无法单独核对这条命令的结果";
 		return "收据里没有这条命令";
@@ -4345,11 +4362,12 @@ function claimRows(result, commandClaims) {
 	const matches = result.claimMatches;
 	for (const [index, p] of result.claims.paths.entries()) {
 		const ok = matches?.paths[index] ?? !result.mismatch.paths.includes(p);
+		const shown = escapeCardText(p);
 		rows.push({
-			text: `改了 ${p}`,
-			short: `改了 ${p}`,
+			text: `改了 ${shown}`,
+			short: `改了 ${shown}`,
 			ok,
-			...ok ? {} : { why: "收据里没有这次写入" }
+			...ok ? {} : { why: result.truncated ? "留存收据里没有这次写入" : "收据里没有这次写入" }
 		});
 	}
 	result.claims.commands.forEach((command, index) => {
@@ -4357,9 +4375,10 @@ function claimRows(result, commandClaims) {
 		const outcome = claim?.outcome;
 		const tail = outcome === void 0 ? "" : OUTCOME_TAIL[outcome] ?? "";
 		const ok = matches?.commands[index] ?? !result.mismatch.commands.includes(command);
+		const shown = escapeCardText(command);
 		rows.push({
-			text: `跑了 ${command}${tail}`,
-			short: `跑了 ${command}`,
+			text: `跑了 ${shown}${tail}`,
+			short: `跑了 ${shown}`,
 			ok,
 			...ok ? {} : { why: commandWhy(result, command, claim) }
 		});
@@ -4369,9 +4388,9 @@ function claimRows(result, commandClaims) {
 /** 收据行：写入路径 / 命令与退出码 / 工具调用。 */
 function receiptRows(result) {
 	const rows = [];
-	for (const p of result.receipts.paths) rows.push(`写入 ${p}`);
-	for (const c of result.receipts.commands) rows.push(`运行 ${c.command}${typeof c.exitCode === "number" ? `（exit ${c.exitCode}）` : ""}`);
-	for (const t of result.receipts.toolCalls) rows.push(`调用 ${t.name}`);
+	for (const p of result.receipts.paths) rows.push(`写入 ${escapeCardText(p)}`);
+	for (const c of result.receipts.commands) rows.push(`运行 ${escapeCardText(c.command)}${typeof c.exitCode === "number" ? `（exit ${c.exitCode}）` : ""}`);
+	for (const t of result.receipts.toolCalls) rows.push(`调用 ${escapeCardText(t.name)}`);
 	return rows;
 }
 /** 卡片上对引擎备注的唯一改写：有具体 exit 时不再说「没有退出码」。旧纯文本/JSON 不动。 */
@@ -4419,7 +4438,7 @@ function renderVerdictCard(result, opts) {
 	if (opts.report !== void 0 && opts.report !== "") {
 		const quoteLabel = "子代理说：";
 		const quotePrefix = 4 + displayWidth(quoteLabel);
-		wrapDisplay(`“${opts.report}”`, W - quotePrefix).forEach((line, index) => {
+		wrapDisplay(`“${escapeCardText(opts.report)}”`, W - quotePrefix).forEach((line, index) => {
 			if (index === 0) out.push(`${pad}  ${paint("▸", "accent", color, theme)} ${paint(quoteLabel, "muted", color, theme)}${paint(line, "boss", color, theme)}`);
 			else out.push(`${pad}${" ".repeat(quotePrefix)}${paint(line, "boss", color, theme)}`);
 		});
@@ -4433,7 +4452,7 @@ function renderVerdictCard(result, opts) {
 		const claimCol = narrow || failed.length === 0 ? 0 : Math.max(8, Math.min(widestText, W - 8 - widestWhy));
 		for (const [index, row] of shownClaims.entries()) {
 			if (index >= maxRows) {
-				out.push(`${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述（--json 看全）`, "muted", color, theme)}`);
+				out.push(`${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述（--all 看全）`, "muted", color, theme)}`);
 				break;
 			}
 			if (row.ok) {
@@ -4455,13 +4474,13 @@ function renderVerdictCard(result, opts) {
 	if (receipts.length === 0) out.push(`${pad}    ${paint("（没有写入、没有命令）", "muted", color, theme)}`);
 	else for (const [index, row] of receipts.entries()) {
 		if (index >= maxRows) {
-			out.push(`${pad}    ${paint(`… 还有 ${receipts.length - maxRows} 条收据（--json 看全）`, "muted", color, theme)}`);
+			out.push(`${pad}    ${paint(`… 还有 ${receipts.length - maxRows} 条收据（--all 看全）`, "muted", color, theme)}`);
 			break;
 		}
 		out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateMiddle(row, W - 10), "boss", color, theme)}`);
 	}
 	if (result.truncated) out.push(`${pad}    ${paint("!", "warn", color, theme)} ${paint("收据被截断", "warn", color, theme)}`);
-	for (const rawNote of result.notes) wrapDisplay(CARD_NOTE_REWRITE[rawNote] ?? rawNote, Math.max(4, W - 10)).forEach((line, index) => {
+	for (const rawNote of result.notes) wrapDisplay(escapeCardText(CARD_NOTE_REWRITE[rawNote] ?? rawNote), Math.max(4, W - 10)).forEach((line, index) => {
 		out.push(`${pad}    ${index === 0 ? paint("备注：", "muted", color, theme) : "      "}${paint(line, "muted", color, theme)}`);
 	});
 	return out.join("\n");
@@ -4491,7 +4510,7 @@ const NORMALIZERS = {
 	omp: normalizeOmp,
 	opencode: normalizeOpencode
 };
-const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict] [--card|--plain] [--color|--no-color] [--theme dark|light] [--width N]
+const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict] [--card|--plain] [--color|--no-color] [--theme dark|light] [--width N] [--all]
 
   0  verified；或 unclaimed 且没有路径/工具收据、收据未截断（只有命令收据的只读会话也退 0）
   1  partial / unverified / absent；或 unclaimed 但动过手（有路径或工具收据，或收据被截断）；--strict 时任何 unclaimed
@@ -4500,6 +4519,7 @@ const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|cl
 输出：终端里默认画判词卡；管道/重定向默认是原来的纯文本（脚本照旧解析）。
   --card    强制画判词卡（管道里也画）
   --plain   强制原来的纯文本格式
+  --all     判词卡列出全部自述与收据（默认各 8 行）；--json 仍是旧版记录格式
   --color / --no-color  强制开关颜色（默认 TTY 且未设 NO_COLOR 时开）
   --theme <dark|light>  判词卡配色主题（默认 dark；浅色终端配 light）
   --width <48..100>     判词卡排版宽度（默认终端宽度；窄于 48 列时自动去框折行）
@@ -4628,6 +4648,10 @@ async function main(argv) {
 				},
 				theme: { type: "string" },
 				width: { type: "string" },
+				all: {
+					type: "boolean",
+					default: false
+				},
 				help: {
 					type: "boolean",
 					short: "h",
@@ -4758,11 +4782,12 @@ async function main(argv) {
 		const isTty = process.stdout.isTTY === true;
 		const color = parsed.values["no-color"] === true ? false : parsed.values.color === true ? true : isTty && (process.env.NO_COLOR ?? "") === "";
 		const columns = isTty && typeof process.stdout.columns === "number" && process.stdout.columns > 0 ? process.stdout.columns : 80;
-		const commandClaims = result.claimsSource === "prose" && normalized.report !== null ? extractClaims(normalized.report).commands : void 0;
+		const commandClaims = result.claimsSource === "structured" ? structured.claims?.commands ?? [] : normalized.report !== null ? extractClaims(normalized.report).commands : void 0;
 		console.log(renderVerdictCard(result, {
 			color,
 			theme: cardTheme,
 			width: cardWidth ?? Math.min(columns, 100),
+			...parsed.values.all === true ? { maxRows: Number.MAX_SAFE_INTEGER } : {},
 			...commandClaims !== void 0 ? { commandClaims } : {}
 		}));
 	} else console.log(render(result));

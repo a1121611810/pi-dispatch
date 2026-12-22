@@ -59,7 +59,7 @@ const NORMALIZERS: Record<Format, Normalizer> = {
   opencode: normalizeOpencode,
 };
 
-const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict] [--card|--plain] [--color|--no-color] [--theme dark|light] [--width N]
+const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict] [--card|--plain] [--color|--no-color] [--theme dark|light] [--width N] [--all]
 
   0  verified；或 unclaimed 且没有路径/工具收据、收据未截断（只有命令收据的只读会话也退 0）
   1  partial / unverified / absent；或 unclaimed 但动过手（有路径或工具收据，或收据被截断）；--strict 时任何 unclaimed
@@ -68,6 +68,7 @@ const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|cl
 输出：终端里默认画判词卡；管道/重定向默认是原来的纯文本（脚本照旧解析）。
   --card    强制画判词卡（管道里也画）
   --plain   强制原来的纯文本格式
+  --all     判词卡列出全部自述与收据（默认各 8 行）；--json 仍是旧版记录格式
   --color / --no-color  强制开关颜色（默认 TTY 且未设 NO_COLOR 时开）
   --theme <dark|light>  判词卡配色主题（默认 dark；浅色终端配 light）
   --width <48..100>     判词卡排版宽度（默认终端宽度；窄于 48 列时自动去框折行）
@@ -193,6 +194,7 @@ async function main(argv: string[]): Promise<number> {
         "no-color": { type: "boolean", default: false },
         theme: { type: "string" },
         width: { type: "string" },
+        all: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
     });
@@ -420,14 +422,17 @@ async function main(argv: string[]): Promise<number> {
         ? process.stdout.columns
         : 80;
     const commandClaims =
-      result.claimsSource === "prose" && normalized.report !== null
-        ? extractClaims(normalized.report).commands
-        : undefined;
+      result.claimsSource === "structured"
+        ? (structured.claims?.commands ?? [])
+        : normalized.report !== null
+          ? extractClaims(normalized.report).commands
+          : undefined;
     console.log(
       renderVerdictCard(result, {
         color,
         theme: cardTheme,
         width: cardWidth ?? Math.min(columns, 100),
+        ...(parsed.values.all === true ? { maxRows: Number.MAX_SAFE_INTEGER } : {}),
         ...(commandClaims !== undefined ? { commandClaims } : {}),
       }),
     );

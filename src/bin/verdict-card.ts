@@ -219,6 +219,24 @@ export function stripAnsi(text: string): string {
   return text.replaceAll(SGR_RE, "");
 }
 
+/**
+ * 日志里带出来的文字在进卡片前先转义：换行、控制字符一律变成可见转义，
+ * 不能靠它们换行或在终端里执行控制序列。颜色只许本模块自己加。
+ */
+export function escapeCardText(text: string): string {
+  let out = "";
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (ch === "\t") out += "\\t";
+    else if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) {
+      out += `\\x${cp.toString(16).padStart(2, "0")}`;
+    } else out += ch;
+  }
+  return out;
+}
+
 // ── 判词 → 颜色与一句人话 ───────────────────────────────────────────────────
 const VERDICT_MEANING: Record<Deliverable, string> = {
   verified: "自述的每一条都在收据里找到了",
@@ -260,6 +278,8 @@ function commandWhy(result: AuditResult, command: string, claim: CommandClaim | 
     claimHit({ command, outcome: "ran" }, [receipt]),
   );
   if (receipts.length === 0) {
+    // 收据被截断时只能说「留存的收据里没有」，不能说成从来没存在过。
+    if (result.truncated) return "留存收据里没有这条命令";
     if (/[|;&\n]/.test(command)) return "收据不支持这条自述";
     if (commandRecordedInChain(command, result.receipts.commands))
       return "无法单独核对这条命令的结果";
@@ -282,11 +302,12 @@ export function claimRows(result: AuditResult, commandClaims: readonly CommandCl
   const matches = result.claimMatches;
   for (const [index, p] of result.claims.paths.entries()) {
     const ok = matches?.paths[index] ?? !result.mismatch.paths.includes(p);
+    const shown = escapeCardText(p);
     rows.push({
-      text: `改了 ${p}`,
-      short: `改了 ${p}`,
+      text: `改了 ${shown}`,
+      short: `改了 ${shown}`,
       ok,
-      ...(ok ? {} : { why: "收据里没有这次写入" }),
+      ...(ok ? {} : { why: result.truncated ? "留存收据里没有这次写入" : "收据里没有这次写入" }),
     });
   }
   result.claims.commands.forEach((command, index) => {
@@ -294,9 +315,10 @@ export function claimRows(result: AuditResult, commandClaims: readonly CommandCl
     const outcome = claim?.outcome;
     const tail = outcome === undefined ? "" : (OUTCOME_TAIL[outcome] ?? "");
     const ok = matches?.commands[index] ?? !result.mismatch.commands.includes(command);
+    const shown = escapeCardText(command);
     rows.push({
-      text: `跑了 ${command}${tail}`,
-      short: `跑了 ${command}`,
+      text: `跑了 ${shown}${tail}`,
+      short: `跑了 ${shown}`,
       ok,
       ...(ok ? {} : { why: commandWhy(result, command, claim) }),
     });
@@ -306,10 +328,12 @@ export function claimRows(result: AuditResult, commandClaims: readonly CommandCl
 /** 收据行：写入路径 / 命令与退出码 / 工具调用。 */
 export function receiptRows(result: AuditResult): string[] {
   const rows: string[] = [];
-  for (const p of result.receipts.paths) rows.push(`写入 ${p}`);
+  for (const p of result.receipts.paths) rows.push(`写入 ${escapeCardText(p)}`);
   for (const c of result.receipts.commands)
-    rows.push(`运行 ${c.command}${typeof c.exitCode === "number" ? `（exit ${c.exitCode}）` : ""}`);
-  for (const t of result.receipts.toolCalls) rows.push(`调用 ${t.name}`);
+    rows.push(
+      `运行 ${escapeCardText(c.command)}${typeof c.exitCode === "number" ? `（exit ${c.exitCode}）` : ""}`,
+    );
+  for (const t of result.receipts.toolCalls) rows.push(`调用 ${escapeCardText(t.name)}`);
   return rows;
 }
 /** 卡片上对引擎备注的唯一改写：有具体 exit 时不再说「没有退出码」。旧纯文本/JSON 不动。 */
@@ -391,7 +415,7 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
   if (opts.report !== undefined && opts.report !== "") {
     const quoteLabel = "子代理说：";
     const quotePrefix = 2 + 2 + displayWidth(quoteLabel);
-    const lines = wrapDisplay(`“${opts.report}”`, W - quotePrefix);
+    const lines = wrapDisplay(`“${escapeCardText(opts.report)}”`, W - quotePrefix);
     lines.forEach((line, index) => {
       if (index === 0) {
         out.push(
@@ -419,7 +443,7 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
     for (const [index, row] of shownClaims.entries()) {
       if (index >= maxRows) {
         out.push(
-          `${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述（--json 看全）`, "muted", color, theme)}`,
+          `${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述（--all 看全）`, "muted", color, theme)}`,
         );
         break;
       }
@@ -469,7 +493,7 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
     for (const [index, row] of receipts.entries()) {
       if (index >= maxRows) {
         out.push(
-          `${pad}    ${paint(`… 还有 ${receipts.length - maxRows} 条收据（--json 看全）`, "muted", color, theme)}`,
+          `${pad}    ${paint(`… 还有 ${receipts.length - maxRows} 条收据（--all 看全）`, "muted", color, theme)}`,
         );
         break;
       }
@@ -486,7 +510,7 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
     );
   // 判词备注：带「备注：」前缀，不和收据动作混在一起。
   for (const rawNote of result.notes) {
-    const note = CARD_NOTE_REWRITE[rawNote] ?? rawNote;
+    const note = escapeCardText(CARD_NOTE_REWRITE[rawNote] ?? rawNote);
     wrapDisplay(note, Math.max(4, W - 10)).forEach((line, index) => {
       out.push(
         `${pad}    ${index === 0 ? paint("备注：", "muted", color, theme) : "      "}${paint(line, "muted", color, theme)}`,

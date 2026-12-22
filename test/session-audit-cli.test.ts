@@ -171,6 +171,7 @@ test("CLI：--help 的退出码说明与实现一致", () => {
   assert.match(help.stdout, /收据被截断/);
   assert.match(help.stdout, /--strict 时任何 unclaimed/);
   assert.doesNotMatch(help.stdout, /--strict 时 unclaimed 算 1/);
+  assert.match(help.stdout, /--all\s+判词卡列出全部自述与收据/);
 });
 
 // kimi：入参可以是 wire.jsonl，也可以是会话目录四层下面的那一条。
@@ -839,5 +840,75 @@ test("CLI：--card --max 1 仍标出收据被截断", () => {
     assert.match(json.stdout, /"truncated": true/);
     const card = run([path, "--format", "claude", "--card", "--no-color", "--max", "1"]);
     assert.match(card.stdout, /收据被截断/);
+  });
+});
+
+test("CLI：--card --max 1 截断时，对不上的命令说留存里没有而不是从未存在", () => {
+  const lines = [
+    claude("assistant", [
+      { type: "tool_use", id: "t1", name: "Bash", input: { command: "pnpm test" } },
+    ]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t1", content: "ok" }]),
+    claude("assistant", [
+      { type: "tool_use", id: "t2", name: "Bash", input: { command: "pnpm lint" } },
+    ]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t2", content: "ok" }]),
+    claude("assistant", [{ type: "text", text: "跑了 `pnpm test`，全部通过。" }]),
+  ];
+  withFixture(lines, (path) => {
+    const card = run([path, "--format", "claude", "--card", "--no-color", "--max", "1"]);
+    assert.equal(card.status, 1);
+    assert.match(card.stdout, /✗ 跑了 pnpm test（声称跑通）\s+留存收据里没有这条命令/);
+    assert.doesNotMatch(card.stdout, /(^|\s)收据里没有这条命令/m);
+    assert.match(card.stdout, /收据被截断/);
+  });
+});
+
+test("CLI：判词卡把日志里的换行与控制字节转成可见转义", () => {
+  const hostile = "pnpm test\necho fake\u001b[31m\u0007";
+  const lines = [
+    claude("assistant", [
+      { type: "tool_use", id: "t1", name: "Bash", input: { command: hostile } },
+    ]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t1", content: "ok" }]),
+    claude("assistant", [{ type: "text", text: "跑了 `pnpm test`，全部通过。\u001b[2J" }]),
+  ];
+  withFixture(lines, (path) => {
+    const card = run([path, "--format", "claude", "--card", "--no-color"]);
+    assert.ok(card.status === 0 || card.status === 1);
+    const hasControl = [...card.stdout].some((ch) => {
+      const cp = ch.codePointAt(0) ?? 0;
+      return (cp < 0x20 && cp !== 0x0a) || (cp >= 0x7f && cp <= 0x9f);
+    });
+    assert.equal(hasControl, false, "卡里不该有日志带出的控制字节");
+    assert.match(card.stdout, /运行 pnpm test\\necho fake\\x1b\[31m\\x07/);
+    assert.equal(
+      card.stdout.split("\n").some((row) => row.startsWith("echo fake")),
+      false,
+      "多行收据不能在卡上新起一条无标签行",
+    );
+  });
+});
+
+test("CLI：--all 让判词卡展开全部自述，同名命令一成一败也各有勾叉", () => {
+  const paths = Array.from({ length: 9 }, (_, i) => `src/m${i + 1}.ts`);
+  const report = `改了 ${paths.map((p) => `\`${p}\``).join("、")}，\`pnpm test\` 失败。\`pnpm test\` 通过。`;
+  const lines = [
+    claude("assistant", [
+      { type: "tool_use", id: "t1", name: "Bash", input: { command: "pnpm test" } },
+    ]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t1", content: "ok" }]),
+    claude("assistant", [{ type: "text", text: report }]),
+  ];
+  withFixture(lines, (path) => {
+    const normal = run([path, "--format", "claude", "--card", "--no-color"]);
+    assert.equal(normal.status, 1);
+    assert.match(normal.stdout, /还有 \d+ 条自述（--all 看全）/);
+    assert.doesNotMatch(normal.stdout, /（--json 看全）/);
+    const full = run([path, "--format", "claude", "--card", "--no-color", "--all"]);
+    assert.equal(full.status, normal.status);
+    assert.doesNotMatch(full.stdout, /还有 \d+ 条自述/);
+    assert.match(full.stdout, /✗ 跑了 pnpm test（声称跑挂）\s+收据里它 exit 0/);
+    assert.match(full.stdout, /✓ 跑了 pnpm test（声称跑通）/);
   });
 });

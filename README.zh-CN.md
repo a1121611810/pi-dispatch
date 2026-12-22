@@ -19,6 +19,8 @@ lexer、说 `pnpm test` 全部通过」的报告，而收据里只有对 parser 
 `session-audit`，它只读你指定的那个文件。
 装进 pi 之后，直接在会话里敲 `/dispatch <任务>`：提示词模板随包安装，把「怎么调 `dispatch_task`、
 跑完怎么照实转述 `deliverable` 判词」一次讲给模型。
+发布提示：这个分支仍写着版本 `0.11.0`，而现有的 `v0.11.0` 标签早于 demo 和 `/dispatch` 改动。
+新版本发布之前，上面的 `npx` 命令是发布后的验证命令；检出这份代码时先跑 `node dist/pi-dispatch.js demo`。
 
 ## 它做什么
 

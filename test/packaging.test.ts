@@ -136,6 +136,16 @@ test("打包：/dispatch 提示词先看派发返回再等通知，判词靠一�
   assert.match(prompt, /不包含答案正文/, "dispatch_list 只有元数据，别当成子代理的回答");
   assert.match(prompt, /deliveryPartial/, "partial 要把缺口点名");
   assert.match(prompt, /不要编/, "记录没点名就说没点名");
+  assert.match(prompt, /acceptance\.passed/, "父方验收结果要单独报");
+  assert.match(prompt, /`status` 是 `succeeded`/, "子代理成功但验收失败也要直说");
+  assert.match(prompt, /返回里的 `acceptance` 验收结果/, "一次性宿主同步返回也要报验收");
+});
+test("打包：README 说明 0.11.0 发布前用本地 dist 跑 demo", () => {
+  for (const file of ["README.md", "README.zh-CN.md"]) {
+    const text = readFileSync(new URL(file, root), "utf8");
+    assert.match(text, /node dist\/pi-dispatch\.js demo/, `${file} 给出检出代码时的本地 demo 命令`);
+    assert.match(text, /v0\.11\.0/, `${file} 明说现有 v0.11.0 标签早于本次改动`);
+  }
 });
 
 test("打包：审计库面有子路径导出", () => {

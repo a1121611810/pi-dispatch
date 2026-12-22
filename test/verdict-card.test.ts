@@ -272,7 +272,7 @@ test("判词卡：对不上的自述排在前面，不被 maxRows 挤出画面",
     commandClaims: extractClaims(report).commands,
   });
   assert.match(card, /✗ 跑了 pnpm test（声称跑通）\s+收据里没有这条命令/);
-  assert.match(card, /… 还有 1 条自述（--json 看全）/);
+  assert.match(card, /… 还有 1 条自述（--all 看全）/);
 });
 test("判词卡：同一条命令一成一败各画各的勾叉，不按命令名一起算对上", () => {
   const log = claudeLog("`pnpm test` 失败。`pnpm test` 通过。", [
@@ -360,9 +360,69 @@ test("判词卡：收据超过 maxRows 时报还有几条；备注带「备注�
   const { result } = auditOf(log);
   const card = renderVerdictCard(result, { color: false, maxRows: 3 });
   assert.match(card, /收据 10 条/);
-  assert.match(card, /… 还有 7 条收据（--json 看全）/);
+  assert.match(card, /… 还有 7 条收据（--all 看全）/);
   assert.match(card, /备注：/);
   for (const note of result.notes) assert.ok(card.includes(note), `备注没显示：${note}`);
+});
+
+test("判词卡：收据截断时缺项只说留存里没有，不说成从未存在", () => {
+  const result = audit(
+    [
+      { kind: "tool", name: "write", input: { path: "src/a.ts" } },
+      { kind: "tool", name: "write", input: { path: "src/b.ts" } },
+      { kind: "tool", name: "bash", input: { command: "pnpm test" }, exitCode: 0 },
+      { kind: "tool", name: "bash", input: { command: "pnpm lint" }, exitCode: 0 },
+    ],
+    "改了 `src/b.ts`，跑了 `pnpm test`，全部通过。",
+    { maxReceipts: 1 },
+  );
+  assert.equal(result.truncated, true);
+  const card = renderVerdictCard(result, {
+    color: false,
+    width: 80,
+    commandClaims: extractClaims("改了 `src/b.ts`，跑了 `pnpm test`，全部通过。").commands,
+  });
+  assert.match(card, /✗ 改了 src\/b\.ts\s+留存收据里没有这次写入/);
+  assert.match(card, /✗ 跑了 pnpm test（声称跑通）\s+留存收据里没有这条命令/);
+  assert.doesNotMatch(card, /(^|\s)收据里没有/m, "截断时不能说成从未存在");
+  assert.match(card, /收据被截断/);
+});
+
+test("判词卡：日志里的换行与控制字符在卡上当可见转义显示", () => {
+  const hostile = "pnpm test\necho fake\r\u001b[31m\u0007";
+  const result = audit(
+    [
+      { kind: "tool", name: "write", input: { path: "src/a\nfake.ts" } },
+      { kind: "tool", name: "bash", input: { command: hostile }, exitCode: 0 },
+    ],
+    "改了 `src/a.ts`，跑了 `pnpm test`，全部通过。\u001b[2J",
+    {
+      claims: {
+        paths: ["src/a\nfake.ts"],
+        commands: [{ command: hostile, outcome: "ok" }],
+        vagueBindings: [],
+      },
+    },
+  );
+  const card = renderVerdictCard(result, {
+    color: false,
+    width: 80,
+    report: "报告\n\u001b[31m完成",
+  });
+  const hasControl = (text: string): boolean =>
+    [...text].some((ch) => {
+      const cp = ch.codePointAt(0) ?? 0;
+      return (cp < 0x20 && cp !== 0x0a) || (cp >= 0x7f && cp <= 0x9f);
+    });
+  assert.equal(hasControl(card), false, "卡里不该有日志带出的控制字节");
+  assert.match(card, /src\/a\\nfake\.ts/);
+  assert.match(card, /pnpm test\\necho fake\\r\\x1b\[31m\\x07/);
+  assert.match(card, /报告\\n\\x1b\[31m完成/);
+  assert.equal(
+    card.split("\n").some((row) => row.startsWith("echo fake")),
+    false,
+    "多行收据不能在卡上新起一条无标签行",
+  );
 });
 
 // probe-line

@@ -174,16 +174,8 @@ function commandLines(command: string, max: number): string[] {
       first = false;
       cur = "";
     }
-    if (displayWidth(token) <= budget()) {
-      cur = token;
-      continue;
-    }
-    const parts = wrapDisplay(token, Math.max(4, budget()));
-    for (const part of parts.slice(0, -1)) {
-      out.push(`${first ? "" : "  "}${part} \\`);
-      first = false;
-    }
-    cur = parts[parts.length - 1] ?? "";
+    // 参数再长也不劈开：放不下的那个词交给终端软折行，粘回 shell 仍是一个参数。
+    cur = token;
   }
   if (cur !== "") out.push(`${first ? "" : "  "}${cur}`);
   return out;

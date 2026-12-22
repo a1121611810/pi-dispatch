@@ -241,3 +241,20 @@ test("demo：自动窄于 48 列时去框折行，36 列每行仍不超宽", () 
   for (const row of liar.split("\n"))
     assert.ok(displayWidth(row) <= 36, `36 列溢出（${displayWidth(row)}）：${row}`);
 });
+
+test("demo：30 列也不把包名劈成两个参数，放不下就交给终端软折行", () => {
+  for (const width of [30, 31]) {
+    const text = renderDemo({ color: false, width });
+    for (const row of text.split("\n"))
+      assert.ok(displayWidth(row) <= width, `${width} 列溢出（${displayWidth(row)}）：${row}`);
+    assert.ok(
+      text.split("\n").some((row) => row.includes("npm:@goodali/pi-dispatch")),
+      `${width} 列要找得到完整的包名`,
+    );
+  }
+  for (const width of [28, 30, 31]) {
+    const text = renderDemo({ color: false, width });
+    assert.equal(text.includes("npm:@goodali/pi- \\"), false, `${width} 列包名不能带续行符劈开`);
+    assert.equal(text.includes("npm:@goodali/pi-"), true);
+  }
+});
