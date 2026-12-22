@@ -4,7 +4,7 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
-### Unreleased
+## [0.11.0] - 2026-12-22
 
 #### Added
 

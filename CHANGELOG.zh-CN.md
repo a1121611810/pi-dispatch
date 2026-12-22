@@ -5,7 +5,7 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-### 未发布
+## [0.11.0] - 2026-12-22
 
 #### 新增
 
