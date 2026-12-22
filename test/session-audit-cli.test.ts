@@ -674,7 +674,7 @@ test("CLI：终端卡是加出来的——--card 画卡且退出码不变，--pl
     assert.match(card.stdout, /╭─+╮/);
     assert.match(card.stdout, /判词 UNVERIFIED/);
     assert.match(card.stdout, /对不上/);
-    assert.match(card.stdout, /✗ src\/b\.ts\s+收据里没有这次写入/);
+    assert.match(card.stdout, /✗ 改了 src\/b\.ts\s+收据里没有这次写入/);
     assert.equal(card.stdout.includes("\u001b["), false);
   });
 });

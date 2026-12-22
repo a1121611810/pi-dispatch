@@ -4,7 +4,14 @@
 // 现场算——不写死 verdict，不改判定规则。没有网络、没有模型调用、不读用户文件。
 import { audit, extractClaims, normalizeClaude } from "../audit/index.ts";
 import type { AuditResult, CommandClaim } from "../audit/index.ts";
-import { displayWidth, paint, renderVerdictCard, wrapDisplay, type Theme } from "./verdict-card.ts";
+import {
+  displayWidth,
+  paint,
+  renderVerdictCard,
+  wrapDisplay,
+  wrapWords,
+  type Theme,
+} from "./verdict-card.ts";
 
 export type DemoId = "liar" | "honest";
 
@@ -205,7 +212,7 @@ export function renderDemo(opts: DemoOptions): string {
   for (const [label, lines] of nextSteps) {
     out.push(`  ${paint(label, "bold", color, theme)}`);
     for (const command of lines)
-      for (const wrapped of wrapDisplay(command, width - 4))
+      for (const wrapped of wrapWords(command, width - 4))
         out.push(`    ${paint(wrapped, "accent", color, theme)}`);
   }
   for (const line of wrapDisplay("本次 demo 全程由 audit() 现场算出，不是预制文本。", width - 4))

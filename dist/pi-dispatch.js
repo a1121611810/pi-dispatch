@@ -1393,7 +1393,9 @@ function truncateDisplay(text, max) {
 	}
 	return out + "…";
 }
-/** 按显示列折行（保留原换行）。 */
+/** 行首禁则：这些收尾标点不另起一行（宁可把前一个字一起带下去）。 */
+const CLOSING_PUNCT = /* @__PURE__ */ new Set([..."）】」』》〉”’、，。；：！？!?,.;:)]}"]);
+/** 按显示列折行（保留原换行；收尾标点不落在行首）。 */
 function wrapDisplay(text, max) {
 	const limit = Math.max(1, max);
 	const lines = [];
@@ -1408,12 +1410,49 @@ function wrapDisplay(text, max) {
 		}
 		const cw = displayWidth(ch);
 		if (w + cw > limit && cur !== "") {
+			if (CLOSING_PUNCT.has(ch)) {
+				const chars = [...cur];
+				if (chars.length > 1) {
+					const last = chars.pop();
+					lines.push(chars.join(""));
+					cur = last + ch;
+					w = displayWidth(cur);
+					continue;
+				}
+			}
 			lines.push(cur);
-			cur = "";
-			w = 0;
+			cur = ch;
+			w = cw;
+			continue;
 		}
 		cur += ch;
 		w += cw;
+	}
+	if (cur !== "" || lines.length === 0) lines.push(cur);
+	return lines;
+}
+/** 按空格折行（命令行用：只在空格处断，不把参数或路径劈成两半）。 */
+function wrapWords(text, max) {
+	const limit = Math.max(1, max);
+	const lines = [];
+	let cur = "";
+	for (const token of text.split(" ")) {
+		const candidate = cur === "" ? token : `${cur} ${token}`;
+		if (displayWidth(candidate) <= limit) {
+			cur = candidate;
+			continue;
+		}
+		if (cur !== "") {
+			lines.push(cur);
+			cur = "";
+		}
+		if (displayWidth(token) <= limit) {
+			cur = token;
+			continue;
+		}
+		const parts = wrapDisplay(token, limit);
+		lines.push(...parts.slice(0, -1));
+		cur = parts[parts.length - 1] ?? "";
 	}
 	if (cur !== "" || lines.length === 0) lines.push(cur);
 	return lines;
@@ -1469,19 +1508,27 @@ const OUTCOME_TAIL = {
 	failed: "（声称跑挂）",
 	ran: "（声称跑过）"
 };
-/** 自述行：路径 + 命令（带声称强度），每行标出对不对得上。 */
+/** 自述行：路径 + 命令（带声称强度），对不上的把原因写在同行。 */
 function claimRows(result, commandClaims) {
 	const rows = [];
-	for (const p of result.claims.paths) rows.push({
-		text: `改了 ${p}`,
-		ok: !result.mismatch.paths.includes(p)
-	});
+	for (const p of result.claims.paths) {
+		const ok = !result.mismatch.paths.includes(p);
+		rows.push({
+			text: `改了 ${p}`,
+			short: `改了 ${p}`,
+			ok,
+			...ok ? {} : { why: "收据里没有这次写入" }
+		});
+	}
 	result.claims.commands.forEach((command, index) => {
 		const outcome = commandClaims[index]?.outcome;
 		const tail = outcome === void 0 ? "" : OUTCOME_TAIL[outcome] ?? "";
+		const ok = !result.mismatch.commands.includes(command);
 		rows.push({
 			text: `跑了 ${command}${tail}`,
-			ok: !result.mismatch.commands.includes(command)
+			short: `跑了 ${command}`,
+			ok,
+			...ok ? {} : { why: "收据里没有这条命令" }
 		});
 	});
 	return rows;
@@ -1510,14 +1557,8 @@ function renderVerdictCard(result, opts) {
 	const tone = verdictTone(verdict);
 	const claims = claimRows(result, opts.commandClaims ?? []);
 	const receipts = receiptRows(result);
-	const mismatch = [...result.mismatch.paths.map((what) => ({
-		what,
-		why: "收据里没有这次写入"
-	})), ...result.mismatch.commands.map((what) => ({
-		what,
-		why: "收据里没有这条命令"
-	}))];
-	const matched = Math.max(0, claims.length - mismatch.length);
+	const mismatchCount = result.mismatch.paths.length + result.mismatch.commands.length;
+	const matched = Math.max(0, claims.length - mismatchCount);
 	const out = [];
 	const border = "─".repeat(Math.max(1, W - 2));
 	const framed = (body, width) => `${pad}${paint("│ ", tone, color, theme)}${body}${" ".repeat(Math.max(0, width - displayWidth(stripAnsi(body))))}${paint(" │", tone, color, theme)}`;
@@ -1533,33 +1574,35 @@ function renderVerdictCard(result, opts) {
 	out.push(`${pad}${paint(`╰${border}╯`, tone, color, theme)}`);
 	out.push("");
 	if (opts.report !== void 0 && opts.report !== "") {
-		out.push(`${pad}  ${paint("子代理说", "muted", color, theme)}`);
-		for (const line of wrapDisplay(`“${opts.report}”`, W - 6)) out.push(`${pad}  ${paint("▸", "accent", color, theme)} ${paint(line, "boss", color, theme)}`);
-		out.push("");
+		const quoteLabel = "子代理说：";
+		const quotePrefix = 4 + displayWidth(quoteLabel);
+		wrapDisplay(`“${opts.report}”`, W - quotePrefix).forEach((line, index) => {
+			if (index === 0) out.push(`${pad}  ${paint("▸", "accent", color, theme)} ${paint(quoteLabel, "muted", color, theme)}${paint(line, "boss", color, theme)}`);
+			else out.push(`${pad}${" ".repeat(quotePrefix)}${paint(line, "boss", color, theme)}`);
+		});
 	}
-	out.push(`${pad}  ${paint(`自述 ${claims.length} 条`, "bold", color, theme)} ${paint(`· 对上 ${matched} · 对不上 ${mismatch.length}`, "muted", color, theme)}`);
+	out.push(`${pad}  ${paint(`自述 ${claims.length} 条`, "bold", color, theme)} ${paint(`· 对上 ${matched} · 对不上 ${mismatchCount}`, "muted", color, theme)}`);
 	if (claims.length === 0) out.push(`${pad}    ${paint("（没有声称改过文件或跑过命令）", "muted", color, theme)}`);
-	else for (const [index, row] of claims.entries()) {
-		if (index >= maxRows) {
-			out.push(`${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述`, "muted", color, theme)}`);
-			break;
-		}
-		const text = truncateDisplay(row.text, W - 8);
-		out.push(`${pad}    ${paint(row.ok ? "✓" : "✗", row.ok ? "good" : "bad", color, theme)} ${paint(text, row.ok ? "ink" : "bad", color, theme)}`);
-	}
-	out.push("");
-	if (mismatch.length > 0) {
-		out.push(`${pad}  ${paint("对不上", "bad", color, theme)}`);
-		const whatWidth = Math.min(Math.max(...mismatch.map((m) => displayWidth(m.what))), Math.max(8, Math.floor((W - 14) * .55)));
-		for (const [index, m] of mismatch.entries()) {
+	else {
+		const failed = claims.filter((c) => !c.ok && c.why !== void 0);
+		const whyCol = failed.reduce((m, c) => Math.max(m, displayWidth(c.why ?? "")), 0);
+		const claimCol = failed.length === 0 ? 0 : Math.max(8, Math.min(failed.reduce((m, c) => Math.max(m, displayWidth(c.text)), 0), W - 8 - whyCol));
+		for (const [index, row] of claims.entries()) {
 			if (index >= maxRows) {
-				out.push(`${pad}    ${paint(`… 还有 ${mismatch.length - maxRows} 条对不上（--json 看全）`, "muted", color, theme)}`);
+				out.push(`${pad}    ${paint(`… 还有 ${claims.length - maxRows} 条自述`, "muted", color, theme)}`);
 				break;
 			}
-			const what = truncateDisplay(m.what, whatWidth);
-			out.push(`${pad}    ${paint("✗", "bad", color, theme)} ${paint(padEndDisplay(what, whatWidth), "bad", color, theme)}  ${paint(truncateDisplay(m.why, W - 14 - whatWidth), "muted", color, theme)}`);
+			if (row.ok) {
+				const text = truncateDisplay(row.text, W - 8);
+				out.push(`${pad}    ${paint("✓", "good", color, theme)} ${paint(text, "ink", color, theme)}`);
+			} else {
+				let label = row.text;
+				if (displayWidth(label) > claimCol) label = row.short;
+				label = displayWidth(label) > claimCol ? truncateDisplay(label, claimCol) : label;
+				const why = truncateDisplay(row.why ?? "", Math.max(1, W - 8 - claimCol));
+				out.push(`${pad}    ${paint("✗", "bad", color, theme)} ${paint(padEndDisplay(label, claimCol), "bad", color, theme)}  ${paint(why, "muted", color, theme)}`);
+			}
 		}
-		out.push("");
 	}
 	out.push(`${pad}  ${paint(`收据 ${receipts.length} 条`, "bold", color, theme)}${paint("（父方实际观测到的动作）", "muted", color, theme)}`);
 	if (receipts.length === 0) out.push(`${pad}    ${paint("（没有写入、没有命令）", "muted", color, theme)}`);
@@ -1570,10 +1613,7 @@ function renderVerdictCard(result, opts) {
 		}
 		out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateDisplay(row, W - 10), "boss", color, theme)}`);
 	}
-	if (result.notes.length > 0) {
-		out.push(`${pad}  ${paint("备注", "bold", color, theme)}`);
-		for (const note of result.notes) for (const line of wrapDisplay(note, W - 10)) out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(line, "muted", color, theme)}`);
-	}
+	if (result.notes.length > 0) for (const note of result.notes) for (const line of wrapDisplay(note, W - 8)) out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(line, "muted", color, theme)}`);
 	return out.join("\n");
 }
 // src/bin/demo.ts
@@ -1764,7 +1804,7 @@ function renderDemo(opts) {
 	out.push("");
 	for (const [label, lines] of [["拿你的日志跑：", ["npx -p @goodali/pi-dispatch session-audit <会话.jsonl> --format claude"]], ["在 pi 里用：", ["pi install npm:@goodali/pi-dispatch", "然后在 pi 里敲  /dispatch <要派的任务>"]]]) {
 		out.push(`  ${paint(label, "bold", color, theme)}`);
-		for (const command of lines) for (const wrapped of wrapDisplay(command, width - 4)) out.push(`    ${paint(wrapped, "accent", color, theme)}`);
+		for (const command of lines) for (const wrapped of wrapWords(command, width - 4)) out.push(`    ${paint(wrapped, "accent", color, theme)}`);
 	}
 	for (const line of wrapDisplay("本次 demo 全程由 audit() 现场算出，不是预制文本。", width - 4)) out.push(`  ${paint(line, "muted", color, theme)}`);
 	out.push("");

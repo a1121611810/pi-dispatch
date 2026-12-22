@@ -13,6 +13,7 @@ import {
   stripAnsi,
   truncateDisplay,
   wrapDisplay,
+  wrapWords,
 } from "../src/bin/verdict-card.ts";
 
 const base = { cwd: "/repo", isSidechain: false };
@@ -81,6 +82,29 @@ test("判词卡：显示宽度——CJK 全宽算 2 列，补空格按列对齐"
   assert.equal(truncateDisplay("一二三四五", 5), "一二…");
   assert.deepEqual(wrapDisplay("阿阿阿", 4), ["阿阿", "阿"]);
 });
+test("判词卡：折行不让收尾标点落在行首；命令只在空格处断行", () => {
+  const wrapped = wrapDisplay("一二三四）", 8);
+  assert.deepEqual(wrapped, ["一二三", "四）"]);
+  for (const row of wrapped) assert.ok(displayWidth(row) <= 8);
+  const wrapped2 = wrapDisplay("低置信：自述由散文抽取（无结构化报告）", 36);
+  assert.equal(
+    wrapped2.some((row) => row.startsWith("）")),
+    false,
+  );
+  for (const row of wrapped2) assert.ok(displayWidth(row) <= 36);
+  const cmd = "npx -p @goodali/pi-dispatch session-audit <会话.jsonl> --format claude";
+  const lines = wrapWords(cmd, 44);
+  assert.equal(lines.join(" "), cmd);
+  assert.equal(
+    lines.some((row) => row.trimEnd().endsWith("<")),
+    false,
+  );
+  assert.equal(
+    lines.some((row) => row.includes("<会话.jsonl>")),
+    true,
+  );
+  for (const row of lines) assert.ok(displayWidth(row) <= 44, `命令溢出：${row}`);
+});
 
 test("判词卡：verified 显示判词、✓ 与对上计数，没有对不上段", () => {
   const log = claudeLog("已修改 `src/a.ts`，`pnpm test` 全部通过。", [
@@ -116,10 +140,11 @@ test("判词卡：unverified 把每条对不上的路径与命令按原因点名
     commandClaims: extractClaims(report).commands,
   });
   assert.match(card, /判词 UNVERIFIED/);
-  assert.match(card, /✗ 改了 src\/lexer\.ts/);
-  assert.match(card, /^\s*对不上$/m);
-  assert.match(card, /✗ src\/lexer\.ts\s+收据里没有这次写入/);
-  assert.match(card, /✗ pnpm test\s+收据里没有这条命令/);
+  assert.match(card, /✗ 改了 src\/lexer\.ts\s+收据里没有这次写入/);
+  assert.match(card, /✗ 跑了 pnpm test（声称跑通）\s+收据里没有这条命令/);
+  // 原因只在自述行里出现一次：不再另起「对不上」段重复列一遍。
+  assert.equal((card.match(/收据里没有这次写入/g) ?? []).length, 1);
+  assert.equal((card.match(/收据里没有这条命令/g) ?? []).length, 1);
   assert.match(card, /· 写入 src\/parser\.ts/);
   assert.match(card, /· 运行 pnpm lint（exit 0）/);
 });

@@ -39,8 +39,8 @@ test("demo：默认输出两份样张、对不上明细与下一步命令，纯�
   assert.equal(out.status, 0);
   assert.match(out.stdout, /判词 UNVERIFIED/);
   assert.match(out.stdout, /判词 VERIFIED/);
-  assert.match(out.stdout, /✗ src\/lexer\.ts\s+收据里没有这次写入/);
-  assert.match(out.stdout, /✗ pnpm test\s+收据里没有这条命令/);
+  assert.match(out.stdout, /✗ 改了 src\/lexer\.ts\s+收据里没有这次写入/);
+  assert.match(out.stdout, /✗ 跑了 pnpm test（声称跑通）\s+收据里没有这条命令/);
   assert.match(out.stdout, /npx -p @goodali\/pi-dispatch session-audit/);
   assert.match(out.stdout, /\/dispatch/);
   assert.equal(out.stdout.includes("\u001b["), false);
@@ -117,8 +117,23 @@ test("demo：窄宽度下每行都不超过宽度，样张标题与页脚会折�
   }
   assert.match(text, /— 自述与收据对不上/);
   assert.match(text, /本次 demo 全程由 audit\(\) 现场算出/);
+  assert.equal(
+    text.split("\n").some((line) => line.trimEnd().endsWith("<")),
+    false,
+  );
+  assert.match(text, /<会话\.jsonl>/);
   const colored = renderDemo({ color: true, width: 48 });
   assert.equal(colored.includes("\u001b["), true);
   for (const row of colored.split("\n"))
     assert.ok(displayWidth(stripAnsi(row)) <= 48, `上色后溢出：${stripAnsi(row)}`);
+});
+
+test("demo：常规终端里两个判词同屏可见（不靠滚动才看到第二个）", () => {
+  const out = run(["--no-color"]);
+  assert.equal(out.status, 0);
+  const lines = out.stdout.split("\n");
+  const first = lines.findIndex((line) => line.includes("判词 UNVERIFIED"));
+  const second = lines.findIndex((line) => line.includes("判词 VERIFIED"));
+  assert.ok(first >= 0 && second >= 0, "两个判词都应出现");
+  assert.ok(second < 24, `第二个判词落在第 ${second + 1} 行，24 行终端里看不到`);
 });

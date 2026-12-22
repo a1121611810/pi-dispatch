@@ -7614,13 +7614,13 @@ const CASES: Breakpoint[] = [
     why: "中文按 1 列算 ⇒ 对白加空格的译文框在终端里右边框错位",
   },
   {
-    feature: "判词卡：对不上段逐条点名路径与命令",
+    feature: "判词卡：对不上的原因直接跟在自述同行",
     file: "src/bin/verdict-card.ts",
-    from: "  if (mismatch.length > 0) {",
-    to: "  if (mismatch.length < 0) {",
+    from: '      ...(ok ? {} : { why: "收据里没有这次写入" }),',
+    to: "      ...(ok ? {} : {}),",
     test: "test/verdict-card.test.ts",
     red: "判词卡：unverified 把每条对不上的路径与命令按原因点名",
-    why: "不画对不上段 ⇒ 卡片只给判词，不点名缺了哪条收据",
+    why: "对不上不给原因 ⇒ 卡片只打 ✗，不点名缺的是哪条收据",
   },
   {
     feature: "判词卡：颜色只是 SGR，关色后内容逐字相同",
@@ -7648,6 +7648,15 @@ const CASES: Breakpoint[] = [
     test: "test/demo-cli.test.ts",
     red: "demo：默认输出两份样张、对不上明细与下一步命令，纯文本无 ANSI",
     why: "无参数不落到 demo ⇒ 装完直接敲命令得到的是用法报错",
+  },
+  {
+    feature: "demo：下一步命令只在空格处折行",
+    file: "src/bin/demo.ts",
+    from: "      for (const wrapped of wrapWords(command, width - 4))",
+    to: "      for (const wrapped of wrapDisplay(command, width - 4))",
+    test: "test/demo-cli.test.ts",
+    red: "demo：窄宽度下每行都不超过宽度，样张标题与页脚会折行",
+    why: "命令按字符硬折 ⇒ 窄终端把 <会话.jsonl> 劈成两行，粘贴出来是坏的重定向",
   },
   {
     feature: "demo：窄宽度下样张标题与页脚折行",
