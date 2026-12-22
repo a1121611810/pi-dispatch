@@ -7877,8 +7877,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "demo：默认一屏对比列出谎报的两条对不上与实际收据",
     file: "src/bin/demo.ts",
-    from: "  const badRows = claimRows(liar.result, liar.commandClaims).filter((row) => !row.ok);",
-    to: "  const badRows = claimRows(liar.result, liar.commandClaims).filter((row) => row.ok);",
+    from: "  const badRows = liarRows.filter((row) => !row.ok);",
+    to: "  const badRows = liarRows.filter((row) => row.ok);",
     test: "test/demo-cli.test.ts",
     red: "demo：48 与 80 列的最后一屏都同时有两份判词和两条对不上",
     why: "一屏对比只列对上的自述 ⇒ 最打动人的两条对不上从画面里消失",
@@ -7945,6 +7945,15 @@ const CASES: Breakpoint[] = [
     test: "test/packaging.test.ts",
     red: "打包：/dispatch 提示词先看派发返回再等通知，判词靠一次 dispatch_list 取",
     why: "只报判词不报答案 ⇒ 用户问了问题却只拿到核验结果",
+  },
+  {
+    feature: "demo：一屏对比的判词章与计数来自真实审计结果",
+    file: "src/bin/demo.ts",
+    from: "    verdictWord: deliverable.toUpperCase(),",
+    to: '    verdictWord: "VERIFIED",',
+    test: "test/demo-cli.test.ts",
+    red: "demo：一屏对比的判词章来自审计结果，计数来自真实逐条核对",
+    why: "章写死 VERIFIED ⇒ 同一份样例换成 partial 仍盖 VERIFIED，演示自己的判词不可信",
   },
 ];
 

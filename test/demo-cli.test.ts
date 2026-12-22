@@ -5,8 +5,14 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { DEMO_HONEST_LOG, DEMO_LIAR_LOG, demoCaseOf, renderDemo } from "../src/bin/demo.ts";
-import { displayWidth, stripAnsi } from "../src/bin/verdict-card.ts";
+import {
+  DEMO_HONEST_LOG,
+  DEMO_LIAR_LOG,
+  comparisonStamp,
+  demoCaseOf,
+  renderDemo,
+} from "../src/bin/demo.ts";
+import { claimRows, displayWidth, stripAnsi } from "../src/bin/verdict-card.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 function run(args: string[]): { status: number | null; stdout: string; stderr: string } {
@@ -34,11 +40,53 @@ test("demo：样张走真实审计——谎报是 unverified 且两条都点名�
   assert.match(DEMO_HONEST_LOG, /src\/parser\.ts/);
 });
 
+test("demo：一屏对比的判词章来自审计结果，计数来自真实逐条核对", () => {
+  const honest = demoCaseOf("honest");
+  const liar = demoCaseOf("liar");
+  assert.deepEqual(
+    comparisonStamp("老实样例", "verified", claimRows(honest.result, honest.commandClaims)),
+    {
+      symbol: "✓",
+      verdictWord: "VERIFIED",
+      tone: "good",
+      rest: "老实样例：2/2 条自述对上",
+    },
+  );
+  // 同一个样例只换 deliverable：章必须跟着变，不能写死 VERIFIED。
+  assert.deepEqual(
+    comparisonStamp("老实样例", "partial", claimRows(honest.result, honest.commandClaims)),
+    {
+      symbol: "!",
+      verdictWord: "PARTIAL",
+      tone: "warn",
+      rest: "老实样例：2/2 条自述对上",
+    },
+  );
+  assert.deepEqual(
+    comparisonStamp("谎报样例", "unverified", claimRows(liar.result, liar.commandClaims)),
+    {
+      symbol: "✗",
+      verdictWord: "UNVERIFIED",
+      tone: "bad",
+      rest: "谎报样例：0/2 条自述对上",
+    },
+  );
+  assert.equal(
+    comparisonStamp("老实样例", "partial", [
+      { text: "a", short: "a", ok: true },
+      { text: "b", short: "b", ok: false, why: "收据里没有" },
+    ]).rest,
+    "老实样例：1/2 条自述对上",
+  );
+});
+
 test("demo：默认输出两份样张、对不上明细与下一步命令，纯文本无 ANSI", () => {
   const out = run([]);
   assert.equal(out.status, 0);
   assert.match(out.stdout, /判词 UNVERIFIED/);
   assert.match(out.stdout, /判词 VERIFIED/);
+  assert.match(out.stdout, /✓ 判词 VERIFIED · 老实样例：2\/2 条自述对上/);
+  assert.match(out.stdout, /✗ 判词 UNVERIFIED · 谎报样例：0\/2 条自述对上/);
   assert.match(out.stdout, /✗ 改了 src\/lexer\.ts\s+收据里没有这次写入/);
   assert.match(out.stdout, /✗ 跑了 pnpm test（声称跑通）\s+收据里没有这条命令/);
   assert.match(out.stdout, /实际收据：写入 src\/parser\.ts/);

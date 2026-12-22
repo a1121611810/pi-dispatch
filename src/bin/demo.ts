@@ -4,6 +4,7 @@
 // 现场算——不写死 verdict，不改判定规则。没有网络、没有模型调用、不读用户文件。
 import { audit, extractClaims, normalizeClaude } from "../audit/index.ts";
 import type { AuditResult, CommandClaim } from "../audit/index.ts";
+import type { Deliverable } from "../core/delivery-types.ts";
 import {
   claimRows,
   displayWidth,
@@ -11,6 +12,7 @@ import {
   receiptRows,
   renderVerdictCard,
   wrapDisplay,
+  type ClaimRow,
   type Theme,
   type Tone,
 } from "./verdict-card.ts";
@@ -258,9 +260,9 @@ function pushWrapped(
 
 function pushStamp(
   out: string[],
-  symbol: "✓" | "✗",
-  verdictWord: "VERIFIED" | "UNVERIFIED",
-  tone: "good" | "bad",
+  symbol: string,
+  verdictWord: string,
+  tone: Tone,
   rest: string,
   width: number,
   color: boolean,
@@ -276,29 +278,69 @@ function pushStamp(
   pushWrapped(out, `· ${rest}`, width, 4, color, theme, "ink");
 }
 
+export interface StampView {
+  symbol: string;
+  verdictWord: string;
+  tone: Tone;
+  rest: string;
+}
+
+const STAMP_SYMBOL: Record<Deliverable, string> = {
+  verified: "✓",
+  partial: "!",
+  unverified: "✗",
+  unclaimed: "·",
+  absent: "·",
+};
+const STAMP_TONE: Record<Deliverable, Tone> = {
+  verified: "good",
+  partial: "warn",
+  unverified: "bad",
+  unclaimed: "accent",
+  absent: "bad",
+};
+
+/** 一屏对比里的判词章：字、符号、颜色都来自 deliverable，计数来自真实逐条核对。 */
+export function comparisonStamp(
+  label: string,
+  deliverable: Deliverable,
+  rows: readonly ClaimRow[],
+): StampView {
+  const matched = rows.filter((row) => row.ok).length;
+  return {
+    symbol: STAMP_SYMBOL[deliverable],
+    verdictWord: deliverable.toUpperCase(),
+    tone: STAMP_TONE[deliverable],
+    rest: `${label}：${matched}/${rows.length} 条自述对上`,
+  };
+}
+
 /** 默认 `both`：一屏对比——老实一句带过，谎报的引文、两条对不上、实际收据都在画面里。 */
 function renderComparison(out: string[], width: number, color: boolean, theme: Theme): void {
   const honest = demoCaseOf("honest");
   const liar = demoCaseOf("liar");
-  const okRows = claimRows(honest.result, honest.commandClaims).filter((row) => row.ok);
-  const badRows = claimRows(liar.result, liar.commandClaims).filter((row) => !row.ok);
+  const honestRows = claimRows(honest.result, honest.commandClaims);
+  const liarRows = claimRows(liar.result, liar.commandClaims);
+  const badRows = liarRows.filter((row) => !row.ok);
   pushWrapped(out, "两份内置样例，audit() 当场算：", width, 2, color, theme);
+  const honestStamp = comparisonStamp("老实样例", honest.result.deliverable, honestRows);
   pushStamp(
     out,
-    "✓",
-    "VERIFIED",
-    "good",
-    `老实样例：${okRows.length} 条自述全对上`,
+    honestStamp.symbol,
+    honestStamp.verdictWord,
+    honestStamp.tone,
+    honestStamp.rest,
     width,
     color,
     theme,
   );
+  const liarStamp = comparisonStamp("谎报样例", liar.result.deliverable, liarRows);
   pushStamp(
     out,
-    "✗",
-    "UNVERIFIED",
-    "bad",
-    `谎报样例：${badRows.length} 条自述全对不上`,
+    liarStamp.symbol,
+    liarStamp.verdictWord,
+    liarStamp.tone,
+    liarStamp.rest,
     width,
     color,
     theme,

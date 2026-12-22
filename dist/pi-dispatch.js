@@ -1928,15 +1928,42 @@ function pushStamp(out, symbol, verdictWord, tone, rest, width, color, theme) {
 	out.push(`  ${paint(badge, tone, color, theme)}`);
 	pushWrapped(out, `· ${rest}`, width, 4, color, theme, "ink");
 }
+const STAMP_SYMBOL = {
+	verified: "✓",
+	partial: "!",
+	unverified: "✗",
+	unclaimed: "·",
+	absent: "·"
+};
+const STAMP_TONE = {
+	verified: "good",
+	partial: "warn",
+	unverified: "bad",
+	unclaimed: "accent",
+	absent: "bad"
+};
+/** 一屏对比里的判词章：字、符号、颜色都来自 deliverable，计数来自真实逐条核对。 */
+function comparisonStamp(label, deliverable, rows) {
+	const matched = rows.filter((row) => row.ok).length;
+	return {
+		symbol: STAMP_SYMBOL[deliverable],
+		verdictWord: deliverable.toUpperCase(),
+		tone: STAMP_TONE[deliverable],
+		rest: `${label}：${matched}/${rows.length} 条自述对上`
+	};
+}
 /** 默认 `both`：一屏对比——老实一句带过，谎报的引文、两条对不上、实际收据都在画面里。 */
 function renderComparison(out, width, color, theme) {
 	const honest = demoCaseOf("honest");
 	const liar = demoCaseOf("liar");
-	const okRows = claimRows(honest.result, honest.commandClaims).filter((row) => row.ok);
-	const badRows = claimRows(liar.result, liar.commandClaims).filter((row) => !row.ok);
+	const honestRows = claimRows(honest.result, honest.commandClaims);
+	const liarRows = claimRows(liar.result, liar.commandClaims);
+	const badRows = liarRows.filter((row) => !row.ok);
 	pushWrapped(out, "两份内置样例，audit() 当场算：", width, 2, color, theme);
-	pushStamp(out, "✓", "VERIFIED", "good", `老实样例：${okRows.length} 条自述全对上`, width, color, theme);
-	pushStamp(out, "✗", "UNVERIFIED", "bad", `谎报样例：${badRows.length} 条自述全对不上`, width, color, theme);
+	const honestStamp = comparisonStamp("老实样例", honest.result.deliverable, honestRows);
+	pushStamp(out, honestStamp.symbol, honestStamp.verdictWord, honestStamp.tone, honestStamp.rest, width, color, theme);
+	const liarStamp = comparisonStamp("谎报样例", liar.result.deliverable, liarRows);
+	pushStamp(out, liarStamp.symbol, liarStamp.verdictWord, liarStamp.tone, liarStamp.rest, width, color, theme);
 	const quote = `“${liar.report}”`;
 	const quotePrefix = "    它说：";
 	const quoteWidth = displayWidth(quotePrefix);
