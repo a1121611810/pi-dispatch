@@ -52,6 +52,12 @@ function costHint(record: TaskRecord): string {
   if (record.budgetExhausted) hints.push("预算到点");
   if (record.thinking?.adjusted && record.thinking.requested && record.thinking.effective)
     hints.push(`档位 ${record.thinking.requested}→${record.thinking.effective}`);
+  // 返工实况：只在飞提示；排队不显示，终态不进面板（规则不变）。
+  if (
+    record.status === "running" &&
+    (record.reworkRounds === undefined ? 0 : record.reworkRounds) > 0
+  )
+    hints.push(`返工第${record.reworkRounds}轮`);
   return hints.length > 0 ? `｜${hints.join("｜")}` : "";
 }
 

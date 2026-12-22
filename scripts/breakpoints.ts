@@ -7586,6 +7586,24 @@ const CASES: Breakpoint[] = [
     red: "write-gate：snapshotCodeFiles 单文件大小上限与文件数上限（超限跳过 / 记 truncated）",
     why: "边界错一格 ⇒ 恰好等于大小上限的文件被跳过，快照漏收",
   },
+  {
+    feature: "验收：返工轮实况落账（attach-rework）",
+    file: "src/core/engine.ts",
+    from: '      await this.#registry.submit({ kind: "attach-rework", id: taskId, rounds });',
+    to: '      await this.#registry.submit({ kind: "attach-rework", id: taskId, rounds: 0 });',
+    test: "test/acceptance.test.ts",
+    red: "验收：返工轮实况记进记录（reworkRounds），在飞可见且与 acceptance.rounds 不互相覆盖",
+    why: "不落实况 ⇒ 面板在飞期间看不到返工第几轮",
+  },
+  {
+    feature: "tui：在飞行内提示返工轮次",
+    file: "src/tui.ts",
+    from: '  if (\n    record.status === "running" &&\n    (record.reworkRounds === undefined ? 0 : record.reworkRounds) > 0\n  )\n    hints.push(`返工第${record.reworkRounds}轮`);',
+    to: "  if (false)\n    hints.push(`返工第${record.reworkRounds}轮`);",
+    test: "test/tui.test.ts",
+    red: "tui：在飞行内带返工轮次提示（排队/收队不显示，0 不显示）",
+    why: "去掉提示 ⇒ 在飞期间看不出返工第几轮",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */

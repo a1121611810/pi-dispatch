@@ -1303,6 +1303,8 @@ export class TaskEngine {
       const next = await this.#spawnReworkChild(taskId, input, acceptanceFeedback(results));
       if (!next) break;
       rounds += 1;
+      // 在飞实况落账（与终态 acceptance.rounds 同口径但用途不同：这个给人看面板）
+      await this.#registry.submit({ kind: "attach-rework", id: taskId, rounds });
       currentChild = next;
       outcome = await this.#runAttempt(taskId, input, currentChild);
     }

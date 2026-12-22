@@ -40,6 +40,7 @@ function machineReader(): MachineReader {
 interface ScriptedChild {
   stdout?: string;
   exitCode?: number;
+  delayMs?: number;
 }
 
 function scriptedSpawn(script: ScriptedChild[]): {
@@ -68,7 +69,7 @@ function scriptedSpawn(script: ScriptedChild[]): {
     timer = setTimeout(() => {
       if (opts.stdout) for (const listener of listeners) listener(opts.stdout);
       finish(opts.exitCode ?? 0);
-    }, 5);
+    }, opts.delayMs ?? 5);
     return {
       pid: 2000 + index,
       onOutput: (cb: (chunk: string) => void) => listeners.push(cb),
@@ -80,6 +81,14 @@ function scriptedSpawn(script: ScriptedChild[]): {
     };
   };
   return { spawn, argvs, cwds };
+}
+
+async function waitFor(cond: () => boolean, timeoutMs: number): Promise<void> {
+  const start = Date.now();
+  while (!cond()) {
+    if (Date.now() - start > timeoutMs) assert.ok(cond(), "在飞期间应已看到实况计数");
+    await new Promise((resolveSleep) => setTimeout(resolveSleep, 5));
+  }
 }
 
 function makeEngine(opts: {
@@ -461,6 +470,43 @@ test("验收：verify 超时/起不来 ⇒ 失败并在反馈块写清超时/无
   assert.ok(secondMsg.includes("partial out"));
   const thirdMsg = host.argvs[2]!.at(-1)!;
   assert.ok(thirdMsg.includes("无法运行（spawn EACCES）"));
+});
+
+test("验收：返工轮实况记进记录（reworkRounds），在飞可见且与 acceptance.rounds 不互相覆盖", async () => {
+  let verifies = 0;
+  const runner: VerifyRunner = async () => {
+    await Promise.resolve();
+    verifies += 1;
+    return verifies === 1 ? { exitCode: 1, output: "fail1" } : { exitCode: 0, output: "ok" };
+  };
+  const registry = new TaskRegistry();
+  const { engine, host } = makeEngine({
+    script: [{}, { delayMs: 120 }],
+    verifyRunner: runner,
+    registry,
+  });
+  const outcomePromise = engine.dispatch({
+    task: "返工活",
+    doneWhen: [{ criterion: "c", verify: "check" }],
+  });
+  // 在飞期间：返工轮一起飞，记录里就有实况计数（不是等终态才出现）
+  await waitFor(() => registry.list().some((record) => record.reworkRounds === 1), 3000);
+  const result = (await outcomePromise) as unknown as { taskId: string; status: string };
+  assert.equal(result.status, "succeeded");
+  assert.equal(host.argvs.length, 2);
+  const record = registry.get(result.taskId);
+  assert.equal(record?.reworkRounds, 1, "在飞实况保留到终态");
+  assert.equal(record?.acceptance?.rounds, 1, "终态结论仍记用掉的返工轮数，两者不互相覆盖");
+
+  // 首轮就过：不落 reworkRounds 键（不影响 acceptance）
+  const pass = makeEngine({ script: [{}], verifyRunner: runner, registry: new TaskRegistry() });
+  const passResult = (await pass.engine.dispatch({
+    task: "一遍过",
+    doneWhen: [{ criterion: "c", verify: "check" }],
+  })) as unknown as { taskId: string };
+  const passRecord = pass.registry.get(passResult.taskId);
+  assert.equal("reworkRounds" in (passRecord ?? {}), false, "没过返工 ⇒ 不出现该键");
+  assert.equal(passRecord?.acceptance?.rounds, 0);
 });
 
 test("验收：worktree 隔离 ⇒ 父方在 worktree 跑 verify，返工孩子同一 worktree", async () => {

@@ -110,6 +110,12 @@ export interface TaskRecord {
   /** 父方验收的实跑报告（孩子成功后父方自己跑 verify 命令；只在有带 verify 的 doneWhen 时出现） */
   acceptance?: AcceptanceReport;
   /**
+   * 在飞期间的返工实况：引擎每起一次返工轮 +1，面板用（TUI 行内提示）。
+   * 口径与终态的 acceptance.rounds 不同：acceptance.rounds 是「用掉的返工轮数」的结论；
+   * reworkRounds 是正在跑的实况计数，终态后不再变（不构成 acceptance 的输入）。
+   */
+  reworkRounds?: number;
+  /**
    * why 覆盖判定的事实（终态时算）：父方按行问了几个、孩子按行答了几条、
    * 没答的是第几条。没给 why 时不出现——没有可对质的面，不造 0/0 的假结论。
    */

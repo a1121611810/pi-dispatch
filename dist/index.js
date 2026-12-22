@@ -6061,6 +6061,11 @@ var TaskEngine = class {
 			const next = await this.#spawnReworkChild(taskId, input, acceptanceFeedback(results));
 			if (!next) break;
 			rounds += 1;
+			await this.#registry.submit({
+				kind: "attach-rework",
+				id: taskId,
+				rounds
+			});
 			currentChild = next;
 			outcome = await this.#runAttempt(taskId, input, currentChild);
 		}
@@ -6899,6 +6904,25 @@ var TaskRegistry = class {
 				const next = {
 					...current,
 					acceptance: command.acceptance
+				};
+				this.#records.set(command.id, next);
+				this.#emit(next, current);
+				return {
+					record: next,
+					fromStatus: current.status,
+					changed: true
+				};
+			}
+			case "attach-rework": {
+				const current = this.#require(command.id);
+				if (isTerminal(current.status)) return {
+					record: current,
+					fromStatus: current.status,
+					changed: false
+				};
+				const next = {
+					...current,
+					reworkRounds: command.rounds
 				};
 				this.#records.set(command.id, next);
 				this.#emit(next, current);
@@ -8039,6 +8063,7 @@ function costHint(record) {
 	const hints = [];
 	if (record.budgetExhausted) hints.push("预算到点");
 	if (record.thinking?.adjusted && record.thinking.requested && record.thinking.effective) hints.push(`档位 ${record.thinking.requested}→${record.thinking.effective}`);
+	if (record.status === "running" && (record.reworkRounds === void 0 ? 0 : record.reworkRounds) > 0) hints.push(`返工第${record.reworkRounds}轮`);
 	return hints.length > 0 ? `｜${hints.join("｜")}` : "";
 }
 /** 汇总行：在飞（含收队中）/排队 + 本会话终态四计数。 */

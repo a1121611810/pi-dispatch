@@ -101,6 +101,11 @@ export type TaskCommand =
       id: string;
       acceptance: NonNullable<TaskRecord["acceptance"]>;
     }
+  | {
+      kind: "attach-rework";
+      id: string;
+      rounds: number;
+    }
   | { kind: "attach-output"; id: string; outputPath: string; truncated?: boolean }
   | {
       kind: "attach-budget";
@@ -414,6 +419,16 @@ export class TaskRegistry {
         if (isTerminal(current.status))
           return { record: current, fromStatus: current.status, changed: false };
         const next: TaskRecord = { ...current, acceptance: command.acceptance };
+        this.#records.set(command.id, next);
+        this.#emit(next, current);
+        return { record: next, fromStatus: current.status, changed: true };
+      }
+      case "attach-rework": {
+        // 在飞实况（返工轮数）：全状态可写（含终态的迟到对账），永不改 status。
+        const current = this.#require(command.id);
+        if (isTerminal(current.status))
+          return { record: current, fromStatus: current.status, changed: false };
+        const next: TaskRecord = { ...current, reworkRounds: command.rounds };
         this.#records.set(command.id, next);
         this.#emit(next, current);
         return { record: next, fromStatus: current.status, changed: true };

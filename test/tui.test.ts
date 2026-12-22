@@ -5,19 +5,20 @@ import assert from "node:assert/strict";
 //   src/tui.ts 剩 14 个 ?? / ?. / 兜底字面量变异点：
 //   · snippet（41 行）：split("\n", 1) 恒有 [0]（?. 无意义）；trim() 只回 string，
 //     "" 时 ?? 与 || 都得 ""（?? -> || 等价）。
-//   · byAge 排序（67 行）：(startedAt ?? 0) 对数字 ?? 与 || 等价；?? 1 只在 startedAt
+//   · byAge 排序（70 行）：(startedAt ?? 0) 对数字 ?? 与 || 等价；?? 1 只在 startedAt
 //     缺失时有别，而排序集（running/stopping）经 registry 转 running 必盖 startedAt——
 //     缺失输入只存在于手搓测试夹具，不经 registry 的可达路径。
-//   · ACTIVE_TEXT（69 行）：值全非空串；未知 status 时 undefined ?? r.status
+//   · ACTIVE_TEXT（72 行）：值全非空串；未知 status 时 undefined ?? r.status
 //     与 undefined || r.status 同值。
-//   · currentOwner（100 行）：processStartMs 对活进程返回毫秒时间戳（非 0），
+//   · currentOwner（103 行）：processStartMs 对活进程返回毫秒时间戳（非 0），
 //     ?? 与 || 同值；兜底 0 -> 1 只在 ps 失败时可达，要 mock 模块导入，非可达路径。
-//   · attachTuiSurface（204 行）：opts.owner 类型上无 null（?? 与 || 等价）；
+//   · attachTuiSurface（207 行）：opts.owner 类型上无 null（?? 与 || 等价）；
 //     processStartMs 的 ps 失败兜底同上，非可达路径。
-//   其余变异点全部被杀（74 个里 14 个存活；runSteerCommand 13/13，见 mutator 输出）。
-//   · costHint（49 行）：**全部杀掉**（`?.` → `.`、`&&` → `||`、`> 0` → `>= 0`、
-//     `> 0` → `> 1`）——由「tui：行内带预算到点与档位降级提示」守：它同时覆盖
-//     「thinking 键不存在」（`?.` 那条）、「只降档没到点」与「什么都没发生」两种输入。
+//   其余变异点全部被杀（85 个里 14 个存活；runSteerCommand 13/13，见 mutator 输出）。
+//   · costHint（49 行）：**全部杀掉**（11 个位点，含返工轮提示的 `=== -> !==`、
+//     `&& -> ||`、`> 0 -> >= 0`、`> 0 -> > 1` 等）——由「tui：行内带预算到点与档位降级
+//     提示」（预算/档位/什么都没发生三种输入）与「tui：在飞行内带返工轮次提示」
+//     （running 提示、queued/stopping 不提示、0 不提示）两条用例合守。
 import { test } from "node:test";
 
 import type { TaskRecord } from "../src/core/record-types.ts";
@@ -149,6 +150,33 @@ test("tui：行内带预算到点与档位降级提示", () => {
   assert.equal(lines[3], "#3333cccc 在飞 降过档的活｜档位 medium→low");
   // 没有 thinking 回执 ⇒ 不崩、不出提示
   assert.equal(lines[4], "#4444dddd 在飞 没档位的活");
+});
+
+test("tui：在飞行内带返工轮次提示（排队/收队不显示，0 不显示）", () => {
+  const records = [
+    rec({ id: "1111aaaa", status: "running", task: "返工的活", startedAt: 10, reworkRounds: 2 }),
+    rec({ id: "2222bbbb", status: "running", task: "首轮的活", startedAt: 20, reworkRounds: 0 }),
+    rec({ id: "3333cccc", status: "running", task: "没记轮次的活", startedAt: 30 }),
+    rec({ id: "5555eeee", status: "stopping", task: "收队的返工", startedAt: 40, reworkRounds: 1 }),
+    rec({
+      id: "6666ffff",
+      status: "running",
+      task: "又烧钱又返工",
+      startedAt: 50,
+      reworkRounds: 1,
+      budgetExhausted: true,
+    }),
+    rec({ id: "4444dddd", status: "queued", task: "排队的返工", reworkRounds: 3 }),
+  ];
+  const lines = renderWidgetLines(records, OWNER);
+  assert.ok(lines);
+  // 在飞按开始时刻升序；轮次提示只在 running 行尾出现
+  assert.equal(lines[1]!, "#1111aaaa 在飞 返工的活｜返工第2轮");
+  assert.equal(lines[2]!, "#2222bbbb 在飞 首轮的活");
+  assert.equal(lines[3]!, "#3333cccc 在飞 没记轮次的活");
+  assert.equal(lines[4]!, "#5555eeee 收队 收队的返工", "收队（stopping）不算在飞，不提示");
+  assert.equal(lines[5]!, "#6666ffff 在飞 又烧钱又返工｜预算到点｜返工第1轮", "与既有提示并存");
+  assert.equal(lines[6]!, "#4444dddd 排队 排队的返工", "排队不提示");
 });
 
 test("tui：任务描述取首行并截断", () => {
