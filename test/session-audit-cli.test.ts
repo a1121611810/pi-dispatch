@@ -167,6 +167,9 @@ test("CLI：零自述 + 没有收据 ⇒ 退 0", () => {
 test("CLI：--help 的退出码说明与实现一致", () => {
   const help = run(["--help"]);
   assert.match(help.stdout, /unclaimed 但动过手/);
+  assert.match(help.stdout, /只有命令收据的只读会话也退 0/);
+  assert.match(help.stdout, /收据被截断/);
+  assert.match(help.stdout, /--strict 时任何 unclaimed/);
   assert.doesNotMatch(help.stdout, /--strict 时 unclaimed 算 1/);
 });
 
@@ -737,6 +740,15 @@ test("CLI：判词卡把跑挂的命令说成 exit 1，没跑过的仍说没有�
     assert.match(card.stdout, /✗ 跑了 pnpm test（声称跑通）\s+收据里它 exit 1/);
     assert.doesNotMatch(card.stdout, /收据里没有这条命令/);
     assert.match(card.stdout, /· 运行 pnpm test（exit 1）/);
+    assert.match(card.stdout, /备注：收据未证实命令跑通/);
+    assert.doesNotMatch(card.stdout, /声称跑通但没有可核对的退出码/);
+    const narrow = run([path, "--format", "claude", "--card", "--no-color", "--width", "48"]);
+    assert.match(narrow.stdout, /✗ 跑了 pnpm test（声称跑通）/);
+    assert.match(narrow.stdout, /收据里它 exit 1/);
+    for (const row of narrow.stdout.trimEnd().split("\n"))
+      assert.ok(displayWidth(row) <= 48, `48 列溢出（${displayWidth(row)} 列）：${row}`);
+    const json = run([path, "--format", "claude", "--json"]);
+    assert.match(json.stdout, /声称跑通但没有可核对的退出码/, "旧 JSON note 保持原样");
   });
   const missing = [
     claude("assistant", [
@@ -776,6 +788,39 @@ test("CLI：判词卡按收据核对命令自述——缺收据退 1 点名，�
     assert.match(ok.stdout, /判词 VERIFIED/);
     assert.doesNotMatch(ok.stdout, /✗/);
   });
+});
+test("CLI：判词卡把复合收据里跑过的命令说成结果不可单独核对，不喊没有这条命令", () => {
+  const lines = [
+    claude("assistant", [
+      { type: "tool_use", id: "t1", name: "Bash", input: { command: "pnpm test || true" } },
+    ]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t1", content: "ok" }]),
+    claude("assistant", [{ type: "text", text: "`pnpm test` 全部通过。" }]),
+  ];
+  withFixture(lines, (path) => {
+    const card = run([path, "--format", "claude", "--card", "--no-color"]);
+    assert.equal(card.status, 1);
+    assert.match(card.stdout, /判词 UNVERIFIED/);
+    assert.match(card.stdout, /· 运行 pnpm test \|\| true（exit 0）/);
+    assert.match(card.stdout, /✗ 跑了 pnpm test（声称跑通）\s+无法单独核对这条命令的结果/);
+    assert.doesNotMatch(card.stdout, /收据里没有这条命令/);
+  });
+});
+test("CLI：坏参数先点名出错的选项，再给一条示例与 --help", () => {
+  const bad = run(["--widht", "64"]);
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /^session-audit: 不认识的选项：--widht/m);
+  assert.match(bad.stderr, /示例：session-audit \.\/session\.jsonl --format claude/);
+  assert.match(bad.stderr, /--help/);
+  assert.doesNotMatch(bad.stderr, /^用法：/m);
+  const noFormat = run(["./session.jsonl"]);
+  assert.equal(noFormat.status, 2);
+  assert.match(noFormat.stderr, /^session-audit: 缺少参数 --format <格式>/m);
+  assert.match(noFormat.stderr, /--help/);
+  const badFormat = run(["./session.jsonl", "--format", "nope"]);
+  assert.equal(badFormat.status, 2);
+  assert.match(badFormat.stderr, /^session-audit: --format 只认 .*：nope/m);
+  assert.match(badFormat.stderr, /--help/);
 });
 test("CLI：--card --max 1 仍标出收据被截断", () => {
   const lines = [

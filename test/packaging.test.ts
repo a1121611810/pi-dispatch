@@ -131,6 +131,9 @@ test("打包：/dispatch 提示词先看派发返回再等通知，判词靠一�
   assert.match(prompt, /调一次 `dispatch_list`/, "通知只带状态，判词要从记录里取");
   assert.match(prompt, /不要轮询 `dispatch_list`/, "终态后查一次就够");
   assert.match(prompt, /不要凭通知里的 `status` 猜判词/, "succeeded 分不出 verified 与 unclaimed");
+  assert.match(prompt, /先给用户答案本身/, "只报判词不报答案，读只问题等于没派");
+  assert.match(prompt, /dispatch_read\(\{ taskId \}\)/, "答案正文在产出里，要读出来给用户");
+  assert.match(prompt, /不包含答案正文/, "dispatch_list 只有元数据，别当成子代理的回答");
   assert.match(prompt, /deliveryPartial/, "partial 要把缺口点名");
   assert.match(prompt, /不要编/, "记录没点名就说没点名");
 });

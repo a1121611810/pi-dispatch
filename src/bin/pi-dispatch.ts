@@ -9,9 +9,9 @@ import type { Theme } from "./verdict-card.ts";
 
 const USAGE = `用法：pi-dispatch demo [--case both|liar|honest] [--color|--no-color] [--theme dark|light] [--width N] [--json]
 
-  demo                       十秒演示：拿真实收据核对一份子代理报告（判词由审计引擎现场算出）
-  --case <both|liar|honest>  只跑其中一份样张（默认 both）
-  --width <48..100>          排版宽度（默认终端宽度，认不到用 80）
+  demo                       一屏对比：内置老实与谎报两份样例，判词由审计引擎现场算出
+  --case <both|liar|honest>  默认 both 一屏对比；liar / honest 看该样张的完整判词卡
+  --width <48..100>          排版宽度（默认终端宽度，认不到或窄于 48 列时自动收窄）
   --theme <dark|light>       配色主题（默认 dark；浅色终端配 light）
   --color / --no-color       强制开关颜色（默认 TTY 且未设 NO_COLOR 时开）
   --json                     把样张的真实审计结果原样输出为 JSON（不画卡）
@@ -34,6 +34,15 @@ interface Parsed {
   json: boolean;
 }
 type ParseResult = Parsed | { error: string };
+
+function flagErrorReason(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const unknown = /Unknown option '([^']+)'/.exec(message);
+  if (unknown) return `不认识的选项：${unknown[1]}`;
+  const missing = /Option '([^']+)' argument missing/.exec(message);
+  if (missing) return `选项缺参数：${missing[1]}`;
+  return `参数写法不认识：${message.split("\n")[0] ?? message}`;
+}
 
 function parse(argv: string[], isTty: boolean, env: NodeJS.ProcessEnv): ParseResult {
   let values: {
@@ -62,8 +71,8 @@ function parse(argv: string[], isTty: boolean, env: NodeJS.ProcessEnv): ParseRes
     });
     values = parsed.values;
     positionals = parsed.positionals;
-  } catch {
-    return { error: "参数写法不认识（见下面的用法）" };
+  } catch (error) {
+    return { error: flagErrorReason(error) };
   }
   if (values.help === true)
     return { help: true, color: false, which: "both", theme: "dark", json: false };
@@ -103,8 +112,9 @@ function main(argv: string[]): number {
   const stdout = process.stdout;
   const parsed = parse(argv, Boolean(stdout.isTTY), process.env);
   if ("error" in parsed) {
-    console.error(USAGE);
     console.error(`pi-dispatch: ${parsed.error}`);
+    console.error("示例：pi-dispatch demo --width 64");
+    console.error("全部选项：pi-dispatch --help");
     return 2;
   }
   if (parsed.help) {

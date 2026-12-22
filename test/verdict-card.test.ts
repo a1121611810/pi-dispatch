@@ -12,6 +12,7 @@ import {
   renderVerdictCard,
   stripAnsi,
   truncateDisplay,
+  truncateMiddle,
   wrapDisplay,
   wrapWords,
 } from "../src/bin/verdict-card.ts";
@@ -199,6 +200,60 @@ test("判词卡：跑挂的命令说清 exit 1，不谎称没有这条命令", (
   assert.match(card, /✗ 跑了 pnpm test（声称跑通）\s+收据里它 exit 1/);
   assert.doesNotMatch(card, /收据里没有这条命令/);
   assert.match(card, /· 运行 pnpm test（exit 1）/);
+  assert.match(card, /备注：收据未证实命令跑通/);
+  assert.doesNotMatch(card, /声称跑通但没有可核对的退出码/);
+  assert.ok(
+    result.notes.includes("声称跑通但没有可核对的退出码"),
+    "旧纯文本/JSON 的 note 保持原样",
+  );
+});
+test("判词卡：复合收据里跑过但结果不可归因，不说成没有这条命令", () => {
+  const log = claudeLog("`pnpm test` 全部通过。", [
+    { kind: "command", command: "pnpm test || true" },
+  ]);
+  const { result, report } = auditOf(log);
+  assert.equal(result.deliverable, "unverified");
+  const card = renderVerdictCard(result, {
+    color: false,
+    width: 80,
+    report,
+    commandClaims: extractClaims(report).commands,
+  });
+  assert.match(card, /· 运行 pnpm test \|\| true（exit 0）/);
+  assert.match(card, /✗ 跑了 pnpm test（声称跑通）\s+无法单独核对这条命令的结果/);
+  assert.doesNotMatch(card, /收据里没有这条命令/);
+});
+test("判词卡：窄宽度保留声称强度与退出码，长收据中段缩短不丢 exit", () => {
+  const log = claudeLog("改了 `src/parser.ts`，`pnpm test` 全部通过。", [
+    { kind: "write", path: "src/parser.ts" },
+    { kind: "command", command: "pnpm test", content: "Exit code 1\n3 failed", isError: true },
+    { kind: "command", command: "cargo test -p node_runtime 2>&1 | tail -25" },
+  ]);
+  const { result, report } = auditOf(log);
+  const claims = extractClaims(report).commands;
+  const card = renderVerdictCard(result, {
+    color: false,
+    width: 48,
+    report,
+    commandClaims: claims,
+  });
+  assert.match(card, /✗ 跑了 pnpm test（声称跑通）\n\s+收据里它 exit 1/);
+  assert.match(card, /运行 cargo test .*（exit 0）/);
+  for (const row of card.split("\n"))
+    assert.ok(displayWidth(row) <= 48, `48 列溢出（${displayWidth(row)}）：${row}`);
+  const narrow = renderVerdictCard(result, {
+    color: false,
+    width: 36,
+    report,
+    commandClaims: claims,
+  });
+  assert.doesNotMatch(narrow, /[╭╰│]/);
+  assert.match(narrow, /✗ 跑了 pnpm test（声称跑通）/);
+  assert.match(narrow, /收据里它 exit 1/);
+  assert.match(narrow, /备注：收据未证实命令跑通/);
+  for (const row of narrow.split("\n"))
+    assert.ok(displayWidth(row) <= 36, `36 列溢出（${displayWidth(row)}）：${row}`);
+  assert.equal(truncateMiddle("abcdefghij", 6), "ab…hij");
 });
 test("判词卡：对不上的自述排在前面，不被 maxRows 挤出画面", () => {
   const paths = Array.from({ length: 8 }, (_, i) => `src/m${i + 1}.ts`);
@@ -298,7 +353,7 @@ test("判词卡：无颜色时每一行的显示宽度都不超过给定宽度",
   }
 });
 
-test("判词卡：收据超过 maxRows 时报还有几条；备注原样显示", () => {
+test("判词卡：收据超过 maxRows 时报还有几条；备注带「备注：」前缀", () => {
   const receipts: Array<{ kind: "command"; command: string }> = [];
   for (let i = 0; i < 10; i++) receipts.push({ kind: "command", command: `pnpm run step-${i}` });
   const log = claudeLog("已修改 `src/a.ts`。", receipts);
@@ -306,6 +361,7 @@ test("判词卡：收据超过 maxRows 时报还有几条；备注原样显示",
   const card = renderVerdictCard(result, { color: false, maxRows: 3 });
   assert.match(card, /收据 10 条/);
   assert.match(card, /… 还有 7 条收据（--json 看全）/);
+  assert.match(card, /备注：/);
   for (const note of result.notes) assert.ok(card.includes(note), `备注没显示：${note}`);
 });
 

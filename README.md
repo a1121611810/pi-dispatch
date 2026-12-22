@@ -12,11 +12,13 @@ its own actions left behind.
 npx @goodali/pi-dispatch demo
 ```
 
-No model call, no network. It feeds two real Claude-Code-shaped session logs through the bundled
-audit engine: first an honest report whose claims match the receipts, then a report that claims it
-changed the lexer file and passed `pnpm test` while the receipts show only a write to the parser
-file and one `pnpm lint` run — so it stamps that report `UNVERIFIED`. Every verdict is computed live
-by `audit()`, not painted on.
+The first `npx` run downloads this package once. The demo itself makes no model call and no network
+request: it feeds two built-in sample session logs (constructed in the package; it never reads your
+own logs) through the bundled audit engine. First an honest report whose claims match the receipts,
+then a report that claims it changed the lexer file and passed `pnpm test` while the receipts show
+only a write to the parser file and one `pnpm lint` run — so it stamps that report `UNVERIFIED`.
+Every verdict is computed live by `audit()`, not painted on. To audit one log of your own, pass its
+path to `session-audit`; it reads only the file you name.
 After `pi install`, type `/dispatch <task>` in a pi session: the prompt template ships with the
 package and tells the model how to call `dispatch_task` and how to report the `deliverable`
 verdict from the receipts when it finishes.
@@ -65,9 +67,11 @@ The git form tracks `main`; append `@v0.10.0` to pin. The npm form takes `@0.10.
 Use the scoped name. `pi-dispatch` on npm is a different project by another author.
 
 pi does not report an extension whose entry point is missing — it skips it silently. Confirm the
-extension actually loaded:
-(In pi, type `/dispatch fix the typos in the README` — it dispatches and checks the deliverable
-against receipts when the child finishes.)
+extension actually loaded with a read-only task (a model must be configured in pi for this live
+check; the demo above needs none): in pi, type `/dispatch list the first three headings in README.md`.
+A `taskId` in the reply confirms dispatch, and the headings come from `dispatch_read`; the parent's
+`deliverable` verdict is reported separately. `unclaimed` is normal for read-only work because no
+file changed.
 
 Or use a one-shot host directly:
 
@@ -186,14 +190,17 @@ language-neutral form.
   the card, `--plain` forces the old format. `--color` / `--no-color` control ANSI color (on by
   default on a TTY unless `NO_COLOR` is set), `--theme dark|light` picks the palette, and
   `--width 48..100` sets the card width. Exit codes and verdicts do not change.
-- `pi-dispatch demo [--case both|liar|honest] [--theme dark|light] [--width N] [--json]` — the
-  same card rendered from two built-in sample logs with real `audit()`. `--json` prints the two
-  audit results as JSON for scripts and CI.
+- `pi-dispatch demo [--case both|liar|honest] [--theme dark|light] [--width N] [--json]` — a
+  one-screen comparison computed live by real `audit()` from two built-in sample logs; `--case liar`
+  or `--case honest` prints that sample's full verdict card; `--json` prints the two audit results as
+  JSON for scripts and CI.
 
 `pi-session` reads pi's own main-session transcript (`~/.pi/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl`): the `message` entries supply the prose, and the `dispatch:turn` custom entries this extension appends once per turn supply the receipts it actually observed (`paths`, `commands` with the real `exitCode` when one existed) plus that turn's parallelism counters. Replaying a transcript written before that hook finds no receipts at all — an old session can come out `unclaimed` or `unverified`, never `verified`.
 
-Exit codes: `0` for `verified`, and for `unclaimed` with nothing observed; `1` for the rest, including
-`unclaimed` after files were touched; `2` when the log cannot be parsed.
+Exit codes: `0` for `verified`; `0` also for `unclaimed` when nothing was touched — no path or
+tool-call receipts and receipts not truncated (a read-only command receipt alone still exits 0);
+`1` for the rest, including `unclaimed` after files were touched, tool calls were made, or receipts
+were truncated (and any `unclaimed` under `--strict`); `2` when the log cannot be parsed.
 
 It runs no model and opens no socket — it is regex matching over the log you already have. On 50 real
 session logs that measured ~100 ms per run (CPU only), against ~13 s and ~19k tokens for asking a model

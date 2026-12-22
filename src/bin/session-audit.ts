@@ -61,8 +61,8 @@ const NORMALIZERS: Record<Format, Normalizer> = {
 
 const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict] [--card|--plain] [--color|--no-color] [--theme dark|light] [--width N]
 
-  0  verified；或 unclaimed 且没有任何收据
-  1  partial / unverified / absent；或 unclaimed 但动过手（有路径收据）；--strict 时任何 unclaimed
+  0  verified；或 unclaimed 且没有路径/工具收据、收据未截断（只有命令收据的只读会话也退 0）
+  1  partial / unverified / absent；或 unclaimed 但动过手（有路径或工具收据，或收据被截断）；--strict 时任何 unclaimed
   2  解析不了这份文件
 
 输出：终端里默认画判词卡；管道/重定向默认是原来的纯文本（脚本照旧解析）。
@@ -70,7 +70,7 @@ const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|cl
   --plain   强制原来的纯文本格式
   --color / --no-color  强制开关颜色（默认 TTY 且未设 NO_COLOR 时开）
   --theme <dark|light>  判词卡配色主题（默认 dark；浅色终端配 light）
-  --width <48..100>     判词卡排版宽度（默认终端宽度，认不到用 80）
+  --width <48..100>     判词卡排版宽度（默认终端宽度；窄于 48 列时自动去框折行）
 
 opencode 还要指定会话（id 是 ses_… 随机串，用 --list 先看一眼）：
   session-audit <opencode.db> --format opencode --session <id>
@@ -144,6 +144,22 @@ function render(result: AuditResult): string {
   return lines.join("\n");
 }
 
+function flagErrorReason(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const unknown = /Unknown option '([^']+)'/.exec(message);
+  if (unknown) return `不认识的选项：${unknown[1]}`;
+  const missing = /Option '([^']+)' argument missing/.exec(message);
+  if (missing) return `选项缺参数：${missing[1]}`;
+  return `参数写法不认识：${message.split("\n")[0] ?? message}`;
+}
+
+/** 错误先说清哪一项，再给一条能跑的例子与 --help，不把整页用法盖在原因前面。 */
+function flagError(message: string): void {
+  console.error(`session-audit: ${message}`);
+  console.error("示例：session-audit ./session.jsonl --format claude");
+  console.error("全部选项：session-audit --help");
+}
+
 function exitCodeOf(result: AuditResult, strict: boolean): number {
   if (result.deliverable === "verified") return 0;
   if (result.deliverable === "unclaimed") {
@@ -180,8 +196,8 @@ async function main(argv: string[]): Promise<number> {
         help: { type: "boolean", short: "h", default: false },
       },
     });
-  } catch {
-    console.error(USAGE);
+  } catch (error) {
+    flagError(flagErrorReason(error));
     return 2;
   }
   if (parsed.values.help === true) {
@@ -189,18 +205,18 @@ async function main(argv: string[]): Promise<number> {
     return 0;
   }
   if (parsed.values.card === true && parsed.values.plain === true) {
-    console.error("--card 和 --plain 只能给一个");
+    flagError("--card 和 --plain 只能给一个");
     return 2;
   }
   if (parsed.values.color === true && parsed.values["no-color"] === true) {
-    console.error("--color 和 --no-color 只能给一个");
+    flagError("--color 和 --no-color 只能给一个");
     return 2;
   }
   let cardWidth: number | undefined;
   if (parsed.values.width !== undefined) {
     const n = Number(parsed.values.width);
     if (!Number.isInteger(n) || n < 48 || n > 100) {
-      console.error(`--width 需要 48..100 的整数：${parsed.values.width}`);
+      flagError(`--width 需要 48..100 的整数：${parsed.values.width}`);
       return 2;
     }
     cardWidth = n;
@@ -210,19 +226,25 @@ async function main(argv: string[]): Promise<number> {
     parsed.values.theme !== "dark" &&
     parsed.values.theme !== "light"
   ) {
-    console.error(`--theme 只认 dark|light：${parsed.values.theme}`);
+    flagError(`--theme 只认 dark|light：${parsed.values.theme}`);
     return 2;
   }
   const cardTheme: Theme = parsed.values.theme === "light" ? "light" : "dark";
 
   const file = parsed.positionals[0];
   const format = parsed.values.format;
-  if (
-    file === undefined ||
-    format === undefined ||
-    !(FORMATS as readonly string[]).includes(format)
-  ) {
-    console.error(USAGE);
+  if (file === undefined || format === undefined) {
+    const missing = [
+      file === undefined ? "<file.jsonl>" : "",
+      format === undefined ? "--format <格式>" : "",
+    ]
+      .filter((part) => part !== "")
+      .join(" ");
+    flagError(`缺少参数 ${missing}`);
+    return 2;
+  }
+  if (!(FORMATS as readonly string[]).includes(format)) {
+    flagError(`--format 只认 ${FORMATS.join("|")}：${format}`);
     return 2;
   }
 
@@ -394,7 +416,9 @@ async function main(argv: string[]): Promise<number> {
           ? true
           : isTty && (process.env.NO_COLOR ?? "") === "";
     const columns =
-      isTty && typeof process.stdout.columns === "number" ? process.stdout.columns : 80;
+      isTty && typeof process.stdout.columns === "number" && process.stdout.columns > 0
+        ? process.stdout.columns
+        : 80;
     const commandClaims =
       result.claimsSource === "prose" && normalized.report !== null
         ? extractClaims(normalized.report).commands
@@ -403,7 +427,7 @@ async function main(argv: string[]): Promise<number> {
       renderVerdictCard(result, {
         color,
         theme: cardTheme,
-        width: cardWidth ?? Math.min(Math.max(columns, 48), 100),
+        width: cardWidth ?? Math.min(columns, 100),
         ...(commandClaims !== undefined ? { commandClaims } : {}),
       }),
     );

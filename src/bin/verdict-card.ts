@@ -4,6 +4,7 @@
 // 无颜色版本必须仍是可读的纯文本（管道 / NO_COLOR / 测试）；对齐不依赖 ANSI 码。
 import {
   claimHit,
+  commandRecordedInChain,
   type AuditResult,
   type ClaimOutcome,
   type CommandClaim,
@@ -70,6 +71,37 @@ export function truncateDisplay(text: string, max: number): string {
     w += cw;
   }
   return out + "…";
+}
+/** 从中间缩短：保留开头与结尾（路径的 basename、命令的退出码），中间用「…」。 */
+export function truncateMiddle(text: string, max: number): string {
+  if (max <= 0) return "";
+  if (displayWidth(text) <= max) return text;
+  if (max === 1) return "…";
+  const chars = [...text];
+  const budget = max - 1;
+  const leftBudget = Math.floor(budget / 2);
+  const rightBudget = budget - leftBudget;
+  let left = "";
+  let lw = 0;
+  let li = 0;
+  for (; li < chars.length; li++) {
+    const ch = chars[li]!;
+    const cw = displayWidth(ch);
+    if (lw + cw > leftBudget) break;
+    left += ch;
+    lw += cw;
+  }
+  let right = "";
+  let rw = 0;
+  let ri = chars.length;
+  for (; ri > li; ri--) {
+    const ch = chars[ri - 1]!;
+    const cw = displayWidth(ch);
+    if (rw + cw > rightBudget) break;
+    right = ch + right;
+    rw += cw;
+  }
+  return `${left}…${right}`;
 }
 /** 行首禁则：这些收尾标点不另起一行（宁可把前一个字一起带下去）。 */
 const CLOSING_PUNCT = new Set("）】」』》〉”’、，。；：！？!?,.;:)]}");
@@ -209,7 +241,7 @@ const OUTCOME_TAIL: Record<ClaimOutcome, string> = {
   ran: "（声称跑过）",
 };
 
-interface ClaimRow {
+export interface ClaimRow {
   /** 完整自述行（可能带声称强度尾巴）。 */
   text: string;
   /** 去掉尾巴的短版（窄列时用，不把括号尾巴截成半个）。 */
@@ -227,8 +259,12 @@ function commandWhy(result: AuditResult, command: string, claim: CommandClaim | 
   const receipts = result.receipts.commands.filter((receipt) =>
     claimHit({ command, outcome: "ran" }, [receipt]),
   );
-  if (receipts.length === 0)
-    return /[|;&\n]/.test(command) ? "收据不支持这条自述" : "收据里没有这条命令";
+  if (receipts.length === 0) {
+    if (/[|;&\n]/.test(command)) return "收据不支持这条自述";
+    if (commandRecordedInChain(command, result.receipts.commands))
+      return "无法单独核对这条命令的结果";
+    return "收据里没有这条命令";
+  }
   if (claim.outcome === "ok") {
     const failed = receipts.find(
       (receipt) => typeof receipt.exitCode === "number" && receipt.exitCode !== 0,
@@ -241,7 +277,7 @@ function commandWhy(result: AuditResult, command: string, claim: CommandClaim | 
   return "收据不支持这条自述";
 }
 /** 自述行：路径 + 命令（带声称强度），对不上的把原因写在同行。 */
-function claimRows(result: AuditResult, commandClaims: readonly CommandClaim[]): ClaimRow[] {
+export function claimRows(result: AuditResult, commandClaims: readonly CommandClaim[]): ClaimRow[] {
   const rows: ClaimRow[] = [];
   const matches = result.claimMatches;
   for (const [index, p] of result.claims.paths.entries()) {
@@ -268,7 +304,7 @@ function claimRows(result: AuditResult, commandClaims: readonly CommandClaim[]):
   return rows;
 }
 /** 收据行：写入路径 / 命令与退出码 / 工具调用。 */
-function receiptRows(result: AuditResult): string[] {
+export function receiptRows(result: AuditResult): string[] {
   const rows: string[] = [];
   for (const p of result.receipts.paths) rows.push(`写入 ${p}`);
   for (const c of result.receipts.commands)
@@ -276,6 +312,10 @@ function receiptRows(result: AuditResult): string[] {
   for (const t of result.receipts.toolCalls) rows.push(`调用 ${t.name}`);
   return rows;
 }
+/** 卡片上对引擎备注的唯一改写：有具体 exit 时不再说「没有退出码」。旧纯文本/JSON 不动。 */
+const CARD_NOTE_REWRITE: Record<string, string> = {
+  声称跑通但没有可核对的退出码: "收据未证实命令跑通",
+};
 
 export interface CardOptions {
   /** true 输出 ANSI 颜色；false 输出纯文本。 */
@@ -303,7 +343,12 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
   const theme = opts.theme ?? "dark";
   const indent = Math.max(0, opts.indent ?? 0);
   const pad = " ".repeat(indent);
-  const W = Math.max(40, Math.min(opts.width ?? 80, 100) - indent);
+  const requested = opts.width ?? 80;
+  // 自动检测到窄于 48 列的终端：去掉框线、原因折到自述下一行，不把事实截没。
+  const narrow = requested < 48;
+  const W = narrow
+    ? Math.max(24, Math.min(requested - indent, 100))
+    : Math.max(40, Math.min(requested, 100) - indent);
   const inner = W - 4;
   const maxRows = Math.max(1, opts.maxRows ?? 8);
   const verdict = result.deliverable;
@@ -320,24 +365,27 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
   const framed = (body: string, width: number): string =>
     `${pad}${paint("│ ", tone, color, theme)}${body}${" ".repeat(Math.max(0, width - displayWidth(stripAnsi(body))))}${paint(" │", tone, color, theme)}`;
 
-  // 判词横幅：整张卡唯一的大色块。
-  out.push(`${pad}${paint(`╭${border}╮`, tone, color, theme)}`);
+  // 判词横幅：整张卡唯一的大色块（窄终端无框，只留判词行）。
+  if (!narrow) out.push(`${pad}${paint(`╭${border}╮`, tone, color, theme)}`);
   const meaning = VERDICT_MEANING[verdict];
   const shortHead = `◆ 判词 ${verdict.toUpperCase()}`;
   const headPlain = `${shortHead} · ${meaning}`;
-  const headLines = wrapDisplay(displayWidth(headPlain) <= inner ? headPlain : shortHead, inner);
+  const headLines = narrow
+    ? wrapDisplay(headPlain, W)
+    : wrapDisplay(displayWidth(headPlain) <= inner ? headPlain : shortHead, inner);
   headLines.forEach((line, index) => {
-    if (index === 0) {
-      const rest = line.slice(`◆ 判词 ${verdict.toUpperCase()}`.length);
+    if (index === 0 && line.startsWith(shortHead)) {
+      const rest = line.slice(shortHead.length);
       const styled =
         `${paint("◆ 判词 ", "muted", color, theme)}${paint(verdict.toUpperCase(), tone, color, theme)}` +
         `${paint(rest, "boss", color, theme)}`;
-      out.push(framed(styled, inner));
+      out.push(narrow ? `${pad}${styled}` : framed(styled, inner));
     } else {
-      out.push(framed(paint(line, "boss", color, theme), inner));
+      const styled = paint(line, "boss", color, theme);
+      out.push(narrow ? `${pad}${styled}` : framed(styled, inner));
     }
   });
-  out.push(`${pad}${paint(`╰${border}╯`, tone, color, theme)}`);
+  if (!narrow) out.push(`${pad}${paint(`╰${border}╯`, tone, color, theme)}`);
   out.push("");
 
   if (opts.report !== undefined && opts.report !== "") {
@@ -364,17 +412,10 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
     out.push(`${pad}    ${paint("（没有声称改过文件或跑过命令）", "muted", color, theme)}`);
   } else {
     const failed = claims.filter((c) => !c.ok && c.why !== undefined);
-    const whyCol = failed.reduce((m, c) => Math.max(m, displayWidth(c.why ?? "")), 0);
+    const widestText = failed.reduce((m, c) => Math.max(m, displayWidth(c.text)), 0);
+    const widestWhy = failed.reduce((m, c) => Math.max(m, displayWidth(c.why ?? "")), 0);
     const claimCol =
-      failed.length === 0
-        ? 0
-        : Math.max(
-            8,
-            Math.min(
-              failed.reduce((m, c) => Math.max(m, displayWidth(c.text)), 0),
-              W - 8 - whyCol,
-            ),
-          );
+      narrow || failed.length === 0 ? 0 : Math.max(8, Math.min(widestText, W - 8 - widestWhy));
     for (const [index, row] of shownClaims.entries()) {
       if (index >= maxRows) {
         out.push(
@@ -383,26 +424,44 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
         break;
       }
       if (row.ok) {
-        const text = truncateDisplay(row.text, W - 8);
+        const text = truncateMiddle(row.text, W - 8);
         out.push(
           `${pad}    ${paint("✓", "good", color, theme)} ${paint(text, "ink", color, theme)}`,
         );
       } else {
-        let label = row.text;
-        if (displayWidth(label) > claimCol) label = row.short;
-        label = displayWidth(label) > claimCol ? truncateDisplay(label, claimCol) : label;
-        const why = truncateDisplay(row.why ?? "", Math.max(1, W - 8 - claimCol));
-        out.push(
-          `${pad}    ${paint("✗", "bad", color, theme)} ${paint(padEndDisplay(label, claimCol), "bad", color, theme)}  ` +
-            `${paint(why, "muted", color, theme)}`,
-        );
+        const inline =
+          !narrow &&
+          claimCol > 0 &&
+          displayWidth(row.text) <= claimCol &&
+          displayWidth(row.text) + 2 + displayWidth(row.why ?? "") <= W - 8;
+        if (inline) {
+          const label = padEndDisplay(row.text, claimCol);
+          const why = row.why ?? "";
+          out.push(
+            `${pad}    ${paint("✗", "bad", color, theme)} ${paint(label, "bad", color, theme)}  ` +
+              `${paint(why, "muted", color, theme)}`,
+          );
+        } else {
+          // 行内放不下：完整自述（含声称强度）在上，原因折到下一行，事实一条不丢。
+          const textLines = wrapDisplay(row.text, Math.max(4, W - 6));
+          textLines.forEach((line, lineIndex) => {
+            out.push(
+              `${pad}${lineIndex === 0 ? `    ${paint("✗", "bad", color, theme)} ` : "      "}${paint(line, "bad", color, theme)}`,
+            );
+          });
+          for (const line of wrapDisplay(row.why ?? "", Math.max(4, W - 6))) {
+            out.push(`${pad}      ${paint(line, "muted", color, theme)}`);
+          }
+        }
       }
     }
   }
 
   // 收据。
   out.push(
-    `${pad}  ${paint(`收据 ${receipts.length} 条`, "bold", color, theme)}${paint("（父方实际观测到的动作）", "muted", color, theme)}`,
+    narrow
+      ? `${pad}  ${paint(`收据 ${receipts.length} 条`, "bold", color, theme)}`
+      : `${pad}  ${paint(`收据 ${receipts.length} 条`, "bold", color, theme)}${paint("（父方实际观测到的动作）", "muted", color, theme)}`,
   );
   if (receipts.length === 0) {
     out.push(`${pad}    ${paint("（没有写入、没有命令）", "muted", color, theme)}`);
@@ -415,7 +474,7 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
         break;
       }
       out.push(
-        `${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateDisplay(row, W - 10), "boss", color, theme)}`,
+        `${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateMiddle(row, W - 10), "boss", color, theme)}`,
       );
     }
   }
@@ -425,11 +484,14 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
     out.push(
       `${pad}    ${paint("!", "warn", color, theme)} ${paint("收据被截断", "warn", color, theme)}`,
     );
-  // 判词备注：原样来自审计引擎，不改写（压成短行，不抢判词的戏）。
-  for (const note of result.notes)
-    for (const line of wrapDisplay(note, W - 8))
+  // 判词备注：带「备注：」前缀，不和收据动作混在一起。
+  for (const rawNote of result.notes) {
+    const note = CARD_NOTE_REWRITE[rawNote] ?? rawNote;
+    wrapDisplay(note, Math.max(4, W - 10)).forEach((line, index) => {
       out.push(
-        `${pad}    ${paint("·", "muted", color, theme)} ${paint(line, "muted", color, theme)}`,
+        `${pad}    ${index === 0 ? paint("备注：", "muted", color, theme) : "      "}${paint(line, "muted", color, theme)}`,
       );
+    });
+  }
   return out.join("\n");
 }

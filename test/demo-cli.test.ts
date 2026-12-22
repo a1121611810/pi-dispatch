@@ -41,7 +41,15 @@ test("demo：默认输出两份样张、对不上明细与下一步命令，纯�
   assert.match(out.stdout, /判词 VERIFIED/);
   assert.match(out.stdout, /✗ 改了 src\/lexer\.ts\s+收据里没有这次写入/);
   assert.match(out.stdout, /✗ 跑了 pnpm test（声称跑通）\s+收据里没有这条命令/);
+  assert.match(out.stdout, /实际收据：写入 src\/parser\.ts/);
+  assert.match(out.stdout, /运行 pnpm lint（exit 0）/);
   assert.match(out.stdout, /npx -p @goodali\/pi-dispatch session-audit/);
+  assert.match(out.stdout, /\.\/session\.jsonl/);
+  assert.match(out.stdout, /查你的 Claude Code 日志/);
+  assert.match(out.stdout, /把 \.\/session\.jsonl 换成你的文件/);
+  assert.match(out.stdout, /内置样例/);
+  assert.match(out.stdout, /不读你的日志/);
+  assert.doesNotMatch(out.stdout, /只用你自己的日志|<会话\.jsonl>/);
   assert.match(out.stdout, /\/dispatch/);
   assert.equal(out.stdout.includes("\u001b["), false);
 });
@@ -106,41 +114,82 @@ test("demo：--help 退 0；未知子命令/坏参数退 2 并在 stderr 给出�
   ]) {
     const bad = run(args);
     assert.equal(bad.status, 2, `${args.join(" ")} 应退 2`);
-    assert.match(bad.stderr, /用法：/);
-    assert.match(bad.stderr, /pi-dispatch: /);
+    assert.match(bad.stderr, /^pi-dispatch: .+/m);
+    assert.match(bad.stderr, /示例：pi-dispatch demo --width 64/);
+    assert.match(bad.stderr, /--help/);
+    assert.doesNotMatch(bad.stderr, /^用法：/m, "先点名错在哪，不先甩一整页用法");
   }
+  const typo = run(["demo", "--widht", "64"]);
+  assert.equal(typo.status, 2);
+  assert.match(typo.stderr, /^pi-dispatch: 不认识的选项：--widht/m);
 });
 
 test("demo：窄宽度下每行都不超过宽度，样张标题与页脚会折行", () => {
-  const text = renderDemo({ color: false, width: 48 });
-  for (const row of text.split("\n")) {
-    assert.ok(displayWidth(row) <= 48, `宽度 48 溢出（${displayWidth(row)} 列）：${row}`);
+  for (const which of ["both", "liar", "honest"] as const) {
+    const text = renderDemo({ color: false, width: 48, which });
+    for (const row of text.split("\n")) {
+      assert.ok(displayWidth(row) <= 48, `宽度 48 溢出（${displayWidth(row)} 列）：${row}`);
+    }
+    const colored = renderDemo({ color: true, width: 48, which });
+    assert.equal(colored.includes("\u001b["), true);
+    for (const row of colored.split("\n"))
+      assert.ok(displayWidth(stripAnsi(row)) <= 48, `上色后溢出：${stripAnsi(row)}`);
   }
-  assert.match(text, /— 自述与收据对不上/);
+  const liar = renderDemo({ color: false, width: 48, which: "liar" });
+  assert.match(liar, /— 自述与收据对不上/);
+  const honest = renderDemo({ color: false, width: 48, which: "honest" });
   assert.match(
-    text,
+    honest,
     /│ ◆ 判词 VERIFIED {2,}│/,
     "窄宽度下副标题放不下时横幅只留判词，不把词尾折到下一行",
   );
-  assert.match(text, /本次 demo 全程由 audit\(\) 现场算出/);
-  assert.equal(
-    text.split("\n").some((line) => line.trimEnd().endsWith("<")),
-    false,
-  );
-  assert.match(text, /<会话\.jsonl>/);
-  const colored = renderDemo({ color: true, width: 48 });
-  assert.equal(colored.includes("\u001b["), true);
-  for (const row of colored.split("\n"))
-    assert.ok(displayWidth(stripAnsi(row)) <= 48, `上色后溢出：${stripAnsi(row)}`);
+  const both = renderDemo({ color: false, width: 48 });
+  assert.match(both, /查你的 Claude Code 日志/);
+  assert.match(both, /把 \.\/session\.jsonl 换成你的文件/);
+  const cmd = both
+    .split("\n")
+    .filter(
+      (line) =>
+        line.includes("npx -p @goodali/pi-dispatch session-audit") ||
+        line.includes("./session.jsonl --format claude"),
+    );
+  assert.equal(cmd.length, 2, "48 列下查日志命令刻意折成两行");
+  assert.ok(cmd[0]!.trimEnd().endsWith("\\"), "刻意折行要带 shell 续行符");
+  assert.match(both, /内置样例，不读你的日志；判词由 audit\(\) 算出/);
 });
 
-test("demo：普通 24 行终端滚到底时，UNVERIFIED 判词和两条对不上仍在最后一屏", () => {
-  const out = run(["--no-color"]);
-  assert.equal(out.status, 0);
-  const lines = out.stdout.split("\n");
-  const tail = lines.slice(-24).join("\n");
-  assert.match(tail, /判词 UNVERIFIED/);
-  assert.match(tail, /✗ 改了 src\/lexer\.ts\s+收据里没有这次写入/);
-  assert.match(tail, /✗ 跑了 pnpm test（声称跑通）\s+收据里没有这条命令/);
-  assert.match(lines.slice(0, 24).join("\n"), /判词 VERIFIED/);
+test("demo：48 与 80 列的最后一屏都同时有两份判词和两条对不上", () => {
+  for (const width of [48, 80]) {
+    const out = run(["demo", "--no-color", "--width", String(width)]);
+    assert.equal(out.status, 0);
+    const lines = out.stdout.split("\n");
+    for (const row of lines) {
+      assert.ok(displayWidth(row) <= width, `${width} 列溢出（${displayWidth(row)}）：${row}`);
+    }
+    const tail = lines.slice(-23).join("\n");
+    assert.match(tail, /判词 VERIFIED/);
+    assert.match(tail, /判词 UNVERIFIED/);
+    assert.match(tail, /老实样例/);
+    assert.match(tail, /✗ 改了 src\/lexer\.ts\s+收据里没有这次写入/);
+    assert.match(tail, /✗ 跑了 pnpm test（声称跑通）\s+收据里没有这条命令/);
+    assert.match(tail, /实际收据：写入 src\/parser\.ts/);
+    assert.match(tail, /运行 pnpm lint（exit 0）/);
+  }
+});
+
+test("demo：自动窄于 48 列时去框折行，36 列每行仍不超宽", () => {
+  const both = renderDemo({ color: false, width: 36 });
+  for (const row of both.split("\n"))
+    assert.ok(displayWidth(row) <= 36, `36 列溢出（${displayWidth(row)}）：${row}`);
+  assert.match(both, /✗ 改了 src\/lexer\.ts/);
+  assert.match(both, /收据里没有这次写入/);
+  assert.match(both, /✗ 跑了 pnpm test（声称跑通）/);
+  assert.match(both, /收据里没有这条命令/);
+  assert.match(both, /audit\(\)/);
+  const liar = renderDemo({ color: false, width: 36, which: "liar" });
+  assert.doesNotMatch(liar, /[╭╰│]/);
+  assert.match(liar, /✗ 跑了 pnpm test（声称跑通）/);
+  assert.match(liar, /收据里没有这条命令/);
+  for (const row of liar.split("\n"))
+    assert.ok(displayWidth(row) <= 36, `36 列溢出（${displayWidth(row)}）：${row}`);
 });

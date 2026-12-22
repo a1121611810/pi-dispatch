@@ -12,10 +12,11 @@
 npx @goodali/pi-dispatch demo
 ```
 
-不调模型、不开网络。它拿两份真实的 Claude Code 形状会话日志，现场过包里的审计引擎：先是一份
-老实交付，自述每条都有收据；再是一份「改了 lexer、说 `pnpm test` 全部通过」的报告，而收据里
-只有对 parser 的写入和一次 `pnpm lint`——于是当场盖下 `UNVERIFIED`。判词由 `audit()` 现场算出，
-不是预制文案。
+首次 `npx` 会先下载这个包；demo 本身不调模型、不联网，只把包里内置的两份样例会话日志过一遍审计
+引擎（样例由包内构造，不读取你自己的日志）。先是一份老实交付，自述每条都有收据；再是一份「改了
+lexer、说 `pnpm test` 全部通过」的报告，而收据里只有对 parser 的写入和一次 `pnpm lint`——于是当场
+盖下 `UNVERIFIED`。判词由 `audit()` 现场算出，不是预制文案。要查自己的日志，把路径交给
+`session-audit`，它只读你指定的那个文件。
 装进 pi 之后，直接在会话里敲 `/dispatch <任务>`：提示词模板随包安装，把「怎么调 `dispatch_task`、
 跑完怎么照实转述 `deliverable` 判词」一次讲给模型。
 
@@ -61,8 +62,10 @@ git 装法跟 `main` 走，末尾加 `@v0.10.0` 就钉住版本。npm 装法加 
 
 用带 scope 的名字。npm 上的裸名 `pi-dispatch` 是另一个作者的项目。
 
-pi 找不到扩展入口时不报错，只是静默跳过。装完确认一下确实加载了：
-（在 pi 里敲 `/dispatch 把 README 的错别字改一下`，它派活、跑完按收据跟你核对交付。）
+pi 找不到扩展入口时不报错，只是静默跳过。装完用一条只读任务确认它确实加载了（这条实测要 pi 里配好
+模型；上面那个 demo 不需要模型）：在 pi 里敲 `/dispatch 列出 README.md 的前三个标题`。
+回复里有 `taskId` 就说明派发成功，答案正文来自 `dispatch_read`；父方的 `deliverable` 判词另外汇报。
+只读任务没有改文件，判词是 `unclaimed` 属于正常。
 
 另一个办法是直接用一次性宿主：
 
@@ -154,12 +157,13 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 - `--max N` —— 只留最先 N 条路径收据、最近 N 条命令收据与工具调用收据（默认全留）；
 - `--json` —— 完整记录；`--strict` —— 把 `unclaimed` 也当失败。
 - `--card` / `--plain` —— 终端里默认画判词卡（`╭─ 判词 UNVERIFIED …` 带 ✓/✗ 与对不上明细），管道或重定向默认还是原来的纯文本；`--card` 强制画卡，`--plain` 强制旧格式。`--color` / `--no-color` 控制 ANSI 颜色（默认 TTY 且未设 `NO_COLOR` 时开），`--theme dark|light` 换深浅配色，`--width 48..100` 指定卡的排版宽度。退出码与判词不变。
-- `pi-dispatch demo [--case both|liar|honest] [--theme dark|light] [--width N] [--json]` —— 同一张卡用两份内置样张经真实 `audit()` 现场算出；`--json` 把两份审计结果原样输出给脚本/CI。
+- `pi-dispatch demo [--case both|liar|honest] [--theme dark|light] [--width N] [--json]` —— 默认把两份内置样例的判词由真实 `audit()` 现场算成一屏对比；`--case liar` / `--case honest` 打印该样张的完整判词卡；`--json` 把两份审计结果原样输出给脚本/CI。
 
 `pi-session` 读 pi 自己的主会话 transcript（`~/.pi/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`）：`message` 条目给正文，本扩展每回合在 `turn_end` 追加的 `dispatch:turn` custom 条目给真正观测到的收据（`paths`、`commands`——有真实退出码才写 `exitCode`）和当回合的并发计数。回放早于这个钩子的历史会话拿不到任何收据：旧会话可以是 `unclaimed` 或 `unverified`，不会是 `verified`。
 
-退出码：`0` = `verified`，以及什么都没观测到的 `unclaimed`；`1` = 其余，包括"动过手却没给可核对自述"的
-`unclaimed`；`2` = 日志解析不了。
+退出码：`0` = `verified`；`unclaimed` 且没有路径/工具收据、收据未截断时也是 `0`（只有命令收据的
+只读会话仍退 `0`）；`1` = 其余，包括改过文件、调过工具或收据被截断的 `unclaimed`（`--strict` 下
+任何 `unclaimed` 都退 `1`）；`2` = 日志解析不了。
 
 它不调模型、不开网络，就是对你已有的日志做正则匹配。50 份真实会话实测：每次约 100 ms（纯 CPU），
 同样的问题丢给模型是约 13 秒、1.9 万 token。

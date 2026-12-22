@@ -148,6 +148,25 @@ export function claimHitIn(claim: CommandClaim, receipt: CommandReceipt): boolea
 }
 
 /**
+ * 这条命令是否出现在收据的某条复合命令里（不管成败归不归得到它头上）。
+ * 用来把「跑了，但被 `|| true` 之类掩掉、结果无法单独归因」和「压根没跑过」分开。
+ */
+export function commandRecordedInChain(
+  command: string,
+  receipts: readonly CommandReceipt[],
+): boolean {
+  const segs = scanCommand(command, true).filter((seg) => seg.tokens.length > 0);
+  if (segs.length === 0) return false;
+  const claimTruncated = command.length >= VERIFIED_COMMAND_MAX_CHARS && command.endsWith("…");
+  return receipts.some((receipt) => {
+    const observed = scanCommand(receipt.command, false);
+    return segs.every((seg) =>
+      observed.some((os) => segmentsMatch(seg.tokens, os.tokens, claimTruncated)),
+    );
+  });
+}
+
+/**
  * 纯命令自述（**不是**工具自述的那些）：命令维的「有自述」只数它们——
  * 工具自述归工具维，两维各自判零命中。
  */
