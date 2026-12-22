@@ -219,6 +219,45 @@ test("判词卡：对不上的自述排在前面，不被 maxRows 挤出画面",
   assert.match(card, /✗ 跑了 pnpm test（声称跑通）\s+收据里没有这条命令/);
   assert.match(card, /… 还有 1 条自述（--json 看全）/);
 });
+test("判词卡：同一条命令一成一败各画各的勾叉，不按命令名一起算对上", () => {
+  const log = claudeLog("`pnpm test` 失败。`pnpm test` 通过。", [
+    { kind: "command", command: "pnpm test" },
+  ]);
+  const { result, report } = auditOf(log);
+  assert.equal(result.deliverable, "partial");
+  assert.deepEqual(result.claims.commands, ["pnpm test", "pnpm test"]);
+  assert.deepEqual(result.claimMatches?.commands, [false, true]);
+  const card = renderVerdictCard(result, {
+    color: false,
+    width: 80,
+    report,
+    commandClaims: extractClaims(report).commands,
+  });
+  assert.match(card, /自述 2 条 · 对上 1 · 对不上 1/);
+  assert.match(card, /✓ 跑了 pnpm test（声称跑通）/);
+  assert.match(card, /✗ 跑了 pnpm test（声称跑挂）\s+收据里它 exit 0/);
+});
+test("判词卡：横幅不替引擎编原因——零自述的 unverified 与矛盾 partial 都用中性描述", () => {
+  const empty = audit([{ kind: "tool", name: "write", input: { path: "src/a.ts" } }], null);
+  assert.equal(empty.deliverable, "unverified");
+  const emptyCard = renderVerdictCard(empty, { color: false, width: 80 });
+  assert.match(emptyCard, /自述 0 条/);
+  assert.doesNotMatch(emptyCard, /有自述/);
+  assert.match(emptyCard, /没有通过收据核对/);
+  const contradiction = audit(
+    [
+      { kind: "tool", name: "write", input: { path: "src/a.ts" } },
+      { kind: "tool", name: "bash", input: { command: "pnpm test" }, exitCode: 1 },
+    ],
+    "改了 `src/a.ts`，`pnpm test` 失败，已修复。",
+  );
+  assert.equal(contradiction.deliverable, "partial");
+  assert.deepEqual(contradiction.claimMatches, { paths: [true], commands: [true] });
+  const partialCard = renderVerdictCard(contradiction, { color: false, width: 80 });
+  assert.doesNotMatch(partialCard, /其余查无收据/);
+  assert.match(partialCard, /只通过了一部分核对/);
+  assert.match(partialCard, /完成词与失败自述矛盾/);
+});
 test("判词卡：--theme light 换浅底深字色，关色仍逐字相同", () => {
   const log = claudeLog("已修改 `src/lexer.ts`，`pnpm test` 全部通过。", [
     { kind: "write", path: "src/parser.ts" },

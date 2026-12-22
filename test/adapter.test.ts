@@ -350,6 +350,31 @@ test("deliver：把待投递的通知发成一条 custom 消息（编号前缀 +
   assert.ok(!sent[0]!.content!.includes("没有实测支撑"), "已验证的任务不该带警告");
   assert.equal(notifications.pendingCount(), 0, "取走即清");
 });
+test("deliver：验证过的任务终态通知只带状态，不编判词（模型按提示词查 dispatch_list）", async () => {
+  const registry = new TaskRegistry();
+  const notifications = new NotificationCenter();
+  notifications.attach(registry as never);
+  await registry.submit({
+    kind: "spawn",
+    record: {
+      id: "abcdef1234",
+      status: "succeeded",
+      task: "t",
+      finishedAt: 1700000000000,
+      deliverable: "verified",
+    },
+  });
+  const sent: Array<{ content?: string }> = [];
+  deliver({ sendMessage: (m: { content?: string }) => sent.push(m) } as never, notifications);
+  const content = sent[0]?.content ?? "";
+  assert.match(content, /abcdef12/);
+  assert.match(content, /succeeded/);
+  assert.doesNotMatch(
+    content,
+    /verified|unverified|partial|判词/i,
+    "通知只报状态，判词由 dispatch_list 给出",
+  );
+});
 
 test("deliver：未核实的交付在通知里写出警告", async () => {
   const registry = new TaskRegistry();

@@ -122,6 +122,18 @@ test("打包：/dispatch 提示词随包安装（files + pi.prompts）", () => {
   assert.match(prompt, /dispatch_task/);
   assert.match(prompt, /deliverable/);
 });
+test("打包：/dispatch 提示词先看派发返回再等通知，判词靠一次 dispatch_list 取", () => {
+  const prompt = readFileSync(new URL("prompts/dispatch.md", root), "utf8");
+  assert.match(prompt, /记下.*taskId/, "没有 taskId 就找不到通知对应哪条记录");
+  assert.match(prompt, /rejected/, "被拒绝的任务不会发终态通知，得当场说");
+  assert.match(prompt, /不要等通知/, "等一个永远不来的通知会让父会话挂住");
+  assert.match(prompt, /直接带着任务结果/, "一次性宿主同步返回结果，不该再等通知");
+  assert.match(prompt, /调一次 `dispatch_list`/, "通知只带状态，判词要从记录里取");
+  assert.match(prompt, /不要轮询 `dispatch_list`/, "终态后查一次就够");
+  assert.match(prompt, /不要凭通知里的 `status` 猜判词/, "succeeded 分不出 verified 与 unclaimed");
+  assert.match(prompt, /deliveryPartial/, "partial 要把缺口点名");
+  assert.match(prompt, /不要编/, "记录没点名就说没点名");
+});
 
 test("打包：审计库面有子路径导出", () => {
   const exports = (pkg.exports ?? {}) as Record<string, string>;

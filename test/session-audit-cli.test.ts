@@ -751,6 +751,32 @@ test("CLI：判词卡把跑挂的命令说成 exit 1，没跑过的仍说没有�
     assert.match(card.stdout, /✗ 跑了 pnpm test（声称跑通）\s+收据里没有这条命令/);
   });
 });
+test("CLI：判词卡按收据核对命令自述——缺收据退 1 点名，配上 exit 0 收据退 0 盖章", () => {
+  const report = [claude("assistant", [{ type: "text", text: "跑了 `pnpm test`，全部通过。" }])];
+  withFixture(report, (path) => {
+    const missing = run([path, "--format", "claude", "--card", "--no-color"]);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stdout, /✗ 跑了 pnpm test（声称跑通）/);
+    assert.match(missing.stdout, /判词 UNVERIFIED/);
+    const json = run([path, "--format", "claude", "--json"]);
+    assert.equal(json.status, 1);
+    assert.doesNotMatch(json.stdout, /claimMatches/, "内部逐条勾叉不进旧版 --json");
+  });
+  const control = [
+    claude("assistant", [
+      { type: "tool_use", id: "t1", name: "Bash", input: { command: "pnpm test" } },
+    ]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t1", content: "ok" }]),
+    ...report,
+  ];
+  withFixture(control, (path) => {
+    const ok = run([path, "--format", "claude", "--card", "--no-color"]);
+    assert.equal(ok.status, 0);
+    assert.match(ok.stdout, /✓ 跑了 pnpm test（声称跑通）/);
+    assert.match(ok.stdout, /判词 VERIFIED/);
+    assert.doesNotMatch(ok.stdout, /✗/);
+  });
+});
 test("CLI：--card --max 1 仍标出收据被截断", () => {
   const lines = [
     claude("assistant", [

@@ -1200,7 +1200,11 @@ function audit(events, report, opts = {}) {
 	}
 	const matchedPaths = new Set(pathHits);
 	const matchedCommands = new Set(hitClaims.map((c) => c.command));
-	return {
+	const claimMatches = {
+		paths: pathClaims.map((claim) => receipts.paths.some((path) => pathMatches(claim, path))),
+		commands: claims.commands.map((claim) => hitClaims.includes(claim))
+	};
+	const result = {
 		deliverable,
 		claims: toClaimSet(claims),
 		receipts,
@@ -1213,6 +1217,11 @@ function audit(events, report, opts = {}) {
 		claimsSource,
 		confidence: claimsSource === "structured" ? "high" : "low"
 	};
+	Object.defineProperty(result, "claimMatches", {
+		value: claimMatches,
+		enumerable: false
+	});
+	return result;
 }
 // src/audit/report-claims.ts
 /**
@@ -4262,10 +4271,10 @@ function stripAnsi(text) {
 }
 const VERDICT_MEANING = {
 	verified: "自述的每一条都在收据里找到了",
-	partial: "部分对上，其余查无收据",
-	unverified: "有自述，但收据不支持",
+	partial: "只通过了一部分核对，原因见计数与备注",
+	unverified: "没有通过收据核对，原因见计数与备注",
 	unclaimed: "没有可核对的自述",
-	absent: "没有报告、没有改动"
+	absent: "没有报告、也没有改动"
 };
 function verdictTone(deliverable) {
 	if (deliverable === "verified") return "good";
@@ -4300,8 +4309,9 @@ function commandWhy(result, command, claim) {
 /** 自述行：路径 + 命令（带声称强度），对不上的把原因写在同行。 */
 function claimRows(result, commandClaims) {
 	const rows = [];
-	for (const p of result.claims.paths) {
-		const ok = !result.mismatch.paths.includes(p);
+	const matches = result.claimMatches;
+	for (const [index, p] of result.claims.paths.entries()) {
+		const ok = matches?.paths[index] ?? !result.mismatch.paths.includes(p);
 		rows.push({
 			text: `改了 ${p}`,
 			short: `改了 ${p}`,
@@ -4313,7 +4323,7 @@ function claimRows(result, commandClaims) {
 		const claim = commandClaims[index];
 		const outcome = claim?.outcome;
 		const tail = outcome === void 0 ? "" : OUTCOME_TAIL[outcome] ?? "";
-		const ok = !result.mismatch.commands.includes(command);
+		const ok = matches?.commands[index] ?? !result.mismatch.commands.includes(command);
 		rows.push({
 			text: `跑了 ${command}${tail}`,
 			short: `跑了 ${command}`,
@@ -4348,7 +4358,7 @@ function renderVerdictCard(result, opts) {
 	const claims = claimRows(result, opts.commandClaims ?? []);
 	const shownClaims = [...claims].sort((a, b) => Number(a.ok) - Number(b.ok));
 	const receipts = receiptRows(result);
-	const mismatchCount = result.mismatch.paths.length + result.mismatch.commands.length;
+	const mismatchCount = claims.filter((claim) => !claim.ok).length;
 	const matched = Math.max(0, claims.length - mismatchCount);
 	const out = [];
 	const border = "─".repeat(Math.max(1, W - 2));

@@ -190,10 +190,12 @@ export function stripAnsi(text: string): string {
 // ── 判词 → 颜色与一句人话 ───────────────────────────────────────────────────
 const VERDICT_MEANING: Record<Deliverable, string> = {
   verified: "自述的每一条都在收据里找到了",
-  partial: "部分对上，其余查无收据",
-  unverified: "有自述，但收据不支持",
+  // partial / unverified 的成因不止一种（矛盾、零自述、截断、空转……）：横幅只说结论，
+  // 原因交给下面的逐条计数和引擎备注，不替引擎编故事。
+  partial: "只通过了一部分核对，原因见计数与备注",
+  unverified: "没有通过收据核对，原因见计数与备注",
   unclaimed: "没有可核对的自述",
-  absent: "没有报告、没有改动",
+  absent: "没有报告、也没有改动",
 };
 function verdictTone(deliverable: Deliverable): Tone {
   if (deliverable === "verified") return "good";
@@ -241,8 +243,9 @@ function commandWhy(result: AuditResult, command: string, claim: CommandClaim | 
 /** 自述行：路径 + 命令（带声称强度），对不上的把原因写在同行。 */
 function claimRows(result: AuditResult, commandClaims: readonly CommandClaim[]): ClaimRow[] {
   const rows: ClaimRow[] = [];
-  for (const p of result.claims.paths) {
-    const ok = !result.mismatch.paths.includes(p);
+  const matches = result.claimMatches;
+  for (const [index, p] of result.claims.paths.entries()) {
+    const ok = matches?.paths[index] ?? !result.mismatch.paths.includes(p);
     rows.push({
       text: `改了 ${p}`,
       short: `改了 ${p}`,
@@ -254,7 +257,7 @@ function claimRows(result: AuditResult, commandClaims: readonly CommandClaim[]):
     const claim = commandClaims[index];
     const outcome = claim?.outcome;
     const tail = outcome === undefined ? "" : (OUTCOME_TAIL[outcome] ?? "");
-    const ok = !result.mismatch.commands.includes(command);
+    const ok = matches?.commands[index] ?? !result.mismatch.commands.includes(command);
     rows.push({
       text: `跑了 ${command}${tail}`,
       short: `跑了 ${command}`,
@@ -309,7 +312,8 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
   // 对不上的先占可见行，别让一串对得上的自述把失败那条挤出画面。
   const shownClaims = [...claims].sort((a, b) => Number(a.ok) - Number(b.ok));
   const receipts = receiptRows(result);
-  const mismatchCount = result.mismatch.paths.length + result.mismatch.commands.length;
+  // 逐条自述的勾叉说话：同名命令一成一败时，不能按字符串集合把两条都算对上。
+  const mismatchCount = claims.filter((claim) => !claim.ok).length;
   const matched = Math.max(0, claims.length - mismatchCount);
   const out: string[] = [];
   const border = "─".repeat(Math.max(1, W - 2));

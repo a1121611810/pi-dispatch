@@ -60,6 +60,11 @@ export interface AuditResult {
   claims: ClaimSet;
   receipts: Receipts;
   mismatch: ClaimSet;
+  /**
+   * 逐条自述是否对上（与 claims.paths / claims.commands 同序）。判词卡按条画勾叉用；
+   * 同名命令重复自述时 mismatch 的字符串集合分不开，必须看这里。
+   */
+  claimMatches?: { paths: boolean[]; commands: boolean[] };
   truncated: boolean;
   notes: string[];
   /**

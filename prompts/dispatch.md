@@ -9,11 +9,17 @@ ${@:-（这里粘贴你的任务；没写任务就先问我一句要派什么）
 
 照这个顺序来：
 
-1. 调一次 `dispatch_task`。`taskDescription` 写清目标、边界和完成后要交回什么。
+1. 调一次 `dispatch_task`，记下返回里的任务编号 `taskId`。`taskDescription` 写清目标、边界和完成后要交回什么。
 2. 有能实跑的验证命令就传 `doneWhen`（每条 `{ criterion, verify }`）；要它解释取舍就传 `why`；
    只读调查传 `readOnly: "strict"`；要改文件且可能和别的任务并行时传 `isolation: "worktree"`。
    互不依赖的几件事可以一次多派几条并行跑；有先后的用 `dependsOn`。
-3. 派完就结束本回合，等终态通知；不要轮询 `dispatch_list`。
-4. 收到终态通知后向用户汇报：任务编号、`status`、`deliverable` 判词，以及通知里点名的「对不上」项。
+3. 看 `dispatch_task` 的返回，分三种情况：
+   - `status` 是 `rejected`，或没有 `taskId`：不要等通知，立刻把拒绝原因告诉用户，结束。
+   - 返回里直接带着任务结果（一次性宿主同步跑完）：按第 4 步的口径直接汇报，不用等通知。
+   - 已受理（在跑或排队）：结束本回合，等终态通知；不要轮询 `dispatch_list`。
+4. 收到终态通知后，调一次 `dispatch_list`（只查这一次，不要轮询），按记下的 `taskId` 找到那条记录，
+   向用户汇报：任务编号、`status`、`deliverable` 判词，以及记录里点名的「对不上」项。
    `deliverable` 是父方拿真实收据（写入路径、命令退出码）核出来的，照实转述；
-   不要用子代理自己的总结去覆盖或改写判词。判词是 `unverified` / `partial` 时把缺了哪些收据说清楚。
+   不要用子代理自己的总结去覆盖或改写判词，也不要凭通知里的 `status` 猜判词——通知可能只带状态。
+   判词是 `unverified` / `partial` 时，把记录里的 `deliveryPartial`、`verifyPartial`、
+   `deliveryUnverified`、`verifyUnverified` 和备注说清楚；记录里没点名缺了哪些收据，就直说没点名，不要编。

@@ -1195,7 +1195,11 @@ function audit(events, report, opts = {}) {
 	}
 	const matchedPaths = new Set(pathHits);
 	const matchedCommands = new Set(hitClaims.map((c) => c.command));
-	return {
+	const claimMatches = {
+		paths: pathClaims.map((claim) => receipts.paths.some((path) => pathMatches(claim, path))),
+		commands: claims.commands.map((claim) => hitClaims.includes(claim))
+	};
+	const result = {
 		deliverable,
 		claims: toClaimSet(claims),
 		receipts,
@@ -1208,6 +1212,11 @@ function audit(events, report, opts = {}) {
 		claimsSource,
 		confidence: claimsSource === "structured" ? "high" : "low"
 	};
+	Object.defineProperty(result, "claimMatches", {
+		value: claimMatches,
+		enumerable: false
+	});
+	return result;
 }
 // src/audit/report-claims.ts
 /**

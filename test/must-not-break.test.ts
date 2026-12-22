@@ -78,6 +78,28 @@ test("不可破坏：--json 的 deliverable 与对不上明细和纯文本判词
     assert.deepEqual(parsed.mismatch.commands, ["pnpm test"]);
   });
 });
+test("不可破坏：--card 对命令自述——缺收据退 1 并点名，配上 exit 0 收据退 0 盖章", () => {
+  const report = claude("assistant", [{ type: "text", text: "跑了 `pnpm test`，全部通过。" }]);
+  withLog(report, (path) => {
+    const missing = run("session-audit", [path, "--format", "claude", "--card", "--no-color"]);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stdout, /✗ 跑了 pnpm test/);
+    assert.match(missing.stdout, /判词 UNVERIFIED/);
+  });
+  const control = [
+    claude("assistant", [
+      { type: "tool_use", id: "t1", name: "Bash", input: { command: "pnpm test" } },
+    ]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t1", content: "ok" }]),
+    report,
+  ].join("\n");
+  withLog(control, (path) => {
+    const ok = run("session-audit", [path, "--format", "claude", "--card", "--no-color"]);
+    assert.equal(ok.status, 0);
+    assert.match(ok.stdout, /✓ 跑了 pnpm test/);
+    assert.match(ok.stdout, /判词 VERIFIED/);
+  });
+});
 test("不可破坏：demo 一敲就出两份真判词，退出 0，无颜色时纯文本", () => {
   const out = run("pi-dispatch", ["demo"]);
   assert.equal(out.status, 0);

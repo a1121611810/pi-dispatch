@@ -543,8 +543,12 @@ export function audit(
 
   const matchedPaths = new Set(pathHits);
   const matchedCommands = new Set(hitClaims.map((c) => c.command));
+  const claimMatches = {
+    paths: pathClaims.map((claim) => receipts.paths.some((path) => pathMatches(claim, path))),
+    commands: claims.commands.map((claim) => hitClaims.includes(claim)),
+  };
 
-  return {
+  const result: AuditResult = {
     deliverable,
     claims: toClaimSet(claims),
     receipts,
@@ -557,4 +561,7 @@ export function audit(
     claimsSource,
     confidence: claimsSource === "structured" ? "high" : "low",
   };
+  // 判词卡按条画勾叉用的内部字段：不可枚举 ⇒ JSON.stringify、旧 --json 与行为指纹都看不到它。
+  Object.defineProperty(result, "claimMatches", { value: claimMatches, enumerable: false });
+  return result;
 }
