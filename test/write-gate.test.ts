@@ -1,6 +1,14 @@
 // 写后语法校验门（孩子侧）：edit/write 成功后 parse 回读，坏语法回滚 + tool_result 改错。
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -11,11 +19,15 @@ import { TaskEngine, childEnvFor } from "../src/core/engine.ts";
 import { TaskRegistry } from "../src/core/registry.ts";
 import { registerWriteGate } from "../src/index.ts";
 import {
+  BASH_SNAPSHOT_MAX_FILES,
+  BASH_SNAPSHOT_MAX_FILE_BYTES,
   DEFAULT_WRITE_GATE_ENABLED,
   WRITE_GATE_ENV,
   checkWriteResult,
   hasSyntaxError,
+  rememberBashCall,
   rememberWriteCall,
+  snapshotCodeFiles,
   type WriteGateState,
 } from "../src/write-gate/gate.ts";
 import { fakeChildHost } from "./helpers/child-host.ts";
@@ -305,4 +317,261 @@ test("write-gate：engine 把 writeGate 开关经 childEnvFor 注给孩子（开
     if (old === undefined) delete process.env[WRITE_GATE_ENV];
     else process.env[WRITE_GATE_ENV] = old;
   }
+});
+
+// ── bash 覆盖：快照 + 重扫对比 + 回滚 ───────────────────────────────────────
+
+test("write-gate：snapshotCodeFiles 只收代码文件，跳过 node_modules/.git/dist/隐藏目录/符号链接/非代码", () => {
+  const dir = tmpDir();
+  writeFileSync(join(dir, "a.ts"), "const a = 1;\n", "utf8");
+  writeFileSync(join(dir, "notes.md"), "# hi", "utf8");
+  writeFileSync(join(dir, "data.json"), "{}", "utf8");
+  mkdirSync(join(dir, "sub"));
+  writeFileSync(join(dir, "sub", "b.js"), "const b = 1;\n", "utf8");
+  for (const skipped of ["node_modules", ".git", "dist", ".hidden"]) {
+    mkdirSync(join(dir, skipped));
+    writeFileSync(join(dir, skipped, "bad.ts"), "const x = ;\n", "utf8");
+  }
+  symlinkSync(join(dir, "a.ts"), join(dir, "link.ts"));
+  const snap = snapshotCodeFiles(dir);
+  assert.deepEqual([...snap.files.keys()].sort(), ["a.ts", "sub/b.js"]);
+  assert.equal(snap.files.get("a.ts"), "const a = 1;\n");
+  assert.equal(snap.truncated, false);
+  assert.deepEqual(snap.limits, {
+    maxFileBytes: BASH_SNAPSHOT_MAX_FILE_BYTES,
+    maxFiles: BASH_SNAPSHOT_MAX_FILES,
+  });
+  assert.equal(BASH_SNAPSHOT_MAX_FILE_BYTES, 512 * 1024);
+  assert.equal(BASH_SNAPSHOT_MAX_FILES, 2000);
+  // 读不了的目录不炸：当空快照
+  const missing = snapshotCodeFiles(join(dir, "no-such-dir"));
+  assert.equal(missing.files.size, 0);
+  assert.equal(missing.truncated, false);
+});
+
+test("write-gate：snapshotCodeFiles 单文件大小上限与文件数上限（超限跳过 / 记 truncated）", () => {
+  const dir = tmpDir();
+  const small = "const s = 1;\n";
+  writeFileSync(join(dir, "small.ts"), small, "utf8");
+  writeFileSync(join(dir, "big.ts"), "const big = 1;\n".repeat(10), "utf8");
+  const bySize = snapshotCodeFiles(dir, { maxFileBytes: 20 });
+  assert.deepEqual([...bySize.files.keys()], ["small.ts"], "超大小上限的文件跳过");
+  const exactBytes = snapshotCodeFiles(dir, { maxFileBytes: small.length });
+  assert.ok(exactBytes.files.has("small.ts"), "恰好等于大小上限要收");
+
+  const many = tmpDir();
+  for (const name of ["a.ts", "b.ts", "c.ts"]) {
+    writeFileSync(join(many, name), "const x = 1;\n", "utf8");
+  }
+  const two = snapshotCodeFiles(many, { maxFiles: 2 });
+  assert.deepEqual([...two.files.keys()], ["a.ts", "b.ts"]);
+  assert.equal(two.truncated, true, "撞文件数上限 ⇒ truncated 并跳过后续");
+  // 恰好等于上限且后面没有更多代码文件 ⇒ 不算截断
+  const exactCountDir = tmpDir();
+  writeFileSync(join(exactCountDir, "a.ts"), "const x = 1;\n", "utf8");
+  writeFileSync(join(exactCountDir, "b.ts"), "const x = 1;\n", "utf8");
+  writeFileSync(join(exactCountDir, "note.md"), "x", "utf8");
+  const exactCount = snapshotCodeFiles(exactCountDir, { maxFiles: 2 });
+  assert.equal(exactCount.truncated, false);
+  assert.equal(exactCount.files.size, 2);
+});
+
+test("bash 写坏代码文件 ⇒ 回滚并在 tool_result 写清（isError=true）", () => {
+  const dir = tmpDir();
+  writeFileSync(join(dir, "a.ts"), "const a = 1;\n", "utf8");
+  const state: WriteGateState = new Map();
+  rememberBashCall(
+    state,
+    { toolCallId: "b1", toolName: "bash", input: { command: "perl -i -pe 's/1/;/'" } },
+    dir,
+  );
+  assert.equal(state.size, 1);
+  writeFileSync(join(dir, "a.ts"), "const a = ;\n", "utf8");
+  const result = checkWriteResult(state, { toolCallId: "b1", toolName: "bash", isError: false });
+  assert.ok(result);
+  assert.equal(result.isError, true);
+  assert.equal(
+    result.content[0]!.text,
+    "bash 调用把 a.ts 写成语法错误，已回滚该文件到调用前内容；请用 edit 工具做这处修改",
+  );
+  assert.equal(readFileSync(join(dir, "a.ts"), "utf8"), "const a = 1;\n", "恢复到快照内容");
+  assert.equal(state.size, 0, "pending 已清");
+});
+
+test("bash 新建坏文件 ⇒ 回滚=删除；合法改动保留；删除不动", () => {
+  const dir = tmpDir();
+  writeFileSync(join(dir, "ok.ts"), "const ok = 1;\n", "utf8");
+  writeFileSync(join(dir, "gone.ts"), "const gone = 1;\n", "utf8");
+  const state: WriteGateState = new Map();
+  rememberBashCall(state, { toolCallId: "b1", toolName: "bash", input: { command: "sh" } }, dir);
+  writeFileSync(join(dir, "newbad.ts"), "function (\n", "utf8");
+  writeFileSync(join(dir, "ok.ts"), "const ok = 2;\n", "utf8");
+  unlinkSync(join(dir, "gone.ts"));
+  const result = checkWriteResult(state, { toolCallId: "b1", toolName: "bash", isError: false });
+  assert.ok(result);
+  assert.equal(result.isError, true);
+  assert.equal(
+    result.content[0]!.text,
+    "bash 调用把 newbad.ts 写成语法错误，已回滚该文件到调用前内容；请用 edit 工具做这处修改",
+  );
+  assert.equal(existsSync(join(dir, "newbad.ts")), false, "新建的坏文件删掉");
+  assert.equal(readFileSync(join(dir, "ok.ts"), "utf8"), "const ok = 2;\n", "合法改动保留");
+  assert.equal(existsSync(join(dir, "gone.ts")), false, "删除不动（不回滚）");
+});
+
+test("bash 写合法文件 / 只跑 ls 不动文件 ⇒ 不改写结果；未变化的预存坏文件不触发回滚", () => {
+  const dir = tmpDir();
+  writeFileSync(join(dir, "a.ts"), "const a = 1;\n", "utf8");
+  writeFileSync(join(dir, "broken.ts"), "const preexisting = ;\n", "utf8");
+  const state: WriteGateState = new Map();
+
+  // 写合法新文件 + 合法修改：不动文件、不替换结果
+  rememberBashCall(state, { toolCallId: "b1", toolName: "bash", input: {} }, dir);
+  writeFileSync(join(dir, "b.ts"), "const b = 2;\n", "utf8");
+  writeFileSync(join(dir, "a.ts"), "const a = 2;\n", "utf8");
+  assert.equal(
+    checkWriteResult(state, { toolCallId: "b1", toolName: "bash", isError: false }),
+    undefined,
+  );
+  assert.equal(readFileSync(join(dir, "b.ts"), "utf8"), "const b = 2;\n");
+  assert.equal(readFileSync(join(dir, "a.ts"), "utf8"), "const a = 2;\n");
+
+  // ls 不动文件：快照无变化 ⇒ undefined；预存坏文件没变化，不 parse 也不触发改写
+  rememberBashCall(state, { toolCallId: "b2", toolName: "bash", input: { command: "ls" } }, dir);
+  assert.equal(
+    checkWriteResult(state, { toolCallId: "b2", toolName: "bash", isError: false }),
+    undefined,
+  );
+  assert.equal(readFileSync(join(dir, "broken.ts"), "utf8"), "const preexisting = ;\n");
+});
+
+test("bash 多个坏文件全回滚；失败结果（isError=true）不校验不回滚", () => {
+  const dir = tmpDir();
+  writeFileSync(join(dir, "a.ts"), "const a = 1;\n", "utf8");
+  writeFileSync(join(dir, "b.ts"), "const b = 1;\n", "utf8");
+  const state: WriteGateState = new Map();
+  rememberBashCall(state, { toolCallId: "b1", toolName: "bash", input: {} }, dir);
+  writeFileSync(join(dir, "a.ts"), "const a = ;\n", "utf8");
+  writeFileSync(join(dir, "b.ts"), "const b = ;\n", "utf8");
+  const result = checkWriteResult(state, { toolCallId: "b1", toolName: "bash", isError: false });
+  assert.ok(result);
+  assert.equal(
+    result.content[0]!.text,
+    "bash 调用把 a.ts 写成语法错误，已回滚该文件到调用前内容；请用 edit 工具做这处修改\n" +
+      "bash 调用把 b.ts 写成语法错误，已回滚该文件到调用前内容；请用 edit 工具做这处修改",
+    "多个坏文件逐条列出",
+  );
+  assert.equal(readFileSync(join(dir, "a.ts"), "utf8"), "const a = 1;\n");
+  assert.equal(readFileSync(join(dir, "b.ts"), "utf8"), "const b = 1;\n");
+
+  // 失败结果：不校验不回滚
+  rememberBashCall(state, { toolCallId: "b2", toolName: "bash", input: {} }, dir);
+  writeFileSync(join(dir, "a.ts"), "const a = ;\n", "utf8");
+  assert.equal(
+    checkWriteResult(state, { toolCallId: "b2", toolName: "bash", isError: true }),
+    undefined,
+  );
+  assert.equal(readFileSync(join(dir, "a.ts"), "utf8"), "const a = ;\n", "失败结果不动");
+});
+
+test("bash 回滚失败也改写为错误并写明回滚失败（恢复/删除两条路都一样）", () => {
+  const dir = tmpDir();
+  writeFileSync(join(dir, "a.ts"), "const a = 1;\n", "utf8");
+  const state: WriteGateState = new Map();
+  rememberBashCall(state, { toolCallId: "restore", toolName: "bash", input: {} }, dir);
+  writeFileSync(join(dir, "a.ts"), "const a = ;\n", "utf8");
+  const restoreFail = checkWriteResult(
+    state,
+    { toolCallId: "restore", toolName: "bash", isError: false },
+    {
+      writeFile: () => {
+        throw new Error("EACCES");
+      },
+    },
+  );
+  assert.ok(restoreFail);
+  assert.equal(restoreFail.isError, true);
+  assert.match(restoreFail.content[0]!.text, /回滚失败（EACCES）/);
+
+  const state2: WriteGateState = new Map();
+  rememberBashCall(state2, { toolCallId: "delete", toolName: "bash", input: {} }, dir);
+  writeFileSync(join(dir, "fresh.ts"), "const fresh = ;\n", "utf8");
+  const deleteFail = checkWriteResult(
+    state2,
+    { toolCallId: "delete", toolName: "bash", isError: false },
+    {
+      removeFile: () => {
+        throw new Error("EPERM");
+      },
+    },
+  );
+  assert.ok(deleteFail);
+  assert.equal(deleteFail.isError, true);
+  assert.match(deleteFail.content[0]!.text, /回滚失败（EPERM）/);
+});
+
+test("bash 超单文件上限/文件数上限的文件不参与快照也不回滚（口径一致）", () => {
+  // 大文件：快照时按上限跳过；结果重扫用同一套 limits，仍跳过 ⇒ 不报错不删
+  const dir = tmpDir();
+  writeFileSync(join(dir, "a.ts"), "const a = 1;\n", "utf8");
+  const state: WriteGateState = new Map();
+  rememberBashCall(state, { toolCallId: "size", toolName: "bash", input: {} }, dir, {
+    maxFileBytes: 20,
+  });
+  writeFileSync(join(dir, "bigbad.ts"), "const big = ;\n".repeat(5), "utf8");
+  assert.equal(
+    checkWriteResult(state, { toolCallId: "size", toolName: "bash", isError: false }),
+    undefined,
+    "超大小上限的新文件不在快照里，也不被重扫",
+  );
+  assert.equal(existsSync(join(dir, "bigbad.ts")), true);
+  // 文件数上限：快照只收了 a.ts/b.ts；c.ts 之后被跳过
+  const many = tmpDir();
+  for (const name of ["a.ts", "b.ts", "c.ts"]) {
+    writeFileSync(join(many, name), "const x = 1;\n", "utf8");
+  }
+  const state2: WriteGateState = new Map();
+  rememberBashCall(state2, { toolCallId: "count", toolName: "bash", input: {} }, many, {
+    maxFiles: 2,
+  });
+  writeFileSync(join(many, "c.ts"), "const x = ;\n", "utf8");
+  assert.equal(
+    checkWriteResult(state2, { toolCallId: "count", toolName: "bash", isError: false }),
+    undefined,
+    "命中数上限后被跳过的文件不参与对比",
+  );
+  // 但在快照里的文件仍会被校验回滚
+  const state3: WriteGateState = new Map();
+  rememberBashCall(state3, { toolCallId: "count2", toolName: "bash", input: {} }, many, {
+    maxFiles: 2,
+  });
+  writeFileSync(join(many, "a.ts"), "const a = ;\n", "utf8");
+  const rollback = checkWriteResult(state3, {
+    toolCallId: "count2",
+    toolName: "bash",
+    isError: false,
+  });
+  assert.ok(rollback);
+  assert.equal(readFileSync(join(many, "a.ts"), "utf8"), "const x = 1;\n");
+});
+
+test("bash 事件形状：只认 bash 调用；缺/空 toolCallId 忽略；结果工具名对不上不动作", () => {
+  const dir = tmpDir();
+  writeFileSync(join(dir, "a.ts"), "const a = 1;\n", "utf8");
+  const state: WriteGateState = new Map();
+  rememberBashCall(state, { toolName: "bash", input: {} }, dir);
+  rememberBashCall(state, { toolCallId: "", toolName: "bash", input: {} }, dir);
+  for (const toolName of ["edit", "write", "read", "ast_edit"]) {
+    rememberBashCall(state, { toolCallId: toolName, toolName, input: {} }, dir);
+  }
+  assert.equal(state.size, 0, "非 bash / 缺 id 不记");
+  rememberBashCall(state, { toolCallId: "b1", toolName: "bash", input: {} }, dir);
+  writeFileSync(join(dir, "a.ts"), "const a = ;\n", "utf8");
+  assert.equal(
+    checkWriteResult(state, { toolCallId: "b1", toolName: "edit", isError: false }),
+    undefined,
+    "结果工具名不是 bash ⇒ 不处理（但要清 pending）",
+  );
+  assert.equal(state.size, 0);
+  assert.equal(readFileSync(join(dir, "a.ts"), "utf8"), "const a = ;\n");
 });

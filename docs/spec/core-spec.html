@@ -2640,9 +2640,18 @@
             回滚到改前内容（改前不存在就删掉），把 <code>tool_result</code> 改写成
             <code>isError=true</code> 并写清「写后语法校验失败：&lt;path&gt;
             解析出错，已回滚这次写入；请重读该文件后重试」。
+            也拦 <code>bash</code>：<code>tool_call</code> 前递归快照 cwd 里的代码文件（扩展名同
+            <code>langOfPath</code>；跳过 node_modules / dist / 隐藏目录 / 符号链接，单文件
+            ≤512KB、最多 2000 个，超出记 <code>truncated</code> 并跳过）；<code>tool_result</code>
+            成功后重扫对比，新增 / 内容变化的代码文件逐个 parse，出 ERROR 节点 ⇒
+            恢复到快照内容（新增的删掉），把 <code>tool_result</code> 改写成
+            <code>isError=true</code> 并写清「bash 调用把 &lt;path&gt;
+            写成语法错误，已回滚该文件到调用前内容；请用 edit 工具做这处修改」；未变化的文件不
+            parse、删除
+            不动、扫描失败跳过。
             由 config <code>writeGate.enabled</code>（默认 true）经 env
             <code>PI_DISPATCH_WRITE_GATE=1</code> 控制；<code>ast_edit</code> 自带 parse-error
-            验红、<code>bash</code> 不管。
+            验红。
           </li>
           <li>
             <b>黑板不加提示块</b>：契约全在工具描述与读信封的 trust 常量里——孩子每次读都会看到

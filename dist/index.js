@@ -8161,6 +8161,10 @@ function attachTuiSurface(opts) {
 		} catch {}
 	};
 }
+/** bash 快照的扫描上限（单文件字节 / 文件个数）。 */
+const BASH_SNAPSHOT_MAX_FILE_BYTES = 524288;
+const BASH_SNAPSHOT_MAX_FILES = 2e3;
+const SKIP_DIRS = /* @__PURE__ */ new Set(["node_modules", "dist"]);
 /** 语法坏了没有：重新 parse，有 ERROR 节点就是坏（不看措辞）。 */
 function hasSyntaxError(text, lang) {
 	return parse(lang, text).root().findAll({ rule: { kind: "ERROR" } }).length > 0;
@@ -8185,10 +8189,112 @@ function rememberWriteCall(state, event, cwd) {
 		else return;
 	}
 	state.set(event.toolCallId, {
+		kind: "write",
 		path: rawPath,
 		absPath,
 		before
 	});
+}
+function resolveSnapshotLimits(limits) {
+	return {
+		maxFileBytes: limits.maxFileBytes === void 0 ? BASH_SNAPSHOT_MAX_FILE_BYTES : limits.maxFileBytes,
+		maxFiles: limits.maxFiles === void 0 ? BASH_SNAPSHOT_MAX_FILES : limits.maxFiles
+	};
+}
+/**
+* 递归快照 cwd 里的代码文件（扩展名走 langOfPath）：
+* 跳过隐藏目录与 node_modules / dist，跳过符号链接、非代码文件、超过单文件上限的文件；
+* 文件数撞上限时置 truncated 并停止扫描。
+*/
+function snapshotCodeFiles(cwd, limits = {}) {
+	const resolved = resolveSnapshotLimits(limits);
+	const files = /* @__PURE__ */ new Map();
+	let truncated = false;
+	const walk = (dirAbs, relBase) => {
+		if (truncated) return;
+		let entries;
+		try {
+			entries = readdirSync(dirAbs, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		const byName = new Map(entries.map((entry) => [entry.name, entry]));
+		for (const name of [...byName.keys()].sort()) {
+			const entry = byName.get(name);
+			if (entry === void 0) continue;
+			if (truncated) return;
+			if (entry.isSymbolicLink()) continue;
+			const rel = relBase === "" ? name : `${relBase}/${name}`;
+			if (entry.isDirectory()) {
+				if (name.startsWith(".") || SKIP_DIRS.has(name)) continue;
+				walk(resolve(dirAbs, name), rel);
+				continue;
+			}
+			if (!entry.isFile()) continue;
+			if (langOfPath(rel) === void 0) continue;
+			if (files.size >= resolved.maxFiles) {
+				truncated = true;
+				return;
+			}
+			const absPath = resolve(dirAbs, name);
+			try {
+				if (statSync(absPath).size > resolved.maxFileBytes) continue;
+				files.set(rel, readFileSync(absPath, "utf8"));
+			} catch {
+				continue;
+			}
+		}
+	};
+	walk(cwd, "");
+	return {
+		files,
+		truncated,
+		limits: resolved
+	};
+}
+/** tool_call：bash 调用前快照 cwd 里的代码文件，按 toolCallId 挂起。 */
+function rememberBashCall(state, event, cwd, limits = {}) {
+	if (typeof event.toolCallId !== "string" || event.toolCallId === "") return;
+	if (event.toolName !== "bash") return;
+	state.set(event.toolCallId, {
+		kind: "bash",
+		root: cwd,
+		snapshot: snapshotCodeFiles(cwd, limits)
+	});
+}
+function bashRollbackMessage(rel, error) {
+	return error === void 0 ? `bash 调用把 ${rel} 写成语法错误，已回滚该文件到调用前内容；请用 edit 工具做这处修改` : `bash 调用把 ${rel} 写成语法错误，但回滚失败（${error.message}）；请用 edit 工具修复`;
+}
+/**
+* bash 的 tool_result：重扫对比快照；新增/变化的代码文件 parse 出错就回滚（新增删除）。
+* 未变化的不 parse；删除不动；没有回滚返回 undefined（结果原样保留）。
+*/
+function checkBashResult(root, before, fs = {}) {
+	const after = snapshotCodeFiles(root, before.limits);
+	const messages = [];
+	for (const [rel, content] of after.files) {
+		const old = before.files.get(rel);
+		if (old === content) continue;
+		const lang = langOfPath(rel);
+		if (lang === void 0) continue;
+		if (!hasSyntaxError(content, lang)) continue;
+		const absPath = resolve(root, rel);
+		try {
+			if (old === void 0) (fs.removeFile === void 0 ? (target) => rmSync(target) : fs.removeFile)(absPath);
+			else (fs.writeFile === void 0 ? (target, value) => writeFileSync(target, value, "utf8") : fs.writeFile)(absPath, old);
+			messages.push(bashRollbackMessage(rel));
+		} catch (error) {
+			messages.push(bashRollbackMessage(rel, error));
+		}
+	}
+	if (messages.length === 0) return void 0;
+	return {
+		content: [{
+			type: "text",
+			text: messages.join("\n")
+		}],
+		isError: true
+	};
 }
 /**
 * tool_result：成功的 edit/write 之后检查写出的文件。
@@ -8201,6 +8307,11 @@ function checkWriteResult(state, event, fs = {}) {
 	const pending = state.get(event.toolCallId);
 	if (pending === void 0) return void 0;
 	state.delete(event.toolCallId);
+	if (pending.kind === "bash") {
+		if (event.toolName !== "bash") return void 0;
+		if (event.isError === true) return void 0;
+		return checkBashResult(pending.root, pending.snapshot, fs);
+	}
 	if (!isWriteTool(event.toolName)) return void 0;
 	if (event.isError === true) return void 0;
 	const lang = langOfPath(pending.absPath);
@@ -9248,6 +9359,7 @@ function registerWriteGate(pi) {
 	const pending = /* @__PURE__ */ new Map();
 	pi.on("tool_call", (event) => {
 		rememberWriteCall(pending, event, process.cwd());
+		rememberBashCall(pending, event, process.cwd());
 	});
 	pi.on("tool_result", (event) => checkWriteResult(pending, event));
 }

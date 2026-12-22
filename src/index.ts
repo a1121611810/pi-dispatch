@@ -69,6 +69,7 @@ import {
   DEFAULT_WRITE_GATE_ENABLED,
   WRITE_GATE_ENV,
   checkWriteResult,
+  rememberBashCall,
   rememberWriteCall,
   type WriteGateState,
 } from "./write-gate/gate.ts";
@@ -1299,6 +1300,7 @@ export function registerWriteGate(pi: ExtensionAPI): void {
   const pending: WriteGateState = new Map();
   pi.on("tool_call", (event) => {
     rememberWriteCall(pending, event, process.cwd());
+    rememberBashCall(pending, event, process.cwd());
   });
   pi.on("tool_result", (event) => checkWriteResult(pending, event));
 }

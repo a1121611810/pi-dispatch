@@ -7550,6 +7550,42 @@ const CASES: Breakpoint[] = [
     red: "config：writeGate / acceptance 坏值 fail-closed（每条单独一份配置）",
     why: "跳过 writeGate 校验 ⇒ 坏类型开关悄悄进引擎",
   },
+  {
+    feature: "write-gate：bash 写坏代码文件回滚并改写 tool_result",
+    file: "src/write-gate/gate.ts",
+    from: '  if (pending.kind === "bash") {',
+    to: "  if (false) {",
+    test: "test/write-gate.test.ts",
+    red: "bash 写坏代码文件 ⇒ 回滚并在 tool_result 写清（isError=true）",
+    why: "去掉 bash 分支 ⇒ bash 把源文件写成语法错误也不回滚",
+  },
+  {
+    feature: "write-gate：bash 重扫对比跳过未变化的文件",
+    file: "src/write-gate/gate.ts",
+    from: "    if (old === content) continue;",
+    to: "    if (false) continue;",
+    test: "test/write-gate.test.ts",
+    red: "bash 写合法文件 / 只跑 ls 不动文件 ⇒ 不改写结果；未变化的预存坏文件不触发回滚",
+    why: "未变化的文件也 parse ⇒ 预存坏文件被误报成 bash 写坏",
+  },
+  {
+    feature: "write-gate：bash 回滚后 tool_result 改写为 isError",
+    file: "src/write-gate/gate.ts",
+    from: '  return { content: [{ type: "text", text: messages.join("\\n") }], isError: true };',
+    to: '  return { content: [{ type: "text", text: messages.join("\\n") }], isError: false };',
+    test: "test/write-gate.test.ts",
+    red: "bash 写坏代码文件 ⇒ 回滚并在 tool_result 写清（isError=true）",
+    why: "回滚了却把结果标成成功 ⇒ 模型以为自己的 bash 写坏了也没事",
+  },
+  {
+    feature: "write-gate：bash 快照跳过超单文件上限",
+    file: "src/write-gate/gate.ts",
+    from: "        if (statSync(absPath).size > resolved.maxFileBytes) continue;",
+    to: "        if (statSync(absPath).size >= resolved.maxFileBytes) continue;",
+    test: "test/write-gate.test.ts",
+    red: "write-gate：snapshotCodeFiles 单文件大小上限与文件数上限（超限跳过 / 记 truncated）",
+    why: "边界错一格 ⇒ 恰好等于大小上限的文件被跳过，快照漏收",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */
