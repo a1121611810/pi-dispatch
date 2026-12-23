@@ -10,8 +10,8 @@ reports against action receipts, and audits logs from pi plus six other agents w
 
 ## At a glance
 
-- **Built-in check:** the auditor checks `pnpm test` claims vs receipts, not a rerun; else `unverified`.
-- **No model:** log audits take about 100 ms/run on 50 real logs; a model takes 13 s, 19k tokens.
+- **Built-in check:** the auditor checks `pnpm test` claims vs receipts, not a rerun; no receipt: `unverified`.
+- **No model:** one log audit: about 100 ms (50 real logs); a model asked the same: 13 s, 19k tokens.
 - **Not a sandbox:** `readOnly: "strict"` limits write tools, not the board; worktree: checkout only.
 - **Pi-only:** dispatch runs only in pi; `print`/`json` cannot steer; rpc/tui: notices next turn.
 
