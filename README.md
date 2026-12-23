@@ -5,20 +5,12 @@
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [English](./README.md) · [简体中文](./README.zh-CN.md)
 
-pi-dispatch is an extension for [pi](https://pi.dev) that runs child agents and checks their final
-reports against the receipts their own actions left behind. `status` reports how the process ended;
-`deliverable` reports whether the child's claimed files, commands, and tool calls are supported by
-what the parent observed. The same audit engine also reads finished session logs from other agents
-without a model call.
+pi-dispatch is an extension for [pi](https://pi.dev) that runs child agents with memory-sized seats,
+a FIFO queue, steering, and stop, then checks their final reports against the receipts their actions
+left behind. The same audit engine reads finished session logs from pi, Codex, Claude Code, Kimi,
+Minimax, omp, and OpenCode with no model call.
 
 ## At a glance
-
-**What it does**
-
-- **Dispatch:** run child pi agents with memory-sized seats, a FIFO queue in long-lived hosts, steering,
-  and stop. Each accepted dispatch goes into a local ledger.
-- **Audit:** match claimed files, commands, and tool calls against recorded receipts. The offline CLI
-  reads pi, Codex, Claude Code, Kimi, Minimax, omp, and OpenCode logs.
 
 **Advantages**
 
