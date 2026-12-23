@@ -14,7 +14,7 @@ Minimax, omp, and OpenCode with no model call.
 
 **Advantages**
 
-- No extra check to configure: the verdict uses receipts the parent already observed.
+- No extra check to configure: when a report claims `pnpm test`, the verdict checks the receipts for that command.
 - The audit uses no model and no socket: about 100 ms per run on 50 real logs, against about 13 s
   and 19k tokens to ask a model.
 - The parent runs `doneWhen` verification commands itself, with no model tokens. A failed check can
