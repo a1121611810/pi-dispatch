@@ -10,8 +10,8 @@ reports against action receipts, and audits logs from pi plus six other agents w
 
 ## At a glance
 
-- **Built-in check:** the auditor checks `pnpm test` claims vs receipts, not a rerun; no receipt: `unverified`.
-- **No model:** one log audit: about 100 ms (50 real logs); a model asked the same: 13 s, 19k tokens.
+- **Check:** the auditor checks `pnpm test` claims vs receipts, not a rerun; else `partial`/`unverified`.
+- **No model:** log auditing is local regex matching, so it needs no model call or tokens.
 - **Not a sandbox:** `readOnly: "strict"` limits write tools, not the board; worktree: checkout only.
 - **Pi-only:** dispatch runs only in pi; `print`/`json` cannot steer; rpc/tui: notices next turn.
 
@@ -21,8 +21,8 @@ reports against action receipts, and audits logs from pi plus six other agents w
 - Edits through `bash`, `sed -i`, `vim`, an IDE, or a subagent can leave no path receipt, so an honest report can still come back `unverified`.
 - Worktree isolation has no `node_modules` and does not cover the network, processes, or home directory.
 - Fewer workflow features than the packages below: no OS sandbox, journaled resume, workflow or persona system, or live fleet UI.
-- Usage budgets are soft: the hard stop is limit × `hardFactor` (default 2), or `hardGraceMs` (default 120 s) after the wrap-up message. A child can exit 0 with `acceptance.passed` false.
-- Tags through `v0.11.0` predate the demo and `/dispatch`. Run the demo from a checkout with `node dist/pi-dispatch.js demo`.
+- Usage budgets are stop thresholds on observed usage, not a spending ceiling: the hard stop fires at limit × `hardFactor` (default 2), or `hardGraceMs` (default 120 s) after the wrap-up message, and the in-flight request can overshoot. Missing provider cost counts as zero, so a dollar-only budget may not fire. A child can exit 0 with `acceptance.passed` false.
+- Published tags through `v0.11.0` and `main` predate the demo, `/dispatch`, verdict cards, and `--all`. Run the demo from a checkout of this branch with `node dist/pi-dispatch.js demo`.
 - **Use it if** you already run pi and want subagent reports checked against observed receipts.
 - **Skip it if** you need OS sandboxing, workflow graphs, resumable detached runs, or a live fleet view; start with "Where it fits".
 
@@ -40,9 +40,9 @@ that claims it changed the lexer and passed `pnpm test`. The receipts show only 
 and one `pnpm lint` run, so that report gets `UNVERIFIED`. The demo never reads your own logs. Once
 the release includes it, `npx @goodali/pi-dispatch demo` runs the same thing.
 
-To audit one of your own logs, pass its path to `session-audit`. It reads only that file. After
-`pi install`, type `/dispatch <task>` in a pi session: the bundled prompt tells the model how to
-call `dispatch_task` and how to report the `deliverable` verdict from receipts.
+To audit one of your own logs, pass its path to `session-audit`. It reads only that file. On a build of
+this branch, type `/dispatch <task>` in a pi session: the bundled prompt tells the model how to call
+`dispatch_task` and how to report the `deliverable` verdict from receipts.
 
 ## How it works
 
@@ -66,38 +66,36 @@ Audit (after the fact, anywhere)
 
 ## Install
 
-Either one installs the same build:
+Two install paths, two builds. Checked 2026-12-23:
 
-```bash
-pi install npm:@goodali/pi-dispatch
-```
+- `pi install npm:@goodali/pi-dispatch` installs the latest published release (`v0.11.0` at the time
+  of writing). It includes the extension and `session-audit`, but not the demo, `/dispatch` prompt,
+  verdict card flags, or `--all`.
+- `pi install git:github.com/a1121611810/pi-dispatch` installs the default branch `main`. `main`
+  also predates those four features: the demo, `/dispatch` prompt, verdict cards, and `--all` are
+  in this branch only.
 
-```bash
-pi install git:github.com/a1121611810/pi-dispatch
-```
+Pin to a tag only once a release includes the commands you need.
 
 ### Audit without installing pi
 
-If you only want to check existing logs, skip the extension. The CLI runs straight from the package:
+If you only want to check existing logs, skip the extension. The CLI runs straight from the published
+package:
 
 ```bash
 npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 ```
 
 Replace `codex` with your log's format. The section "Checking a log that pi did not produce" below
-lists the formats and flags.
-
-The git form tracks `main`. Published tags through `v0.11.0` predate `/dispatch` and the demo.
-The npm command installs the latest published release, so use the git form to get those features
-before the next release, and pin to a tag only once it includes them.
+lists the formats and flags, and marks flags that are not in published `v0.11.0`.
 
 Use the scoped name. `pi-dispatch` on npm is a different project by another author.
 
 pi skips an extension whose entry point is missing without reporting it. Confirm the extension
 loaded with a read-only task (the live check needs a model in pi, and the demo above needs none).
-In pi, type `/dispatch list the first three headings in README.md`. A `taskId` in the reply confirms
-dispatch, and the headings come from `dispatch_read`. The parent reports the `deliverable` verdict
-separately. `unclaimed` is normal for read-only work because no file changed.
+On this branch, in pi, type `/dispatch list the first three headings in README.md`. A `taskId` in the
+reply confirms dispatch, and the headings come from `dispatch_read`. The parent reports the
+`deliverable` verdict separately. `unclaimed` is normal for read-only work because no file changed.
 
 Or use a one-shot host directly:
 
@@ -180,8 +178,10 @@ ends with two values that are computed separately:
 | `unverified`  | Claims exist and the receipts do not support them.                                                    |
 | `absent`      | No report, empty text, no paths touched. A child that exits 0 having done nothing lands here.         |
 
-`unverified` also covers a body with no report, a report older than the last steer, a vacuous
-self-assessment, and a truncated receipt that still leaves a claim unmatched. It means **no observed
+A report with some claims matched and some unmatched gets `partial`. A report whose claims get no
+match at all gets `unverified`. `unverified` also covers a body with no report, a report older than
+the last steer, a vacuous self-assessment, and a truncated receipt that still leaves a claim
+unmatched. It means **no observed
 evidence**, not proof of lying. A file changed through `bash` or `sed -i` cannot appear as a path
 receipt (the command itself can). The matcher resolves a `..` path against the working directory
 before matching it, so an honest child can be marked `unverified`. The record states what the audit
@@ -206,7 +206,7 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex --json
 The plain-text render prints in Chinese (`判词 verified  自述 2 路径 / 1 命令`). `--json` is the
 language-neutral form.
 
-- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`: which log shape to read. `kimi` takes either the `wire.jsonl` or the session directory (it resolves `agents/main/wire.jsonl`). `minimax` reads `messages.jsonl` from the per-session directory under `~/.minimax/v2/sessions/YYYY/MM/DD/` (it auto-detects both `execution`/`ptc`/`flat` layouts). `omp` reads `~/.omp/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl` and accepts the sibling directory too; successful omp commands carry no `details.exitCode`, so most receipts come from `details.trace.status`. `opencode` reads `~/.local/share/opencode/opencode.db` (v2) or the v1 `storage/` JSON tree; it **requires a session**: `--session <id>` or `--session latest`, with `--list` to see candidates. A single DB holds 100+ sessions, so picking one by default would be a silent mis-audit; no session means exit 2.
+- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`: which log shape to read. `kimi` takes either the `wire.jsonl` or the session directory (it resolves `agents/main/wire.jsonl`). `minimax` reads `messages.jsonl` from the per-session directory under `~/.minimax/v2/sessions/YYYY/MM/DD/` (it auto-detects both `execution`/`ptc`/`flat` layouts). `omp` reads `~/.omp/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl` and accepts the sibling directory too; successful omp commands carry no `details.exitCode`, so most receipts come from `details.trace.status`. `opencode` reads `~/.local/share/opencode/opencode.db` (v2) or the v1 `storage/` JSON tree. On the SQLite database it **requires a session**: `--session <id>` or `--session latest`, with `--list` to see candidates; a single DB holds 100+ sessions, so no session means exit 2. On the legacy v1 JSON tree, the directory is read as a whole and `--session`/`--list` are ignored: give it a tree that contains only the session you mean to audit.
 - `--cwd DIR`: base for relative paths in claims.
 - `--max N`: keep only the first N path receipts and the last N command and tool-call receipts
   (default: keep all).
@@ -215,12 +215,14 @@ language-neutral form.
 - `--card` / `--plain`: a terminal draws a verdict card by default (verdict banner, ✓/✗ claim
   rows, mismatch list); piped or redirected output stays the original plain text. `--card` forces
   the card, `--plain` forces the old format. `--color` / `--no-color` control ANSI color (on by
-  default on a TTY unless `NO_COLOR` is set), `--theme dark|light` picks the palette, and
-  `--width 48..100` sets the card width. Exit codes and verdicts do not change.
+  default on a TTY unless `NO_COLOR` is set), `--theme dark|light` picks the palette, `--width
+  48..100` sets the card width, and `--all` lists all claims and receipts on the card (default 8
+  each; `--json` is unchanged). **Checkout only:** these card flags and `--all` are in this
+  branch's build, not in published `v0.11.0`. Exit codes and verdicts do not change.
 - `pi-dispatch demo [--case both|liar|honest] [--theme dark|light] [--width N] [--json]`: a
   one-screen comparison computed live by real `audit()` from two built-in sample logs; `--case liar`
   or `--case honest` prints that sample's full verdict card; `--json` prints the two audit results as
-  JSON for scripts and CI.
+  JSON for scripts and CI. **Checkout only:** not in published `v0.11.0` or `main`.
 
 `pi-session` reads pi's own main-session transcript (`~/.pi/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl`). The `message` entries supply the prose. The `dispatch:turn` custom entries this extension appends once per turn supply the receipts it actually observed (`paths`, `commands` with the real `exitCode` when one existed) plus that turn's parallelism counters. Replaying a transcript written before that hook finds no receipts at all. An old session can come out `unclaimed` or `unverified`, never `verified`.
 
@@ -229,9 +231,8 @@ tool-call receipts, and receipts not truncated (a read-only command receipt alon
 `1` for the rest, including `unclaimed` after files were touched, tool calls were made, or receipts
 were truncated (and any `unclaimed` under `--strict`). `2` when the log cannot be parsed.
 
-It runs no model and opens no socket. It does regex matching over the log you already have. On 50 real
-session logs that measured ~100 ms per run (CPU only), against ~13 s and ~19k tokens for asking a model
-the same question.
+It runs no model and opens no socket. It does regex matching over the log you already have, so an
+offline audit spends no model tokens and needs no network access.
 
 Notes ride along with the verdict: `self-reported failure`, `no auditable claim`,
 `report predates last steer`, plus three Chinese reasons that say what happened when a
@@ -502,7 +503,7 @@ terminal tasks show no hint. Once terminal, it shows up as `acceptance.rounds` i
 
 ## Usage budget (`usageBudget`)
 
-`usageBudget` is a soft ceiling on what one dispatch may cost. Give at least one of `maxUsd`
+`usageBudget` is a soft budget on what one dispatch may use. Give at least one of `maxUsd`
 (cumulative cost in dollars) or `maxTokens` (cumulative tokens processed: input + output +
 cacheRead + cacheWrite, cache hits included). Each ceiling must be a positive finite number. A
 budget with neither is rejected. `maxUsd` is the recommended one.
@@ -511,15 +512,17 @@ budget with neither is rejected. `maxUsd` is the recommended one.
 instruction through the steering channel: stop expanding, deliver what you have. In-flight tool
 calls are not interrupted.
 
-**Hard gate second.** The child is stopped when the usage reaches the ceiling times `hardFactor`
+**Hard gate second.** The child is stopped when observed usage reaches the ceiling times `hardFactor`
 (default 2), or when `hardGraceMs` (default 120000 ms) passes after the soft gate without a
 delivery. The stop is SIGTERM then SIGKILL, `status` stays `canceled`, and whatever body arrived
 is still handed over.
 
 The budget is judged on the usage the parent observed, never on what the child reports. Usage is
-only known after a request completes, so the round that crossed the line was already paid for.
-The real ceiling is the limit times `hardFactor`. `hardFactor: 1` puts the hard gate on the
-ceiling itself and leaves no wrap-up chance.
+only known after a request completes, so the round that crossed the line was already paid for and
+can overshoot the threshold. The hard gate is a stop threshold on observed usage, not a maximum
+charge. `hardFactor: 1` puts the hard gate on the ceiling itself and leaves no wrap-up chance.
+A provider that reports no cost counts as zero for `maxUsd`, so a dollar-only budget may not
+trigger; `maxTokens` still works, or use a provider that reports cost.
 
 Two edges: the budget is pinned when the dispatch is accepted, so changing it while the task waits
 in the queue changes nothing. A dispatch whose report channel is `none` is still judged

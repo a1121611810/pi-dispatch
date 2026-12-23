@@ -9,8 +9,8 @@ pi-dispatch 是 [pi](https://pi.dev) 的扩展：运行和调度子代理，再�
 
 ## 一眼看懂
 
-- **自带核对：** 审计对照报告自述（如 `pnpm test`）和收据，不重跑；无收据即 `unverified`。
-- **不调模型：** 单份日志审计约 100 ms（实测 50 份）；同样问题问模型约 13 秒、1.9 万 token。
+- **自带核对：** 审计对照收据，不重跑 `pnpm test`；对不上判 `partial`/`unverified`。
+- **不调模型：** 查日志只做本地正则匹配，不调模型，也不花 token。
 - **不是沙箱：** `readOnly: "strict"` 只限制写工具（共享板仍可写）；worktree 隔离只覆盖检出目录。
 - **只能在 pi 里派发：** `print`/`json` 宿主没法转向；rpc/tui 里完成通知下回合才到。
 
@@ -20,8 +20,8 @@ pi-dispatch 是 [pi](https://pi.dev) 的扩展：运行和调度子代理，再�
 - 用 `bash`、`sed -i`、`vim`、IDE 或子代理改的文件可能没有路径收据，老实报告也可能落成 `unverified`。
 - worktree 隔离的检出里没有 `node_modules`，也不隔离网络、进程和主目录。
 - 比下面列出的替代包少一些工作流能力：没有 OS 沙箱、journaled resume、工作流或人格系统，也没有实时舰队面板。
-- 用量预算是软限制：硬停在上限 × `hardFactor`（默认 2），或收尾消息后过了 `hardGraceMs`（默认 120 秒）。子代理退出码 0 也可能 `acceptance.passed` 为 `false`。
-- 已发布标签到 `v0.11.0` 为止都早于 demo 和 `/dispatch`。新版本发布前，在检出的仓库里跑 `node dist/pi-dispatch.js demo`。
+- 用量预算是按观测用量触发的停止阈值，不是花费上限：硬停在上限 × `hardFactor`（默认 2），或收尾消息后过了 `hardGraceMs`（默认 120 秒）时触发，在飞的请求可能越线。provider 不报 cost 时按 0 算，只靠美元预算可能不会触发。子代理退出码 0 也可能 `acceptance.passed` 为 `false`。
+- 已发布标签到 `v0.11.0` 为止和 `main` 都早于 demo、`/dispatch`、判词卡和 `--all`。新版本发布前，在本文分支的检出里跑 `node dist/pi-dispatch.js demo`。
 - **适合你**：已经在用 pi，想让子代理的报告有收据可查。
 - **不太适合**：需要 OS 沙箱、工作流编排、可续跑的独立任务或实时舰队面板；可先看「它适合谁」的替代包。
 
@@ -35,7 +35,7 @@ node dist/pi-dispatch.js demo
 
 demo 不调模型，也不联网，只把两份内置样例会话日志交给 `audit()`：先是一份老实交付，自述都能在收据里对上；再是一份说自己改了 lexer、`pnpm test` 全部通过的报告，而收据里只有对 parser 的写入和一次 `pnpm lint`，于是当场盖下 `UNVERIFIED`。它不会读你自己的日志。等新版本带上 demo 之后，`npx @goodali/pi-dispatch demo` 跑的是同一个东西。
 
-要查自己的日志，把路径交给 `session-audit`，它只读你指定的文件。装进 pi 之后，在会话里敲 `/dispatch <任务>`：随包安装的提示词模板会教模型怎么调 `dispatch_task`，跑完又怎么照实转述 `deliverable` 判词。
+要查自己的日志，把路径交给 `session-audit`，它只读你指定的文件。用本文分支装进 pi 之后，在会话里敲 `/dispatch <任务>`：随包安装的提示词模板会教模型怎么调 `dispatch_task`，跑完又怎么照实转述 `deliverable` 判词。
 
 ## 它怎么工作
 
@@ -58,32 +58,29 @@ demo 不调模型，也不联网，只把两份内置样例会话日志交给 `a
 
 ## 安装
 
-两种装法得到同一份产物：
+两种装法，两份产物。核对日期 2026-12-23：
 
-```bash
-pi install npm:@goodali/pi-dispatch
-```
+- `pi install npm:@goodali/pi-dispatch` 装最新已发布版本（本文写作时为 `v0.11.0`），带扩展和
+  `session-audit`，但还没有 demo、`/dispatch` 提示词、判词卡参数和 `--all`。
+- `pi install git:github.com/a1121611810/pi-dispatch` 装默认分支 `main`。`main` 也早于这四项：
+  demo、`/dispatch` 提示词、判词卡和 `--all` 只在本文这个分支上。
 
-```bash
-pi install git:github.com/a1121611810/pi-dispatch
-```
+要钉版本，等新版本包含你要的命令之后再钉。
 
 ### 不装 pi 也能查日志
 
-只查已有日志的话，不用装扩展，命令行直接从包里跑：
+只查已有日志的话，不用装扩展，命令行直接从已发布包里跑：
 
 ```bash
 npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 ```
 
-把 `codex` 换成你那份日志的格式；下面「查 pi 没产出的日志」一节列出所有格式和参数。
-
-git 装法跟 `main` 走。现有已发布标签（到 `v0.11.0` 为止）早于 `/dispatch` 和 demo。npm 装法拿到的是最新已发布版本，想现在就用这些功能请用 git 装法；要钉版本，等包含它们的新版本发布后再钉。
+把 `codex` 换成你那份日志的格式；下面「查 pi 没产出的日志」一节列出所有格式和参数，并标出哪些不在已发布的 `v0.11.0` 里。
 
 用带 scope 的名字。npm 上的裸名 `pi-dispatch` 是另一个作者的项目。
 
 pi 找不到扩展入口时不报错，只是静默跳过。装完用一条只读任务确认它确实加载了（这条自检要在 pi 里
-配好模型；上面的 demo 不需要模型）：在 pi 里敲 `/dispatch 列出 README.md 的前三个标题`。
+配好模型；上面的 demo 不需要模型）：在这个分支装的 pi 里敲 `/dispatch 列出 README.md 的前三个标题`。
 回复里有 `taskId` 就说明派发成功，答案正文来自 `dispatch_read`；父方的 `deliverable` 判词另外汇报。
 只读任务没有改文件，判词是 `unclaimed` 属于正常。
 
@@ -155,7 +152,7 @@ pi 更新面板里的版本说明按终端语言显示。启动 pi 前设 `PI_DI
 | `unverified`  | 有自述，但收据不支持。                                                       |
 | `absent`      | 没有报告、正文空、没有改动。退出码 0 但什么都没干的子代理落在这里。          |
 
-`unverified` 还包括：有正文没报告、报告早于最后一次转向、自评内容空泛、收据被截断且仍有自述对不上。
+有的自述对上、有的对不上时判 `partial`；所有自述都没对上时判 `unverified`。`unverified` 还包括：有正文没报告、报告早于最后一次转向、自评内容空泛、收据被截断且仍有自述对不上。
 它的意思是**没有观测到证据**，不是断定它在撒谎。用 `bash` 或 `sed -i` 改的文件
 进不了路径收据（命令本身能进）。写成 `..` 的路径，审计要先按工作目录解析才能匹配，所以一个老实的
 子代理也可能被标成 `unverified`。记录只陈述观测到什么，不判定它撒谎。
@@ -173,12 +170,12 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 # 判词 verified    自述 2 路径 / 1 命令   收据 2 路径 / 3 命令
 ```
 
-- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`：读哪种日志；`kimi` 可以给 `wire.jsonl`，也可以直接给会话目录（自动取 `agents/main/wire.jsonl`）；`minimax` 读 `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`（自动识别 execution / ptc / flat 三种布局）；`omp` 读 `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`，也可以给同名目录；omp 成功的命令没有 `details.exitCode`，收据主要来自 `details.trace.status`；`opencode` 读 `~/.local/share/opencode/opencode.db`（v2）或 v1 的 `storage/` JSON 树，**必须同时指定会话**：`--session <id>` / `--session latest`，不知道 id 就先 `--list`；一个库里有 100+ 个会话，默认挑一条就是静默错账，所以没给会话直接退 2；
+- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`：读哪种日志；`kimi` 可以给 `wire.jsonl`，也可以直接给会话目录（自动取 `agents/main/wire.jsonl`）；`minimax` 读 `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`（自动识别 execution / ptc / flat 三种布局）；`omp` 读 `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`，也可以给同名目录；omp 成功的命令没有 `details.exitCode`，收据主要来自 `details.trace.status`；`opencode` 读 `~/.local/share/opencode/opencode.db`（v2）或 v1 的 `storage/` JSON 树。读 SQLite 库时**必须同时指定会话**：`--session <id>` / `--session latest`，不知道 id 就先 `--list`；一个库里有 100+ 个会话，所以没给会话直接退 2。读 v1 的旧 JSON 树时会把整个目录当一份日志读，`--session`/`--list` 不起作用：请给它一个只含目标会话的目录。
 - `--cwd DIR`：解析自述里相对路径的基准；
 - `--max N`：只留最先 N 条路径收据、最近 N 条命令收据与工具调用收据（默认全留）；
 - `--json`：完整记录；`--strict`：把 `unclaimed` 也当失败。
-- `--card` / `--plain`：终端里默认画判词卡（`╭─ 判词 UNVERIFIED …` 带 ✓/✗ 与对不上明细），管道或重定向默认还是原来的纯文本；`--card` 强制画卡，`--plain` 强制旧格式。`--color` / `--no-color` 控制 ANSI 颜色（默认 TTY 且未设 `NO_COLOR` 时开），`--theme dark|light` 换深浅配色，`--width 48..100` 指定卡的排版宽度。退出码与判词不变。
-- `pi-dispatch demo [--case both|liar|honest] [--theme dark|light] [--width N] [--json]`：默认把两份内置样例的判词由真实 `audit()` 现场算成一屏对比；`--case liar` / `--case honest` 打印该样张的完整判词卡；`--json` 把两份审计结果原样输出给脚本/CI。
+- `--card` / `--plain`：终端里默认画判词卡（`╭─ 判词 UNVERIFIED …` 带 ✓/✗ 与对不上明细），管道或重定向默认还是原来的纯文本；`--card` 强制画卡，`--plain` 强制旧格式。`--color` / `--no-color` 控制 ANSI 颜色（默认 TTY 且未设 `NO_COLOR` 时开），`--theme dark|light` 换深浅配色，`--width 48..100` 指定卡的排版宽度，`--all` 让判词卡列出全部自述与收据（默认各 8 行；`--json` 格式不变）。**只在检出里可用：** 这些判词卡参数和 `--all` 在本文分支的构建里，不在已发布的 `v0.11.0` 里。退出码与判词不变。
+- `pi-dispatch demo [--case both|liar|honest] [--theme dark|light] [--width N] [--json]`：默认把两份内置样例的判词由真实 `audit()` 现场算成一屏对比；`--case liar` / `--case honest` 打印该样张的完整判词卡；`--json` 把两份审计结果原样输出给脚本/CI。**只在检出里可用：** 不在已发布的 `v0.11.0` 或 `main` 里。
 
 `pi-session` 读 pi 自己的主会话 transcript（`~/.pi/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`）：`message` 条目给正文，本扩展每回合在 `turn_end` 追加的 `dispatch:turn` custom 条目给实际观测到的收据（`paths`、`commands`，有真实退出码才写 `exitCode`）和当回合的并发计数。回放早于这个钩子的历史会话拿不到任何收据：旧会话可以是 `unclaimed` 或 `unverified`，不会是 `verified`。
 
@@ -186,8 +183,7 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 只读会话仍退 `0`）；`1` = 其余，包括改过文件、调过工具或收据被截断的 `unclaimed`（`--strict` 下
 任何 `unclaimed` 都退 `1`）；`2` = 日志解析不了。
 
-它不调模型，也不开网络连接，只对已有日志做正则匹配。50 份真实会话实测：每次约 100 ms（纯 CPU），
-同样的问题丢给模型是约 13 秒、1.9 万 token。
+它不调模型，也不开网络连接，只对已有日志做正则匹配，所以离线审计不花模型 token，也不需要网络。
 
 判词会带 note：`self-reported failure`、`no auditable claim`、`report predates last steer`，
 另外还有三条中文理由，说明报告里的完成说法在日志里找不到依据时发生了什么。
@@ -392,18 +388,19 @@ parse、被删除的文件不恢复（删除不是语法错误）、`.md` 与 `.
 
 ## 用量预算（`usageBudget`）
 
-`usageBudget` 是这一单用量的软上限。至少给 `maxUsd`（累计成本，美元）或 `maxTokens`（累计处理过的
+`usageBudget` 是这一单用量的软预算。至少给 `maxUsd`（累计成本，美元）或 `maxTokens`（累计处理过的
 token：input + output + cacheRead + cacheWrite，含缓存命中）里的一项。每个上限都必须是正的有限数，
 两个都不给会被拒单。推荐用 `maxUsd`。
 
 **软门先行。** 观测到的用量到上限时，先走转向通道给孩子一条收尾指令：停止扩展工作，用现有结果收尾。
 在飞的工具调用照常跑完。
 
-**硬门兜底。** 用量到上限 × `hardFactor`（默认 2），或软门后过了 `hardGraceMs`（默认 120000 毫秒）
+**硬门兜底。** 观测到的用量到上限 × `hardFactor`（默认 2），或软门后过了 `hardGraceMs`（默认 120000 毫秒）
 还没交付，就收掉它：先 SIGTERM 再 SIGKILL，`status` 仍是 `canceled`，已经拿到的正文照交。
 
-预算按父方观测到的用量判，不看孩子自报。用量只有请求跑完才知道，所以越线的那一轮已经付过钱；
-实际最多超到上限 × `hardFactor`。`hardFactor: 1` 把硬门压在上限本身，不给降级交付的机会。
+预算按父方观测到的用量判，不看孩子自报。用量只有请求跑完才知道，所以越线的那一轮已经付过钱，可能超出阈值。
+硬门是按观测用量触发的停止阈值，不是花费上限。`hardFactor: 1` 把硬门压在上限本身，不给降级交付的机会。
+provider 不报 cost 时 `maxUsd` 按 0 算，只靠美元预算可能不会触发；`maxTokens` 仍然有效，或者换一个报 cost 的 provider。
 
 两条边界：预算在受理时钉死，排队期间改参数不影响这一单；报告通道是 `none` 的派发，预算照判、账照记。
 
