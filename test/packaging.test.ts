@@ -165,7 +165,7 @@ test("打包：README 安装段不拿早于 /dispatch 的旧标签当钉版本�
 test("打包：README 说明 0.11.0 发布前用本地 dist 跑 demo", () => {
   for (const file of ["README.md", "README.zh-CN.md"]) {
     const text = readFileSync(new URL(file, root), "utf8");
-    assert.match(text, /node dist\/pi-dispatch\.js demo/, `${file} 给出检出代码时的本地 demo 命令`);
+    assert.match(text, /```bash\nnode dist\/pi-dispatch\.js demo\n```/, `${file} 给出检出代码时的本地 demo 命令`);
     assert.match(text, /v0\.11\.0/, `${file} 明说现有 v0.11.0 标签早于本次改动`);
   }
 });

@@ -8012,8 +8012,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "README 说明 0.11.0 未发布前用本地 dist 跑 demo",
     file: "README.zh-CN.md",
-    from: "新版本发布之前，上面的 `npx` 命令是发布后的验证命令；检出这份代码时先跑 `node dist/pi-dispatch.js demo`。",
-    to: "新版本发布之前，上面的 `npx` 命令暂不可用。",
+    from: "```bash\nnode dist/pi-dispatch.js demo\n```",
+    to: "```bash\nnpx @goodali/pi-dispatch demo\n```",
     test: "test/packaging.test.ts",
     red: "打包：README 说明 0.11.0 发布前用本地 dist 跑 demo",
     why: "README 把 npx 写成现在就能跑 ⇒ 用户在当前分支照做却装到旧版，不知道可以先跑本地 dist",
@@ -8084,8 +8084,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "README 安装段不拿早于 /dispatch 的旧标签当钉版本示例",
     file: "README.md",
-    from: "Published tags up to `v0.11.0` predate `/dispatch` and the demo, so\npin only to a release that includes them.",
-    to: "The git form tracks `main`; append `@v0.10.0` to pin. The npm form takes `@0.10.0`.",
+    from: "Pin to a tag only once a release includes the commands you need.",
+    to: "Pin to a tag: append `@v0.10.0` to the git form or `@0.10.0` to the npm form.",
     test: "test/packaging.test.ts",
     red: "打包：README 安装段不拿早于 /dispatch 的旧标签当钉版本示例",
     why: "README 教用户钉到 v0.10.0 / 0.10.0 ⇒ 照着装到的旧版没有 /dispatch 和 demo，自检必然失败",
