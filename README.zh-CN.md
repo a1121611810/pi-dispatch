@@ -5,14 +5,16 @@
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [English](./README.md) · 简体中文
 
-pi-dispatch 是 [pi](https://pi.dev) 的扩展：运行和调度子代理，再用动作留下的收据核对它的交付报告；不调模型也能审计 pi、Codex、Claude Code、Kimi、Minimax、omp、OpenCode 的日志。
+pi-dispatch：pi 扩展，用于派发和调度子代理、用收据核对报告，以及不调模型的日志审计。
+
+**先试：** [在 pi 里派发](#派) · [不装 pi 查日志](#不装-pi-也能查日志) · [离线 demo](#先看一眼10-秒)
 
 ## 一眼看懂
 
-- **自带核对：** 审计对照报告自述与收据，不重跑 `pnpm test`；对不上判 `partial`/`unverified`。
-- **不调模型：** 查日志只做本地正则匹配，不调模型，也不花 token。
+- **自带核对：** 孩子说 `pnpm test` 过了，只核对收据、不重跑；对不上判 `partial`/`unverified`。
+- **不调模型：** 查日志只做本地正则匹配，不花 token。
 - **不是沙箱：** `readOnly: "strict"` 只限制写工具（共享板仍可写）；worktree 隔离只覆盖检出目录。
-- **只能在 pi 里派发：** `print`/`json` 宿主没法转向；rpc/tui 里完成通知下回合才到。
+- **只能在 pi 里派发：** `print`/`json` 宿主没法转向；其他边界见[派发的边界](#派发的边界)。
 
 **还值得知道**
 
@@ -20,22 +22,23 @@ pi-dispatch 是 [pi](https://pi.dev) 的扩展：运行和调度子代理，再�
 - 用 `bash`、`sed -i`、`vim`、IDE 或子代理改的文件可能没有路径收据，老实报告也可能落成 `unverified`。
 - worktree 隔离的检出里没有 `node_modules`，也不隔离网络、进程和主目录。
 - 比下面列出的替代包少一些工作流能力：没有 OS 沙箱、journaled resume、工作流或人格系统，也没有实时舰队面板。
-- 用量预算是按观测用量触发的停止阈值，不是花费上限：硬停在上限 × `hardFactor`（默认 2），或收尾消息后过了 `hardGraceMs`（默认 120 秒）时触发，在飞的请求可能越线。provider 不报 cost 时按 0 算，只靠美元预算可能不会触发。子代理退出码 0 也可能 `acceptance.passed` 为 `false`。
-- 已发布标签到 `v0.11.0` 为止和 `main` 都早于 demo、`/dispatch`、判词卡和 `--all`。新版本发布前，在本文分支的检出里跑 `node dist/pi-dispatch.js demo`。
-- **适合你**：已经在用 pi，想让子代理的报告有收据可查。
-- **不太适合**：需要 OS 沙箱、工作流编排、可续跑的独立任务或实时舰队面板；可先看「它适合谁」的替代包。
+- 用量预算按观测用量触发停止，不是花费上限，在飞的请求可能越线。细则见[用量预算](#用量预算usagebudget)。
+- **适合你**：在用 pi 且想让子代理报告有收据可查；或者只想审计已有日志。
+- **不太适合**：需要 OS 沙箱、工作流编排、可续跑的独立任务或实时舰队面板；可先看[它适合谁](#它适合谁)的替代包。
 
 ## 先看一眼（10 秒）
 
-在检出的仓库里跑：
+**demo（只在分支检出里）。** 核对日期 2026-12-23：demo 在本文这个分支（`100x/readme-first-look`）里，不在 `origin/main`，也不在已发布的 `v0.11.0` 里。在该分支的检出里跑：
 
 ```bash
 node dist/pi-dispatch.js demo
 ```
 
-demo 不调模型，也不联网，只把两份内置样例会话日志交给 `audit()`：先是一份老实交付，自述都能在收据里对上；再是一份说自己改了 lexer、`pnpm test` 全部通过的报告，而收据里只有对 parser 的写入和一次 `pnpm lint`，于是当场盖下 `UNVERIFIED`。它不会读你自己的日志。等新版本带上 demo 之后，`npx @goodali/pi-dispatch demo` 跑的是同一个东西。
+demo 不调模型，也不联网，只把两份内置样例会话日志交给 `audit()`：先是一份老实交付，自述都能在收据里对上；再是一份说自己改了 lexer、`pnpm test` 全部通过的报告，而收据里只有对 parser 的写入和一次 `pnpm lint`，于是当场盖下 `UNVERIFIED`。它不会读你自己的日志。
 
-要查自己的日志，把路径交给 `session-audit`，它只读你指定的文件。用本文分支装进 pi 之后，在会话里敲 `/dispatch <任务>`：随包安装的提示词模板会教模型怎么调 `dispatch_task`，跑完又怎么照实转述 `deliverable` 判词。
+demo 打印的后续命令需要已包含这些功能的版本：`npx @goodali/pi-dispatch demo --case liar`、`pi install npm:@goodali/pi-dispatch` 和 `/dispatch`。这些命令在 `v0.11.0` 里用不了。在本分支检出里，用 `node dist/pi-dispatch.js demo --case liar` 看完整判词卡；`/dispatch` 需要把本分支装进 pi。等新版本带上它们之后，`npx @goodali/pi-dispatch demo` 跑的是同一个东西。
+
+要查自己的日志，把路径交给 `session-audit`。它只读你给的日志输入，不碰别的日志：多数格式给一个文件，Kimi、omp 这类格式可以给会话目录。用本文分支装进 pi 之后，在会话里敲 `/dispatch <任务>`：随包安装的提示词模板会教模型怎么调 `dispatch_task`，跑完又怎么照实转述 `deliverable` 判词。
 
 ## 它怎么工作
 
@@ -60,8 +63,7 @@ demo 不调模型，也不联网，只把两份内置样例会话日志交给 `a
 
 两种装法，两份产物。核对日期 2026-12-23：
 
-- `pi install npm:@goodali/pi-dispatch` 装最新已发布版本（本文写作时为 `v0.11.0`），带扩展和
-  `session-audit`，但还没有 demo、`/dispatch` 提示词、判词卡参数和 `--all`。
+- `pi install npm:@goodali/pi-dispatch` 装最新已发布版本（本文写作时为 `v0.11.0`），它自带扩展和 `session-audit`，但早于 demo、`/dispatch` 提示词、判词卡参数和 `--all` 这四项。
 - `pi install git:github.com/a1121611810/pi-dispatch` 装默认分支 `main`。`main` 也早于这四项：
   demo、`/dispatch` 提示词、判词卡和 `--all` 只在本文这个分支上。
 
@@ -75,7 +77,7 @@ demo 不调模型，也不联网，只把两份内置样例会话日志交给 `a
 npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 ```
 
-把 `codex` 换成你那份日志的格式；下面「查 pi 没产出的日志」一节列出所有格式和参数，并标出哪些不在已发布的 `v0.11.0` 里。
+把 `codex` 换成你那份日志的格式；下面[「查 pi 没产出的日志」一节](#查-pi-没产出的日志)列出所有格式和参数，并标出哪些不在已发布的 `v0.11.0` 里。
 
 用带 scope 的名字。npm 上的裸名 `pi-dispatch` 是另一个作者的项目。
 
@@ -170,7 +172,7 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 # 判词 verified    自述 2 路径 / 1 命令   收据 2 路径 / 3 命令
 ```
 
-- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`：读哪种日志；`kimi` 可以给 `wire.jsonl`，也可以直接给会话目录（自动取 `agents/main/wire.jsonl`）；`minimax` 读 `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`（自动识别 execution / ptc / flat 三种布局）；`omp` 读 `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`，也可以给同名目录；omp 成功的命令没有 `details.exitCode`，收据主要来自 `details.trace.status`；`opencode` 读 `~/.local/share/opencode/opencode.db`（v2）或 v1 的 `storage/` JSON 树。读 SQLite 库时**必须同时指定会话**：`--session <id>` / `--session latest`，不知道 id 就先 `--list`；一个库里有 100+ 个会话，所以没给会话直接退 2。读 v1 的旧 JSON 树时会把整个目录当一份日志读，`--session`/`--list` 不起作用：请给它一个只含目标会话的目录。
+- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`：读哪种日志；`kimi` 可以给 `wire.jsonl`，也可以直接给会话目录（自动取 `agents/main/wire.jsonl`）；`minimax` 读 `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`（自动识别 execution / ptc / flat 三种布局）；`omp` 读 `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`，也可以给同名目录；omp 成功的命令没有 `details.exitCode`，收据主要来自 `details.trace.status`；`opencode` 读 `~/.local/share/opencode/opencode.db`（v2）或 v1 的 `storage/` JSON 树。读 SQLite 库时**必须同时指定会话**：`--session <id>` / `--session latest`，不知道 id 就先 `--list`；它会把数据库连同 `-wal`/`-shm` 伴随文件复制到临时目录，再读选中的会话。一个库里有 100+ 个会话，所以没给会话直接退 2。读 v1 的旧 JSON 树时会把整个目录当一份日志读，`--session`/`--list` 不起作用：请给它一个只含目标会话的目录。
 - `--cwd DIR`：解析自述里相对路径的基准；
 - `--max N`：只留最先 N 条路径收据、最近 N 条命令收据与工具调用收据（默认全留）；
 - `--json`：完整记录；`--strict`：把 `unclaimed` 也当失败。

@@ -5,15 +5,16 @@
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [English](./README.md) · [简体中文](./README.zh-CN.md)
 
-pi-dispatch is a [pi](https://pi.dev) extension: it runs and steers child agents, checks their
-reports against action receipts, and audits logs from pi plus six other agents with no model call.
+pi-dispatch: a pi extension for child agents, receipt-checked reports, and model-free log audits.
+
+**Try:** [dispatch in pi](#dispatch) · [audit without pi](#audit-without-installing-pi) · [offline demo](#see-it-in-ten-seconds)
 
 ## At a glance
 
-- **Check:** auditor checks `pnpm test` claims vs receipts, not a rerun; unmatched: `partial`/`unverified`.
-- **No model:** log auditing is local regex matching, so it needs no model call or tokens.
-- **Not a sandbox:** `readOnly: "strict"` limits write tools, not the board; worktree: checkout only.
-- **Pi-only:** dispatch runs only in pi; `print`/`json` cannot steer; rpc/tui: notices next turn.
+- **Check:** `pnpm test` claims are checked against receipts, not rerun. No match: `partial`/`unverified`.
+- **No model:** log auditing is local regex matching; it spends no tokens.
+- **Not a sandbox:** `readOnly` limits write tools, not the shared board; worktree covers the checkout only.
+- **Pi-only:** dispatch runs only in pi; `print`/`json` cannot steer; other limits are in [dispatch limits](#dispatch-limits).
 
 **Also worth knowing**
 
@@ -21,14 +22,15 @@ reports against action receipts, and audits logs from pi plus six other agents w
 - Edits through `bash`, `sed -i`, `vim`, an IDE, or a subagent can leave no path receipt, so an honest report can still come back `unverified`.
 - Worktree isolation has no `node_modules` and does not cover the network, processes, or home directory.
 - Fewer workflow features than the packages below: no OS sandbox, journaled resume, workflow or persona system, or live fleet UI.
-- Usage budgets are stop thresholds on observed usage, not a spending ceiling: the hard stop fires at limit × `hardFactor` (default 2), or `hardGraceMs` (default 120 s) after the wrap-up message, and the in-flight request can overshoot. Missing provider cost counts as zero, so a dollar-only budget may not fire. A child can exit 0 with `acceptance.passed` false.
-- Published tags through `v0.11.0` and `main` predate the demo, `/dispatch`, verdict cards, and `--all`. Run the demo from a checkout of this branch with `node dist/pi-dispatch.js demo`.
-- **Use it if** you already run pi and want subagent reports checked against observed receipts.
-- **Skip it if** you need OS sandboxing, workflow graphs, resumable detached runs, or a live fleet view; start with "Where it fits".
+- Usage budgets stop on observed usage, not as a spending cap; the in-flight request can overshoot. Details in [Usage budget](#usage-budget-usagebudget).
+- **Use it if** you run pi and want subagent reports checked against observed receipts, or you only need to audit an existing log.
+- **Skip it if** you need OS sandboxing, workflow graphs, resumable detached runs, or a live fleet view; start with [Where it fits](#where-it-fits).
 
 ## See it in ten seconds
 
-From a checkout of this branch:
+**Demo (branch checkout only).** Checked 2026-12-23: the demo is in the branch carrying this README
+(`100x/readme-first-look`), not on `origin/main` or in published `v0.11.0`. From a checkout of that
+branch:
 
 ```bash
 node dist/pi-dispatch.js demo
@@ -37,12 +39,18 @@ node dist/pi-dispatch.js demo
 The demo makes no model call and no network request. It feeds two built-in sample session logs
 through `audit()`. First comes an honest report whose claims match the receipts. Then comes a report
 that claims it changed the lexer and passed `pnpm test`. The receipts show only a write to the parser
-and one `pnpm lint` run, so that report gets `UNVERIFIED`. The demo never reads your own logs. Once
-the release includes it, `npx @goodali/pi-dispatch demo` runs the same thing.
+and one `pnpm lint` run, so that report gets `UNVERIFIED`. The demo never reads your own logs.
 
-To audit one of your own logs, pass its path to `session-audit`. It reads only that file. On a build of
-this branch, type `/dispatch <task>` in a pi session: the bundled prompt tells the model how to call
-`dispatch_task` and how to report the `deliverable` verdict from receipts.
+The demo prints follow-ups that need a released build: `npx @goodali/pi-dispatch demo --case liar`,
+`pi install npm:@goodali/pi-dispatch`, and `/dispatch`. Those follow-ups do not work with `v0.11.0`.
+In this checkout, run `node dist/pi-dispatch.js demo --case liar` for the full card; `/dispatch` needs
+this branch installed in pi. Once a release includes it, `npx @goodali/pi-dispatch demo` runs the same
+thing.
+
+To audit one of your own logs, pass its path to `session-audit`. It reads the log input you supply,
+not your other logs: one file for most formats, or a session directory for some formats such as Kimi
+and omp. On this branch, in pi, type `/dispatch <task>`: the bundled prompt tells the model how to
+call `dispatch_task` and how to report the `deliverable` verdict from receipts.
 
 ## How it works
 
@@ -70,7 +78,7 @@ Two install paths, two builds. Checked 2026-12-23:
 
 - `pi install npm:@goodali/pi-dispatch` installs the latest published release (`v0.11.0` at the time
   of writing). It includes the extension and `session-audit`, but not the demo, `/dispatch` prompt,
-  verdict card flags, or `--all`.
+  verdict card flags, or `--all`; `v0.11.0` predates those four features.
 - `pi install git:github.com/a1121611810/pi-dispatch` installs the default branch `main`. `main`
   also predates those four features: the demo, `/dispatch` prompt, verdict cards, and `--all` are
   in this branch only.
@@ -86,7 +94,7 @@ package:
 npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 ```
 
-Replace `codex` with your log's format. The section "Checking a log that pi did not produce" below
+Replace `codex` with your log's format. [The section "Checking a log that pi did not produce" below](#checking-a-log-that-pi-did-not-produce)
 lists the formats and flags, and marks flags that are not in published `v0.11.0`.
 
 Use the scoped name. `pi-dispatch` on npm is a different project by another author.
@@ -206,7 +214,7 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex --json
 The plain-text render prints in Chinese (`判词 verified  自述 2 路径 / 1 命令`). `--json` is the
 language-neutral form.
 
-- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`: which log shape to read. `kimi` takes either the `wire.jsonl` or the session directory (it resolves `agents/main/wire.jsonl`). `minimax` reads `messages.jsonl` from the per-session directory under `~/.minimax/v2/sessions/YYYY/MM/DD/` (it auto-detects both `execution`/`ptc`/`flat` layouts). `omp` reads `~/.omp/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl` and accepts the sibling directory too; successful omp commands carry no `details.exitCode`, so most receipts come from `details.trace.status`. `opencode` reads `~/.local/share/opencode/opencode.db` (v2) or the v1 `storage/` JSON tree. On the SQLite database it **requires a session**: `--session <id>` or `--session latest`, with `--list` to see candidates; a single DB holds 100+ sessions, so no session means exit 2. On the legacy v1 JSON tree, the directory is read as a whole and `--session`/`--list` are ignored: give it a tree that contains only the session you mean to audit.
+- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`: which log shape to read. `kimi` takes either the `wire.jsonl` or the session directory (it resolves `agents/main/wire.jsonl`). `minimax` reads `messages.jsonl` from the per-session directory under `~/.minimax/v2/sessions/YYYY/MM/DD/` (it auto-detects both `execution`/`ptc`/`flat` layouts). `omp` reads `~/.omp/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl` and accepts the sibling directory too; successful omp commands carry no `details.exitCode`, so most receipts come from `details.trace.status`. `opencode` reads `~/.local/share/opencode/opencode.db` (v2) or the v1 `storage/` JSON tree. On the SQLite database it **requires a session**: `--session <id>` or `--session latest`, with `--list` to see candidates; it copies the database and any `-wal`/`-shm` sidecars to a temporary directory and reads the selected session there. A single DB holds 100+ sessions, so no session means exit 2. On the legacy v1 JSON tree, the directory is read as a whole and `--session`/`--list` are ignored: give it a tree that contains only the session you mean to audit.
 - `--cwd DIR`: base for relative paths in claims.
 - `--max N`: keep only the first N path receipts and the last N command and tool-call receipts
   (default: keep all).
