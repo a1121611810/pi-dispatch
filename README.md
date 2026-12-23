@@ -16,28 +16,27 @@ Minimax, omp, and OpenCode with no model call.
 
 - No extra check to configure: the verdict uses receipts the parent already observed.
 - The audit uses no model and no socket: about 100 ms per run on 50 real logs, against about 13 s
-  and 19k tokens to ask a model the same question.
+  and 19k tokens to ask a model.
 - The parent runs `doneWhen` verification commands itself, with no model tokens. A failed check can
   trigger one rework child by default.
 
 **Disadvantages and limits**
 
 - `unverified` means the audit observed no supporting evidence, not that the child lied. Writes through
-  `bash`, `sed -i`, `vim`, an IDE, or a subagent can leave no path receipt. Old logs without the
-  `dispatch:turn` receipt hook cannot be `verified`.
+  `bash`, `sed -i`, `vim`, an IDE, or a subagent can leave no path receipt.
+- Not a sandbox: `readOnly: "strict"` blocks writes, not reads. Worktree isolation covers the working
+  directory only, with no `node_modules`, and not the network, processes, or home.
 - Dispatch is pi-only (Node.js >= 22.22.1, `@earendil-works/pi-coding-agent` >= 1.0.0). `print` and
-  `json` hosts wait for the child and cannot steer it. Completion notices arrive next turn.
-- Not a sandbox: `readOnly: "strict"` blocks writes, not reads. Worktree isolation covers only the
-  working directory, with no `node_modules`, and not the network, processes, or home directory.
+  `json` hosts cannot steer, and completion notices arrive next turn.
 - Fewer workflow features than the packages below: no OS sandbox, journaled resume, workflow or
   persona system, or live fleet UI.
 - Usage budgets are soft: the hard stop is limit × `hardFactor` (default 2), or `hardGraceMs`
-  (default 120 s) after the wrap-up message. A child can exit 0 with `acceptance.passed` set to `false`.
+  (default 120 s) after the wrap-up message. A child can exit 0 with `acceptance.passed` false.
 - Tags through `v0.11.0` predate the demo and `/dispatch`. Run the demo from a checkout with
   `node dist/pi-dispatch.js demo`.
 - **Use it if** you already run pi and want subagent reports checked against observed receipts.
 - **Skip it if** you need OS sandboxing, workflow graphs, resumable detached runs, or a live fleet
-  view; start with one of the packages under "Where it fits".
+  view; start with "Where it fits".
 
 ## See it in ten seconds
 

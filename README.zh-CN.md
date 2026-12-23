@@ -13,18 +13,17 @@ pi-dispatch 是 [pi](https://pi.dev) 的扩展：按可用内存给子代理分�
 
 - 核对不用另配检查命令：判词直接读父方已经观测到的收据。
 - 审计不装扩展、不调模型、不联网，只匹配现有日志。50 份真实日志实测约 100 ms/次；同样问题问模型约 13 秒、1.9 万 token。
-- 父方可以自己跑 `doneWhen` 里的验证命令，不花模型 token；验证失败默认会再派一轮子代理返工。
+- 父方自己跑 `doneWhen` 验证命令，不花模型 token。验证失败默认会再派一轮子代理返工。
 
 **劣势与限制**
 
-- `unverified` 表示没观测到支持证据，不是断定子代理撒谎。用 `bash`、`sed -i`、`vim`、IDE 或子代理改的文件可能没有路径收据，老实交活也会落成 `unverified`；没有 `dispatch:turn` 收据钩子的旧日志不会是 `verified`。
-- 只能在 pi 里派发（Node.js >= 22.22.1，`@earendil-works/pi-coding-agent` >= 1.0.0）。`print`、`json` 宿主里父方要等子代理跑完，没法转向；完成通知下回合才到。
-- 不是沙箱。`readOnly: "strict"` 只挡写，不挡读；worktree 隔离只隔离工作目录，不隔离网络、进程和主目录，检出里也没有 `node_modules`。
+- `unverified` 表示没观测到支持证据，不是断定子代理撒谎。用 `bash`、`sed -i`、`vim`、IDE 或子代理改的文件可能没有路径收据。
+- 不是沙箱。`readOnly: "strict"` 只挡写，不挡读；worktree 隔离只覆盖工作目录，检出里没有 `node_modules`，不隔离网络、进程和主目录。
+- 只能在 pi 里派发（Node.js >= 22.22.1，`@earendil-works/pi-coding-agent` >= 1.0.0）。`print`、`json` 宿主里父方没法转向，完成通知下回合才到。
 - 比下面列出的替代包少一些工作流能力：没有 OS 沙箱、journaled resume、工作流或人格系统，也没有实时舰队面板。
 - 用量预算是软限制：硬停在上限 × `hardFactor`（默认 2），或收尾消息后过了 `hardGraceMs`（默认 120 秒）。子代理退出码 0 也可能 `acceptance.passed` 为 `false`。
-- 现有已发布标签到 `v0.11.0` 为止都早于 demo 和 `/dispatch`；新版本发布前，在检出的仓库里跑 `node dist/pi-dispatch.js demo`。
-
-- **适合你**：已经在用 pi，又想让子代理的报告有收据可查。
+- 已发布标签到 `v0.11.0` 为止都早于 demo 和 `/dispatch`。新版本发布前，在检出的仓库里跑 `node dist/pi-dispatch.js demo`。
+- **适合你**：已经在用 pi，想让子代理的报告有收据可查。
 - **不太适合**：需要 OS 沙箱、工作流编排、可续跑的独立任务或实时舰队面板；可先看「它适合谁」的替代包。
 
 ## 先看一眼（10 秒）
