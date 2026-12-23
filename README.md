@@ -3,8 +3,54 @@
 [![CI](https://github.com/a1121611810/pi-dispatch/actions/workflows/ci.yml/badge.svg)](https://github.com/a1121611810/pi-dispatch/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/@goodali/pi-dispatch)](https://www.npmjs.com/package/@goodali/pi-dispatch)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
-Subagent dispatch for [pi](https://pi.dev) that checks what a child says it did against the receipts
-its own actions left behind.
+[English](./README.md) · [简体中文](./README.zh-CN.md)
+
+pi-dispatch is an extension for [pi](https://pi.dev) that runs child agents and checks their final
+reports against the receipts their own actions left behind. `status` reports how the process ended;
+`deliverable` reports whether the child's claimed files, commands, and tool calls are supported by
+what the parent observed. The same audit engine can also read finished session logs from other
+agents, with no model call.
+
+## At a glance
+
+**What it does**
+
+- **Dispatch:** run child pi agents with seats sized from available memory, a FIFO queue in
+  long-lived hosts when seats run out, and steering or stop for running tasks. Every accepted
+  dispatch goes into a local ledger.
+- **Audit:** check claimed files, commands, and tool calls against recorded receipts. The offline
+  command reads logs from pi, Codex, Claude Code, Kimi, Minimax, omp, and OpenCode.
+
+**Advantages**
+
+- No extra check to configure: the verdict uses receipts the parent already observed.
+- The audit needs no pi install, model call, or network. On 50 real session logs it measured about
+  100 ms per run, against about 13 s and 19k tokens for asking a model the same question.
+- A dispatch can run `doneWhen` verification commands itself without spending model tokens, and
+  rework a failed check once by default.
+
+**Disadvantages and limits**
+
+- `unverified` means no supporting evidence was observed, not that the child lied. Writes through
+  `bash`, `sed -i`, `vim`, an IDE, or a subagent can leave no path receipt, so honest work may come
+  back `unverified`; old logs without the `dispatch:turn` receipt hook cannot be `verified`.
+- Dispatch is pi-only (Node.js >= 22.22.1, `@earendil-works/pi-coding-agent` >= 1.0.0). In `print`
+  and `json` hosts the parent waits for the child to finish and cannot steer it; completion
+  notifications arrive on the next turn.
+- No sandbox. `readOnly: "strict"` blocks writes but still allows reads. Worktree isolation
+  separates only the working directory, not the network, processes, or home directory, and its
+  checkout has no `node_modules`.
+- Fewer workflow features than the alternatives below: no OS sandbox, journaled resume, workflow or
+  persona system, or live fleet UI.
+- Usage budgets are soft limits: the hard stop is at the limit times `hardFactor` (default 2), or
+  `hardGraceMs` (default 120 s) after the wrap-up message. A child can exit 0 and still have
+  `acceptance.passed` set to `false`.
+- Existing tags up to `v0.11.0` predate the demo and `/dispatch`; until the next release, run the
+  demo from a checkout with `node dist/pi-dispatch.js demo`.
+
+Use it if you already run pi and want subagent reports checked against observed receipts. If you
+need OS sandboxing, workflow graphs, resumable detached runs, or a live fleet view, the packages
+under "Where it fits" are a better fit.
 
 ## See it in ten seconds
 

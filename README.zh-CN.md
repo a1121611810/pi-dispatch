@@ -4,7 +4,32 @@
 [![npm](https://img.shields.io/npm/v/@goodali/pi-dispatch)](https://www.npmjs.com/package/@goodali/pi-dispatch)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [English](./README.md) · 简体中文
-给 [pi](https://pi.dev) 做子代理派发，并核对子代理说的话和它自己动作留下的收据。
+
+pi-dispatch 是 [pi](https://pi.dev) 的一个扩展：替你派子代理干活，并把它们的交付报告和自己动作留下的收据对一遍。`status` 只说明进程怎么结束的；`deliverable` 另外说明报告里声称改过的文件、跑过的命令、调过的工具，父方有没有真的观测到。同一套审计引擎也能离线检查别的 agent 留下的会话日志，全程不调模型。
+
+## 一眼看懂
+
+**它做什么**
+
+- **派子代理**：按可用内存分席位，长驻宿主没空位时 FIFO 排队，在跑的任务能转向、能停；每次被接受的派发都写进本地账本。
+- **核报告**：拿文件、命令、工具调用收据去对子代理的自述。离线命令支持 pi、Codex、Claude Code、Kimi、Minimax、omp、OpenCode 的日志。
+
+**优势**
+
+- 核对不用另配检查命令：判词直接读父方已经观测到的收据。
+- 审计不装扩展、不调模型、不联网，就是对现有日志做匹配。50 份真实会话日志实测每次约 100 ms；同样的问题问模型要约 13 秒、1.9 万 token。
+- 派发可以让父方自己跑 `doneWhen` 里的验证命令（不花模型 token），默认失败后自动返工一轮。
+
+**劣势与限制**
+
+- `unverified` 表示没观测到支持证据，不是断定子代理撒谎。用 `bash`、`sed -i`、`vim`、IDE 或子代理改的文件可能没有路径收据，老实交活也会落成 `unverified`；没有 `dispatch:turn` 收据钩子的旧日志不会是 `verified`。
+- 只能在 pi 里派发（Node.js >= 22.22.1，`@earendil-works/pi-coding-agent` >= 1.0.0）。`print` 和 `json` 宿主里父方要等子代理跑完，没法中途转向；完成通知下一个回合才到。
+- 不是沙箱。`readOnly: "strict"` 只挡写，不挡读；worktree 隔离只隔离工作目录，不隔离网络、进程和主目录，检出里也没有 `node_modules`。
+- 比下面列出的替代包少一些工作流能力：没有 OS 沙箱、journaled resume、工作流或人格系统，也没有实时舰队面板。
+- 用量预算是软限制：硬停在上限 × `hardFactor`（默认 2），或收尾消息后过了 `hardGraceMs`（默认 120 秒）。子代理退出码 0 也可能 `acceptance.passed` 为 `false`。
+- 现有已发布标签到 `v0.11.0` 为止都早于 demo 和 `/dispatch`；新版本发布前，在检出的仓库里跑 `node dist/pi-dispatch.js demo`。
+
+已经用 pi、又想让子代理的报告有收据可查，它适合你。需要 OS 沙箱、工作流编排、可续跑的独立任务或实时面板，就去看「它适合谁」里列出的包。
 
 ## 先看一眼（10 秒）
 
