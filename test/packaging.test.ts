@@ -155,14 +155,10 @@ test("打包：README 安装段不拿早于 /dispatch 的旧标签当钉版本�
     const text = readFileSync(new URL(file, root), "utf8");
     assert.equal(text.includes("v0.10.0"), false, `${file} 还留着 v0.10.0 旧标签示例`);
     assert.equal(text.includes("@0.10.0"), false, `${file} 还留着 @0.10.0 旧标签示例`);
-    assert.match(
-      text,
-      /v0\.11\.0[^\n]*predate|v0\.11\.0[^\n]*早于/s,
-      `${file} 说明已有标签早于新功能`,
-    );
+    assert.match(text, /@v0\.12\.0|@0\.12\.0/, `${file} 钉版本示例指向包含 /dispatch 的版本`);
   }
 });
-test("打包：README 说明 0.11.0 发布前用本地 dist 跑 demo", () => {
+test("打包：README 给出检出运行 demo 的本地命令", () => {
   for (const file of ["README.md", "README.zh-CN.md"]) {
     const text = readFileSync(new URL(file, root), "utf8");
     assert.match(
@@ -170,7 +166,7 @@ test("打包：README 说明 0.11.0 发布前用本地 dist 跑 demo", () => {
       /```bash\nnode dist\/pi-dispatch\.js demo\n```/,
       `${file} 给出检出代码时的本地 demo 命令`,
     );
-    assert.match(text, /v0\.11\.0/, `${file} 明说现有 v0.11.0 标签早于本次改动`);
+    assert.match(text, /npx @goodali\/pi-dispatch demo/, `${file} 也给出已发布包的 demo 命令`);
   }
 });
 

@@ -28,17 +28,23 @@ pi-dispatch：pi 扩展，用于派发和调度子代理、用收据核对报告
 
 ## 先看一眼（10 秒）
 
-**demo（只在分支检出里）。** 核对日期 2026-12-23：demo 在本文这个分支（`100x/readme-first-look`）里，不在 `origin/main`，也不在已发布的 `v0.11.0` 里。在该分支的检出里跑：
+在检出里直接跑（不用安装）：
 
 ```bash
 node dist/pi-dispatch.js demo
 ```
 
+或者从已发布的包跑同一个 demo：
+
+```bash
+npx @goodali/pi-dispatch demo
+```
+
 demo 不调模型，也不联网，只把两份内置样例会话日志交给 `audit()`：先是一份老实交付，自述都能在收据里对上；再是一份说自己改了 lexer、`pnpm test` 全部通过的报告，而收据里只有对 parser 的写入和一次 `pnpm lint`，于是当场盖下 `UNVERIFIED`。它不会读你自己的日志。
 
-demo 打印三个后续命令。其中两个需要本分支：`npx @goodali/pi-dispatch demo --case liar` 和 `/dispatch` 在已发布的 `v0.11.0` 里用不了。在本分支检出里，用 `node dist/pi-dispatch.js demo --case liar` 看完整判词卡；`/dispatch` 需要把本分支装进 pi。第三个 `pi install npm:@goodali/pi-dispatch` 能用，但它装的是 `v0.11.0`，其中没有 demo 和 `/dispatch`（见[安装](#安装)）。等新版本带上它们之后，`npx @goodali/pi-dispatch demo` 跑的是同一个东西。
+demo 打印三个后续命令：`npx @goodali/pi-dispatch demo --case liar` 看谎报样张的完整判词卡；把包装进 pi 之后可以用 `/dispatch`（见[安装](#安装)）；第三个 `pi install npm:@goodali/pi-dispatch` 装的是 `v0.12.0`，已经包含 demo、`/dispatch` 和判词卡。
 
-要查自己的日志，把路径交给 `session-audit`。它只读你给的日志输入，不碰别的日志：多数格式给一个文件，Kimi、omp 这类格式可以给会话目录。用本文分支装进 pi 之后，在会话里敲 `/dispatch <任务>`：随包安装的提示词模板会教模型怎么调 `dispatch_task`，跑完又怎么照实转述 `deliverable` 判词。
+要查自己的日志，把路径交给 `session-audit`。它只读你给的日志输入，不碰别的日志：多数格式给一个文件，Kimi、omp 这类格式可以给会话目录。在装好包的 pi 里敲 `/dispatch <任务>`：随包安装的提示词模板会教模型怎么调 `dispatch_task`，跑完又怎么照实转述 `deliverable` 判词。
 
 ## 它怎么工作
 
@@ -63,11 +69,10 @@ demo 打印三个后续命令。其中两个需要本分支：`npx @goodali/pi-d
 
 两种装法，两份产物。核对日期 2026-12-23：
 
-- `pi install npm:@goodali/pi-dispatch` 装最新已发布版本（本文写作时为 `v0.11.0`），它自带扩展和 `session-audit`，但早于 demo、`/dispatch` 提示词、判词卡参数和 `--all` 这四项。
-- `pi install git:github.com/a1121611810/pi-dispatch` 装默认分支 `main`。`main` 也早于这四项：
-  demo、`/dispatch` 提示词、判词卡和 `--all` 只在本文这个分支上。
+- `pi install npm:@goodali/pi-dispatch` 装最新已发布版本（本文写作时为 `v0.12.0`），自带扩展、`session-audit`、demo、`/dispatch` 提示词、判词卡参数和 `--all`。
+- `pi install git:github.com/a1121611810/pi-dispatch` 装默认分支 `main`，功能与上面相同。
 
-要钉版本，等新版本包含你要的命令之后再钉。
+要钉版本：git 装法在末尾加 `@v0.12.0`，npm 装法加 `@0.12.0`。
 
 ### 不装 pi 也能查日志
 
@@ -77,12 +82,12 @@ demo 打印三个后续命令。其中两个需要本分支：`npx @goodali/pi-d
 npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 ```
 
-把 `codex` 换成你那份日志的格式；下面[「查 pi 没产出的日志」一节](#查-pi-没产出的日志)列出所有格式和参数，并标出哪些不在已发布的 `v0.11.0` 里。
+把 `codex` 换成你那份日志的格式；下面[「查 pi 没产出的日志」一节](#查-pi-没产出的日志)列出所有格式和参数。
 
 用带 scope 的名字。npm 上的裸名 `pi-dispatch` 是另一个作者的项目。
 
 pi 找不到扩展入口时不报错，只是静默跳过。装完用一条只读任务确认它确实加载了（这条自检要在 pi 里
-配好模型；上面的 demo 不需要模型）：在这个分支装的 pi 里敲 `/dispatch 列出 README.md 的前三个标题`。
+配好模型；上面的 demo 不需要模型）：在 pi 里敲 `/dispatch 列出 README.md 的前三个标题`。
 回复里有 `taskId` 就说明派发成功，答案正文来自 `dispatch_read`；父方的 `deliverable` 判词另外汇报。
 只读任务没有改文件，判词是 `unclaimed` 属于正常。
 
@@ -176,8 +181,8 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 - `--cwd DIR`：解析自述里相对路径的基准；
 - `--max N`：只留最先 N 条路径收据、最近 N 条命令收据与工具调用收据（默认全留）；
 - `--json`：完整记录；`--strict`：把 `unclaimed` 也当失败。
-- `--card` / `--plain`：终端里默认画判词卡（`╭─ 判词 UNVERIFIED …` 带 ✓/✗ 与对不上明细），管道或重定向默认还是原来的纯文本；`--card` 强制画卡，`--plain` 强制旧格式。`--color` / `--no-color` 控制 ANSI 颜色（默认 TTY 且未设 `NO_COLOR` 时开），`--theme dark|light` 换深浅配色，`--width 48..100` 指定卡的排版宽度，`--all` 让判词卡列出全部自述与收据（默认各 8 行；`--json` 格式不变）。**只在检出里可用：** 这些判词卡参数和 `--all` 在本文分支的构建里，不在已发布的 `v0.11.0` 里。退出码与判词不变。
-- `pi-dispatch demo [--case both|liar|honest] [--theme dark|light] [--width N] [--json]`：默认把两份内置样例的判词由真实 `audit()` 现场算成一屏对比；`--case liar` / `--case honest` 打印该样张的完整判词卡；`--json` 把两份审计结果原样输出给脚本/CI。**只在检出里可用：** 不在已发布的 `v0.11.0` 或 `main` 里。
+- `--card` / `--plain`：终端里默认画判词卡（`╭─ 判词 UNVERIFIED …` 带 ✓/✗ 与对不上明细），管道或重定向默认还是原来的纯文本；`--card` 强制画卡，`--plain` 强制旧格式。`--color` / `--no-color` 控制 ANSI 颜色（默认 TTY 且未设 `NO_COLOR` 时开），`--theme dark|light` 换深浅配色，`--width 48..100` 指定卡的排版宽度，`--all` 让判词卡列出全部自述与收据（默认各 8 行；`--json` 格式不变）。退出码与判词不变。
+- `pi-dispatch demo [--case both|liar|honest] [--color|--no-color] [--theme dark|light] [--width 48..100] [--json]`：默认把两份内置样例的判词由真实 `audit()` 现场算成一屏对比；`--case liar` / `--case honest` 打印该样张的完整判词卡；`--json` 把两份审计结果原样输出给脚本/CI。
 
 `pi-session` 读 pi 自己的主会话 transcript（`~/.pi/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`）：`message` 条目给正文，本扩展每回合在 `turn_end` 追加的 `dispatch:turn` custom 条目给实际观测到的收据（`paths`、`commands`，有真实退出码才写 `exitCode`）和当回合的并发计数。回放早于这个钩子的历史会话拿不到任何收据：旧会话可以是 `unclaimed` 或 `unverified`，不会是 `verified`。
 

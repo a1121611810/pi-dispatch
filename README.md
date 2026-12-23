@@ -28,12 +28,16 @@ pi-dispatch: a pi extension for child agents, receipt-checked reports, and model
 
 ## See it in ten seconds
 
-**Demo (branch checkout only).** Checked 2026-12-23: the demo is in the branch carrying this README
-(`100x/readme-first-look`), not on `origin/main` or in published `v0.11.0`. From a checkout of that
-branch:
+From a checkout, run the demo without installing:
 
 ```bash
 node dist/pi-dispatch.js demo
+```
+
+Or run the same demo from the published package:
+
+```bash
+npx @goodali/pi-dispatch demo
 ```
 
 The demo makes no model call and no network request. It feeds two built-in sample session logs
@@ -41,17 +45,15 @@ through `audit()`. First comes an honest report whose claims match the receipts.
 that claims it changed the lexer and passed `pnpm test`. The receipts show only a write to the parser
 and one `pnpm lint` run, so that report gets `UNVERIFIED`. The demo never reads your own logs.
 
-The demo prints three follow-ups. Two need this branch: `npx @goodali/pi-dispatch demo --case liar`
-and `/dispatch` do not work with published `v0.11.0`. In this checkout, run
-`node dist/pi-dispatch.js demo --case liar` for the full card; `/dispatch` needs this branch
-installed in pi. The third, `pi install npm:@goodali/pi-dispatch`, works, but it installs `v0.11.0`,
-which has neither demo nor `/dispatch` (see [Install](#install)). Once a release includes them,
-`npx @goodali/pi-dispatch demo` runs the same thing.
+The demo prints three follow-ups. `npx @goodali/pi-dispatch demo --case liar` shows the lying sample's
+full card. `/dispatch` works once the package is installed in pi (see [Install](#install)). The third,
+`pi install npm:@goodali/pi-dispatch`, installs `v0.12.0`, which includes the demo, `/dispatch`, and
+the verdict card.
 
 To audit one of your own logs, pass its path to `session-audit`. It reads the log input you supply,
 not your other logs: one file for most formats, or a session directory for some formats such as Kimi
-and omp. On this branch, in pi, type `/dispatch <task>`: the bundled prompt tells the model how to
-call `dispatch_task` and how to report the `deliverable` verdict from receipts.
+and omp. In pi, type `/dispatch <task>`: the bundled prompt tells the model how to call
+`dispatch_task` and how to report the `deliverable` verdict from receipts.
 
 ## How it works
 
@@ -77,14 +79,13 @@ Audit (after the fact, anywhere)
 
 Two install paths, two builds. Checked 2026-12-23:
 
-- `pi install npm:@goodali/pi-dispatch` installs the latest published release (`v0.11.0` at the time
-  of writing). It includes the extension and `session-audit`, but not the demo, `/dispatch` prompt,
-  verdict card flags, or `--all`; `v0.11.0` predates those four features.
-- `pi install git:github.com/a1121611810/pi-dispatch` installs the default branch `main`. `main`
-  also predates those four features: the demo, `/dispatch` prompt, verdict cards, and `--all` are
-  in this branch only.
+- `pi install npm:@goodali/pi-dispatch` installs the latest published release (`v0.12.0` at the time
+  of writing). It includes the extension, `session-audit`, the demo, the `/dispatch` prompt, the
+  verdict card flags, and `--all`.
+- `pi install git:github.com/a1121611810/pi-dispatch` installs the default branch `main`, which has
+  the same features.
 
-Pin to a tag only once a release includes the commands you need.
+Pin to a tag: append `@v0.12.0` to the git form or `@0.12.0` to the npm form.
 
 ### Audit without installing pi
 
@@ -96,13 +97,13 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 ```
 
 Replace `codex` with your log's format. [The section "Checking a log that pi did not produce" below](#checking-a-log-that-pi-did-not-produce)
-lists the formats and flags, and marks flags that are not in published `v0.11.0`.
+lists all formats and flags.
 
 Use the scoped name. `pi-dispatch` on npm is a different project by another author.
 
 pi skips an extension whose entry point is missing without reporting it. Confirm the extension
 loaded with a read-only task (the live check needs a model in pi, and the demo above needs none).
-On this branch, in pi, type `/dispatch list the first three headings in README.md`. A `taskId` in the
+In pi, type `/dispatch list the first three headings in README.md`. A `taskId` in the
 reply confirms dispatch, and the headings come from `dispatch_read`. The parent reports the
 `deliverable` verdict separately. `unclaimed` is normal for read-only work because no file changed.
 
@@ -226,12 +227,11 @@ language-neutral form.
   the card, `--plain` forces the old format. `--color` / `--no-color` control ANSI color (on by
   default on a TTY unless `NO_COLOR` is set), `--theme dark|light` picks the palette, `--width
   48..100` sets the card width, and `--all` lists all claims and receipts on the card (default 8
-  each; `--json` is unchanged). **Checkout only:** these card flags and `--all` are in this
-  branch's build, not in published `v0.11.0`. Exit codes and verdicts do not change.
-- `pi-dispatch demo [--case both|liar|honest] [--theme dark|light] [--width N] [--json]`: a
-  one-screen comparison computed live by real `audit()` from two built-in sample logs; `--case liar`
-  or `--case honest` prints that sample's full verdict card; `--json` prints the two audit results as
-  JSON for scripts and CI. **Checkout only:** not in published `v0.11.0` or `main`.
+  each; `--json` is unchanged). Exit codes and verdicts do not change.
+- `pi-dispatch demo [--case both|liar|honest] [--color|--no-color] [--theme dark|light] [--width
+  48..100] [--json]`: a one-screen comparison computed live by real `audit()` from two built-in
+  sample logs; `--case liar` or `--case honest` prints that sample's full verdict card; `--json`
+  prints the two audit results as JSON for scripts and CI.
 
 `pi-session` reads pi's own main-session transcript (`~/.pi/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl`). The `message` entries supply the prose. The `dispatch:turn` custom entries this extension appends once per turn supply the receipts it actually observed (`paths`, `commands` with the real `exitCode` when one existed) plus that turn's parallelism counters. Replaying a transcript written before that hook finds no receipts at all. An old session can come out `unclaimed` or `unverified`, never `verified`.
 

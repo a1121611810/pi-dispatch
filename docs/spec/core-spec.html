@@ -3883,6 +3883,70 @@
         <code>CHANGELOG.md</code>，0.7.0 之前的记录只在中文文件里。指针不写进 0.7.0
         正文，跳版本升级的用户就永远看不到旧记录。
       </p>
+
+      <h2><span class="n">21</span>首屏 demo 与收据判词卡</h2>
+
+      <p>
+        0.12.0 先让用户不装
+        pi、不配模型就能看到一次真判词，再把同一套判词在终端里画成能截图的对账单。
+        两条路都只做呈现，判词仍出自 <code>audit()</code>。
+      </p>
+
+      <div class="card">
+        <ul>
+          <li>
+            <b>demo</b>：<code>pi-dispatch</code> 门面 CLI 目前只有一个子命令
+            <code>demo</code>（也是默认），
+            入口是 <code>src/bin/pi-dispatch.ts</code>，渲染在
+            <code>src/bin/demo.ts</code>。两份样张是
+            代码里拼出的 Claude Code 形状会话日志（老实交付 / 谎报改了 lexer 且测试通过），经真实的
+            <code>normalizeClaude</code> 与 <code>audit()</code> 现场算判词，不写死
+            verdict，不调模型，
+            不开网络，也不读用户文件。默认一屏对比两份判词章，<code>--case both|liar|honest</code>
+            选样张， <code>--json</code> 直接输出两份审计结果；成功退 0，用法错误退 2。
+          </li>
+          <li>
+            <b>判词卡</b>：<code>src/bin/verdict-card.ts</code> 只读
+            <code>AuditResult</code> 画卡，不复制
+            判定规则。终端（<code>stdout.isTTY</code>）默认画卡，管道或重定向仍走原来的纯文本；<code
+              >--card</code
+            >
+            与 <code>--plain</code> 可强制切换，<code>--color</code>/<code>--no-color</code>、
+            <code>--theme dark|light</code>、<code>--width 48..100</code>、<code>--all</code>
+            控制外观与展开； <code>--json</code> 的记录结构不变。逐条勾叉来自不可枚举的
+            <code>claimMatches</code>，不进旧 JSON； pi
+            原生结构化自述会把命令声称强度一起交给卡片，免得「声称跑过」与「声称跑通」混成一行。
+          </li>
+          <li>
+            <b>窄终端与转义</b>：显示宽度按 CJK 全宽 2 列算；窄于 48
+            列时去掉外框并折行，横幅整句保留，
+            命令只在空格处断行，行内代码按字符硬断。日志文字里的换行与控制字节转成可见转义，防止日志伪造
+            卡片行或终端控制序列。
+          </li>
+          <li>
+            <b>对不上的原因</b>：命令收据 exit 非 0 就说 exit
+            码；复合收据里跑过但结果不可单独归因就说
+            「无法单独核对」；收据被截断且留存的收据里找不到才说「留存收据里没有」。工具自述（黑板类）拿
+            工具调用收据核对，动词用「调了」而不是「跑了」。
+          </li>
+          <li>
+            <b><code>/dispatch</code> 提示词</b>：<code>prompts/dispatch.md</code> 随
+            <code>files</code> 与 <code>pi.prompts</code> 打包安装。它要求模型先调
+            <code>dispatch_task</code> 记下 <code>taskId</code>，
+            按被拒、同步返回、异步在跑三种返回分支处理，终态后只查一次
+            <code>dispatch_list</code>，先报答案
+            正文再报 <code>deliverable</code> 与 <code>acceptance</code>。只读调查不自动推断父方
+            <code>verify</code>，除非用户明确授权父方跑这些命令。
+          </li>
+          <li>
+            <b>审计修正</b>：整组完成词（<code>全部通过</code> /
+            <code>both passed</code>）绑到同句点名的每条命令，
+            不再只绑最后一条，避免跑挂的命令被另一条通过掩盖；Claude 日志里
+            <code>is_error</code> 的写入/编辑
+            调用不产路径收据，失败编辑不能兑现「改了文件」。
+          </li>
+        </ul>
+      </div>
     </div>
 
     <script>

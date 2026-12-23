@@ -8010,13 +8010,13 @@ const CASES: Breakpoint[] = [
     why: "长参数被强行折开 ⇒ 粘回 shell 时包名变成两个参数，安装命令跑不起来",
   },
   {
-    feature: "README 说明 0.11.0 未发布前用本地 dist 跑 demo",
+    feature: "README 给出检出运行 demo 的本地命令",
     file: "README.zh-CN.md",
     from: "```bash\nnode dist/pi-dispatch.js demo\n```",
     to: "```bash\nnpx @goodali/pi-dispatch demo\n```",
     test: "test/packaging.test.ts",
-    red: "打包：README 说明 0.11.0 发布前用本地 dist 跑 demo",
-    why: "README 把 npx 写成现在就能跑 ⇒ 用户在当前分支照做却装到旧版，不知道可以先跑本地 dist",
+    red: "打包：README 给出检出运行 demo 的本地命令",
+    why: "README 删掉本地 dist demo 命令 ⇒ 没装包的检出没法先跑 demo 看判词",
   },
   {
     feature: "Claude 日志：失败的编辑不算写盘收据",
@@ -8084,7 +8084,7 @@ const CASES: Breakpoint[] = [
   {
     feature: "README 安装段不拿早于 /dispatch 的旧标签当钉版本示例",
     file: "README.md",
-    from: "Pin to a tag only once a release includes the commands you need.",
+    from: "Pin to a tag: append `@v0.12.0` to the git form or `@0.12.0` to the npm form.",
     to: "Pin to a tag: append `@v0.10.0` to the git form or `@0.10.0` to the npm form.",
     test: "test/packaging.test.ts",
     red: "打包：README 安装段不拿早于 /dispatch 的旧标签当钉版本示例",
