@@ -17,23 +17,23 @@ Minimax, omp, and OpenCode with no model call.
 - No extra check to configure: the verdict uses receipts the parent already observed.
 - The audit uses no model and no socket: about 100 ms per run on 50 real logs, against about 13 s
   and 19k tokens to ask a model the same question.
-- The parent runs `doneWhen` verification commands itself, with no model tokens; a failed check can
+- The parent runs `doneWhen` verification commands itself, with no model tokens. A failed check can
   trigger one rework child by default.
 
 **Disadvantages and limits**
 
-- `unverified` means no supporting evidence was observed, not that the child lied. Writes through
-  `bash`, `sed -i`, `vim`, an IDE, or a subagent can leave no path receipt; old logs without the
+- `unverified` means the audit observed no supporting evidence, not that the child lied. Writes through
+  `bash`, `sed -i`, `vim`, an IDE, or a subagent can leave no path receipt. Old logs without the
   `dispatch:turn` receipt hook cannot be `verified`.
 - Dispatch is pi-only (Node.js >= 22.22.1, `@earendil-works/pi-coding-agent` >= 1.0.0). `print` and
-  `json` hosts wait for the child and cannot steer it; completion notices arrive next turn.
+  `json` hosts wait for the child and cannot steer it. Completion notices arrive next turn.
 - Not a sandbox: `readOnly: "strict"` blocks writes, not reads. Worktree isolation covers only the
   working directory, with no `node_modules`, and not the network, processes, or home directory.
 - Fewer workflow features than the packages below: no OS sandbox, journaled resume, workflow or
   persona system, or live fleet UI.
 - Usage budgets are soft: the hard stop is limit × `hardFactor` (default 2), or `hardGraceMs`
   (default 120 s) after the wrap-up message. A child can exit 0 with `acceptance.passed` set to `false`.
-- Tags through `v0.11.0` predate the demo and `/dispatch`; run the demo from a checkout with
+- Tags through `v0.11.0` predate the demo and `/dispatch`. Run the demo from a checkout with
   `node dist/pi-dispatch.js demo`.
 - **Use it if** you already run pi and want subagent reports checked against observed receipts.
 - **Skip it if** you need OS sandboxing, workflow graphs, resumable detached runs, or a live fleet
@@ -47,13 +47,13 @@ From a checkout of this branch:
 node dist/pi-dispatch.js demo
 ```
 
-The demo makes no model call and no network request: it feeds two built-in sample session logs
+The demo makes no model call and no network request. It feeds two built-in sample session logs
 through `audit()`. First comes an honest report whose claims match the receipts. Then comes a report
-that claims it changed the lexer and passed `pnpm test` while the receipts show only a write to the
-parser and one `pnpm lint` run, so that report gets `UNVERIFIED`. It never reads your own logs. Once
+that claims it changed the lexer and passed `pnpm test`. The receipts show only a write to the parser
+and one `pnpm lint` run, so that report gets `UNVERIFIED`. The demo never reads your own logs. Once
 the release includes it, `npx @goodali/pi-dispatch demo` runs the same thing.
 
-To audit one of your own logs, pass its path to `session-audit`; it reads only that file. After
+To audit one of your own logs, pass its path to `session-audit`. It reads only that file. After
 `pi install`, type `/dispatch <task>` in a pi session: the bundled prompt tells the model how to
 call `dispatch_task` and how to report the `deliverable` verdict from receipts.
 
@@ -97,7 +97,7 @@ If you only want to check existing logs, skip the extension. The CLI runs straig
 npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 ```
 
-Replace `codex` with your log's format; the section "Checking a log that pi did not produce" below
+Replace `codex` with your log's format. The section "Checking a log that pi did not produce" below
 lists the formats and flags.
 
 The git form tracks `main`. Published tags through `v0.11.0` predate `/dispatch` and the demo.
@@ -106,12 +106,11 @@ before the next release, and pin to a tag only once it includes them.
 
 Use the scoped name. `pi-dispatch` on npm is a different project by another author.
 
-pi does not report an extension whose entry point is missing; it skips it silently. Confirm the
-extension actually loaded with a read-only task (a model must be configured in pi for this live
-check; the demo above needs none): in pi, type `/dispatch list the first three headings in README.md`.
-A `taskId` in the reply confirms dispatch, and the headings come from `dispatch_read`; the parent's
-`deliverable` verdict is reported separately. `unclaimed` is normal for read-only work because no
-file changed.
+pi skips an extension whose entry point is missing without reporting it. Confirm the extension
+loaded with a read-only task (the live check needs a model in pi, and the demo above needs none).
+In pi, type `/dispatch list the first three headings in README.md`. A `taskId` in the reply confirms
+dispatch, and the headings come from `dispatch_read`. The parent reports the `deliverable` verdict
+separately. `unclaimed` is normal for read-only work because no file changed.
 
 Or use a one-shot host directly:
 
@@ -126,12 +125,12 @@ appears in the tool list. A missing entry point is the failure this check is loo
 
 - Node.js >= 22.22.1
 - `@earendil-works/pi-coding-agent` >= 1.0.0 (peer)
-- Host modes: `rpc` and `tui` dispatch asynchronously and notify on completion; `print` and `json`
+- Host modes: `rpc` and `tui` dispatch asynchronously and notify on completion. `print` and `json`
   wait for the terminal state, because a one-shot host process exits before a background child
   could deliver anything.
 
 Update notes in pi's panel follow your terminal locale. Set `PI_DISPATCH_LANG=zh` or
-`PI_DISPATCH_LANG=en` before starting pi to choose explicitly; `zh-CN` and `en-US` work too.
+`PI_DISPATCH_LANG=en` before starting pi to choose explicitly. `zh-CN` and `en-US` work too.
 Without a named locale, English is used.
 
 ## Dispatch
@@ -141,18 +140,18 @@ Each seat is 512 MiB or 2% of total, whichever is larger. In a long-lived host, 
 order when the seats run out. A one-shot host cannot free a seat, so it returns
 `machine is too tight` instead of waiting.
 
-**Watch.** A child with no activity and no tool call in flight counts as stalled and is shut down.
-The threshold is 5 minutes by default; it is configurable, and 0 turns it off.
+**Watch.** The engine shuts down a child that has no activity and no tool call in flight. The
+threshold is 5 minutes by default. You can configure it, and 0 turns it off.
 
 **Stop.** `dispatch_stop` removes a queued task, or sends SIGTERM then SIGKILL to a running one.
 Stopping one child leaves the others running.
 
 **Steer.** `dispatch_steer` writes into a mailbox the child reads at its next turn boundary. In-flight
-tool calls are not interrupted. Up to 4096 characters per message, 16 messages per task.
+tool calls keep running. Up to 4096 characters per message, 16 messages per task.
 
 **Keep a ledger.** Every accepted dispatch writes a record under `~/.pi/dispatch/<project bucket>/`,
-with atomic writes, compressed archives, and restore on restart. A dispatch rejected before it is
-assigned an id (whether by a gate or by the one-shot capacity check) leaves no record.
+with atomic writes, compressed archives, and restore on restart. A dispatch rejected before it gets
+an id (whether by a gate or by the one-shot capacity check) leaves no record.
 
 ## Learn
 
@@ -162,7 +161,7 @@ leads the next child's user message.
 
 `playbook refresh` (or the `dispatch_playbook` tool with `action: "refresh"`) reads the project's
 dispatch records, aggregates them by model × category × deliverable, and rewrites the stats
-entries of `~/.pi/dispatch/<project bucket>/playbook.md`. Entries written by hand in the
+entries of `~/.pi/dispatch/<project bucket>/playbook.md`. Hand-written entries in the
 `## manual` section survive a refresh. The file is strict markdown: every entry carries its
 evidence task ids, and `playbook check` reports format errors with line numbers. `playbook prune`
 re-caps a hand-edited file without re-distilling.
@@ -170,10 +169,10 @@ re-caps a hand-edited file without re-distilling.
 When `playbook.md` exists and is not empty, its text goes at the start of the child's user message
 inside a `<pi-dispatch-playbook>` block. These are clues with evidence, not commands. The block is
 byte-identical across dispatches until the file changes, so the child's prompt prefix stays cacheable.
-The injected selection is capped (20 entries / 2000 characters by default, set in the `playbook`
-section of the config file; whole entries, manual entries first).
+By default the engine caps the injected selection at 20 entries and 2000 characters (set in the
+`playbook` section of the config file). It keeps whole entries and puts manual entries first.
 Pass `playbook: false` to `dispatch_task` to opt a single dispatch out. Tag a dispatch with
-`category` (for example `refactor`) and the stats bucket by it; the engine does no heuristic
+`category` (for example `refactor`) and the stats bucket by it. The engine does no heuristic
 classification.
 
 ## Audit
@@ -196,10 +195,10 @@ ends with two values that are computed separately:
 
 `unverified` also covers a body with no report, a report older than the last steer, a vacuous
 self-assessment, and a truncated receipt that still leaves a claim unmatched. It means **no observed
-evidence**, not proof of lying. A file changed through `bash` or
-`sed -i` cannot appear as a path receipt (the command itself can), and a path written as `..` has to
-be resolved against the working directory before it can be matched, so an honest child can be marked
-`unverified`. The record states what was observed; it does not conclude that the child lied.
+evidence**, not proof of lying. A file changed through `bash` or `sed -i` cannot appear as a path
+receipt (the command itself can). The matcher resolves a `..` path against the working directory
+before matching it, so an honest child can be marked `unverified`. The record states what the audit
+observed. It does not conclude that the child lied.
 
 The exact matching rules (suffix matching for paths, per-segment trust for compound commands) are in
 [`docs/spec/core-spec.html`](./docs/spec/core-spec.html). Inside pi the receipt window keeps the
@@ -217,14 +216,15 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex --json
 #  "receipts":{...},"mismatch":{"paths":[],"commands":[]},"truncated":false,"notes":[]}
 ```
 
-The plain-text render prints in Chinese (`判词 verified  自述 2 路径 / 1 命令`); `--json` is the
+The plain-text render prints in Chinese (`判词 verified  自述 2 路径 / 1 命令`). `--json` is the
 language-neutral form.
 
 - `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`: which log shape to read. `kimi` takes either the `wire.jsonl` or the session directory (it resolves `agents/main/wire.jsonl`). `minimax` reads `messages.jsonl` from the per-session directory under `~/.minimax/v2/sessions/YYYY/MM/DD/` (it auto-detects both `execution`/`ptc`/`flat` layouts). `omp` reads `~/.omp/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl` and accepts the sibling directory too; successful omp commands carry no `details.exitCode`, so most receipts come from `details.trace.status`. `opencode` reads `~/.local/share/opencode/opencode.db` (v2) or the v1 `storage/` JSON tree; it **requires a session**: `--session <id>` or `--session latest`, with `--list` to see candidates. A single DB holds 100+ sessions, so picking one by default would be a silent mis-audit; no session means exit 2.
 - `--cwd DIR`: base for relative paths in claims.
 - `--max N`: keep only the first N path receipts and the last N command and tool-call receipts
   (default: keep all).
-- `--json`: the full record; `--strict`: treat `unclaimed` as a failure.
+- `--json`: the full record.
+- `--strict`: treat `unclaimed` as a failure.
 - `--card` / `--plain`: a terminal draws a verdict card by default (verdict banner, ✓/✗ claim
   rows, mismatch list); piped or redirected output stays the original plain text. `--card` forces
   the card, `--plain` forces the old format. `--color` / `--no-color` control ANSI color (on by
@@ -235,14 +235,14 @@ language-neutral form.
   or `--case honest` prints that sample's full verdict card; `--json` prints the two audit results as
   JSON for scripts and CI.
 
-`pi-session` reads pi's own main-session transcript (`~/.pi/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl`): the `message` entries supply the prose, and the `dispatch:turn` custom entries this extension appends once per turn supply the receipts it actually observed (`paths`, `commands` with the real `exitCode` when one existed) plus that turn's parallelism counters. Replaying a transcript written before that hook finds no receipts at all; an old session can come out `unclaimed` or `unverified`, never `verified`.
+`pi-session` reads pi's own main-session transcript (`~/.pi/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl`). The `message` entries supply the prose. The `dispatch:turn` custom entries this extension appends once per turn supply the receipts it actually observed (`paths`, `commands` with the real `exitCode` when one existed) plus that turn's parallelism counters. Replaying a transcript written before that hook finds no receipts at all. An old session can come out `unclaimed` or `unverified`, never `verified`.
 
-Exit codes: `0` for `verified`; `0` also for `unclaimed` when nothing was touched: no path or
-tool-call receipts and receipts not truncated (a read-only command receipt alone still exits 0);
+Exit codes: `0` for `verified`. `0` also for `unclaimed` when nothing was touched: no path or
+tool-call receipts, and receipts not truncated (a read-only command receipt alone still exits 0).
 `1` for the rest, including `unclaimed` after files were touched, tool calls were made, or receipts
-were truncated (and any `unclaimed` under `--strict`); `2` when the log cannot be parsed.
+were truncated (and any `unclaimed` under `--strict`). `2` when the log cannot be parsed.
 
-It runs no model and opens no socket; it does regex matching over the log you already have. On 50 real
+It runs no model and opens no socket. It does regex matching over the log you already have. On 50 real
 session logs that measured ~100 ms per run (CPU only), against ~13 s and ~19k tokens for asking a model
 the same question.
 
@@ -251,20 +251,20 @@ Notes ride along with the verdict: `self-reported failure`, `no auditable claim`
 completion claim is not backed by the log.
 
 Known blind spots: a path receipt only comes from a write tool or a shell redirect (`>`, `>>`, `tee`).
-If you edit files through `vim`, an IDE, or a subagent, no receipt exists; the report can be honest and
-still come back `unverified`. This limitation is documented here.
+If you edit files through `vim`, an IDE, or a subagent, no receipt exists. The report can be honest and
+still come back `unverified`.
 
 Kimi has two more known limits: only the main agent is read (subagent `agents/agent-*` reads and
 writes do not count as main-chain receipts), and wire 1.0 or sessions with only
 `context.append_message` are unsupported (exit 2, with a message naming the case).
 
 Minimax blind spots (beyond the generic ones above): the PTC layout carries no exit-code field on its
-bash sub-calls, so the audit reconstructs it from the output text. A `completed` sub-call whose output
-is present and shows no failure signal is recorded as exit 0. A sub-call produces **no** receipt only
+bash sub-calls, so the audit reconstructs it from the output text. The audit records a `completed` sub-call as exit 0 when its output
+is present and shows no failure signal. A sub-call produces **no** receipt only
 when the output was swapped out (context compaction, truncation), the failure marker cannot be attributed
-to it, or the command was blocked/cancelled before running. Same for timed-out or cancelled bash
-commands in the flat layout also get no exit code and no receipt. In those cases the record says "no evidence
-observed"; it does **not** say the child lied. The CLI prints how many PTC commands had no verifiable
+to it, or the command was blocked/cancelled before running. Timed-out or cancelled bash commands in
+the flat layout also get no exit code and no receipt. In those cases the record says "no evidence
+observed". It does **not** say the child lied. The CLI prints how many PTC commands had no verifiable
 exit code, so "not checked" stays distinguishable from "not delivered".
 
 ```ts
@@ -303,10 +303,10 @@ Two defaults separate this package from the alternatives:
 
 The packages above also check work, either by running a command you configure or by asking other
 models to vote. pi-dispatch reads the `edit`, `write`, and command receipts the parent already
-observed, so there is nothing to configure. It is a different mechanism, not a stronger one.
+observed, so there is nothing to configure. It uses a different mechanism, not a stronger one.
 
 Those packages are ahead on OS sandboxing, journaled resume, workflow and persona systems, and a
-live UI; use one of them if you need those features.
+live UI. Use one of them if you need those features.
 
 _Package descriptions were checked against upstream documentation on 2026-12-20. Upstreams move
 quickly; verify before relying on any claim here._
@@ -328,7 +328,7 @@ Optional `dispatch_task` parameters include `why`, `readOnly` (`strict` or `leni
 `category`, `playbook`, `dependsOn`, `doneWhen`, and `usageBudget`.
 
 `thinkingLevel` sets the child's thinking depth. When omitted, the engine picks the lowest
-thinking level the child model supports (for example `low` on deepseek-flash); if the model is not
+thinking level the child model supports (for example `low` on deepseek-flash). If the model is not
 in the catalog, no level is forced and the session default applies. An explicit `thinkingLevel`
 is still validated against the catalog and only downgraded, never upgraded.
 
@@ -398,10 +398,10 @@ the parent or a child should never do it by accident. Values are JSON (`300000`,
   field, exits 0 or 1.
 
 `version` cannot be set. A write loads the other scope, validates the whole merged result before
-touching the file, writes `<file>.tmp` then renames it into place, and reads the file back to confirm
-the field. If the target exists it is first copied to `<file>.bak` (overwrites an older `.bak`);
-to recover, copy `<file>.bak` back over `<file>`. Bad values and unknown fields are rejected before
-any write.
+touching the file, writes `<file>.tmp`, renames it into place, and reads the file back to confirm
+the field. If the target exists, the CLI first copies it to `<file>.bak` (overwriting an older
+`.bak`). To recover, copy `<file>.bak` back over `<file>`. Bad values and unknown fields are rejected
+before any write.
 
 `usageBudget` has no default: leave it out of config and there is no budget. Only a field explicitly
 written in config (or passed to `dispatch_task`) creates one.
@@ -413,22 +413,22 @@ belongs. It is the part of the brief no machine can judge.
 
 **One paragraph by default.** Write what the parent wants answered: why it is done this way, what
 was given up, and why that choice. Split it into lines only when every line is a separate question or
-judgement; the child then answers line by line, in the same order, in the report's `why` section.
+judgement. The child then answers line by line, in the same order, in the report's `why` section.
 
 **Left out** means no reason was given. Nothing was dropped; there was no reason to carry.
 
 **Coverage.** A `why` of more than one line is counted: `whyCoverage` records how many questions
 were asked, how many were answered, and the numbers of the unanswered ones. A single-line `why`
 gets no coverage field, since one question has no "which one was missed". The record, the terminal
-notification, `dispatch_list`, and the offline session audit all show it, and the same text always
-gets the same verdict online and offline.
+notification, `dispatch_list`, and the offline session audit all show it. Online and offline audit
+always give the same text the same verdict.
 
 **Two reminders at acceptance time.** Both only remind; neither rejects a dispatch:
 `whyDupCriteria` when a criterion is written in `why` as well as in the acceptance criteria, and
 `whyUnverifiedCommands` when a command written in inline code or in a fenced block inside `why` is
 not registered as a `verify` command.
 
-**Where each thing belongs.** `why` holds only what a machine cannot judge; machine-checkable
+**Where each thing belongs.** `why` holds only what a machine cannot judge. Machine-checkable
 criteria belong in the acceptance criteria, and a rule a script can enforce belongs in the
 repository's own checks.
 
@@ -448,8 +448,8 @@ command that verifies it.
 ```
 
 The criteria go into the child's user message as a `<pi-dispatch-done-when>` block, so the child
-knows which command to run. When the child comes back, each `verify` command is checked against the
-**real command receipts** (the exit codes the parent observed); the child's own summary is never
+knows which command to run. When the child comes back, the parent checks each `verify` command against the
+**real command receipts** (the exit codes the parent observed). The child's own summary is never
 evidence. The terminal notification then reports, per criterion: the command passed
 (`hit`), ran and failed (`failed`), was never run (`missing`), or cannot be judged because the
 receipts were truncated (`unknown`). A criterion without a `verify` command is reported as
@@ -461,30 +461,30 @@ about a missed criterion is still the parent's call.
 **Parent verification and automatic rework.** Separately from the receipt check, if the child finishes
 successfully and at least one `doneWhen` entry has a `verify` command, the parent engine itself runs those
 commands (in a shell, no model tokens spent) in the task's own working directory (the worktree for isolated
-dispatches, otherwise the project root), recording each exit code and the tail of its output (at most 2,000
-characters). The result is stored as `acceptance` (`{ passed, rounds, checks }`) on the record and in the
-terminal notification and `dispatch_list`, and the notification says whether parent verification passed.
+dispatches, otherwise the project root). It records each exit code and the tail of its output (at most 2,000
+characters). The result lands as `acceptance` (`{ passed, rounds, checks }`) on the record and in the
+terminal notification and `dispatch_list`. The notification says whether parent verification passed.
 
 If any `verify` command fails (non-zero exit code, timeout, or cannot be started), the engine starts another
-child for the same task, in the same worktree and with the same `doneWhen`, with a
-`<pi-dispatch-acceptance-feedback>` block in its user message naming the failed commands, their exit codes,
-and their output tails. The number of rework rounds is capped by `acceptance.maxRounds` (default 1;
+child for the same task, in the same worktree and with the same `doneWhen`. Its user message carries a
+`<pi-dispatch-acceptance-feedback>` block naming the failed commands, their exit codes, and their output
+tails. The number of rework rounds is capped by `acceptance.maxRounds` (default 1;
 `0` runs verification without reworking, allowed range 0–3). When every command passes, `acceptance.passed`
 is `true` and the original terminal semantics are unchanged (`status` is `succeeded`, `doneWhenChecks` kept).
 When the rounds run out and checks still fail, `acceptance.passed` is `false` and the task stops at its terminal
-state (a child that exited 0 keeps `status` `succeeded`; acceptance is a separate fact, not a status override).
+state. A child that exited 0 keeps `status` `succeeded`: acceptance is a separate fact, not a status override.
 Criteria without `verify`, tasks without `doneWhen`, and failed children never trigger verification or rework.
 
 ## Child code tools (`ast_edit`) and the write gate
 
 **Write gate (on by default for children).** In child processes (`depth > 0`) with `writeGate.enabled`, the
 extension hooks pi's `tool_call` and `tool_result` events. For `edit` and `write`, it records the target
-file's content before the call and, after a successful result, parses the file back with ast-grep for its
-extension: if the tree has syntax `ERROR` nodes, it rolls the file back (deleting it if it did not exist before)
+file's content before the call. After a successful result, it parses the file back with ast-grep for its
+extension. If the tree has syntax `ERROR` nodes, it rolls the file back (deleting it if it did not exist before)
 and replaces the tool result with an `isError` message asking the child to re-read and retry. For `bash`, it
 takes a snapshot of code files in the working directory before the call (supported source extensions only;
 hidden directories plus `node_modules` and `dist` are skipped; at most 512 KiB per file and 2,000 files;
-over-limit files are skipped and the snapshot records `truncated`), then rescans after a successful result and checks
+over-limit files are skipped and the snapshot records `truncated`). After a successful result it rescans and checks
 only new or changed code files. Syntax-broken files are rolled back to their snapshot content (newly created
 ones are deleted) and the result becomes an error asking the child to use `edit`. Unchanged files are not
 parsed, deleted files are not restored (deletion is not a syntax error), and unsupported extensions such as
@@ -510,14 +510,14 @@ fail to parse afterwards (`parse-error`) are rejected before anything is written
 `replaced`. The rewrites work on JavaScript/TypeScript/TSX and other languages `@ast-grep/napi` supports by extension.
 
 **TUI in-flight rework counter.** In `tui` mode, a task that is currently reworking shows a compact `返工第N轮`
-(round N) hint on its in-flight widget line (`reworkRounds` on the record); first-run tasks, queued tasks, and
-terminal tasks show no hint, and once terminal it shows up as `acceptance.rounds` instead.
+(round N) hint on its in-flight widget line (`reworkRounds` on the record). First-run tasks, queued tasks, and
+terminal tasks show no hint. Once terminal, it shows up as `acceptance.rounds` instead.
 
 ## Usage budget (`usageBudget`)
 
 `usageBudget` is a soft ceiling on what one dispatch may cost. Give at least one of `maxUsd`
 (cumulative cost in dollars) or `maxTokens` (cumulative tokens processed: input + output +
-cacheRead + cacheWrite, cache hits included). Each ceiling must be a positive finite number; a
+cacheRead + cacheWrite, cache hits included). Each ceiling must be a positive finite number. A
 budget with neither is rejected. `maxUsd` is the recommended one.
 
 **Soft gate first.** When the observed usage reaches the ceiling, the child gets one wrap-up
@@ -530,12 +530,12 @@ delivery. The stop is SIGTERM then SIGKILL, `status` stays `canceled`, and whate
 is still handed over.
 
 The budget is judged on the usage the parent observed, never on what the child reports. Usage is
-only known after a request completes, so the round that crossed the line was already paid for:
-the real ceiling is the limit times `hardFactor`. `hardFactor: 1` puts the hard gate on the
+only known after a request completes, so the round that crossed the line was already paid for.
+The real ceiling is the limit times `hardFactor`. `hardFactor: 1` puts the hard gate on the
 ceiling itself and leaves no wrap-up chance.
 
 Two edges: the budget is pinned when the dispatch is accepted, so changing it while the task waits
-in the queue changes nothing; and a dispatch whose report channel is `none` is still judged
+in the queue changes nothing. A dispatch whose report channel is `none` is still judged
 against it.
 
 ## Dependencies (`dependsOn`)
@@ -543,7 +543,7 @@ against it.
 `dependsOn` takes task ids. The dispatch waits for them.
 
 **Rejected at acceptance** when an id is unknown: no record is written and no seat is taken.
-Declare real data or file dependencies only; independent work should be dispatched in parallel.
+Declare real data or file dependencies only. Independent work should be dispatched in parallel.
 
 **Queued** while a dependency is still running. A blocked task does not hold up the tasks behind
 it: independent ones still start.
@@ -560,8 +560,8 @@ Both are off by default. With both off, records, argv, the child's tool list, an
 layout are unchanged from a plain dispatch.
 
 **`isolation: "worktree"`** puts the child in a separate git worktree with a clean checkout. Three
-costs: the checkout has no `node_modules`, so running tests means installing dependencies; the
-child must commit its own work, because the parent does not commit for it; and merging is the
+costs: the checkout has no `node_modules`, so running tests means installing dependencies. The
+child must commit its own work, because the parent does not commit for it. Merging is the
 parent's job: review, then `git merge --ff-only pi-dispatch/<taskId>`, then remove the worktree
 and delete the branch. Outside a git repository the check refuses the dispatch, leaving no record.
 **Isolation is not a sandbox**: it isolates the working directory, not the network, the process
@@ -580,7 +580,7 @@ the board is just noise.
   message enters the child's context after the current tool batch finishes. `sent` only means the
   message reached the mailbox. Delivery is a separate receipt state: `queued`, `delivered`, `seen`,
   `undelivered`.
-- **A steer written after the child's last `turn_end` is never delivered.** The child is done; it
+- **A steer written after the child's last `turn_end` is never delivered.** The child is done. It
   will not be replayed. The parent sees `undelivered` and must dispatch again.
 - **A report can predate the last steer.** If the tool-channel report is older than the last
   delivered steer, the record is marked stale and loses its short-window eligibility.
@@ -590,7 +590,7 @@ the board is just noise.
   delivered on the _next_ turn, so a child finishing at the end of turn N is seen at turn N+1.
 - **A synchronous wait can be long.** In `print` and `json` the parent's tool call stays open for the
   child's whole run. `timeoutMs` and the stall check bound it.
-- **Zero seats returns immediately.** Under memory pressure `seatCap` is 0; no child in this process
+- **Zero seats returns immediately.** Under memory pressure `seatCap` is 0. No child in this process
   can finish and free a seat, so the dispatch returns "machine is too tight" rather than hanging.
 - **`readOnly: "strict"` is not a sandbox.** It blocks writes, not reads.
 

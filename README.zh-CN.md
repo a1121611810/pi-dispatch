@@ -5,7 +5,7 @@
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [English](./README.md) · 简体中文
 
-pi-dispatch 是 [pi](https://pi.dev) 的扩展：按可用内存给子代理分席位、没空位时排队、在跑的任务能转向能停，再拿子代理动作留下的收据核对它的交付报告。同一套审计引擎还能不调模型地检查 pi、Codex、Claude Code、Kimi、Minimax、omp、OpenCode 的会话日志。
+pi-dispatch 是 [pi](https://pi.dev) 的扩展：按可用内存给子代理分席位、没空位时排队、在跑的任务能转向能停，再拿子代理动作留下的收据核对它的交付报告。同一套审计引擎不调模型，也能检查 pi、Codex、Claude Code、Kimi、Minimax、omp、OpenCode 的会话日志。
 
 ## 一眼看懂
 
@@ -37,7 +37,7 @@ node dist/pi-dispatch.js demo
 
 demo 不调模型，也不联网，只把两份内置样例会话日志交给 `audit()`：先是一份老实交付，自述都能在收据里对上；再是一份说自己改了 lexer、`pnpm test` 全部通过的报告，而收据里只有对 parser 的写入和一次 `pnpm lint`，于是当场盖下 `UNVERIFIED`。它不会读你自己的日志。等新版本带上 demo 之后，`npx @goodali/pi-dispatch demo` 跑的是同一个东西。
 
-要查自己的日志，把路径交给 `session-audit`，它只读你指定的文件。装进 pi 之后，在会话里敲 `/dispatch <任务>`：随包安装的提示词模板会把怎么调 `dispatch_task`、跑完怎么照实转述 `deliverable` 判词讲给模型。
+要查自己的日志，把路径交给 `session-audit`，它只读你指定的文件。装进 pi 之后，在会话里敲 `/dispatch <任务>`：随包安装的提示词模板会教模型怎么调 `dispatch_task`，跑完又怎么照实转述 `deliverable` 判词。
 
 ## 它怎么工作
 
@@ -60,7 +60,7 @@ demo 不调模型，也不联网，只把两份内置样例会话日志交给 `a
 
 ## 安装
 
-两种装法装到的是同一份产物：
+两种装法得到同一份产物：
 
 ```bash
 pi install npm:@goodali/pi-dispatch
@@ -84,8 +84,8 @@ git 装法跟 `main` 走。现有已发布标签（到 `v0.11.0` 为止）早于
 
 用带 scope 的名字。npm 上的裸名 `pi-dispatch` 是另一个作者的项目。
 
-pi 找不到扩展入口时不报错，只是静默跳过。装完用一条只读任务确认它确实加载了（这条实测要 pi 里配好
-模型；上面那个 demo 不需要模型）：在 pi 里敲 `/dispatch 列出 README.md 的前三个标题`。
+pi 找不到扩展入口时不报错，只是静默跳过。装完用一条只读任务确认它确实加载了（这条自检要在 pi 里
+配好模型；上面的 demo 不需要模型）：在 pi 里敲 `/dispatch 列出 README.md 的前三个标题`。
 回复里有 `taskId` 就说明派发成功，答案正文来自 `dispatch_read`；父方的 `deliverable` 判词另外汇报。
 只读任务没有改文件，判词是 `unclaimed` 属于正常。
 
@@ -95,8 +95,8 @@ pi 找不到扩展入口时不报错，只是静默跳过。装完用一条只�
 pi -p "派一个任务，把它的 taskId 给我"
 ```
 
-回得出 `taskId` 就是装对了。没有的话，先看工具表里有没有 `dispatch_task`；入口没加载就是这条
-自检要找的失败。
+回得出 `taskId` 就是装对了。没有的话，先看工具表里有没有 `dispatch_task`；入口没加载，正是这条
+自检要抓的情况。
 
 ## 环境要求
 
@@ -114,13 +114,13 @@ pi 更新面板里的版本说明按终端语言显示。启动 pi 前设 `PI_DI
 大的那个。长驻宿主里席位用完就按 FIFO 等；一次性宿主腾不出席位，直接返回
 `machine is too tight`，不挂着等。
 
-**盯住。** 子代理没有任何活动、并且没有在飞的工具调用，判定为卡住，收掉。阈值默认 5 分钟，
+**盯住。** 子代理没有任何活动、也没有在飞的工具调用，就算卡住，引擎会收掉它。阈值默认 5 分钟，
 可配，0 是关掉。
 
 **能停。** `dispatch_stop` 把排队中的抽掉，对在跑的先 SIGTERM 再 SIGKILL。停一个不影响别的。
 
 **转向。** `dispatch_steer` 往信箱里写一条，孩子在下一个回合边界读到后调整方向。在飞的工具
-调用不会被打断。单条最多 4096 字符，一个任务最多 16 条。
+调用照常跑完。单条最多 4096 字符，一个任务最多 16 条。
 
 **留痕。** 每次被接受的派发在 `~/.pi/dispatch/<项目桶>/` 落一条记录，原子写、压缩归档、重启
 恢复。被闸挡下、或被一次性宿主容量检查退回的派发，在拿到编号之前就返回了，不留记录。
@@ -137,9 +137,9 @@ pi 更新面板里的版本说明按终端语言显示。启动 pi 前设 `PI_DI
 
 `playbook.md` 存在且非空时，它的文本会放在下一轮子代理 user message 开头，包在
 `<pi-dispatch-playbook>` 块里。里面是带判词依据的线索，不是命令。文件不变，块逐字节不变，
-孩子的前缀缓存接得上。注入有条数与字符上限（默认 20 条 / 2000 字符，配置文件里的 `playbook`
-段可改；整条截断不腰斩，手动条目优先）。`dispatch_task` 传 `playbook: false` 可以按单关闭；
-传 `category`（比如「重构」）给这一单标注类别，统计按它分桶；引擎不做启发式归类。
+孩子的前缀缓存接得上。注入有条数与字符上限（默认 20 条 / 2000 字符，可在配置文件的 `playbook`
+段修改）。只保留整条，不截半条，手动条目优先。`dispatch_task` 传 `playbook: false` 可以只对
+这一单关闭。传 `category`（比如「重构」）给这一单标注类别，统计按它分桶。引擎不做启发式归类。
 
 ## 查
 
@@ -157,10 +157,10 @@ pi 更新面板里的版本说明按终端语言显示。启动 pi 前设 `PI_DI
 | `unverified`  | 有自述，但收据不支持。                                                       |
 | `absent`      | 没有报告、正文空、没有改动。退出码 0 但什么都没干的子代理落在这里。          |
 
-`unverified` 还包括：有正文没报告、报告早于最后一次转向、自评空转、收据被截断且仍有自述对不上。
+`unverified` 还包括：有正文没报告、报告早于最后一次转向、自评内容空泛、收据被截断且仍有自述对不上。
 它的意思是**没有观测到证据**，不是断定它在撒谎。用 `bash` 或 `sed -i` 改的文件
-进不了路径收据（命令本身能进），写成 `..` 的路径要先按工作目录解析才能匹配，所以一个老实的
-子代理也可能被标成 `unverified`。记录只陈述观测到什么，不是判定它撒谎。
+进不了路径收据（命令本身能进）。写成 `..` 的路径，审计要先按工作目录解析才能匹配，所以一个老实的
+子代理也可能被标成 `unverified`。记录只陈述观测到什么，不判定它撒谎。
 
 精确的匹配规则（路径后缀匹配、复合命令按段判定）写在
 [`docs/spec/core-spec.html`](./docs/spec/core-spec.html)。在 pi 内部，收据窗口留最先 20 条路径收据、
@@ -192,15 +192,15 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 同样的问题丢给模型是约 13 秒、1.9 万 token。
 
 判词会带 note：`self-reported failure`、`no auditable claim`、`report predates last steer`，
-另外还有三条中文理由，说明报告里的完成说法没被日志兑现时发生了什么。
+另外还有三条中文理由，说明报告里的完成说法在日志里找不到依据时发生了什么。
 
 已知盲区：路径收据只来自写盘工具或 shell 重定向（`>`、`>>`、`tee`）。用 `vim`、IDE 或子代理改的文件
-没有收据；报告再诚实也会落在 `unverified`。这条限制写在这里。
+没有收据；报告再诚实也会落在 `unverified`。
 
 kimi 另有两处已知盲区：**只读主代理**（子代理 `agents/agent-*` 的读写不算主链收据），以及
 **wire 1.0 与只有 `context.append_message` 的会话不支持**（退 `2` 并在文案里点名）。
 
-minimax 的 PTC 布局不在子调用上带退出码字段，审计从输出文本反推：`completed` 且输出在场、没有失败信号的子调用记退出码 0。只有三种情况不产收据：输出被换掉（上下文压缩 / 截断）、失败 marker 归属不到这条、命令压根没跑起来（被拦下或取消）。flat 布局里超时（`reason!=exited`）/取消的命令同样没有结构化码，也不产收据。这些都是**没有观测到证据**，不是判定它在撒谎；CLI 会把「无可核对退出码」的 PTC 命令条数打进 notes，让「没核对」和「没兑现」分得开。
+minimax 的 PTC 布局不在子调用上带退出码字段，审计从输出文本反推：`completed` 且输出在场、没有失败信号的子调用记退出码 0。只有三种情况不产收据：输出被换掉（上下文压缩 / 截断）、失败 marker 归属不到这条、命令根本没跑起来（被拦下或取消）。flat 布局里超时（`reason!=exited`）或取消的命令同样没有结构化码，也不产收据。这些都属于**没有观测到证据**，不是判定它在撒谎。CLI 会把「无可核对退出码」的 PTC 命令条数写进 notes，让「没核对」和「没兑现」分得开。
 
 ```ts
 import { audit } from "@goodali/pi-dispatch/audit";
@@ -222,17 +222,17 @@ pi 自带 `examples/extensions/subagent`，是一份可以拷走改的参考实�
 - [`@quintinshaw/pi-dynamic-workflows`](https://github.com/QuintinShaw/pi-dynamic-workflows)：JavaScript 扇出，每个子代理可选模型、带 worktree 隔离与 journaled resume。
 - [`pi-better-subagents`](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-subagents)：独立进程跑着，可选的 OS 沙箱（macOS 与 Linux；Linux 需要 Bubblewrap），日志留存、会话可续。
 
-这个包和它们有两个默认值的区别：
+这个包和它们的区别在两个默认值：
 
 |                  | pi-dispatch                     | 一个写死的并发上限       |
 | ---------------- | ------------------------------- | ------------------------ |
-| 什么时候等       | 席位按可用内存算，扣掉 10% 预留 | 你写下的那个数字         |
+| 子代理什么时候等 | 席位按可用内存算，扣掉 10% 预留 | 你写下的那个数字         |
 | 一次派发回来什么 | 退出码**加上**拿收据核过的判词  | 退出码加上孩子自己的总结 |
 
 上面这些包也核对交付，方式是跑一条你配置的命令，或者让其他模型投票。pi-dispatch 读的是父方已经观测到的
 `edit`、`write` 和命令收据，所以不用另配。这是另一种机制，不代表检查更强。
 
-它们领先的地方是 OS 沙箱、journaled resume、工作流与人格系统、实时界面；需要这些就用它们。
+它们在 OS 沙箱、journaled resume、工作流与人格系统、实时界面上更全。需要这些就用它们。
 
 _包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前自己再确认一遍。_
 
@@ -287,11 +287,11 @@ _包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前�
 ```
 
 每个字段都可省。`engine`、`playbook`、`read`、`astEdit`、`writeGate`、`acceptance` 几段有代码默认
-（`astEdit.enabled` 默认 false，`writeGate.enabled` 默认 true，`acceptance.maxRounds` 默认 1）；`defaults` 段没有
-代码默认，里面的值只是示例：派发时字段写了才用，父方自己给的参数仍然优先。未知字段与越界的值一律拒绝：坏配置
-直接 fail-closed（不回退默认、不进引擎），但工具照常注册。硬上限写在代码里：`playbook.maxEntries` ≤ 200、
-`playbook.maxChars` ≤ 20000、`read.maxChars` ≤ 1000000、`read.contextLines` ≤ 1000、`astEdit.maxFiles` ≤ 10000、
-`astEdit.maxCharsPerFile` ≤ 2000000，且 `acceptance.maxRounds` 范围是 0..3。
+（`astEdit.enabled` 默认 false，`writeGate.enabled` 默认 true，`acceptance.maxRounds` 默认 1）。`defaults` 段没有
+代码默认，里面的值只是示例：派发时字段写了才用，父方自己给的参数仍然优先。未知字段与越界的值一律拒绝：
+坏配置直接 fail-closed（不回退默认、不进引擎），但工具照常注册。硬上限写在代码里：
+`playbook.maxEntries` ≤ 200、`playbook.maxChars` ≤ 20000、`read.maxChars` ≤ 1000000、`read.contextLines` ≤ 1000、
+`astEdit.maxFiles` ≤ 10000、`astEdit.maxCharsPerFile` ≤ 2000000，且 `acceptance.maxRounds` 范围是 0..3。
 
 - `astEdit`（`enabled`、`maxFiles` 默认 1000、`maxCharsPerFile` 默认 200000）控制孩子侧的 `ast_edit` 工具。
   默认关：只有 `astEdit.enabled` 为 true 时孩子才装 `ast_edit`。
@@ -324,8 +324,8 @@ _包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前�
 **不给**表示本来就没有理由，不存在「漏掉理由」这回事。
 
 **覆盖。** 多行的 `why` 会计数：`whyCoverage` 记问题数、回答数、未答的是第几条。单行的 `why` 没有覆盖
-字段，因为一个问题不存在「漏的是哪一条」。记录、终态通知、`dispatch_list`、离线会话审计都看得到它；同一段
-文字，在线（引擎定终态）与离线（会话审计）两边必得同一个结论。
+字段，因为一个问题不存在「漏的是哪一条」。记录、终态通知、`dispatch_list`、离线会话审计都看得到它。
+同一段文字，在线（引擎定终态）与离线（会话审计）两边必得同一个结论。
 
 **受理时两条提醒。** 两条都只提醒、不拒单：`whyDupCriteria`（同一条判据既在 `why` 又在验收标准里）、
 `whyUnverifiedCommands`（`why` 里行内代码或围栏块中的命令没登记成 `verify`）。
@@ -358,9 +358,9 @@ _包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前�
 项目根）逐条真跑这些命令，记下退出码与输出尾（最多 2,000 字符）。结果写成记录上的 `acceptance`
 （`{ passed, rounds, checks }`），随终态通知回报，也能在 `dispatch_list` 里查到；通知里会写明父方验收过没过。
 
-任一 `verify` 命令失败（退出码非 0、超时或起不来）时，引擎会自动起一个孩子重干同一单：同一个 taskId、同一个
+任一 `verify` 命令失败（退出码非 0、超时或起不来）时，引擎会自动起一个孩子重干同一单：同一个
 worktree、同一份 `doneWhen`，user message 里带 `<pi-dispatch-acceptance-feedback>` 失败反馈块（哪条命令失败、
-退出码/超时、输出尾）。返工轮数由 `acceptance.maxRounds` 限制（默认 1；`0` 表示只验收不返工，范围 0–3）。全绿时
+退出码或超时、输出尾）。返工轮数由 `acceptance.maxRounds` 限制（默认 1；`0` 表示只验收不返工，范围 0–3）。全绿时
 `acceptance.passed` 为 `true`，原终态语义不变（`status` 仍是 `succeeded`，`doneWhenChecks` 保留）。返工轮数用完
 仍有失败时，记下 `acceptance.passed` 为 `false` 并停在终态（退出码为 0 的孩子 `status` 仍是 `succeeded`；验收结论
 是单独的事实，不覆盖状态）。不带 `verify` 的判据、没有 `doneWhen` 的单、失败的孩子都不会触发验收或返工。
@@ -373,7 +373,7 @@ worktree、同一份 `doneWhen`，user message 里带 `<pi-dispatch-acceptance-f
 重试。`bash`：调用前对工作目录做一次代码文件快照（只收支持的源码扩展名；跳过隐藏目录、`node_modules` 与 `dist`；
 单文件最多 512 KiB、最多 2,000 个文件；超出的跳过并在快照里记 `truncated`），成功返回后重扫对比，只检查新增或内容
 变化的代码文件；出语法错误的恢复到快照内容（新建的删掉），并把结果改成 `isError` 提示改用 `edit`。没变化的文件不
-parse、被删除的文件不恢复（删除不是语法错误）、`.md` 与 `.json` 这类不支持的扩展名跳过。`ast_edit` 自带写后 parse 验红。
+parse、被删除的文件不恢复（删除不是语法错误）、`.md` 与 `.json` 这类不支持的扩展名跳过。`ast_edit` 自带写后解析检查。
 
 **`ast_edit`（默认关）。** 设 `astEdit.enabled: true` 后孩子得到基于 ast-grep 的 `ast_edit` AST 结构化重写工具。它是两阶段的：
 
@@ -387,19 +387,19 @@ parse、被删除的文件不恢复（删除不是语法错误）、`.md` 与 `.
    `{ ok, phase: "applied", resolve, writtenCount, replaced }`。
 
 重叠编辑区间（`ambiguous`）、编译失败的 pattern（`pattern-invalid`）、重写后解析失败（`parse-error`）都会在写盘
-前拒绝。identity 改写也计入 `replaced`。按扩展名支持 `@ast-grep/napi` 认的语言（JS / TS / TSX 等）。
+前拒绝。原样不改的 identity 改写也计入 `replaced`。按扩展名支持 `@ast-grep/napi` 认的语言（JS / TS / TSX 等）。
 
-**TUI 在飞返工计数。** `tui` 模式下，正在返工的任务在在飞面板行尾带简短的 `返工第N轮` 提示（记录上的
-`reworkRounds`）；首轮、排队和已结束的任务都不显示这个提示，结束后在 `acceptance.rounds` 里看结果。
+**TUI 返工计数。** `tui` 模式下，正在返工的任务会在进行中的面板行上带一个简短的 `返工第N轮` 提示（记录上的
+`reworkRounds`）。首轮、排队和已结束的任务都不显示这个提示，结束后在 `acceptance.rounds` 里看结果。
 
 ## 用量预算（`usageBudget`）
 
 `usageBudget` 是这一单用量的软上限。至少给 `maxUsd`（累计成本，美元）或 `maxTokens`（累计处理过的
-token：input + output + cacheRead + cacheWrite，含缓存命中）里的一项；每个上限都必须是正的有限数，两个
-都不给就是没设预算（拒单）。默认推荐 `maxUsd`。
+token：input + output + cacheRead + cacheWrite，含缓存命中）里的一项。每个上限都必须是正的有限数，
+两个都不给会被拒单。推荐用 `maxUsd`。
 
 **软门先行。** 观测到的用量到上限时，先走转向通道给孩子一条收尾指令：停止扩展工作，用现有结果收尾。
-在飞的工具调用不会被打断。
+在飞的工具调用照常跑完。
 
 **硬门兜底。** 用量到上限 × `hardFactor`（默认 2），或软门后过了 `hardGraceMs`（默认 120000 毫秒）
 还没交付，就收掉它：先 SIGTERM 再 SIGKILL，`status` 仍是 `canceled`，已经拿到的正文照交。
