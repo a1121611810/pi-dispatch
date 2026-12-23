@@ -5,21 +5,20 @@
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [English](./README.md) · 简体中文
 
-pi-dispatch 是 [pi](https://pi.dev) 的扩展：按可用内存给子代理分席位、没空位时排队、在跑的任务能转向能停，再拿子代理动作留下的收据核对它的交付报告。同一套审计引擎不调模型，也能检查 pi、Codex、Claude Code、Kimi、Minimax、omp、OpenCode 的会话日志。
+pi-dispatch 是 [pi](https://pi.dev) 的扩展：运行和调度子代理，再用动作留下的收据核对它的交付报告；不调模型也能审计 pi、Codex、Claude Code、Kimi、Minimax、omp、OpenCode 的日志。
 
 ## 一眼看懂
 
-**优势**
+- **不用另配：** `pnpm test` 只核对记录，不重跑；查不到记录就是 `unverified`，不等于撒谎。
+- **不调模型：** 50 份真实日志约 100 ms/次；同样问题问模型约 13 秒、1.9 万 token。
+- **不是沙箱：** `readOnly: "strict"` 只挡写；worktree 隔离只覆盖检出目录。
+- **只能在 pi 里用：** `print`/`json` 宿主没法转向，完成通知下回合才到。
 
-- 核对不用另配检查命令：报告声称跑过 `pnpm test`，判词就去收据里查这条命令。
-- 审计不装扩展、不调模型、不联网，只匹配现有日志。50 份真实日志实测约 100 ms/次；同样问题问模型约 13 秒、1.9 万 token。
+**还值得知道**
+
 - 父方自己跑 `doneWhen` 验证命令，不花模型 token。验证失败默认会再派一轮子代理返工。
-
-**劣势与限制**
-
-- `unverified` 表示没观测到支持证据，不是断定子代理撒谎。用 `bash`、`sed -i`、`vim`、IDE 或子代理改的文件可能没有路径收据。
-- 不是沙箱。`readOnly: "strict"` 只挡写，不挡读；worktree 隔离只覆盖工作目录，检出里没有 `node_modules`，不隔离网络、进程和主目录。
-- 只能在 pi 里派发（Node.js >= 22.22.1，`@earendil-works/pi-coding-agent` >= 1.0.0）。`print`、`json` 宿主里父方没法转向，完成通知下回合才到。
+- 用 `bash`、`sed -i`、`vim`、IDE 或子代理改的文件可能没有路径收据，老实报告也可能落成 `unverified`。
+- worktree 隔离的检出里没有 `node_modules`，也不隔离网络、进程和主目录。
 - 比下面列出的替代包少一些工作流能力：没有 OS 沙箱、journaled resume、工作流或人格系统，也没有实时舰队面板。
 - 用量预算是软限制：硬停在上限 × `hardFactor`（默认 2），或收尾消息后过了 `hardGraceMs`（默认 120 秒）。子代理退出码 0 也可能 `acceptance.passed` 为 `false`。
 - 已发布标签到 `v0.11.0` 为止都早于 demo 和 `/dispatch`。新版本发布前，在检出的仓库里跑 `node dist/pi-dispatch.js demo`。

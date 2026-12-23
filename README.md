@@ -5,38 +5,26 @@
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [English](./README.md) · [简体中文](./README.zh-CN.md)
 
-pi-dispatch is an extension for [pi](https://pi.dev) that runs child agents with memory-sized seats,
-a FIFO queue, steering, and stop, then checks their final reports against the receipts their actions
-left behind. The same audit engine reads finished session logs from pi, Codex, Claude Code, Kimi,
-Minimax, omp, and OpenCode with no model call.
+pi-dispatch is a [pi](https://pi.dev) extension: it runs and steers child agents, checks their
+reports against action receipts, and audits logs from pi plus six other agents with no model call.
 
 ## At a glance
 
-**Advantages**
+- **No setup:** `pnpm test` claims match the recorded run, not a rerun; no match is `unverified`, not a lie.
+- **No model:** about 100 ms per run on 50 real logs vs about 13 s and 19k tokens.
+- **Not a sandbox:** `readOnly: "strict"` only blocks writes; worktree isolation covers just the checkout.
+- **Pi-only:** dispatch runs only in pi; `print`/`json` cannot steer, notices arrive next turn.
 
-- No extra check to configure: when a report claims `pnpm test`, the verdict checks the receipts for that command.
-- The audit uses no model and no socket: about 100 ms per run on 50 real logs, against about 13 s
-  and 19k tokens to ask a model.
-- The parent runs `doneWhen` verification commands itself, with no model tokens. A failed check can
-  trigger one rework child by default.
+**Also worth knowing**
 
-**Disadvantages and limits**
-
-- `unverified` means the audit observed no supporting evidence, not that the child lied. Writes through
-  `bash`, `sed -i`, `vim`, an IDE, or a subagent can leave no path receipt.
-- Not a sandbox: `readOnly: "strict"` blocks writes, not reads. Worktree isolation covers the working
-  directory only, with no `node_modules`, and not the network, processes, or home.
-- Dispatch is pi-only (Node.js >= 22.22.1, `@earendil-works/pi-coding-agent` >= 1.0.0). `print` and
-  `json` hosts cannot steer, and completion notices arrive next turn.
-- Fewer workflow features than the packages below: no OS sandbox, journaled resume, workflow or
-  persona system, or live fleet UI.
-- Usage budgets are soft: the hard stop is limit × `hardFactor` (default 2), or `hardGraceMs`
-  (default 120 s) after the wrap-up message. A child can exit 0 with `acceptance.passed` false.
-- Tags through `v0.11.0` predate the demo and `/dispatch`. Run the demo from a checkout with
-  `node dist/pi-dispatch.js demo`.
+- The parent runs `doneWhen` verification commands itself, with no model tokens. A failed check can trigger one rework child by default.
+- Edits through `bash`, `sed -i`, `vim`, an IDE, or a subagent can leave no path receipt, so an honest report can still come back `unverified`.
+- Worktree isolation has no `node_modules` and does not cover the network, processes, or home directory.
+- Fewer workflow features than the packages below: no OS sandbox, journaled resume, workflow or persona system, or live fleet UI.
+- Usage budgets are soft: the hard stop is limit × `hardFactor` (default 2), or `hardGraceMs` (default 120 s) after the wrap-up message. A child can exit 0 with `acceptance.passed` false.
+- Tags through `v0.11.0` predate the demo and `/dispatch`. Run the demo from a checkout with `node dist/pi-dispatch.js demo`.
 - **Use it if** you already run pi and want subagent reports checked against observed receipts.
-- **Skip it if** you need OS sandboxing, workflow graphs, resumable detached runs, or a live fleet
-  view; start with "Where it fits".
+- **Skip it if** you need OS sandboxing, workflow graphs, resumable detached runs, or a live fleet view; start with "Where it fits".
 
 ## See it in ten seconds
 
