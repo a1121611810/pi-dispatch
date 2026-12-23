@@ -10,7 +10,7 @@ reports against action receipts, and audits logs from pi plus six other agents w
 
 ## At a glance
 
-- **Check:** the auditor checks `pnpm test` claims vs receipts, not a rerun; else `partial`/`unverified`.
+- **Check:** auditor checks `pnpm test` claims vs receipts, not a rerun; unmatched: `partial`/`unverified`.
 - **No model:** log auditing is local regex matching, so it needs no model call or tokens.
 - **Not a sandbox:** `readOnly: "strict"` limits write tools, not the board; worktree: checkout only.
 - **Pi-only:** dispatch runs only in pi; `print`/`json` cannot steer; rpc/tui: notices next turn.

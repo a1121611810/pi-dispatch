@@ -9,7 +9,7 @@ pi-dispatch 是 [pi](https://pi.dev) 的扩展：运行和调度子代理，再�
 
 ## 一眼看懂
 
-- **自带核对：** 审计对照收据，不重跑 `pnpm test`；对不上判 `partial`/`unverified`。
+- **自带核对：** 审计对照报告自述与收据，不重跑 `pnpm test`；对不上判 `partial`/`unverified`。
 - **不调模型：** 查日志只做本地正则匹配，不调模型，也不花 token。
 - **不是沙箱：** `readOnly: "strict"` 只限制写工具（共享板仍可写）；worktree 隔离只覆盖检出目录。
 - **只能在 pi 里派发：** `print`/`json` 宿主没法转向；rpc/tui 里完成通知下回合才到。
