@@ -10,7 +10,7 @@ reports against action receipts, and audits logs from pi plus six other agents w
 
 ## At a glance
 
-- **No setup:** `pnpm test` claims match the recorded run, not a rerun; no match is `unverified`, not a lie.
+- **Built-in check:** a `pnpm test` claim matches recorded receipts, not a rerun; no match is `unverified`.
 - **No model:** about 100 ms per run on 50 real logs vs about 13 s and 19k tokens.
 - **Not a sandbox:** `readOnly: "strict"` only blocks writes; worktree isolation covers just the checkout.
 - **Pi-only:** dispatch runs only in pi; `print`/`json` cannot steer, notices arrive next turn.
