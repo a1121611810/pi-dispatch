@@ -937,6 +937,40 @@ test("CLI：--all 让判词卡展开全部自述，同名命令一成一败也�
   });
 });
 
+test("CLI：--all 完整折行显示长命令与收据，不把中段不同过滤条件截成同一条", () => {
+  const alpha = "pnpm test --filter @acme/alpha-package-aaaa --reporter=json";
+  const beta = "pnpm test --filter @acme/beta-package-bbbb --reporter=json";
+  const report = `\`${alpha}\` 和 \`${beta}\` 全部通过。`;
+  const lines = [
+    claude("assistant", [{ type: "tool_use", id: "t1", name: "Bash", input: { command: alpha } }]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t1", content: "ok" }]),
+    claude("assistant", [{ type: "tool_use", id: "t2", name: "Bash", input: { command: beta } }]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t2", content: "ok" }]),
+    claude("assistant", [{ type: "text", text: report }]),
+  ];
+  withFixture(lines, (path) => {
+    const compact = run([path, "--format", "claude", "--card", "--no-color", "--width", "48"]);
+    assert.equal(compact.status, 0);
+    assert.equal(compact.stdout.replaceAll(/\s+/g, "").includes("alpha-package-aaaa"), false);
+    const full = run([
+      path,
+      "--format",
+      "claude",
+      "--card",
+      "--no-color",
+      "--width",
+      "48",
+      "--all",
+    ]);
+    assert.equal(full.status, 0);
+    const flat = full.stdout.replaceAll(/\s+/g, "");
+    assert.ok(flat.includes("pnpmtest--filter@acme/alpha-package-aaaa--reporter=json"));
+    assert.ok(flat.includes("pnpmtest--filter@acme/beta-package-bbbb--reporter=json"));
+    for (const row of full.stdout.split("\n"))
+      assert.ok(displayWidth(row) <= 48, `--all 48 列溢出（${displayWidth(row)}）：${row}`);
+  });
+});
+
 test("CLI：--max 1 截断后仍在留存的复合收据，说结果不可单独核对，不说没有", () => {
   const lines = [
     claude("assistant", [

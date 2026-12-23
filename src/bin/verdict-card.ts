@@ -368,6 +368,8 @@ export interface CardOptions {
   commandClaims?: readonly CommandClaim[];
   /** 每段最多列几行（默认 8）；多出的报「还有 N 条」。 */
   maxRows?: number;
+  /** true（--all）：完整折行显示自述与收据，不从中段缩短。 */
+  full?: boolean;
   /** 配色主题（默认 dark；浅色终端用 light）。 */
   theme?: Theme;
 }
@@ -462,10 +464,19 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
         break;
       }
       if (row.ok) {
-        const text = truncateMiddle(row.text, W - 8);
-        out.push(
-          `${pad}    ${paint("✓", "good", color, theme)} ${paint(text, "ink", color, theme)}`,
-        );
+        if (opts.full) {
+          const textLines = wrapDisplay(row.text, Math.max(4, W - 8));
+          textLines.forEach((line, lineIndex) => {
+            out.push(
+              `${pad}${lineIndex === 0 ? `    ${paint("✓", "good", color, theme)} ` : "      "}${paint(line, "ink", color, theme)}`,
+            );
+          });
+        } else {
+          const text = truncateMiddle(row.text, W - 8);
+          out.push(
+            `${pad}    ${paint("✓", "good", color, theme)} ${paint(text, "ink", color, theme)}`,
+          );
+        }
       } else {
         const inline =
           !narrow &&
@@ -511,9 +522,18 @@ export function renderVerdictCard(result: AuditResult, opts: CardOptions): strin
         );
         break;
       }
-      out.push(
-        `${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateMiddle(row, W - 10), "boss", color, theme)}`,
-      );
+      if (opts.full) {
+        const receiptLines = wrapDisplay(row, Math.max(4, W - 8));
+        receiptLines.forEach((line, lineIndex) => {
+          out.push(
+            `${pad}${lineIndex === 0 ? `    ${paint("·", "muted", color, theme)} ` : "      "}${paint(line, "boss", color, theme)}`,
+          );
+        });
+      } else {
+        out.push(
+          `${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateMiddle(row, W - 10), "boss", color, theme)}`,
+        );
+      }
     }
   }
 

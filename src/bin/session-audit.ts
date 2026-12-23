@@ -433,6 +433,7 @@ async function main(argv: string[]): Promise<number> {
         theme: cardTheme,
         width: cardWidth ?? Math.min(columns, 100),
         ...(parsed.values.all === true ? { maxRows: Number.MAX_SAFE_INTEGER } : {}),
+        ...(parsed.values.all === true ? { full: true } : {}),
         ...(commandClaims !== undefined ? { commandClaims } : {}),
       }),
     );

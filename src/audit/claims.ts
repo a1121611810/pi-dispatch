@@ -130,6 +130,22 @@ function isNegated(clause: string, at: number): boolean {
   return false;
 }
 
+/**
+ * 这个完成词是不是对一组命令的整体结果（`全部通过` / `都跑通了` / `both passed`）。
+ * 组结果必须落到同句引用的每一条命令上：只绑最后一条会把前面跑挂的命令降成
+ * 「只声称跑过」，而非零收据照样算兑现，整张卡就假绿了。
+ */
+function isGroupDone(clause: string, at: number): boolean {
+  const before = clause.slice(0, at).trimEnd();
+  const after = clause.slice(at);
+  return (
+    /^(?:全部|全都|都|均|皆|全绿|\bboth\b|\ball\b)/i.test(after) ||
+    /(?:(?:全部|全都)[^\s，,。；;！？!?]{0,8}|都|均|皆|\bboth(?:\s+\w+){0,2}|\ball(?:\s+\w+){0,2})\s*$/i.test(
+      before,
+    )
+  );
+}
+
 interface Tok {
   t: "cmd" | "path" | "verb-change" | "verb-read" | "fail" | "done";
   v?: string;
@@ -261,7 +277,7 @@ export function extractClaims(report: string): ExtractedClaims {
     let lastCmd: number | null = null;
     // 本句已产出自述的命令（commands 的下标）：完成词往前找不到时要往后找。
     const sentenceCmds: number[] = [];
-    const doneToks: Array<{ cmd: number | null; cmdCount: number }> = [];
+    const doneToks: Array<{ cmd: number | null; cmdCount: number; group: boolean }> = [];
 
     for (const clause of splitClauses(sentence)) {
       const toks = tokensOf(clause);
@@ -309,6 +325,7 @@ export function extractClaims(report: string): ExtractedClaims {
             doneToks.push({
               cmd: clauseCmd ?? (cmdToks.some((c) => c.at > tok.at) ? null : lastCmd),
               cmdCount: sentenceCmds.length,
+              group: isGroupDone(clause, tok.at),
             });
             break;
         }
@@ -316,6 +333,17 @@ export function extractClaims(report: string): ExtractedClaims {
     }
 
     for (const done of doneToks) {
+      if (done.group) {
+        // 整体结果（全部通过 / both passed）：整句里没被明说失败的命令都算声称跑通。
+        const groupTargets = sentenceCmds.filter((i) => commands[i]!.outcome !== "failed");
+        if (groupTargets.length > 0) {
+          for (const bound of groupTargets) {
+            vagueBindings.push(bound);
+            if (commands[bound]!.outcome === "ran") commands[bound]!.outcome = "ok";
+          }
+          continue;
+        }
+      }
       // 本句有前置命令就绑它；没有就绑本句里它**后面**那条；再没有才回退上一句的最后一条。
       vagueBindings.push(done.cmd ?? sentenceCmds[done.cmdCount] ?? prevSentenceLastCmd);
       // 完成词 = 声称跑通：绑到的那条若还只是「跑过」，升成「跑通」。

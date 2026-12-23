@@ -561,6 +561,16 @@ function isNegated(clause, at) {
 	}
 	return false;
 }
+/**
+* 这个完成词是不是对一组命令的整体结果（`全部通过` / `都跑通了` / `both passed`）。
+* 组结果必须落到同句引用的每一条命令上：只绑最后一条会把前面跑挂的命令降成
+* 「只声称跑过」，而非零收据照样算兑现，整张卡就假绿了。
+*/
+function isGroupDone(clause, at) {
+	const before = clause.slice(0, at).trimEnd();
+	const after = clause.slice(at);
+	return /^(?:全部|全都|都|均|皆|全绿|\bboth\b|\ball\b)/i.test(after) || /(?:(?:全部|全都)[^\s，,。；;！？!?]{0,8}|都|均|皆|\bboth(?:\s+\w+){0,2}|\ball(?:\s+\w+){0,2})\s*$/i.test(before);
+}
 /** 这一段的原文里，按出现顺序列出命令 / 路径 / 动词 / 失败词 / 完成词。 */
 function tokensOf(clause) {
 	const toks = [];
@@ -739,12 +749,23 @@ function extractClaims(report) {
 						if (isNegated(clause, tok.at)) break;
 						doneToks.push({
 							cmd: clauseCmd ?? (cmdToks.some((c) => c.at > tok.at) ? null : lastCmd),
-							cmdCount: sentenceCmds.length
+							cmdCount: sentenceCmds.length,
+							group: isGroupDone(clause, tok.at)
 						});
 				}
 			}
 		}
 		for (const done of doneToks) {
+			if (done.group) {
+				const groupTargets = sentenceCmds.filter((i) => commands[i].outcome !== "failed");
+				if (groupTargets.length > 0) {
+					for (const bound of groupTargets) {
+						vagueBindings.push(bound);
+						if (commands[bound].outcome === "ran") commands[bound].outcome = "ok";
+					}
+					continue;
+				}
+			}
 			vagueBindings.push(done.cmd ?? sentenceCmds[done.cmdCount] ?? prevSentenceLastCmd);
 			const bound = vagueBindings[vagueBindings.length - 1];
 			if (bound !== null && commands[bound].outcome === "ran") commands[bound].outcome = "ok";

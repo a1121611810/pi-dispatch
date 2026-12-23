@@ -150,6 +150,18 @@ test("打包：/dispatch 提示词不替只读调查自动加父方 verify", () 
     "只读任务的检查必须用户明确授权才让父方跑",
   );
 });
+test("打包：README 安装段不拿早于 /dispatch 的旧标签当钉版本示例", () => {
+  for (const file of ["README.md", "README.zh-CN.md"]) {
+    const text = readFileSync(new URL(file, root), "utf8");
+    assert.equal(text.includes("v0.10.0"), false, `${file} 还留着 v0.10.0 旧标签示例`);
+    assert.equal(text.includes("@0.10.0"), false, `${file} 还留着 @0.10.0 旧标签示例`);
+    assert.match(
+      text,
+      /v0\.11\.0[^\n]*predate|v0\.11\.0[^\n]*早于/s,
+      `${file} 说明已有标签早于新功能`,
+    );
+  }
+});
 test("打包：README 说明 0.11.0 发布前用本地 dist 跑 demo", () => {
   for (const file of ["README.md", "README.zh-CN.md"]) {
     const text = readFileSync(new URL(file, root), "utf8");

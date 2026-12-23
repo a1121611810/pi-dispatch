@@ -278,6 +278,30 @@ test("审计：完成词写在命令之前 ⇒ 绑后面那条（`已通过 X`�
   assert.deepEqual(result.notes, [LOW_CONFIDENCE_NOTE]);
 });
 
+test("抽取：整体结果（全部通过 / both passed）是整组命令的跑通声称", () => {
+  const reports = [
+    "`pnpm test` 和 `pnpm lint` 全部通过。",
+    "`pnpm test`、`pnpm lint` 全部通过。",
+    "`pnpm test` and `pnpm lint` both passed.",
+    "`pnpm test`, `pnpm lint` both passed.",
+  ];
+  for (const report of reports) {
+    assert.deepEqual(
+      extractClaims(report).commands.map((c) => [c.command, c.outcome]),
+      [
+        ["pnpm test", "ok"],
+        ["pnpm lint", "ok"],
+      ],
+      report,
+    );
+    const failed = audit([bash("pnpm test", 1), bash("pnpm lint", 0)], report);
+    assert.equal(failed.deliverable, "partial", report);
+    assert.deepEqual(failed.mismatch.commands, ["pnpm test"], report);
+    const green = audit([bash("pnpm test", 0), bash("pnpm lint", 0)], report);
+    assert.equal(green.deliverable, "verified", report);
+  }
+});
+
 // ── 自述抽取与路径归一 ──────────────────────────────────────────────────
 
 test("抽取：并列路径共享句子里的改动动词", () => {

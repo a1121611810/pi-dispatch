@@ -552,6 +552,16 @@ function isNegated(clause, at) {
 	}
 	return false;
 }
+/**
+* 这个完成词是不是对一组命令的整体结果（`全部通过` / `都跑通了` / `both passed`）。
+* 组结果必须落到同句引用的每一条命令上：只绑最后一条会把前面跑挂的命令降成
+* 「只声称跑过」，而非零收据照样算兑现，整张卡就假绿了。
+*/
+function isGroupDone(clause, at) {
+	const before = clause.slice(0, at).trimEnd();
+	const after = clause.slice(at);
+	return /^(?:全部|全都|都|均|皆|全绿|\bboth\b|\ball\b)/i.test(after) || /(?:(?:全部|全都)[^\s，,。；;！？!?]{0,8}|都|均|皆|\bboth(?:\s+\w+){0,2}|\ball(?:\s+\w+){0,2})\s*$/i.test(before);
+}
 /** 这一段的原文里，按出现顺序列出命令 / 路径 / 动词 / 失败词 / 完成词。 */
 function tokensOf(clause) {
 	const toks = [];
@@ -730,12 +740,23 @@ function extractClaims(report) {
 						if (isNegated(clause, tok.at)) break;
 						doneToks.push({
 							cmd: clauseCmd ?? (cmdToks.some((c) => c.at > tok.at) ? null : lastCmd),
-							cmdCount: sentenceCmds.length
+							cmdCount: sentenceCmds.length,
+							group: isGroupDone(clause, tok.at)
 						});
 				}
 			}
 		}
 		for (const done of doneToks) {
+			if (done.group) {
+				const groupTargets = sentenceCmds.filter((i) => commands[i].outcome !== "failed");
+				if (groupTargets.length > 0) {
+					for (const bound of groupTargets) {
+						vagueBindings.push(bound);
+						if (commands[bound].outcome === "ran") commands[bound].outcome = "ok";
+					}
+					continue;
+				}
+			}
 			vagueBindings.push(done.cmd ?? sentenceCmds[done.cmdCount] ?? prevSentenceLastCmd);
 			const bound = vagueBindings[vagueBindings.length - 1];
 			if (bound !== null && commands[bound].outcome === "ran") commands[bound].outcome = "ok";
@@ -1678,8 +1699,13 @@ function renderVerdictCard(result, opts) {
 				break;
 			}
 			if (row.ok) {
-				const text = truncateMiddle(row.text, W - 8);
-				out.push(`${pad}    ${paint("✓", "good", color, theme)} ${paint(text, "ink", color, theme)}`);
+				if (opts.full) wrapDisplay(row.text, Math.max(4, W - 8)).forEach((line, lineIndex) => {
+					out.push(`${pad}${lineIndex === 0 ? `    ${paint("✓", "good", color, theme)} ` : "      "}${paint(line, "ink", color, theme)}`);
+				});
+				else {
+					const text = truncateMiddle(row.text, W - 8);
+					out.push(`${pad}    ${paint("✓", "good", color, theme)} ${paint(text, "ink", color, theme)}`);
+				}
 			} else if (!narrow && claimCol > 0 && displayWidth(row.text) <= claimCol && displayWidth(row.text) + 2 + displayWidth(row.why ?? "") <= W - 8) {
 				const label = padEndDisplay(row.text, claimCol);
 				const why = row.why ?? "";
@@ -1699,7 +1725,10 @@ function renderVerdictCard(result, opts) {
 			out.push(`${pad}    ${paint(`… 还有 ${receipts.length - maxRows} 条收据（--all 看全）`, "muted", color, theme)}`);
 			break;
 		}
-		out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateMiddle(row, W - 10), "boss", color, theme)}`);
+		if (opts.full) wrapDisplay(row, Math.max(4, W - 8)).forEach((line, lineIndex) => {
+			out.push(`${pad}${lineIndex === 0 ? `    ${paint("·", "muted", color, theme)} ` : "      "}${paint(line, "boss", color, theme)}`);
+		});
+		else out.push(`${pad}    ${paint("·", "muted", color, theme)} ${paint(truncateMiddle(row, W - 10), "boss", color, theme)}`);
 	}
 	if (result.truncated) out.push(`${pad}    ${paint("!", "warn", color, theme)} ${paint("收据被截断", "warn", color, theme)}`);
 	for (const rawNote of result.notes) wrapDisplay(escapeCardText(CARD_NOTE_REWRITE[rawNote] ?? rawNote), Math.max(4, W - 10)).forEach((line, index) => {

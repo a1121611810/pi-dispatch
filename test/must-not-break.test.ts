@@ -83,6 +83,26 @@ test("不可破坏：失败的 Claude 编辑不算写盘收据 ⇒ unverified �
     assert.doesNotMatch(out.stdout, /^收据 1 路径/m);
   });
 });
+const GROUP_REPORT = claude("assistant", [
+  { type: "text", text: "`pnpm test` 和 `pnpm lint` 全部通过。" },
+]);
+function groupLog(testError: boolean): string {
+  return [
+    claude("assistant", [
+      { type: "tool_use", id: "t1", name: "Bash", input: { command: "pnpm test" } },
+    ]),
+    claude("user", [
+      testError
+        ? { type: "tool_result", tool_use_id: "t1", content: "Exit code 1\nfailed", is_error: true }
+        : { type: "tool_result", tool_use_id: "t1", content: "ok" },
+    ]),
+    claude("assistant", [
+      { type: "tool_use", id: "t2", name: "Bash", input: { command: "pnpm lint" } },
+    ]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t2", content: "ok" }]),
+    GROUP_REPORT,
+  ].join("\n");
+}
 test("不可破坏：解析不了的日志 ⇒ 退出 2", () => {
   withLog("not json\nstill not json", (path) => {
     assert.equal(run("session-audit", [path, "--format", "claude"]).status, 2);
@@ -121,6 +141,22 @@ test("不可破坏：--card 对命令自述——缺收据退 1 并点名，配�
     assert.equal(ok.status, 0);
     assert.match(ok.stdout, /✓ 跑了 pnpm test/);
     assert.match(ok.stdout, /判词 VERIFIED/);
+  });
+});
+test("不可破坏：整组「全部通过」里有一条挂掉 ⇒ 判 partial 退 1，全绿才 VERIFIED", () => {
+  withLog(groupLog(true), (path) => {
+    const out = run("session-audit", [path, "--format", "claude", "--card", "--no-color"]);
+    assert.equal(out.status, 1);
+    assert.match(out.stdout, /判词 PARTIAL/);
+    assert.match(out.stdout, /✗ 跑了 pnpm test（声称跑通）/);
+    assert.doesNotMatch(out.stdout, /判词 VERIFIED/);
+  });
+  withLog(groupLog(false), (path) => {
+    const out = run("session-audit", [path, "--format", "claude", "--card", "--no-color"]);
+    assert.equal(out.status, 0);
+    assert.match(out.stdout, /判词 VERIFIED/);
+    assert.match(out.stdout, /✓ 跑了 pnpm test/);
+    assert.match(out.stdout, /✓ 跑了 pnpm lint/);
   });
 });
 test("不可破坏：demo 一敲就出两份真判词，退出 0，无颜色时纯文本", () => {
