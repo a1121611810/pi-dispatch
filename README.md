@@ -18,7 +18,7 @@ pi-dispatch: a pi extension for child agents, receipt-checked reports, and model
 
 **Also worth knowing**
 
-- The parent runs `doneWhen` verification commands itself, with no model tokens. A failed check can trigger one rework child by default.
+- The parent runs `doneWhen` verification commands itself, with no model tokens. A failed check triggers one rework child by default.
 - Edits through `bash`, `sed -i`, `vim`, an IDE, or a subagent can leave no path receipt, so an honest report can still come back `unverified`.
 - Worktree isolation has no `node_modules` and does not cover the network, processes, or home directory.
 - Fewer workflow features than the packages below: no OS sandbox, journaled resume, workflow or persona system, or live fleet UI.
