@@ -29,7 +29,8 @@ pi-dispatch 是 [pi](https://pi.dev) 的扩展，替你派子代理干活，并�
 - 用量预算是软限制：硬停在上限 × `hardFactor`（默认 2），或收尾消息后过了 `hardGraceMs`（默认 120 秒）。子代理退出码 0 也可能 `acceptance.passed` 为 `false`。
 - 现有已发布标签到 `v0.11.0` 为止都早于 demo 和 `/dispatch`；新版本发布前，在检出的仓库里跑 `node dist/pi-dispatch.js demo`。
 
-如果你已经在用 pi，又想让子代理的报告有收据可查，这就是给你的。需要 OS 沙箱、工作流编排、可续跑的独立任务或实时面板，就去看「它适合谁」里列出的包。
+- **适合你**：已经在用 pi，又想让子代理的报告有收据可查。
+- **不太适合**：需要 OS 沙箱、工作流编排、可续跑的独立任务或实时舰队面板；可以先看「它适合谁」里列出的替代包。
 
 ## 先看一眼（10 秒）
 
@@ -74,8 +75,15 @@ pi install npm:@goodali/pi-dispatch
 pi install git:github.com/a1121611810/pi-dispatch
 ```
 
-只查日志的话不用装扩展：`npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex`
-直接跑。
+### 不装 pi 也能查日志
+
+只查已有日志的话，不用装扩展，命令行直接从包里跑：
+
+```bash
+npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
+```
+
+把 `codex` 换成你那份日志的格式；下面「查 pi 没产出的日志」一节列出所有格式和参数。
 
 git 装法跟 `main` 走。现有已发布标签（到 `v0.11.0` 为止）早于 `/dispatch` 和 demo。npm 装法拿到的是最新已发布版本，想现在就用这些功能请用 git 装法；要钉版本，等包含它们的新版本发布后再钉。
 

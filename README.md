@@ -48,9 +48,9 @@ without a model call.
 - Existing tags up to `v0.11.0` predate the demo and `/dispatch`; until the next release, run the
   demo from a checkout with `node dist/pi-dispatch.js demo`.
 
-Use it if you already run pi and want subagent reports checked against observed receipts. If you
-need OS sandboxing, workflow graphs, resumable detached runs, or a live fleet view, use one of the
-packages under "Where it fits".
+- **Use it if** you already run pi and want subagent reports checked against observed receipts.
+- **Skip it if** you need OS sandboxing, workflow graphs, resumable detached runs, or a live fleet
+  view; start with one of the packages under "Where it fits".
 
 ## See it in ten seconds
 
@@ -103,8 +103,16 @@ pi install npm:@goodali/pi-dispatch
 pi install git:github.com/a1121611810/pi-dispatch
 ```
 
-Auditing needs neither: `npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex`
-runs straight from the package.
+### Audit without installing pi
+
+If you only want to check existing logs, skip the extension. The CLI runs straight from the package:
+
+```bash
+npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
+```
+
+Replace `codex` with your log's format; the section "Checking a log that pi did not produce" below
+lists the formats and flags.
 
 The git form tracks `main`. Published tags through `v0.11.0` predate `/dispatch` and the demo.
 The npm command installs the latest published release, so use the git form to get those features
