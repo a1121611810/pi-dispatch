@@ -428,6 +428,13 @@ function renderFullCase(
 function renderFooter(out: string[], width: number, color: boolean, theme: Theme): void {
   out.push("");
   pushWrapped(out, "内置样例，不读你的日志；判词由 audit() 算出。", width, 2, color, theme);
+  if (width < 48) {
+    // 36×24 终端里输出一长就会被 shell 提示符顶掉两份判词：只留一句下一步。
+    pushWrapped(out, "查日志和安装：见 README。", width, 2, color, theme);
+    for (const line of commandLines("pi install npm:@goodali/pi-dispatch", width - 2))
+      out.push(`  ${paint(line, "accent", color, theme)}`);
+    return;
+  }
   const full = "npx @goodali/pi-dispatch demo --case liar";
   const fullLabel = "看完整判词卡：";
   if (2 + displayWidth(fullLabel) + displayWidth(full) <= width) {

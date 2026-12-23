@@ -242,8 +242,20 @@ test("demo：自动窄于 48 列时去框折行，36 列每行仍不超宽", () 
     assert.ok(displayWidth(row) <= 36, `36 列溢出（${displayWidth(row)}）：${row}`);
 });
 
+test("demo：36×24 终端里 shell 提示符顶掉一行后，两份判词和证据仍同屏", () => {
+  const rows = renderDemo({ color: false, width: 36 }).trimEnd().split("\n");
+  assert.ok(rows.length <= 23, `36 列输出 ${rows.length} 行，24 行终端加提示符会滚走判词`);
+  const screen = rows.slice(-23).join("\n");
+  assert.match(screen, /✗ 改了 src\/lexer\.ts/);
+  assert.match(screen, /收据里没有这次写入/);
+  assert.match(screen, /✗ 跑了 pnpm test（声称跑通）/);
+  assert.match(screen, /收据里没有这条命令/);
+  assert.match(screen, /查日志和安装：见 README。/);
+  assert.doesNotMatch(screen, /npx @goodali\/pi-dispatch/);
+});
+
 test("demo：30 列也不把包名劈成两个参数，放不下就交给终端软折行", () => {
-  for (const width of [30, 31]) {
+  for (const width of [28, 30, 31]) {
     const text = renderDemo({ color: false, width });
     for (const row of text.split("\n"))
       assert.ok(displayWidth(row) <= width, `${width} 列溢出（${displayWidth(row)}）：${row}`);

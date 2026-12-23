@@ -11,6 +11,8 @@ ${@:-（这里粘贴你的任务；没写任务就先问我一句要派什么）
 
 1. 调一次 `dispatch_task`，记下返回里的任务编号 `taskId`。`taskDescription` 写清目标、边界和完成后要交回什么。
 2. 有能实跑的验证命令就传 `doneWhen`（每条 `{ criterion, verify }`）；要它解释取舍就传 `why`；
+   注意 `verify` 是父方在子代理结束后单独用 shell 跑的（不在只读隔离里）：只读调查不要
+   自动替它推断可执行检查；除非用户明确授权父方跑这些命令，否则只传文字 `criterion`，不传 `verify`。
    只读调查传 `readOnly: "strict"`；要改文件且可能和别的任务并行时传 `isolation: "worktree"`。
    互不依赖的几件事可以一次多派几条并行跑；有先后的用 `dependsOn`。
 3. 看 `dispatch_task` 的返回，分三种情况：

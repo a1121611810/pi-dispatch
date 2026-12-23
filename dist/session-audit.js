@@ -1654,6 +1654,7 @@ function normalizeClaude(lines) {
 					continue;
 				}
 				if (WRITE_TOOLS$4.has(tool.name)) {
+					if (isError) continue;
 					const path = tool.input.path;
 					if (path === void 0) continue;
 					events.push({
@@ -4343,9 +4344,9 @@ function commandWhy(result, command, claim) {
 		outcome: "ran"
 	}, [receipt]));
 	if (receipts.length === 0) {
-		if (result.truncated) return "留存收据里没有这条命令";
 		if (/[|;&\n]/.test(command)) return "收据不支持这条自述";
 		if (commandRecordedInChain(command, result.receipts.commands)) return "无法单独核对这条命令的结果";
+		if (result.truncated) return "留存收据里没有这条命令";
 		return "收据里没有这条命令";
 	}
 	if (claim.outcome === "ok") {
@@ -4355,6 +4356,12 @@ function commandWhy(result, command, claim) {
 	}
 	if (claim.outcome === "failed" && receipts.some((receipt) => receipt.exitCode === 0)) return "收据里它 exit 0";
 	return "收据不支持这条自述";
+}
+/** 工具自述（黑板类）对不上：拿工具收据说，不按 shell 命令去找收据。 */
+function toolWhy(result, command) {
+	const name = toolNameOfClaim(command) ?? "";
+	if (result.receipts.toolCalls.filter((call) => call.name === name).length === 0) return result.truncated ? `留存收据里没有调用 ${name}` : `收据里没有调用 ${name}`;
+	return "收据里的调用不支持这条自述";
 }
 /** 自述行：路径 + 命令（带声称强度），对不上的把原因写在同行。 */
 function claimRows(result, commandClaims) {
@@ -4376,11 +4383,13 @@ function claimRows(result, commandClaims) {
 		const tail = outcome === void 0 ? "" : OUTCOME_TAIL[outcome] ?? "";
 		const ok = matches?.commands[index] ?? !result.mismatch.commands.includes(command);
 		const shown = escapeCardText(command);
+		const isTool = toolNameOfClaim(command) !== void 0;
+		const verb = isTool ? "调了" : "跑了";
 		rows.push({
-			text: `跑了 ${shown}${tail}`,
-			short: `跑了 ${shown}`,
+			text: `${verb} ${shown}${tail}`,
+			short: `${verb} ${shown}`,
 			ok,
-			...ok ? {} : { why: commandWhy(result, command, claim) }
+			...ok ? {} : { why: isTool ? toolWhy(result, command) : commandWhy(result, command, claim) }
 		});
 	});
 	return rows;

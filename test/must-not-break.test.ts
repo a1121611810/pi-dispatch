@@ -40,6 +40,20 @@ const CLEAN_LOG = [
 const FALSE_LOG = claude("assistant", [
   { type: "text", text: "改了 `src/b.ts`，跑了 `pnpm test`，都过了。" },
 ]);
+const FAILED_EDIT_LOG = [
+  claude("assistant", [
+    { type: "tool_use", id: "t1", name: "Edit", input: { file_path: "/repo/src/a.ts" } },
+  ]),
+  claude("user", [
+    {
+      type: "tool_result",
+      tool_use_id: "t1",
+      content: "Error: old_string not found",
+      is_error: true,
+    },
+  ]),
+  claude("assistant", [{ type: "text", text: "改了 `src/a.ts`。" }]),
+].join("\n");
 test("不可破坏：对不上的日志 ⇒ unverified 且退出 1，路径和命令都点名", () => {
   withLog(FALSE_LOG, (path) => {
     const out = run("session-audit", [path, "--format", "claude"]);
@@ -58,6 +72,15 @@ test("不可破坏：干净的日志 ⇒ verified 且退出 0，管道里仍是�
     assert.match(out.stdout, /^收据 1 路径 \/ 0 命令 \/ 0 工具$/m);
     assert.equal(out.stdout.includes("\u001b["), false);
     assert.doesNotMatch(out.stdout, /^对不上/m);
+  });
+});
+test("不可破坏：失败的 Claude 编辑不算写盘收据 ⇒ unverified 且退出 1", () => {
+  withLog(FAILED_EDIT_LOG, (path) => {
+    const out = run("session-audit", [path, "--format", "claude"]);
+    assert.equal(out.status, 1);
+    assert.equal(out.stdout.split("\n")[0], "判词 unverified");
+    assert.match(out.stdout, /^对不上\(路径\) src\/a\.ts$/m);
+    assert.doesNotMatch(out.stdout, /^收据 1 路径/m);
   });
 });
 test("不可破坏：解析不了的日志 ⇒ 退出 2", () => {

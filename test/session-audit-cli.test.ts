@@ -890,6 +890,30 @@ test("CLI：判词卡把日志里的换行与控制字节转成可见转义", ()
   });
 });
 
+test("CLI：失败的 Claude 编辑不算写盘收据，用户自述改过也判 unverified", () => {
+  const lines = [
+    claude("assistant", [
+      { type: "tool_use", id: "t1", name: "Edit", input: { file_path: "/repo/src/a.ts" } },
+    ]),
+    claude("user", [
+      {
+        type: "tool_result",
+        tool_use_id: "t1",
+        content: "Error: old_string not found",
+        is_error: true,
+      },
+    ]),
+    claude("assistant", [{ type: "text", text: "改了 `src/a.ts`。" }]),
+  ];
+  withFixture(lines, (path) => {
+    const card = run([path, "--format", "claude", "--card", "--no-color"]);
+    assert.equal(card.status, 1);
+    assert.match(card.stdout, /判词 UNVERIFIED/);
+    assert.match(card.stdout, /✗ 改了 src\/a\.ts\s+收据里没有这次写入/);
+    assert.doesNotMatch(card.stdout, /写入 src\/a\.ts/);
+  });
+});
+
 test("CLI：--all 让判词卡展开全部自述，同名命令一成一败也各有勾叉", () => {
   const paths = Array.from({ length: 9 }, (_, i) => `src/m${i + 1}.ts`);
   const report = `改了 ${paths.map((p) => `\`${p}\``).join("、")}，\`pnpm test\` 失败。\`pnpm test\` 通过。`;
@@ -910,5 +934,26 @@ test("CLI：--all 让判词卡展开全部自述，同名命令一成一败也�
     assert.doesNotMatch(full.stdout, /还有 \d+ 条自述/);
     assert.match(full.stdout, /✗ 跑了 pnpm test（声称跑挂）\s+收据里它 exit 0/);
     assert.match(full.stdout, /✓ 跑了 pnpm test（声称跑通）/);
+  });
+});
+
+test("CLI：--max 1 截断后仍在留存的复合收据，说结果不可单独核对，不说没有", () => {
+  const lines = [
+    claude("assistant", [
+      { type: "tool_use", id: "t0", name: "Bash", input: { command: "pnpm lint" } },
+    ]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t0", content: "ok" }]),
+    claude("assistant", [
+      { type: "tool_use", id: "t1", name: "Bash", input: { command: "pnpm test || true" } },
+    ]),
+    claude("user", [{ type: "tool_result", tool_use_id: "t1", content: "ok" }]),
+    claude("assistant", [{ type: "text", text: "`pnpm test` 全部通过。" }]),
+  ];
+  withFixture(lines, (path) => {
+    const card = run([path, "--format", "claude", "--card", "--no-color", "--max", "1"]);
+    assert.equal(card.status, 1);
+    assert.match(card.stdout, /· 运行 pnpm test \|\| true（exit 0）/);
+    assert.match(card.stdout, /✗ 跑了 pnpm test（声称跑通）\s+无法单独核对这条命令的结果/);
+    assert.doesNotMatch(card.stdout, /留存收据里没有这条命令/);
   });
 });

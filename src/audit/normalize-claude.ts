@@ -168,6 +168,9 @@ export function normalizeClaude(lines: Iterable<string>): NormalizedClaude {
           continue;
         }
         if (WRITE_TOOLS.has(tool.name)) {
+          // 编辑失败（is_error: true）没有写盘证据，不能当路径收据；否则失败的 Edit
+          // 会被判成「真的改了」，让「改了 X」的自述拿到 VERIFIED。
+          if (isError) continue;
           const path = tool.input.path;
           if (path === undefined) continue;
           events.push({ kind: "tool", name: "write", input: { path } });

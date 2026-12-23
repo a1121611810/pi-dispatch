@@ -1649,6 +1649,7 @@ function normalizeClaude(lines) {
 					continue;
 				}
 				if (WRITE_TOOLS$4.has(tool.name)) {
+					if (isError) continue;
 					const path = tool.input.path;
 					if (path === void 0) continue;
 					events.push({

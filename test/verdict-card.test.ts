@@ -425,4 +425,53 @@ test("判词卡：日志里的换行与控制字符在卡上当可见转义显�
   );
 });
 
+test("判词卡：黑板工具自述拿工具收据说原因，不说成没跑过这条命令", () => {
+  const claims = {
+    paths: [],
+    commands: [{ command: "blackboard_write('board-x')", outcome: "ok" as const }],
+    vagueBindings: [],
+  };
+  const mismatched = audit(
+    [
+      {
+        kind: "tool",
+        name: "blackboard_write",
+        input: { args: { text: "board-y" } },
+        toolOutcome: "ok",
+      },
+    ],
+    "写了 `blackboard_write('board-x')`。",
+    { claims },
+  );
+  assert.equal(mismatched.deliverable, "unverified");
+  const card = renderVerdictCard(mismatched, {
+    color: false,
+    width: 100,
+    commandClaims: claims.commands,
+  });
+  assert.match(card, /· 调用 blackboard_write/);
+  assert.match(
+    card,
+    /✗ 调了 blackboard_write\('board-x'\)（声称跑通）\s+收据里的调用不支持这条自述/,
+  );
+  assert.doesNotMatch(card, /收据里没有这条命令/);
+  assert.doesNotMatch(card, /跑了 blackboard_write/);
+
+  const absent = audit(
+    [{ kind: "tool", name: "blackboard_read", input: { args: {} }, toolOutcome: "ok" }],
+    "写了 `blackboard_write('board-x')`。",
+    { claims },
+  );
+  const absentCard = renderVerdictCard(absent, {
+    color: false,
+    width: 100,
+    commandClaims: claims.commands,
+  });
+  assert.match(
+    absentCard,
+    /✗ 调了 blackboard_write\('board-x'\)（声称跑通）\s+收据里没有调用 blackboard_write/,
+  );
+  assert.doesNotMatch(absentCard, /收据里没有这条命令/);
+});
+
 // probe-line

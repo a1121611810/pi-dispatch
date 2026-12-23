@@ -140,6 +140,16 @@ test("打包：/dispatch 提示词先看派发返回再等通知，判词靠一�
   assert.match(prompt, /`status` 是 `succeeded`/, "子代理成功但验收失败也要直说");
   assert.match(prompt, /返回里的 `acceptance` 验收结果/, "一次性宿主同步返回也要报验收");
 });
+test("打包：/dispatch 提示词不替只读调查自动加父方 verify", () => {
+  const prompt = readFileSync(new URL("prompts/dispatch.md", root), "utf8");
+  assert.match(prompt, /父方在子代理结束后单独用 shell 跑的/, "要说清 verify 不在只读隔离里");
+  assert.match(prompt, /只读调查不要/, "只读调查默认不自动推断可执行检查");
+  assert.match(
+    prompt,
+    /除非用户明确授权父方跑这些命令，否则只传文字 `criterion`，不传 `verify`/,
+    "只读任务的检查必须用户明确授权才让父方跑",
+  );
+});
 test("打包：README 说明 0.11.0 发布前用本地 dist 跑 demo", () => {
   for (const file of ["README.md", "README.zh-CN.md"]) {
     const text = readFileSync(new URL(file, root), "utf8");
