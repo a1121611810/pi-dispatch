@@ -41,11 +41,12 @@ through `audit()`. First comes an honest report whose claims match the receipts.
 that claims it changed the lexer and passed `pnpm test`. The receipts show only a write to the parser
 and one `pnpm lint` run, so that report gets `UNVERIFIED`. The demo never reads your own logs.
 
-The demo prints follow-ups that need a released build: `npx @goodali/pi-dispatch demo --case liar`,
-`pi install npm:@goodali/pi-dispatch`, and `/dispatch`. Those follow-ups do not work with `v0.11.0`.
-In this checkout, run `node dist/pi-dispatch.js demo --case liar` for the full card; `/dispatch` needs
-this branch installed in pi. Once a release includes it, `npx @goodali/pi-dispatch demo` runs the same
-thing.
+The demo prints three follow-ups. Two need this branch: `npx @goodali/pi-dispatch demo --case liar`
+and `/dispatch` do not work with published `v0.11.0`. In this checkout, run
+`node dist/pi-dispatch.js demo --case liar` for the full card; `/dispatch` needs this branch
+installed in pi. The third, `pi install npm:@goodali/pi-dispatch`, works, but it installs `v0.11.0`,
+which has neither demo nor `/dispatch` (see [Install](#install)). Once a release includes them,
+`npx @goodali/pi-dispatch demo` runs the same thing.
 
 To audit one of your own logs, pass its path to `session-audit`. It reads the log input you supply,
 not your other logs: one file for most formats, or a session directory for some formats such as Kimi

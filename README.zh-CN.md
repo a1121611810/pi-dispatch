@@ -36,7 +36,7 @@ node dist/pi-dispatch.js demo
 
 demo 不调模型，也不联网，只把两份内置样例会话日志交给 `audit()`：先是一份老实交付，自述都能在收据里对上；再是一份说自己改了 lexer、`pnpm test` 全部通过的报告，而收据里只有对 parser 的写入和一次 `pnpm lint`，于是当场盖下 `UNVERIFIED`。它不会读你自己的日志。
 
-demo 打印的后续命令需要已包含这些功能的版本：`npx @goodali/pi-dispatch demo --case liar`、`pi install npm:@goodali/pi-dispatch` 和 `/dispatch`。这些命令在 `v0.11.0` 里用不了。在本分支检出里，用 `node dist/pi-dispatch.js demo --case liar` 看完整判词卡；`/dispatch` 需要把本分支装进 pi。等新版本带上它们之后，`npx @goodali/pi-dispatch demo` 跑的是同一个东西。
+demo 打印三个后续命令。其中两个需要本分支：`npx @goodali/pi-dispatch demo --case liar` 和 `/dispatch` 在已发布的 `v0.11.0` 里用不了。在本分支检出里，用 `node dist/pi-dispatch.js demo --case liar` 看完整判词卡；`/dispatch` 需要把本分支装进 pi。第三个 `pi install npm:@goodali/pi-dispatch` 能用，但它装的是 `v0.11.0`，其中没有 demo 和 `/dispatch`（见[安装](#安装)）。等新版本带上它们之后，`npx @goodali/pi-dispatch demo` 跑的是同一个东西。
 
 要查自己的日志，把路径交给 `session-audit`。它只读你给的日志输入，不碰别的日志：多数格式给一个文件，Kimi、omp 这类格式可以给会话目录。用本文分支装进 pi 之后，在会话里敲 `/dispatch <任务>`：随包安装的提示词模板会教模型怎么调 `dispatch_task`，跑完又怎么照实转述 `deliverable` 判词。
 
