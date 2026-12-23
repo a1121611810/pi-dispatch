@@ -15,39 +15,34 @@ without a model call.
 
 **What it does**
 
-- **Dispatch:** run child pi agents with seats sized from available memory, a FIFO queue in
-  long-lived hosts when seats run out, and steering or stop for running tasks. Every accepted
-  dispatch goes into a local ledger.
-- **Audit:** check claimed files, commands, and tool calls against recorded receipts. The offline
-  command reads logs from pi, Codex, Claude Code, Kimi, Minimax, omp, and OpenCode.
+- **Dispatch:** run child pi agents with memory-sized seats, a FIFO queue in long-lived hosts, steering,
+  and stop. Each accepted dispatch goes into a local ledger.
+- **Audit:** match claimed files, commands, and tool calls against recorded receipts. The offline CLI
+  reads pi, Codex, Claude Code, Kimi, Minimax, omp, and OpenCode logs.
 
 **Advantages**
 
 - No extra check to configure: the verdict uses receipts the parent already observed.
-- The audit makes no model call and opens no socket. On 50 real session logs it measured about
-  100 ms per run, against about 13 s and 19k tokens for asking a model the same question.
-- The parent can run `doneWhen` verification commands itself without spending model tokens. A failed
-  check can trigger one more child by default.
+- The audit uses no model and no socket: about 100 ms per run on 50 real logs, against about 13 s
+  and 19k tokens to ask a model the same question.
+- The parent runs `doneWhen` verification commands itself, with no model tokens; a failed check can
+  trigger one rework child by default.
 
 **Disadvantages and limits**
 
 - `unverified` means no supporting evidence was observed, not that the child lied. Writes through
-  `bash`, `sed -i`, `vim`, an IDE, or a subagent can leave no path receipt, so honest work may come
-  back `unverified`; old logs without the `dispatch:turn` receipt hook cannot be `verified`.
-- Dispatch is pi-only (Node.js >= 22.22.1, `@earendil-works/pi-coding-agent` >= 1.0.0). In `print`
-  and `json` hosts the parent waits for the child to finish and cannot steer it; completion
-  notifications arrive on the next turn.
-- No sandbox. `readOnly: "strict"` blocks writes but still allows reads. Worktree isolation
-  separates only the working directory, not the network, processes, or home directory, and its
-  checkout has no `node_modules`.
-- Fewer workflow features than the alternatives below: no OS sandbox, journaled resume, workflow or
+  `bash`, `sed -i`, `vim`, an IDE, or a subagent can leave no path receipt; old logs without the
+  `dispatch:turn` receipt hook cannot be `verified`.
+- Dispatch is pi-only (Node.js >= 22.22.1, `@earendil-works/pi-coding-agent` >= 1.0.0). `print` and
+  `json` hosts wait for the child and cannot steer it; completion notices arrive next turn.
+- Not a sandbox: `readOnly: "strict"` blocks writes, not reads. Worktree isolation covers only the
+  working directory, with no `node_modules`, and not the network, processes, or home directory.
+- Fewer workflow features than the packages below: no OS sandbox, journaled resume, workflow or
   persona system, or live fleet UI.
-- Usage budgets are soft limits: the hard stop is at the limit times `hardFactor` (default 2), or
-  `hardGraceMs` (default 120 s) after the wrap-up message. A child can exit 0 and still have
-  `acceptance.passed` set to `false`.
-- Existing tags up to `v0.11.0` predate the demo and `/dispatch`; until the next release, run the
-  demo from a checkout with `node dist/pi-dispatch.js demo`.
-
+- Usage budgets are soft: the hard stop is limit × `hardFactor` (default 2), or `hardGraceMs`
+  (default 120 s) after the wrap-up message. A child can exit 0 with `acceptance.passed` set to `false`.
+- Tags through `v0.11.0` predate the demo and `/dispatch`; run the demo from a checkout with
+  `node dist/pi-dispatch.js demo`.
 - **Use it if** you already run pi and want subagent reports checked against observed receipts.
 - **Skip it if** you need OS sandboxing, workflow graphs, resumable detached runs, or a live fleet
   view; start with one of the packages under "Where it fits".
@@ -60,8 +55,7 @@ From a checkout of this branch:
 node dist/pi-dispatch.js demo
 ```
 
-Published `v0.11.0` predates the demo, so run it from a checkout until the next release includes
-it. The demo makes no model call and no network request: it feeds two built-in sample session logs
+The demo makes no model call and no network request: it feeds two built-in sample session logs
 through `audit()`. First comes an honest report whose claims match the receipts. Then comes a report
 that claims it changed the lexer and passed `pnpm test` while the receipts show only a write to the
 parser and one `pnpm lint` run, so that report gets `UNVERIFIED`. It never reads your own logs. Once

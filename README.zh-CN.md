@@ -40,7 +40,7 @@ pi-dispatch 是 [pi](https://pi.dev) 的扩展，替你派子代理干活，并�
 node dist/pi-dispatch.js demo
 ```
 
-现有的 `v0.11.0` 标签早于 demo，新版本发布前从检出的代码跑这个命令。demo 不调模型，也不联网，只把两份内置样例会话日志交给 `audit()`：先是一份老实交付，自述都能在收据里对上；再是一份说自己改了 lexer、`pnpm test` 全部通过的报告，而收据里只有对 parser 的写入和一次 `pnpm lint`，于是当场盖下 `UNVERIFIED`。它不会读你自己的日志。等新版本带上 demo 之后，`npx @goodali/pi-dispatch demo` 跑的是同一个东西。
+demo 不调模型，也不联网，只把两份内置样例会话日志交给 `audit()`：先是一份老实交付，自述都能在收据里对上；再是一份说自己改了 lexer、`pnpm test` 全部通过的报告，而收据里只有对 parser 的写入和一次 `pnpm lint`，于是当场盖下 `UNVERIFIED`。它不会读你自己的日志。等新版本带上 demo 之后，`npx @goodali/pi-dispatch demo` 跑的是同一个东西。
 
 要查自己的日志，把路径交给 `session-audit`，它只读你指定的文件。装进 pi 之后，在会话里敲 `/dispatch <任务>`：随包安装的提示词模板会把怎么调 `dispatch_task`、跑完怎么照实转述 `deliverable` 判词讲给模型。
 
