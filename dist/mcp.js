@@ -20663,7 +20663,7 @@ function createMcpServer() {
 	}, { capabilities: { tools: {} } });
 	server.setRequestHandler(ListToolsRequestSchema, () => listAuditTools());
 	server.setRequestHandler(CallToolRequestSchema, async (request) => {
-		return toCallToolResult(await runAudit(request.params.arguments ?? {}));
+		return toCallToolResult(await runAudit(request.params.arguments || {}));
 	});
 	return server;
 }

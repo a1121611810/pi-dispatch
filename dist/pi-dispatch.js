@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { parseArgs } from "node:util";
-import { posix } from "node:path";
+import { isDeepStrictEqual, parseArgs } from "node:util";
+import { accessSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, posix, resolve } from "node:path";
 // src/core/match.ts
 /**
 * 交付核对：自述的路径和收据里的路径是不是同一个文件。
@@ -2111,12 +2113,696 @@ function renderDemo(opts) {
 	renderFooter(out, width, color, theme);
 	return out.join("\n");
 }
+// src/bin/audit-runner.ts
+const AUDIT_FORMATS = [
+	"codex",
+	"claude",
+	"pi",
+	"pi-session",
+	"kimi",
+	"minimax",
+	"omp",
+	"opencode"
+];
+[...AUDIT_FORMATS];
+// src/bin/entry-guard.ts
+function isDirectInvocation(argv1, self) {
+	if (!argv1) return false;
+	try {
+		return realpathSync(argv1) === realpathSync(self);
+	} catch {
+		return false;
+	}
+}
+// src/bin/init.ts
+/** 8 个 AuditFormat → 7 个宿主（pi 与 pi-session 都指向 pi 目标）。 */
+const MCP_TARGETS = {
+	pi: {
+		host: "pi",
+		configDir: ".pi/agent",
+		cliName: "pi"
+	},
+	"pi-session": {
+		host: "pi",
+		configDir: ".pi/agent",
+		cliName: "pi"
+	},
+	claude: {
+		host: "claude",
+		configDir: ".claude.json",
+		cliName: "claude"
+	},
+	codex: {
+		host: "codex",
+		configDir: ".codex",
+		cliName: "codex"
+	},
+	opencode: {
+		host: "opencode",
+		configDir: ".config/opencode",
+		cliName: "opencode"
+	},
+	kimi: {
+		host: "kimi",
+		configDir: ".kimi-code",
+		cliName: "kimi"
+	},
+	minimax: {
+		host: "minimax",
+		configDir: ".minimax",
+		cliName: "minimax"
+	},
+	omp: {
+		host: "omp",
+		configDir: ".omp/agent",
+		cliName: "omp"
+	}
+};
+const MCP_HOST_ORDER = [
+	"pi",
+	"claude",
+	"codex",
+	"opencode",
+	"kimi",
+	"minimax",
+	"omp"
+];
+const INIT_USAGE = `用法：pi-dispatch init [选项]
+
+不带选项的默认行为：
+  PATH 有 pi：装 pi 插件（未装时 pi install npm:@goodali/pi-dispatch）并建 ~/.local/bin/pi-dispatch 软链；
+              Skill 由 pi.skills 自带不另拷，MCP 不默认配置。
+  PATH 无 pi：仅建 ~/.local/bin/pi-dispatch 软链（指向全局 npm 稳定包根）。
+
+选项：
+  --link-cli          建 ~/.local/bin/pi-dispatch 软链（--local 也不改软链位置）
+  --mcp <目标>        配置 MCP（可逗号分隔或多次传：8 种格式名或 all；pi 与 pi-session 归一到 pi）
+  --skill             拷贝手动 Skill 到 ~/.agents/skills/pi-dispatch-audit/
+  --skill-dir <目录>  指定 Skill 目标目录（隐含 --skill；目标文件固定为 <目录>/SKILL.md）
+  --local             使用项目级 pi 安装 / project scope（B 组 JSON 三家无项目级路径会跳过）
+  --dry-run           只打印将执行的动作，零写文件、零 spawn 安装
+  --force             覆盖已有软链目标（普通文件永不覆盖）与不同 MCP/Skill 条目
+  -h, --help          显示这段说明
+
+退出码：0 全成功或纯跳过；1 有失败项；2 参数/用法错误（零写盘）。`;
+function flagErrorReason$1(error) {
+	const message = error instanceof Error ? error.message : String(error);
+	const unknown = /Unknown option '([^']+)'/.exec(message);
+	if (unknown) return `不认识的选项：${unknown[1]}`;
+	const missing = /Option '([^']+)' argument missing/.exec(message);
+	if (missing) return `选项缺参数：${missing[1]}`;
+	return `参数写法不认识：${message.split("\n")[0] || message}`;
+}
+function parseInitArgs(argv) {
+	try {
+		const parsed = parseArgs({
+			args: argv,
+			allowPositionals: false,
+			options: {
+				"link-cli": {
+					type: "boolean",
+					default: false
+				},
+				mcp: {
+					type: "string",
+					multiple: true
+				},
+				skill: {
+					type: "boolean",
+					default: false
+				},
+				"skill-dir": { type: "string" },
+				local: {
+					type: "boolean",
+					default: false
+				},
+				"dry-run": {
+					type: "boolean",
+					default: false
+				},
+				force: {
+					type: "boolean",
+					default: false
+				},
+				help: {
+					type: "boolean",
+					short: "h",
+					default: false
+				}
+			}
+		});
+		return {
+			ok: true,
+			values: {
+				linkCli: parsed.values["link-cli"] === true,
+				...parsed.values.mcp !== void 0 ? { mcp: parsed.values.mcp } : {},
+				skill: parsed.values.skill === true,
+				...parsed.values["skill-dir"] !== void 0 ? { skillDir: parsed.values["skill-dir"] } : {},
+				local: parsed.values.local === true,
+				dryRun: parsed.values["dry-run"] === true,
+				force: parsed.values.force === true,
+				help: parsed.values.help === true
+			}
+		};
+	} catch (error) {
+		return {
+			ok: false,
+			error: flagErrorReason$1(error)
+		};
+	}
+}
+/** --mcp 取值归一与去重（pi-session → pi）；非法值放 invalid 交回，由调用方退 2 且不写盘。 */
+function normalizeMcpTargets(values, installedHosts = []) {
+	const tokens = (values || []).flatMap((v) => v.split(",").map((part) => part.trim())).filter(Boolean);
+	for (const token of tokens) if (token !== "all" && !AUDIT_FORMATS.includes(token)) return {
+		targets: [],
+		invalid: token
+	};
+	const hosts = [];
+	for (const token of tokens) if (token === "all") {
+		for (const host of installedHosts) if (!hosts.includes(host)) hosts.push(host);
+	} else {
+		const mapped = MCP_TARGETS[token].host;
+		if (!hosts.includes(mapped)) hosts.push(mapped);
+	}
+	return { targets: hosts };
+}
+/** 检测已安装的 7 个宿主（CLI 在 PATH 或对应配置目录/文件存在），供 --mcp all 展开。 */
+function detectInstalledHosts(pathEnv, home, deps) {
+	const binCheck = deps?.commandInPath || commandInPath;
+	const exists = deps?.exists || existsSync;
+	return MCP_HOST_ORDER.filter((host) => {
+		const spec = MCP_TARGETS[host];
+		return binCheck(spec.cliName, pathEnv) || exists(join(home, spec.configDir));
+	});
+}
+function commandInPath(name, pathEnv) {
+	if (pathEnv === "") return false;
+	for (const dir of pathEnv.split(":")) {
+		if (dir === "") continue;
+		try {
+			accessSync(join(dir, name), constants.X_OK);
+			return true;
+		} catch {}
+	}
+	return false;
+}
+function isNpxCachePath(path) {
+	return path.split(/[\\/]+/).includes("_npx");
+}
+/** 长期包根只允许 pi 托管根或全局 npm 根；含 _npx 的路径一律拒绝写进软链/MCP。 */
+function resolveStablePkgRoot(req, exists = existsSync) {
+	const root = req.mode === "pi-managed" ? req.local ? join(req.cwd, ".pi", "npm", "node_modules", "@goodali", "pi-dispatch") : join(req.home, ".pi", "agent", "npm", "node_modules", "@goodali", "pi-dispatch") : req.npmRootG !== "" ? join(req.npmRootG, "@goodali", "pi-dispatch") : "";
+	if (root === "") return { error: "npm root -g 为空，无法定位全局 npm 稳定目录" };
+	if (isNpxCachePath(root)) return { error: `_npx 缓存路径不能作为长期包根写入软链或 MCP：${root}` };
+	if (req.mode === "pi-managed") {
+		if (!exists(join(root, "package.json"))) return {
+			root,
+			install: "pi"
+		};
+		return { root };
+	}
+	if (req.currentPkgRoot !== void 0 && isNpxCachePath(req.currentPkgRoot) || !exists(join(root, "package.json"))) return {
+		root,
+		install: "npm-global"
+	};
+	return { root };
+}
+/** --link-cli 路径计划：软链恒在 ~/.local/bin/pi-dispatch（--local 不改位置）。 */
+function planCliLink(home, stablePkgRoot) {
+	return {
+		linkPath: join(home, ".local", "bin", "pi-dispatch"),
+		target: join(stablePkgRoot, "dist", "pi-dispatch.js")
+	};
+}
+/** A 组官方 CLI 的 mcp add argv（不含可执行文件本身；默认 claude -s user、opencode --global）。 */
+function buildMcpAddArgv(host, opts) {
+	const nodePath = opts.nodePath || process.execPath;
+	const mcpJsPath = opts.mcpJsPath;
+	const local = opts.local === true;
+	if (host === "pi") {
+		if (local) return {
+			command: "pi",
+			args: [
+				"mcp",
+				"add",
+				"pi-dispatch",
+				"-l",
+				"--",
+				nodePath,
+				mcpJsPath
+			]
+		};
+		return {
+			command: "pi",
+			args: [
+				"mcp",
+				"add",
+				"pi-dispatch",
+				"--",
+				nodePath,
+				mcpJsPath
+			]
+		};
+	}
+	if (host === "claude") return {
+		command: "claude",
+		args: [
+			"mcp",
+			"add",
+			"pi-dispatch",
+			"-s",
+			local ? "project" : "user",
+			"--",
+			nodePath,
+			mcpJsPath
+		]
+	};
+	if (host === "codex") return {
+		command: "codex",
+		args: [
+			"mcp",
+			"add",
+			"pi-dispatch",
+			"--",
+			nodePath,
+			mcpJsPath
+		]
+	};
+	if (local) return {
+		command: "opencode",
+		args: [
+			"mcp",
+			"add",
+			"pi-dispatch",
+			"--",
+			nodePath,
+			mcpJsPath
+		]
+	};
+	return {
+		command: "opencode",
+		args: [
+			"mcp",
+			"add",
+			"pi-dispatch",
+			"--global",
+			"--",
+			nodePath,
+			mcpJsPath
+		]
+	};
+}
+function buildMcpRemoveArgv(host, opts = {}) {
+	const local = opts.local === true;
+	if (host === "pi") return local ? {
+		command: "pi",
+		args: [
+			"mcp",
+			"remove",
+			"pi-dispatch",
+			"-l"
+		]
+	} : {
+		command: "pi",
+		args: [
+			"mcp",
+			"remove",
+			"pi-dispatch"
+		]
+	};
+	if (host === "claude") return {
+		command: "claude",
+		args: [
+			"mcp",
+			"remove",
+			"pi-dispatch",
+			"-s",
+			local ? "project" : "user"
+		]
+	};
+	return {
+		command: host,
+		args: [
+			"mcp",
+			"remove",
+			"pi-dispatch"
+		]
+	};
+}
+/** 手动配置片段（CLI 不在 PATH 时打印给用户）。opencode 用顶层 mcp 而非 mcpServers。 */
+function manualMcpSnippet(host, nodePath, mcpJsPath) {
+	if (host === "opencode") return JSON.stringify({ mcp: { "pi-dispatch": {
+		type: "local",
+		command: [nodePath, mcpJsPath],
+		enabled: true
+	} } }, null, 2);
+	return JSON.stringify({ mcpServers: { "pi-dispatch": {
+		command: nodePath,
+		args: [mcpJsPath]
+	} } }, null, 2);
+}
+function mcpMergeError(code, message) {
+	return Object.assign(new Error(message), { code });
+}
+/** B 组安全 JSON 合并：只动 mcpServers["pi-dispatch"]，其余键保留；坏 JSON / 冲突未 force 抛错。 */
+function mergeMcpServerJson(rawText, entry, opts = {}) {
+	if (rawText === null) return {
+		text: JSON.stringify({ mcpServers: { "pi-dispatch": entry } }, null, 2) + "\n",
+		action: "create"
+	};
+	let parsed;
+	try {
+		parsed = JSON.parse(rawText);
+	} catch {
+		throw mcpMergeError("INVALID_JSON", "原配置 JSON 解析失败，拒绝写入");
+	}
+	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw mcpMergeError("INVALID_JSON", "原配置顶层不是 JSON 对象，拒绝写入");
+	const rootObj = parsed;
+	const rawServers = rootObj.mcpServers;
+	if (rawServers !== void 0 && (rawServers === null || typeof rawServers !== "object" || Array.isArray(rawServers))) throw mcpMergeError("INVALID_JSON", "原配置 mcpServers 字段不是对象，拒绝写入");
+	const serversObj = rawServers || {};
+	const hasExisting = Object.hasOwn(serversObj, "pi-dispatch");
+	if (hasExisting && isDeepStrictEqual(serversObj["pi-dispatch"], entry)) return {
+		text: rawText,
+		action: "unchanged"
+	};
+	if (hasExisting && !opts.force) throw mcpMergeError("ALREADY_EXISTS", "已存在不同的 pi-dispatch 配置，加 --force 才覆盖");
+	const indent = rawText.includes("	") ? "	" : 2;
+	const next = {
+		...rootObj,
+		mcpServers: {
+			...serversObj,
+			"pi-dispatch": entry
+		}
+	};
+	return {
+		text: JSON.stringify(next, null, indent) + "\n",
+		action: "merge"
+	};
+}
+/** 源码态（src/bin）与打包态（dist/*.js）都能找到 SKILL.md。 */
+function resolveSkillSource(exists = existsSync, baseUrl = import.meta.url) {
+	return [fileURLToPath(new URL("../skills/pi-dispatch-audit/SKILL.md", baseUrl)), fileURLToPath(new URL("../../skills/pi-dispatch-audit/SKILL.md", baseUrl))].find((p) => exists(p));
+}
+function runInit(argv, deps = {}) {
+	const log = deps.log || ((line) => console.log(line));
+	const errLog = deps.errLog || ((line) => console.error(line));
+	const parsed = parseInitArgs(argv);
+	if (!parsed.ok) {
+		errLog(`pi-dispatch init: ${parsed.error}`);
+		errLog("全部选项：pi-dispatch init --help");
+		return 2;
+	}
+	const values = parsed.values;
+	const home = deps.home || deps.env?.HOME || homedir();
+	const cwd = deps.cwd || process.cwd();
+	const pathEnv = deps.env?.PATH || process.env.PATH || "";
+	const env = {
+		...process.env,
+		...deps.env,
+		HOME: home,
+		PATH: pathEnv
+	};
+	const platform = deps.platform || process.platform;
+	const dryRun = values.dryRun;
+	const installedHosts = detectInstalledHosts(pathEnv, home);
+	const norm = normalizeMcpTargets(values.mcp, installedHosts);
+	if (norm.invalid !== void 0 || values.mcp !== void 0 && norm.targets.length === 0) {
+		const bad = norm.invalid || (values.mcp || []).join(",");
+		errLog(`pi-dispatch init: --mcp 只认 ${[...AUDIT_FORMATS, "all"].join("|")}：${bad}`);
+		return 2;
+	}
+	if (values.help) {
+		log(INIT_USAGE);
+		return 0;
+	}
+	const wantSkill = values.skill || values.skillDir !== void 0;
+	const isBare = !values.linkCli && values.mcp === void 0 && !wantSkill;
+	const succeeded = [];
+	const skipped = [];
+	const failed = [];
+	const undo = [];
+	const spawnOpts = {
+		encoding: "utf8",
+		env
+	};
+	let cachedNpmRoot = deps.npmRootG;
+	const getNpmRootG = () => {
+		if (cachedNpmRoot !== void 0) return cachedNpmRoot;
+		const r = spawnSync("npm", ["root", "-g"], spawnOpts);
+		cachedNpmRoot = r.status === 0 && typeof r.stdout === "string" ? r.stdout.trim() : "";
+		return cachedNpmRoot;
+	};
+	const piManagedPkgJson = (root) => join(root, "package.json");
+	const piLocalRoot = join(cwd, ".pi", "npm", "node_modules", "@goodali", "pi-dispatch");
+	const piGlobalRoot = join(home, ".pi", "agent", "npm", "node_modules", "@goodali", "pi-dispatch");
+	const piManagedTargetRoot = values.local ? piLocalRoot : piGlobalRoot;
+	let preferPiRoot = false;
+	if (isBare && commandInPath("pi", pathEnv)) {
+		preferPiRoot = true;
+		log("检测到 pi CLI：配置 pi 托管插件与 CLI 软链（Skill 由 pi.skills 自带，不默认拷 Skill、不默认配 MCP）");
+		if (existsSync(piManagedPkgJson(piManagedTargetRoot))) skipped.push("pi 插件已安装，跳过 pi install");
+		else {
+			const installArgv = values.local ? [
+				"install",
+				"npm:@goodali/pi-dispatch",
+				"-l"
+			] : ["install", "npm:@goodali/pi-dispatch"];
+			if (dryRun) log(`[dry-run] pi ${installArgv.join(" ")}`);
+			else {
+				const r = spawnSync("pi", installArgv, spawnOpts);
+				if (r.status !== 0) failed.push(`pi install npm:@goodali/pi-dispatch 失败：${(r.stderr || r.stdout || "").trim()}`);
+				else {
+					succeeded.push("pi install npm:@goodali/pi-dispatch");
+					undo.push(`pi remove npm:@goodali/pi-dispatch${values.local ? " -l" : ""}`);
+				}
+			}
+		}
+	} else if (isBare) log("未检测到 pi CLI，仅配置 CLI");
+	const needLink = isBare || values.linkCli;
+	let stableRoot;
+	if (needLink || norm.targets.length > 0) {
+		const piRootAlready = existsSync(piManagedPkgJson(piManagedTargetRoot));
+		const mode = preferPiRoot || piRootAlready ? "pi-managed" : "npm-global";
+		const decision = resolveStablePkgRoot({
+			mode,
+			local: values.local,
+			home,
+			cwd,
+			npmRootG: mode === "npm-global" ? getNpmRootG() : ""
+		}, existsSync);
+		if (decision.root === void 0) failed.push(decision.error);
+		else {
+			stableRoot = decision.root;
+			if (decision.install === "npm-global") {
+				const installArgv = [
+					"i",
+					"-g",
+					"@goodali/pi-dispatch"
+				];
+				if (dryRun) log(`[dry-run] npm ${installArgv.join(" ")}`);
+				else {
+					const r = spawnSync("npm", installArgv, spawnOpts);
+					if (r.status !== 0) {
+						failed.push(`npm i -g @goodali/pi-dispatch 失败：${(r.stderr || "").trim()}`);
+						stableRoot = void 0;
+					} else {
+						succeeded.push("npm i -g @goodali/pi-dispatch");
+						undo.push("npm rm -g @goodali/pi-dispatch");
+					}
+				}
+			}
+		}
+		if (stableRoot !== void 0 && isNpxCachePath(stableRoot)) {
+			failed.push(`拒绝把 _npx 缓存路径写入软链或 MCP：${stableRoot}`);
+			stableRoot = void 0;
+		}
+	}
+	if (needLink) {
+		if (platform === "win32") {
+			skipped.push("--link-cli：win32 不自动建软链（请用 npm i -g 提供的 bin）");
+			log("win32 平台不自动建软链，请直接使用 npm i -g @goodali/pi-dispatch 安装的 bin");
+		} else if (stableRoot === void 0) skipped.push("--link-cli：无可用稳定包根，跳过软链");
+		else {
+			const { linkPath, target } = planCliLink(home, stableRoot);
+			const binDir = dirname(linkPath);
+			if (dryRun) {
+				log(`[dry-run] ln -s ${target} ${linkPath}`);
+				skipped.push(`--link-cli（dry-run 未写入）：${linkPath} -> ${target}`);
+			} else {
+				let existing;
+				try {
+					existing = lstatSync(linkPath);
+				} catch {
+					existing = void 0;
+				}
+				if (existing !== void 0 && !existing.isSymbolicLink()) failed.push(`软链位置已是普通文件，拒绝覆盖（即使 --force）：${linkPath}`);
+				else {
+					let proceed = true;
+					if (existing !== void 0 && existing.isSymbolicLink()) {
+						if (resolve(binDir, readlinkSync(linkPath)) === resolve(target)) {
+							skipped.push(`--link-cli：软链已指向目标，幂等跳过（${linkPath}）`);
+							proceed = false;
+						} else if (!values.force) {
+							skipped.push(`--link-cli：已存在指向别处的软链，未加 --force 不动（${linkPath}）`);
+							proceed = false;
+						} else unlinkSync(linkPath);
+					}
+					if (proceed) {
+						mkdirSync(binDir, { recursive: true });
+						try {
+							symlinkSync(target, linkPath);
+						} catch (error) {
+							failed.push(`创建软链失败：${linkPath} -> ${target}（${error.message}）`);
+						}
+						try {
+							accessSync(target, constants.X_OK);
+							succeeded.push(`软链 ${linkPath} -> ${target}`);
+							undo.push(`rm ${linkPath}`);
+						} catch {
+							failed.push(`软链目标不可执行或不存在（accessSync X_OK 未过）：${target}`);
+						}
+					}
+				}
+			}
+		}
+	}
+	if (needLink && platform !== "win32") {
+		const localBin = join(home, ".local", "bin");
+		if (!pathEnv.split(":").includes(localBin)) log("export PATH=\"$HOME/.local/bin:$PATH\"");
+	}
+	const nodePath = deps.nodePath || process.execPath;
+	if (stableRoot !== void 0 && !isNpxCachePath(stableRoot)) {
+		const mcpJsPath = join(stableRoot, "dist", "mcp.js");
+		for (const host of norm.targets) {
+			if (host === "codex" && values.local) log("codex MCP 仅全局配置，按全局写入");
+			if (host === "pi" || host === "claude" || host === "codex" || host === "opencode") {
+				if (!commandInPath(host, pathEnv)) {
+					skipped.push(`${host} MCP：跳过：未找到命令 ${host}`);
+					log(`未找到 ${host} 命令，跳过官方 mcp add。可手动写入以下配置片段：\n${manualMcpSnippet(host, nodePath, mcpJsPath)}`);
+					continue;
+				}
+				const add = buildMcpAddArgv(host, {
+					local: values.local,
+					nodePath,
+					mcpJsPath
+				});
+				if (dryRun) {
+					if (values.force) {
+						const rm = buildMcpRemoveArgv(host, { local: values.local });
+						log(`[dry-run] ${rm.command} ${rm.args.join(" ")}`);
+					}
+					log(`[dry-run] ${add.command} ${add.args.join(" ")}`);
+					skipped.push(`${host} MCP（dry-run 未执行）`);
+					continue;
+				}
+				if (values.force) {
+					const rm = buildMcpRemoveArgv(host, { local: values.local });
+					spawnSync(rm.command, rm.args, spawnOpts);
+				}
+				const r = spawnSync(add.command, add.args, spawnOpts);
+				if (r.status !== 0) failed.push(`${host} MCP add 退出码 ${r.status}：${(r.stderr || r.stdout || "").trim()}`);
+				else {
+					succeeded.push(`${host} MCP 已配置`);
+					const undoRm = buildMcpRemoveArgv(host, { local: values.local });
+					undo.push(`${undoRm.command} ${undoRm.args.join(" ")}`);
+				}
+				continue;
+			}
+			if (values.local) {
+				skipped.push(`${host} MCP：--local 跳过（项目级 MCP 路径未核实）`);
+				continue;
+			}
+			if (host === "kimi" && !existsSync(join(home, ".kimi-code")) && existsSync(join(home, ".kimi"))) {
+				skipped.push("kimi MCP：存在旧 .kimi 目录但无 .kimi-code，不猜路径，跳过");
+				continue;
+			}
+			const relPath = host === "kimi" ? ".kimi-code/mcp.json" : host === "minimax" ? ".minimax/mcp.json" : ".omp/agent/mcp.json";
+			const entry = host === "minimax" ? {
+				type: "stdio",
+				command: nodePath,
+				args: [mcpJsPath],
+				enabled: true
+			} : {
+				command: nodePath,
+				args: [mcpJsPath]
+			};
+			const filePath = join(home, relPath);
+			let rawText = null;
+			try {
+				rawText = existsSync(filePath) ? readFileSync(filePath, "utf8") : null;
+			} catch (error) {
+				failed.push(`${host} MCP 读取失败：${error.message}`);
+				continue;
+			}
+			try {
+				const merged = mergeMcpServerJson(rawText, entry, { force: values.force });
+				if (merged.action === "unchanged") {
+					skipped.push(`${host} MCP：配置已一致，跳过写盘`);
+					continue;
+				}
+				if (dryRun) {
+					log(`[dry-run] 写入 ${filePath}（${merged.action}）`);
+					skipped.push(`${host} MCP（dry-run 未写盘）`);
+					continue;
+				}
+				mkdirSync(dirname(filePath), { recursive: true });
+				if (rawText !== null) copyFileSync(filePath, `${filePath}.bak-pi-dispatch`);
+				const tmpPath = `${filePath}.tmp-${process.pid}`;
+				writeFileSync(tmpPath, merged.text, "utf8");
+				renameSync(tmpPath, filePath);
+				succeeded.push(`${host} MCP 已合并到 ${filePath}`);
+				undo.push(`编辑或移除 ${filePath} 中的 mcpServers["pi-dispatch"]（备份：${filePath}.bak-pi-dispatch）`);
+			} catch (error) {
+				failed.push(`${host} MCP 未写入：${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+	}
+	if (wantSkill) {
+		const source = resolveSkillSource(existsSync, import.meta.url);
+		const skillDir = values.skillDir || join(home, ".agents", "skills", "pi-dispatch-audit");
+		const dest = join(skillDir, "SKILL.md");
+		const piPkgInstalled = existsSync(piManagedPkgJson(piGlobalRoot));
+		log("提示：pi 包已通过 pi.skills 自带 pi-dispatch-audit Skill；手动拷贝同名目录可能触发 pi 同名 Skill 先到先得告警");
+		if (piPkgInstalled && (skillDir.startsWith(join(home, ".agents", "skills")) || skillDir.startsWith(join(home, ".pi")))) log("提醒：目标目录在 ~/.agents/skills 或 ~/.pi 下且 pi 包已装，pi 可能出现同名 Skill 先到先得提醒");
+		if (source === void 0) failed.push("找不到包内 skills/pi-dispatch-audit/SKILL.md 源文件");
+		else {
+			const srcBuf = readFileSync(source);
+			let destBuf;
+			try {
+				destBuf = readFileSync(dest);
+			} catch {
+				destBuf = void 0;
+			}
+			if (destBuf !== void 0 && destBuf.equals(srcBuf)) skipped.push(`Skill 内容已一致，跳过（${dest}）`);
+			else if (destBuf !== void 0 && !values.force) skipped.push(`Skill 目标已存在且内容不同，未加 --force 不覆盖（${dest}）`);
+			else if (dryRun) {
+				log(`[dry-run] copy ${source} -> ${dest}`);
+				skipped.push(`Skill（dry-run 未写入）：${dest}`);
+			} else {
+				mkdirSync(dirname(dest), { recursive: true });
+				writeFileSync(dest, srcBuf);
+				succeeded.push(`Skill 已写入 ${dest}`);
+				undo.push(`rm ${dest}`);
+			}
+		}
+	}
+	log("\n=== init summary ===");
+	log(`成功项（${succeeded.length}）：${succeeded.length ? succeeded.map((s) => `\n  - ${s}`).join("") : " 无"}`);
+	log(`跳过项（${skipped.length}）：${skipped.length ? skipped.map((s) => `\n  - ${s}`).join("") : " 无"}`);
+	log(`失败项（${failed.length}）：${failed.length ? failed.map((s) => `\n  - ${s}`).join("") : " 无"}`);
+	log(`撤销命令：${undo.length ? undo.map((s) => `\n  ${s}`).join("") : " 无（未做持久变更）"}`);
+	return failed.length > 0 ? 1 : 0;
+}
+if (/(?:^|[\\/])init\.(?:ts|js)$/.test(process.argv[1] ?? "") && isDirectInvocation(process.argv[1], fileURLToPath(import.meta.url))) process.exitCode = runInit(process.argv.slice(2));
 // src/bin/pi-dispatch.ts
 const USAGE = `用法：pi-dispatch <子命令> [选项]
 
   demo                       一屏对比：内置老实与谎报两份样例，判词由审计引擎现场算出
   audit                      审一份会话日志（省略文件或 --format 时自动识别；参数与离线审计 CLI 相同）
   mcp                        启动 stdio MCP server（工具 audit_session，stdio 由本进程直接继承）
+  init                       非交互配置四入口（--link-cli / --mcp / --skill / --local / --dry-run / --force）
   --case <both|liar|honest>  默认 both 一屏对比；liar / honest 看该样张的完整判词卡
   --width <48..100>          排版宽度（默认终端宽度，认不到或窄于 48 列时自动收窄）
   --theme <dark|light>       配色主题（默认 dark；浅色终端配 light）
@@ -2185,7 +2871,7 @@ function parse(argv, isTty, env) {
 		json: false
 	};
 	const command = positionals[0] ?? "demo";
-	if (command !== "demo") return { error: `未知子命令：${command}（可用子命令：demo、audit、mcp）` };
+	if (command !== "demo") return { error: `未知子命令：${command}（可用子命令：demo、audit、mcp、init）` };
 	if (positionals.length > 1) return { error: `多余的参数：${positionals.slice(1).join(" ")}` };
 	const which = values.case ?? "both";
 	if (!CASES.includes(which)) return { error: `--case 只认 both|liar|honest：${values.case}` };
@@ -2252,6 +2938,7 @@ async function runMcpPassthrough() {
 async function main(argv) {
 	if (argv[0] === "audit") return runAuditPassthrough(argv.slice(1));
 	if (argv[0] === "mcp") return await runMcpPassthrough();
+	if (argv[0] === "init") return runInit(argv.slice(1));
 	const stdout = process.stdout;
 	const parsed = parse(argv, Boolean(stdout.isTTY), process.env);
 	if ("error" in parsed) {

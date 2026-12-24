@@ -1,6 +1,6 @@
 {
   "name": "@goodali/pi-dispatch",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Subagent dispatch for the pi coding agent: memory-sized seats, FIFO queue, stall detection, mid-run steering, worktree isolation, acceptance criteria, and a learned project playbook. Status and deliverable stay separate — claims are checked against the receipts the parent observed, not the child's summary.",
   "keywords": [
     "acceptance-criteria",
@@ -43,7 +43,8 @@
     "CHANGELOG.md",
     "CHANGELOG.zh-CN.md",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "skills/"
   ],
   "type": "module",
   "main": "./dist/index.js",
@@ -74,7 +75,8 @@
     "audit:probe": "node scripts/audit-ptc-exit-probe.mjs",
     "test:audit-cross": "node scripts/verify-audit-cross.ts",
     "baseline:verdict": "node scripts/verdict-baseline.ts",
-    "mutate:audit": "mutator --no-coverage --mutate-all src/audit --test-command \"node scripts/test.ts test/session-audit.test.ts test/session-audit-normalize.test.ts test/session-audit-fuzz.test.ts test/session-audit-normalize-fuzz.test.ts test/session-audit-omp-malformed.test.ts test/session-audit-opencode.test.ts\""
+    "mutate:audit": "mutator --no-coverage --mutate-all src/audit --test-command \"node scripts/test.ts test/session-audit.test.ts test/session-audit-normalize.test.ts test/session-audit-fuzz.test.ts test/session-audit-normalize-fuzz.test.ts test/session-audit-omp-malformed.test.ts test/session-audit-opencode.test.ts\"",
+    "check:mutations": "node scripts/check-mutations.ts"
   },
   "dependencies": {
     "@ast-grep/napi": "0.51.4"
@@ -109,6 +111,9 @@
     ],
     "prompts": [
       "./prompts/*.md"
+    ],
+    "skills": [
+      "./skills"
     ]
   }
 }

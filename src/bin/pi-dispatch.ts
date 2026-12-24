@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import { demoJson, renderDemo, type DemoSelection } from "./demo.ts";
+import { runInit } from "./init.ts";
 import type { Theme } from "./verdict-card.ts";
 
 const USAGE = `用法：pi-dispatch <子命令> [选项]
@@ -14,6 +15,7 @@ const USAGE = `用法：pi-dispatch <子命令> [选项]
   demo                       一屏对比：内置老实与谎报两份样例，判词由审计引擎现场算出
   audit                      审一份会话日志（省略文件或 --format 时自动识别；参数与离线审计 CLI 相同）
   mcp                        启动 stdio MCP server（工具 audit_session，stdio 由本进程直接继承）
+  init                       非交互配置四入口（--link-cli / --mcp / --skill / --local / --dry-run / --force）
   --case <both|liar|honest>  默认 both 一屏对比；liar / honest 看该样张的完整判词卡
   --width <48..100>          排版宽度（默认终端宽度，认不到或窄于 48 列时自动收窄）
   --theme <dark|light>       配色主题（默认 dark；浅色终端配 light）
@@ -82,7 +84,7 @@ function parse(argv: string[], isTty: boolean, env: NodeJS.ProcessEnv): ParseRes
     return { help: true, color: false, which: "both", theme: "dark", json: false };
   const command = positionals[0] ?? "demo";
   if (command !== "demo")
-    return { error: `未知子命令：${command}（可用子命令：demo、audit、mcp）` };
+    return { error: `未知子命令：${command}（可用子命令：demo、audit、mcp、init）` };
   if (positionals.length > 1) return { error: `多余的参数：${positionals.slice(1).join(" ")}` };
   const which = (values.case ?? "both") as DemoSelection;
   if (!CASES.includes(which)) return { error: `--case 只认 both|liar|honest：${values.case}` };
@@ -155,6 +157,7 @@ async function runMcpPassthrough(): Promise<number> {
 async function main(argv: string[]): Promise<number> {
   if (argv[0] === "audit") return runAuditPassthrough(argv.slice(1));
   if (argv[0] === "mcp") return await runMcpPassthrough();
+  if (argv[0] === "init") return runInit(argv.slice(1));
   const stdout = process.stdout;
   const parsed = parse(argv, Boolean(stdout.isTTY), process.env);
   if ("error" in parsed) {

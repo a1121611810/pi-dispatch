@@ -6,7 +6,7 @@ import { join } from "node:path";
 // 省略文件时按格式自动发现最近会话：夹具全在 mkdtempSync 的 HOME 下，mtime 用 utimesSync 钉死。
 // 每条对应 scripts/breakpoints.ts 的一条破坏点。
 //
-// 等价变异（可达输入上等价，故不杀）：src/bin/discover-session.ts:55 的
+// 等价变异（可达输入上等价，故不杀；白名单编号 M-ENTRY-1）：src/bin/discover-session.ts:55 的
 // `segments[segments.length - 1] ?? ""` → `||` —— segments 来自 split("/")，至少有一个
 // 字符串元素；元素为空串或非空时 ?? 与 || 结果相同。
 import { test } from "node:test";

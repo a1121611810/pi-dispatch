@@ -301,5 +301,6 @@ test("pi-dispatch audit：参数原样透传给 session-audit", () => {
 test("pi-dispatch --help：同时说明 demo 与 audit", () => {
   const help = run(["--help"]);
   assert.equal(help.status, 0);
-  assert.match(help.stdout, /demo[\s\S]*audit/);
+  assert.match(help.stdout, /^ {2}demo\s+/m);
+  assert.match(help.stdout, /^ {2}audit\s+/m);
 });

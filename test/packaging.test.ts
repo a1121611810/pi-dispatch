@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 // 打包契约：README 教用户装的东西，必须就是这个包；tarball 里必须有运行入口。
 //
@@ -201,4 +202,28 @@ test("打包：MCP stdio 入口 dist/mcp.js 存在且带 shebang、SDK 已打包
     !text.includes('from "@modelcontextprotocol/sdk'),
     "MCP SDK 必须内联打包，git 装（--omit=dev）不依赖 devDeps",
   );
+});
+
+test("打包：dist/pi-dispatch.js 的 init 分流不触发内联 init.ts 自启动守卫", () => {
+  const facadeInit = spawnSync(
+    process.execPath,
+    [new URL("dist/pi-dispatch.js", root).pathname, "init", "--help"],
+    { encoding: "utf8" },
+  );
+  assert.equal(facadeInit.status, 0, facadeInit.stderr);
+  assert.match(facadeInit.stdout, /^用法：pi-dispatch init/);
+  assert.equal(facadeInit.stdout.match(/用法：/g)?.length, 1);
+
+  const facadeHelp = spawnSync(
+    process.execPath,
+    [new URL("dist/pi-dispatch.js", root).pathname, "--help"],
+    { encoding: "utf8" },
+  );
+  assert.equal(facadeHelp.status, 0, facadeHelp.stderr);
+  assert.doesNotMatch(
+    facadeHelp.stdout,
+    /用法：pi-dispatch init/,
+    "门面 --help 不应打印 init 帮助",
+  );
+  assert.match(facadeHelp.stdout, /mcp/);
 });

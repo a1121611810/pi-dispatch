@@ -5,6 +5,21 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.14.0] - 2026-12-24
+
+#### 新增
+
+- 四个会话日志审计入口现在共用同一套判定引擎。CLI `pi-dispatch audit` 与 `session-audit` 保留纯文本、判词卡与 `--json` 输出。用 pi 安装本包还会加载 `session_audit` 工具与 `/audit` 命令（用 `/audit clear` 清面板）。`pi-dispatch mcp` 启动 stdio MCP server 暴露 `audit_session` 给非 pi 宿主，手动 `/skill:pi-dispatch-audit` skill 固定走带 `--plain` 的 CLI 并汇报一行 `来源`。在 pi 内优先用原生 `session_audit` 而非 MCP 的 `audit_session`；MCP 工具只在退出 `2` 时标 `isError`，判 `unverified` 时不标。
+- `pi-dispatch init` 以非交互方式配好接线：`PATH` 上有 `pi` 时通过 `pi install` 安装 pi 插件并把软链指到该 pi 托管包，没有 `pi` 时指到全局 npm 包根。它建立 `~/.local/bin/pi-dispatch` 让 CLI 能在 `PATH` 上直接敲（pi 托管包的 bin 目录常常不在 `PATH`），并支持 `--link-cli`、`--mcp`、`--skill`、`--skill-dir`、`--local`、`--dry-run` 与 `--force`。`--mcp` 覆盖 7 个宿主（`pi`、`claude`、`codex`、`opencode` 走官方 `mcp add`，`kimi`、`minimax`、`omp` 走安全 JSON 合并），绝不把软链或配置写进 `_npx` 缓存目录。
+
+#### 变更
+
+- `session-audit` 与 `pi-dispatch audit` 的 `--format` 现在可省略，默认 `auto`。给了文件时试跑候选格式并审唯一可解析的那一种；若多种格式解析出冲突的事件形状则退出 `2` 并列出候选格式供 `--format` 显式指定。没给文件时 `auto` 按 mtime 从新到旧依次尝试各格式最新会话（排除 `pi`）直到有一份能解析。显式传 `--format` 保持原有行为与退出码。
+
+#### 修复
+
+- 省略 `<file>` 时对 `pi-session` 的自动发现现在只搜当前项目桶目录（位于 `~/.pi/agent/sessions` 下，按 `--cwd` 或当前目录生成），不再扫全局会话目录。分桶不存在时退出 `2`，不会再误审别的项目里更新的会话。
+
 ## [0.13.0] - 2026-12-24
 
 #### 新增

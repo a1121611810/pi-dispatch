@@ -82,12 +82,14 @@ demo 打印三个后续命令：`npx @goodali/pi-dispatch demo --case liar` 看�
 npx @goodali/pi-dispatch audit --format codex
 ```
 
-`--format` 仍然必填；省略 `<file>` 时，`audit` 会按该格式找最近修改的会话（codex 在
-`~/.codex/sessions`，claude 在 `~/.claude/projects/<按 --cwd 生成的 slug>`，kimi 在
-`~/.kimi-code/sessions` 或 `~/.kimi/sessions`，minimax 在 `~/.minimax/v2/sessions`，omp 在
-`~/.omp/agent/sessions`，pi-session 在 `~/.pi/agent/sessions`，opencode 用默认库
-`~/.local/share/opencode/opencode.db` 且没给 `--session` 时补 `latest`）。选中来源与 mtime
-（opencode 是会话选择）会在输出末尾作为备注出现。要审指定日志就显式传 `<file>`，用 `audit` 或
+`--format` 现在可以省略（默认 `auto`）：给了 `<file>` 会自动识别格式；没给 `<file>` 时会在各格式
+（排除 `pi`）的最新候选里按 mtime 从新到旧依次尝试，审第一份能解析的日志。显式传
+`--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode` 保持各格式原有规则：省略 `<file>` 时，
+codex 在 `~/.codex/sessions`、claude 在 `~/.claude/projects/<按 --cwd 生成的 slug>`、kimi 在
+`~/.kimi-code/sessions` 或 `~/.kimi/sessions`、minimax 在 `~/.minimax/v2/sessions`、omp 在
+`~/.omp/agent/sessions`、`pi-session` 只在当前项目的桶 `~/.pi/agent/sessions/<按 --cwd 生成的 slug>`、
+opencode 用默认库 `~/.local/share/opencode/opencode.db` 且没给 `--session` 时补 `latest`。
+自动选中的来源会在输出末尾作为来源备注出现。要审指定日志就显式传 `<file>`，用 `audit` 或
 独立的 `session-audit` 都行：
 
 ```bash
@@ -96,8 +98,9 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 ```
 
 省略文件时的限制：`--format pi` 仍需显式传文件，因为它审的是子代理事件流，审 pi 会话请用
-`--format pi-session`；`pi-session` 依赖本扩展写入的 `dispatch:turn` 回执，没开扩展记录的会话不会判
-`verified`；`claude` 按 `--cwd` 过滤（默认当前目录）。
+`--format pi-session`；`pi-session` 绝不回退全局最新扫描，当前 cwd 的分桶没有候选就退 `2`，不会误审
+别的项目；`pi-session` 依赖本扩展写入的 `dispatch:turn` 回执，没开扩展记录的会话不会判
+`verified`；`claude` 与 `pi-session` 都按 `--cwd` 过滤（默认当前目录）。
 
 把 `codex` 换成你那份日志的格式；下面[「查 pi 没产出的日志」一节](#查-pi-没产出的日志)列出所有格式和参数。
 
@@ -194,7 +197,7 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 # 判词 verified    自述 2 路径 / 1 命令   收据 2 路径 / 3 命令
 ```
 
-- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`：读哪种日志；`kimi` 可以给 `wire.jsonl`，也可以直接给会话目录（自动取 `agents/main/wire.jsonl`）；`minimax` 读 `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`（自动识别 execution / ptc / flat 三种布局）；`omp` 读 `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`，也可以给同名目录；omp 成功的命令没有 `details.exitCode`，收据主要来自 `details.trace.status`；`opencode` 读 `~/.local/share/opencode/opencode.db`（v2）或 v1 的 `storage/` JSON 树。显式传 SQLite 库时**仍必须同时指定会话**：`--session <id>` / `--session latest`，不知道 id 就先 `--list`；省略 `<file>` 时默认库会自动补 `--session latest`。它会把数据库连同 `-wal`/`-shm` 伴随文件复制到临时目录，再读选中的会话。一个库里有 100+ 个会话，所以显式传库但没给会话直接退 2。读 v1 的旧 JSON 树时会把整个目录当一份日志读，`--session`/`--list` 不起作用：请给它一个只含目标会话的目录。
+- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode|auto`：读哪种日志（可省略，默认 `auto`：给文件自动识别，没给文件按格式从新到旧试；多种格式解析出冲突事件形状时退 `2` 并列出候选格式让你显式指定）；`kimi` 可以给 `wire.jsonl`，也可以直接给会话目录（自动取 `agents/main/wire.jsonl`）；`minimax` 读 `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`（自动识别 execution / ptc / flat 三种布局）；`omp` 读 `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`，也可以给同名目录；omp 成功的命令没有 `details.exitCode`，收据主要来自 `details.trace.status`；`opencode` 读 `~/.local/share/opencode/opencode.db`（v2）或 v1 的 `storage/` JSON 树。显式传 SQLite 库时**仍必须同时指定会话**：`--session <id>` / `--session latest`，不知道 id 就先 `--list`；省略 `<file>` 时默认库会自动补 `--session latest`。它会把数据库连同 `-wal`/`-shm` 伴随文件复制到临时目录，再读选中的会话。一个库里有 100+ 个会话，所以显式传库但没给会话直接退 2。读 v1 的旧 JSON 树时会把整个目录当一份日志读，`--session`/`--list` 不起作用：请给它一个只含目标会话的目录。
 - `--cwd DIR`：解析自述里相对路径的基准；
 - `--max N`：只留最先 N 条路径收据、最近 N 条命令收据与工具调用收据（默认全留）；
 - `--json`：完整记录；`--strict`：把 `unclaimed` 也当失败。
@@ -206,6 +209,65 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 退出码：`0` = `verified`；`unclaimed` 且没有路径/工具收据、收据未截断时也是 `0`（只有命令收据的
 只读会话仍退 `0`）；`1` = 其余，包括改过文件、调过工具或收据被截断的 `unclaimed`（`--strict` 下
 任何 `unclaimed` 都退 `1`）；`2` = 日志解析不了。
+
+### 四个审计入口（CLI、pi 原生工具与命令、MCP、手动 Skill）
+
+四个入口共用同一套判定，判词和退出码完全一致：
+
+1. **CLI** — `pi-dispatch audit [文件] [--format ...]` 或独立的 `session-audit`。管道与 `--plain` 输出纯文本判词，
+   终端默认画判词卡（`--card` 强制画卡），`--json` 输出完整记录。退出码：`0` verified（或未动手的只读
+   unclaimed），`1` 有对不上或零自述动过手，`2` 找不到或解析不了日志。
+2. **pi 原生工具与命令** — 用 pi 装本包会多加载一个扩展入口，注册 `session_audit` 工具与 `/audit` 命令。在 pi
+   里有原生工具时优先用 `session_audit`：进程内直跑，不传 `file` 默认审当前会话。工具文本是紧凑摘要（每维
+   最多 20 条对不上、命令每条截到 200 字符，带 `omitted` 计数与完整 notes），判 `unverified` 也正常返回不抛异常。
+   `/audit` 空参数审当前会话，`/audit codex`（或 `auto`、`claude` 等）按格式自动发现，`/audit <文件>` 审指定
+   文件，`/audit clear` 清除面板。
+3. **MCP server** — `pi-dispatch mcp` 启动 stdio MCP server，只暴露一个工具 `audit_session`（已打进包产物，不依赖
+   devDependencies）。宿主已有原生 `session_audit` 时优先用原生工具。`audit_session` 只在审计跑不起来（退出码
+   `2`）时带 `isError: true`，判 `unverified`（退出码 `1`）绝不带。
+4. **手动 Skill** — `/skill:pi-dispatch-audit [格式 | 文件路径 | 严格]`。仅手动触发（模型不会自动调它），固定走
+   `pi-dispatch audit ... --plain`（本地没有 `pi-dispatch` 时用 `npx -y @goodali/pi-dispatch audit ... --plain`），
+   汇报判词、对不上的路径与命令、备注和一行 `来源`。
+
+### `pi-dispatch init` —— 一条非交互命令配好安装接线
+
+`pi-dispatch init --help` 查看参数。不带任何动作旗标直接跑 `pi-dispatch init` 时按 PATH 分流：有 `pi` 就调
+`pi install npm:@goodali/pi-dispatch` 装 pi 插件（已装则跳过）并把软链指到 pi 托管包根——Skill 已由 `pi.skills`
+自带所以不再另拷，MCP 也不默认配置；没有 `pi` 则打印「未检测到 pi CLI，仅配置 CLI」，把软链指到全局 npm 包根。
+
+| 旗标                 | 行为                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--link-cli`         | 建 `~/.local/bin/pi-dispatch` 软链指向 `<稳定包根>/dist/pi-dispatch.js`（加 `--local` 软链位置也不变）。已指向目标幂等跳过；指向别处需 `--force` 才换；**普通文件永不覆盖**。若 `~/.local/bin` 不在 `PATH`，打印一行 `export PATH=...` 提示，绝不改 shell rc 文件。                                                                                                                                                                                                       |
+| `--mcp <目标>`       | 配 `audit_session` MCP（逗号分隔或多次传：8 种格式名加 `all`；`pi` 与 `pi-session` 归一成同一个 pi 目标；`all` 展开为本机检测到的宿主）。`pi`、`claude`、`codex`、`opencode` 调官方 `mcp add`（claude 显式带 `-s user`，opencode 默认带 `--global`）；命令不在 PATH 的跳过并打印手动片段（opencode 给顶层 `mcp` 格式）。`kimi`、`minimax`、`omp` 安全合并进 `.kimi-code/mcp.json`、`~/.minimax/mcp.json`、`.omp/agent/mcp.json`，先备份到 `.bak-pi-dispatch` 再原子替换。 |
+| `--skill`            | 拷 `skills/pi-dispatch-audit/SKILL.md` 到 `~/.agents/skills/pi-dispatch-audit/`（给非 pi 或手动场景）。字节一致跳过，内容不同需 `--force` 才覆盖。                                                                                                                                                                                                                                                                                                                        |
+| `--skill-dir <目录>` | 指定 Skill 目标目录（隐含 `--skill`；写入文件固定为 `<目录>/SKILL.md`）。                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `--local`            | 用项目级 pi 安装（`-l`）和 claude `-s project`；B 组三家 JSON 宿主因项目级路径未核实而跳过。                                                                                                                                                                                                                                                                                                                                                                              |
+| `--dry-run`          | 只打印将执行的命令、软链和文件写入，零写文件、零 spawn 安装。                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `--force`            | 替换指向别处的软链、不同的 MCP 条目（CLI 组会先尽力调一次 remove 再 add）和不同的 Skill 拷贝；软链位置是普通文件时永不覆盖。                                                                                                                                                                                                                                                                                                                                              |
+| `--help`             | 打印 init 用法并退 0。                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+
+退出码：全成功或纯跳过退 `0`；有失败项退 `1`（其余目标照常跑完，最后 summary 打印成功、跳过、失败清单与
+撤销命令）；旗标或 `--mcp` 取值写错退 `2` 且零写盘。长期软链与 MCP 配置只指向 pi 托管根或全局 npm 包根，
+绝不指向 `_npx` 缓存目录。
+
+**`pi install` 之后为什么要跑 `pi-dispatch init --link-cli`：** `pi install` 把包的 bin 放在
+`~/.pi/agent/npm/node_modules/.bin`，这个目录通常不在你的 shell `PATH` 里。建一条
+`~/.local/bin/pi-dispatch` 指向这个稳定包目录，就能在终端直接敲 `pi-dispatch`。
+
+**三种安装命令不一样：**
+
+- `pi install npm:@goodali/pi-dispatch` 装进 pi 自己的包目录，让 pi 加载派发与审计扩展、`/dispatch` 提示词和
+  Skill。要 pi 里的能力用这个。
+- `npm install -g @goodali/pi-dispatch` 装进全局 npm 根，并把包的 `bin`（`pi-dispatch`、`session-audit` 等）
+  链进全局 npm 的 bin 目录（多数人的 PATH 里已有）。注意 `npm run install` 是另一条命令：它去跑包脚本里名叫
+  `install` 的脚本，不是安装依赖。
+- `npm install @goodali/pi-dispatch`（不带 `run`）把包作为当前项目依赖装进 `node_modules`，命令在
+  `node_modules/.bin/pi-dispatch`，不在全局 PATH 上。
+
+**FAQ：`pi install` 与全局 npm 双装会冲突吗？** 不会。pi 包提供进程内 `session_audit` 工具和 `/audit`，npm
+CLI/MCP 给终端和其它宿主提供同一套判定。在 pi 里问当前会话时用原生 `session_audit`（或 `/audit`），不要同时
+再调一遍 MCP 的 `audit_session`；在终端或手动 Skill 里走 CLI 或 MCP。双装时 `pi-dispatch init` 也只维护一条
+CLI 软链和每个宿主一条 `pi-dispatch` MCP 条目，已一致时重复执行是幂等的。
 
 它不调模型，也不开网络连接，只对已有日志做正则匹配，所以离线审计不花模型 token，也不需要网络。
 

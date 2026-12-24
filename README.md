@@ -96,14 +96,16 @@ published package and picks the latest session for that format:
 npx @goodali/pi-dispatch audit --format codex
 ```
 
-`--format` is still required; when `<file>` is omitted, `audit` looks for the most recently modified
-session for that format (codex under `~/.codex/sessions`, claude under
-`~/.claude/projects/<slug of --cwd>`, kimi under `~/.kimi-code/sessions` or `~/.kimi/sessions`,
-minimax under `~/.minimax/v2/sessions`, omp under `~/.omp/agent/sessions`, pi-session under
-`~/.pi/agent/sessions`, and opencode's default database at `~/.local/share/opencode/opencode.db`
-with `--session latest` when you did not pass `--session`). The chosen source and its mtime (or
-opencode session) appear as a note at the end of the output. Pass `<file>` explicitly to audit a
-specific log, with either `audit` or the standalone `session-audit` binary:
+`--format` can now be omitted (it defaults to `auto`): with `<file>` it detects the format, and
+without `<file>` it tries each format's newest session (excluding `pi`) from newest mtime to oldest
+and audits the first one that parses. Passing `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`
+keeps the per-format behavior: when `<file>` is omitted it searches codex under `~/.codex/sessions`,
+claude under `~/.claude/projects/<slug of --cwd>`, kimi under `~/.kimi-code/sessions` or `~/.kimi/sessions`,
+minimax under `~/.minimax/v2/sessions`, omp under `~/.omp/agent/sessions`, `pi-session` under only
+this project's bucket `~/.pi/agent/sessions/<slug of --cwd>`, and opencode's default database at
+`~/.local/share/opencode/opencode.db` with `--session latest` when you did not pass `--session`.
+Auto-selected sources appear as a source note at the end of the output. Pass `<file>` explicitly to
+audit a specific log, with either `audit` or the standalone `session-audit` binary:
 
 ```bash
 npx @goodali/pi-dispatch audit ./session.jsonl --format codex
@@ -111,9 +113,11 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 ```
 
 Limits when `<file>` is omitted: `--format pi` needs an explicit file, because it audits subagent
-event streams rather than pi sessions (use `--format pi-session` for those). `pi-session` needs the
-`dispatch:turn` receipts this extension records; transcripts without them will not come back
-`verified`. `claude` discovery filters by `--cwd` (default: the current directory).
+event streams rather than pi sessions (use `--format pi-session` for those). `pi-session` discovery
+never falls back to a global newest scan: if the current cwd's bucket has no candidate it reports
+exit `2` instead of auditing another project's session. `pi-session` needs the `dispatch:turn`
+receipts this extension records; transcripts without them will not come back `verified`. `claude`
+and `pi-session` discovery filter by `--cwd` (default: the current directory).
 
 Replace `codex` with your log's format. [The section "Checking a log that pi did not produce" below](#checking-a-log-that-pi-did-not-produce)
 lists all formats and flags.
@@ -235,7 +239,7 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex --json
 The plain-text render prints in Chinese (`判词 verified  自述 2 路径 / 1 命令`). `--json` is the
 language-neutral form.
 
-- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`: which log shape to read. `kimi` takes either the `wire.jsonl` or the session directory (it resolves `agents/main/wire.jsonl`). `minimax` reads `messages.jsonl` from the per-session directory under `~/.minimax/v2/sessions/YYYY/MM/DD/` (it auto-detects both `execution`/`ptc`/`flat` layouts). `omp` reads `~/.omp/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl` and accepts the sibling directory too; successful omp commands carry no `details.exitCode`, so most receipts come from `details.trace.status`. `opencode` reads `~/.local/share/opencode/opencode.db` (v2) or the v1 `storage/` JSON tree. When you pass the SQLite database explicitly it **still requires a session**: `--session <id>` or `--session latest`, with `--list` to see candidates; when `<file>` is omitted the default database selects `--session latest`. It copies the database and any `-wal`/`-shm` sidecars to a temporary directory and reads the selected session there. A single DB holds 100+ sessions, so an explicit database with no session means exit 2. On the legacy v1 JSON tree, the directory is read as a whole and `--session`/`--list` are ignored: give it a tree that contains only the session you mean to audit.
+- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode|auto`: which log shape to read; omit it (or pass `auto`) to auto-detect an explicit `<file>` or try formats newest-first when `<file>` is omitted. If several formats parse the same file into conflicting event shapes, `auto` exits `2` and lists the candidate formats so you can pass `--format` explicitly. `kimi` takes either the `wire.jsonl` or the session directory (it resolves `agents/main/wire.jsonl`). `minimax` reads `messages.jsonl` from the per-session directory under `~/.minimax/v2/sessions/YYYY/MM/DD/` (it auto-detects both `execution`/`ptc`/`flat` layouts). `omp` reads `~/.omp/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl` and accepts the sibling directory too; successful omp commands carry no `details.exitCode`, so most receipts come from `details.trace.status`. `opencode` reads `~/.local/share/opencode/opencode.db` (v2) or the v1 `storage/` JSON tree. When you pass the SQLite database explicitly it **still requires a session**: `--session <id>` or `--session latest`, with `--list` to see candidates; when `<file>` is omitted the default database selects `--session latest`. It copies the database and any `-wal`/`-shm` sidecars to a temporary directory and reads the selected session there. A single DB holds 100+ sessions, so an explicit database with no session means exit 2. On the legacy v1 JSON tree, the directory is read as a whole and `--session`/`--list` are ignored: give it a tree that contains only the session you mean to audit.
 - `--cwd DIR`: base for relative paths in claims.
 - `--max N`: keep only the first N path receipts and the last N command and tool-call receipts
   (default: keep all).
@@ -258,6 +262,75 @@ Exit codes: `0` for `verified`. `0` also for `unclaimed` when nothing was touche
 tool-call receipts, and receipts not truncated (a read-only command receipt alone still exits 0).
 `1` for the rest, including `unclaimed` after files were touched, tool calls were made, or receipts
 were truncated (and any `unclaimed` under `--strict`). `2` when the log cannot be parsed.
+
+### Four ways to run an audit (CLI, pi tool and command, MCP, manual Skill)
+
+All four entry points call the same audit logic and return the same verdicts and exit codes:
+
+1. **CLI** — `pi-dispatch audit [file] [--format ...]` or the standalone `session-audit` binary. Pipes and
+   `--plain` print plain verdict lines, terminals draw the verdict card (`--card` forces it), and `--json`
+   prints the full audit record. Exit codes: `0` verified (or untouched read-only unclaimed), `1` mismatch
+   or unclaimed with changes, `2` cannot find or parse the log.
+2. **pi native tool and command** — installing this package in pi loads a second extension entry that registers
+   the `session_audit` tool and the `/audit` command. Inside pi, prefer `session_audit` over any same-named
+   MCP tool: it runs in-process and defaults to the current session transcript when no `file` is given. Its
+   text payload is a compact summary (up to 20 mismatches per side, commands capped at 200 characters, with an
+   `omitted` count and full notes), and an `unverified` verdict is returned normally rather than thrown as a
+   tool crash. Type `/audit` to audit the current session, `/audit codex` (or `auto`, `claude`, etc.) to
+   discover by format, `/audit <file>` to audit a specific file, and `/audit clear` to clear the panel.
+3. **MCP server** — `pi-dispatch mcp` starts a stdio MCP server exposing one tool, `audit_session` (bundled
+   into the package, so no dev dependencies are needed). Prefer native `session_audit` when your host already
+   has it. `audit_session` marks `isError: true` only when the audit itself cannot run (exit code `2`), never
+   for an `unverified` verdict (exit code `1`).
+4. **Manual Skill** — `/skill:pi-dispatch-audit [格式 | 文件路径 | 严格]`. It is declared for manual invocation
+   only (models do not auto-trigger it) and always shells out to `pi-dispatch audit ... --plain` (or
+   `npx -y @goodali/pi-dispatch audit ... --plain` when no local binary exists). It reports the verdict,
+   mismatches, notes, and a `来源` line naming the audited log.
+
+### `pi-dispatch init` — one non-interactive command to wire it all up
+
+Run `pi-dispatch init --help` or any combination below. Without any action flag, bare `pi-dispatch init` checks
+for `pi` on PATH: with `pi` it installs the package via `pi install npm:@goodali/pi-dispatch` (skipping if
+already installed) and links the CLI to that pi-managed package root — the Skill already ships through
+`pi.skills` so it is not copied again, and MCP is not configured unless asked. Without `pi` it prints
+that only the CLI will be configured and links `pi-dispatch` to the global npm package root.
+
+| Flag                | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--link-cli`        | Creates `~/.local/bin/pi-dispatch` pointing to `<stable package root>/dist/pi-dispatch.js`. Always this path, even with `--local`. A symlink already pointing there is skipped; one pointing elsewhere is only replaced with `--force`; a regular file is never overwritten. If `~/.local/bin` is not on `PATH`, prints an `export PATH=...` line and never edits shell rc files.                                                                                                                                                                                           |
+| `--mcp <targets>`   | Configures `audit_session` MCP (comma-separated or repeated values: the 8 formats plus `all`; `pi` and `pi-session` map to one `pi` target; `all` expands to hosts detected on this machine). `pi`, `claude`, `codex`, `opencode` go through their official `mcp add` CLIs (claude gets explicit `-s user`, opencode gets `--global`); missing CLI binaries are skipped with a manual JSON snippet. `kimi`, `minimax`, `omp` are safely merged into `.kimi-code/mcp.json`, `~/.minimax/mcp.json`, `.omp/agent/mcp.json` with a `.bak-pi-dispatch` backup and atomic rename. |
+| `--skill`           | Copies `skills/pi-dispatch-audit/SKILL.md` to `~/.agents/skills/pi-dispatch-audit/` for non-pi or manual hosts. Identical files are skipped; different files need `--force`.                                                                                                                                                                                                                                                                                                                                                                                                |
+| `--skill-dir <dir>` | Sets the Skill target directory (implies `--skill`; file written is `<dir>/SKILL.md`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `--local`           | Uses project-local pi install (`-l`) and `claude -s project`; B-group JSON hosts skip because project-level MCP paths are unverified.                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `--dry-run`         | Prints planned commands, links, and file writes with zero writes and zero install spawns.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `--force`           | Replaces symlinks pointing elsewhere, differing MCP entries (after a best-effort remove for CLI hosts), and differing Skill copies. Never overwrites a regular file at the link path.                                                                                                                                                                                                                                                                                                                                                                                       |
+| `--help`            | Prints init usage and exits 0.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+
+Exit codes: `0` when everything succeeded or only skipped, `1` when at least one item failed (other targets still
+run; the summary lists succeeded, skipped, and failed items plus undo commands), and `2` for invalid flags or
+invalid `--mcp` values with zero files written. Long-term links and MCP configs only point to pi-managed or global
+npm package roots, never to an `_npx` cache directory.
+
+**Why `pi-dispatch init --link-cli` is needed after `pi install`:** `pi install` puts package binaries under
+`~/.pi/agent/npm/node_modules/.bin`, which is usually not on your shell `PATH`. Linking
+`~/.local/bin/pi-dispatch` to that stable package directory gives you one `pi-dispatch` command on PATH.
+
+**Three install commands are not interchangeable:**
+
+- `pi install npm:@goodali/pi-dispatch` installs into pi's own package store so pi loads the dispatch and audit
+  extensions, the `/dispatch` prompt, and the Skill. Use this for pi integration.
+- `npm install -g @goodali/pi-dispatch` installs the package into global npm's root and links its `bin` entries
+  (`pi-dispatch`, `session-audit`, etc.) into global npm's bin directory, which is already on most users' PATH.
+  Note that `npm run install` is a different command: it runs a package's script named `install` instead of
+  installing a dependency.
+- `npm install @goodali/pi-dispatch` (without `run`) adds the package to the current project's dependencies under
+  `node_modules`; the binary then lives at `node_modules/.bin/pi-dispatch` rather than on your global PATH.
+
+**FAQ: using `pi install` and global npm together** — They can coexist without conflict. The pi package gives
+you in-pi tools (`session_audit`) and `/audit`, while the npm CLI/MCP entry gives terminal and non-pi hosts the
+same engine. Inside pi, use native `session_audit` (or `/audit`) instead of also calling MCP `audit_session`
+for the same question; outside pi or from the manual Skill, use the CLI or MCP. `pi-dispatch init` only creates
+one CLI symlink and one `pi-dispatch` MCP entry per host, both idempotent when unchanged.
 
 It runs no model and opens no socket. It does regex matching over the log you already have, so an
 offline audit spends no model tokens and needs no network access.

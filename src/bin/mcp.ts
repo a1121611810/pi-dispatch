@@ -64,7 +64,7 @@ export function createMcpServer(): Server {
   );
   server.setRequestHandler(ListToolsRequestSchema, () => listAuditTools());
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const args = (request.params.arguments ?? {}) as RunAuditOptions;
+    const args = (request.params.arguments || {}) as RunAuditOptions;
     const outcome = await runAudit(args);
     return toCallToolResult(outcome);
   });

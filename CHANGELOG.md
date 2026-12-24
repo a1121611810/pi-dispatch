@@ -4,6 +4,21 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.14.0] - 2026-12-24
+
+#### Added
+
+- Four entry points for session-log auditing now share one engine. CLI `pi-dispatch audit` and `session-audit` keep their plain, card, and `--json` views. Installing the package in pi also loads the `session_audit` tool and the `/audit` command (with `/audit clear` to clear the panel). `pi-dispatch mcp` starts a stdio MCP server exposing `audit_session` for non-pi hosts, and the manual `/skill:pi-dispatch-audit` skill runs the CLI with `--plain` and reports a `来源` line naming the audited log. Inside pi, prefer native `session_audit` over MCP `audit_session`; the MCP tool marks `isError` only on exit `2`, never on an `unverified` verdict.
+- `pi-dispatch init` wires up installation non-interactively: with `pi` on `PATH` it installs the pi package via `pi install` and links the CLI to that pi-managed package, and without `pi` it links to the global npm package root. It adds `~/.local/bin/pi-dispatch` so the CLI works on `PATH` (pi-managed binaries sit in pi's package bin folder, which often is not on `PATH`), and supports `--link-cli`, `--mcp`, `--skill`, `--skill-dir`, `--local`, `--dry-run`, and `--force`. `--mcp` configures 7 hosts (official `mcp add` for `pi`, `claude`, `codex`, `opencode`, and safe JSON merging for `kimi`, `minimax`, `omp`) and never writes links or configs into `_npx` cache directories.
+
+#### Changed
+
+- `--format` on `session-audit` and `pi-dispatch audit` is now optional and defaults to `auto`. With a file, it tries candidate formats and audits the uniquely parsed one; if several formats parse with conflicting event shapes, it exits `2` and lists the candidates to pick from with `--format`. Without a file, `auto` tries each format's newest session (except `pi`) from newest mtime to oldest until one parses. Explicit `--format` values keep their existing behavior and exit codes.
+
+#### Fixed
+
+- Automatic discovery of `pi-session` when `<file>` is omitted now only searches the current project's bucket under `~/.pi/agent/sessions` (from `--cwd` or the current directory) instead of the global sessions folder. A missing bucket exits `2` rather than auditing another project's newer session.
+
 ## [0.13.0] - 2026-12-24
 
 #### Added

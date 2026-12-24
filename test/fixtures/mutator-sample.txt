@@ -1,0 +1,46 @@
+KILLED    src/bin/discover-session.ts:48 - -> +
+KILLED    src/bin/discover-session.ts:49 0 -> 1
+KILLED    src/bin/discover-session.ts:50 === -> !==
+KILLED    src/bin/discover-session.ts:55 - -> +
+KILLED    src/bin/discover-session.ts:55 1 -> 0
+SURVIVED  src/bin/discover-session.ts:55 ?? -> ||
+KILLED    src/bin/discover-session.ts:56 delete !
+KILLED    src/bin/discover-session.ts:56 && -> ||
+KILLED    src/bin/discover-session.ts:56 delete !
+KILLED    src/bin/discover-session.ts:69 === -> !==
+KILLED    src/bin/discover-session.ts:77 < -> <=
+KILLED    src/bin/discover-session.ts:77 + -> -
+KILLED    src/bin/discover-session.ts:77 1 -> 0
+KILLED    src/bin/discover-session.ts:79 && -> ||
+KILLED    src/bin/discover-session.ts:80 && -> ||
+KILLED    src/bin/discover-session.ts:81 === -> !==
+KILLED    src/bin/discover-session.ts:81 || -> &&
+KILLED    src/bin/discover-session.ts:87 0 -> 1
+KILLED    src/bin/discover-session.ts:103 delete !
+KILLED    src/bin/discover-session.ts:105 delete !
+KILLED    src/bin/discover-session.ts:118 delete !
+KILLED    src/bin/discover-session.ts:119 delete !
+KILLED    src/bin/discover-session.ts:121 + -> -
+KILLED    src/bin/discover-session.ts:121 1 -> 0
+KILLED    src/bin/discover-session.ts:122 === -> !==
+KILLED    src/bin/discover-session.ts:129 0 -> 1
+KILLED    src/bin/discover-session.ts:138 === -> !==
+KILLED    src/bin/discover-session.ts:139 === -> !==
+KILLED    src/bin/discover-session.ts:146 === -> !==
+KILLED    src/bin/discover-session.ts:147 === -> !==
+KILLED    src/bin/discover-session.ts:148 === -> !==
+KILLED    src/bin/discover-session.ts:150 === -> !==
+SURVIVED  src/bin/discover-session.ts:151 === -> !==
+Function              Namespace             Killed  Survived  Uncovered  Sites   Score
+--------------------------------------------------------------------------------------
+claudeSlug            bin.discover-session       0         0          0      0    n/a
+mtimeMs               bin.discover-session       0         0          0      0    n/a
+readDir               bin.discover-session       0         0          0      0    n/a
+isClaudeMain          bin.discover-session       5         1          0      6  83.3%
+discoverLatestSession bin.discover-session       6         1          0      7  85.7%
+kimiSessions          bin.discover-session       2         0          0      2 100.0%
+minimaxSessions       bin.discover-session       6         0          0      6 100.0%
+newest                bin.discover-session       3         0          0      3 100.0%
+scan                  bin.discover-session       9         0          0      9 100.0%
+--------------------------------------------------------------------------------------
+Total                                           31         2          0     33   93.9%

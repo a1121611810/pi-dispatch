@@ -310,3 +310,38 @@ L1-2 的「completed + 文本在场 + 无失败信号 ⇒ exit 0」建立在一�
 ```
 
 ```
+
+## 入口层与 init 变异账
+
+四入口（CLI `runAudit` 核心、自动发现、pi 原生 `session_audit`/`/audit`、MCP `audit_session`）与
+`pi-dispatch init` 不走 `src/audit` 的 `mutate:audit`，单独用 `scripts/check-mutations.ts` 守两组
+`mutator --no-coverage --mutate-all --timeout-factor 5 --max-workers 6` 全量账。对账门禁先查
+测试文件与基线 `pass` 下界，再查 `--scan` 位点下界（堵 `nothing to run` 退 0），实跑后核对
+退出码（只收 `0`/`3`）、`killed + survived + uncovered === sites` 且等于 `--scan` 总位点、
+超时/未覆盖为 0，最后过 `EQUIVALENT_MUTANTS` 白名单闸——未登记幸存 > 0 即退 `1`。
+
+两组命令（测试命令固定，位点参数为各组 `files`）：
+
+- **组 A**：位点文件 `src/bin/audit-runner.ts`、`src/bin/discover-session.ts`、`src/audit-extension.ts`；
+  测试命令 `node scripts/test.ts test/audit-runner.test.ts test/discover-session.test.ts test/audit-extension.test.ts test/session-audit-cli.test.ts`。
+- **组 B**：位点文件 `src/bin/init.ts`、`src/bin/mcp.ts`、`scripts/check-mutations.ts`；
+  测试命令 `node scripts/test.ts test/init-cli.test.ts test/mcp-server.test.ts test/check-mutations.test.ts`。
+
+### 等价幸存推导
+
+- **M-ENTRY-1**（`src/bin/discover-session.ts`，`?? -> ||`）：
+  位点在 `isClaudeMain` 的 `segments[segments.length - 1] ?? ""` 改 `||`。`segments` 来自
+  `relativePath.split("/")`——`String.prototype.split` 按字符串分隔符切非空或任意字符串时至少返回一个
+  元素（`"".split("/")` 也是 `[""]`），所以 `segments` 恒为非空数组，`segments[segments.length - 1]`
+  恒为 `string`，永不等于 `undefined`（只有缺失元素才产 `undefined`，此处不可能发生）。左值恒非 `null`/`undefined`
+  ⇒ `??` 永不取右支；而 `||` 只在左值为 falsy（空串 `""`）时才取右支，右支恰好也是 `""` ⇒ 两条分支结果恒等。
+  该文件 `??` 仅此一处，白名单 `match: "?? -> ||"` 唯一锁定此位点。测试文件头注释同步引用本编号。
+
+### 实测账（全量 `--mutate-all`）
+
+| 组  | 位点                                                               | 杀掉 | 幸存（等价 / 未登记非等价）        | 超时 | mutator 退出码基线               | `check-mutations` 退出码   |
+| --- | ------------------------------------------------------------------ | ---- | ---------------------------------- | ---- | -------------------------------- | -------------------------- |
+| A   | 283（audit-runner 207 / discover-session 41 / audit-extension 35） | 282  | 1（等价 M-ENTRY-1 = 1 / 非等价 0） | 0    | 0 或 3（首轮有未登记幸存时退 3） | 0（登记 M-ENTRY-1 后复跑） |     | A   | 283（audit-runner 207 / discover-session 41 / audit-extension 35） | 282 | 1（等价 M-ENTRY-1 = 1 / 非等价 0） | 0   | 3（因含 1 条等价幸存） | 0   |
+| B   | 309（init 194 / mcp 3 / check-mutations 112）                      | 309  | 0（等价 0 / 非等价 0）             | 0    | 0                                | 0                          |
+
+首轮实测曾分别暴露组 A 1 条未登记幸存（即后来补证为等价的 M-ENTRY-1）与组 B 的未覆盖分支（`init` 合并/错误分支与 `check-mutations` 基线/位点/解析/白名单闸）。处理方式：非等价幸存一律补测试或去掉冗余分支后杀死，不放宽断言；唯一进入白名单的是已证明外延相等的 M-ENTRY-1。最终两组全量同跑 `node scripts/check-mutations.ts` 全绿退出 0。
