@@ -192,3 +192,13 @@ test("打包：mutate:audit 白名单含 opencode 的测试文件", () => {
     "package.json 的 mutate:audit 要列出 opencode 的测试文件",
   );
 });
+
+test("打包：MCP stdio 入口 dist/mcp.js 存在且带 shebang、SDK 已打包进单文件", () => {
+  const text = readFileSync(new URL("dist/mcp.js", root), "utf8");
+  assert.match(text.split("\n")[0] ?? "", /^#!\/usr\/bin\/env node$/, "mcp.js 首行必须是 shebang");
+  assert.ok(text.includes("audit_session"), "mcp.js 含 audit_session 工具名");
+  assert.ok(
+    !text.includes('from "@modelcontextprotocol/sdk'),
+    "MCP SDK 必须内联打包，git 装（--omit=dev）不依赖 devDeps",
+  );
+});

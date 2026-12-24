@@ -81,6 +81,7 @@
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.5.2",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "@types/node": "^26.6.6",
     "oxfmt": "^0.81.0",
     "oxlint": "^1.96.0",

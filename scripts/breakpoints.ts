@@ -8391,6 +8391,38 @@ const CASES: Breakpoint[] = [
     redKeyword: "reason",
     why: "exitCode 2 走成功分支访问 outcome.result ⇒ 运行期 TypeError 崩掉工具调用，模型看不到失败原因",
   },
+  {
+    feature: "MCP toCallToolResult：业务判词 0/1 不带 isError",
+    file: "src/bin/mcp.ts",
+    from: "outcome.exitCode === 2",
+    to: "outcome.exitCode !== 0",
+    test: "test/mcp-server.test.ts",
+    red: "MCP toCallToolResult：业务判词 unverified 不带 isError 且 structuredContent 与 text 摘要一致",
+    redKeyword: "isError",
+    why: "把 exitCode 1 判词也标成工具错误 ⇒ MCP 客户端把它当协议/执行异常处理，用户模型误判工具崩了",
+  },
+
+  {
+    feature: "MCP toCallToolResult：解析失败 exitCode 2 标 isError",
+    file: "src/bin/mcp.ts",
+    from: "outcome.exitCode === 2",
+    to: "outcome.exitCode === 99",
+    test: "test/mcp-server.test.ts",
+    red: "MCP toCallToolResult：解析失败 exitCode 2 带 isError true 且摘要含错误原因",
+    redKeyword: "isError",
+    why: "exitCode 2 永不命中 ⇒ 解析不了的日志以正常结果返回，模型把 error 字段当通过判词",
+  },
+
+  {
+    feature: "MCP tools/list：唯一工具名注册为 audit_session",
+    file: "src/bin/mcp.ts",
+    from: 'export const MCP_TOOL_NAME = "audit_session";',
+    to: 'export const MCP_TOOL_NAME = "renamed_audit_tool";',
+    test: "test/mcp-server.test.ts",
+    red: "MCP stdio（源码）：initialize、tools/list、tools/call 逐行握手且 stdout 全是合法 JSON-RPC",
+    redKeyword: "audit_session",
+    why: "工具名改掉 ⇒ MCP 客户端在 tools/list 里找不到约定的 audit_session",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */

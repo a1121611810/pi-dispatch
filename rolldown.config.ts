@@ -1,6 +1,7 @@
 import { defineConfig } from "rolldown";
 
-// 七个入口：
+// 八个入口：
+//   dist/mcp.js            MCP stdio server（带 shebang，SDK 全打包，pi-dispatch mcp 透传）
 //   dist/index.js          pi 派发扩展（宿主提供 @earendil-works/*，不能打进产物）
 //   dist/audit-extension.js pi 原生审计扩展（session_audit 工具 + /audit 命令）
 //   dist/audit.js          会话审计的库面
@@ -53,6 +54,15 @@ export default defineConfig([
     platform: "node",
     external: [/^@earendil-works\//, "@ast-grep/napi"],
     output: { file: "dist/audit-extension.js", format: "esm" },
+  },
+  {
+    input: "src/bin/mcp.ts",
+    platform: "node",
+    output: {
+      file: "dist/mcp.js",
+      format: "esm",
+      banner: "#!/usr/bin/env node",
+    },
   },
   {
     input: "src/bin/config.ts",
