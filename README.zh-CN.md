@@ -42,7 +42,7 @@ npx @goodali/pi-dispatch demo
 
 demo 不调模型，也不联网，只把两份内置样例会话日志交给 `audit()`：先是一份老实交付，自述都能在收据里对上；再是一份说自己改了 lexer、`pnpm test` 全部通过的报告，而收据里只有对 parser 的写入和一次 `pnpm lint`，于是当场盖下 `UNVERIFIED`。它不会读你自己的日志。
 
-demo 打印三个后续命令：`npx @goodali/pi-dispatch demo --case liar` 看谎报样张的完整判词卡；把包装进 pi 之后可以用 `/dispatch`（见[安装](#安装)）；第三个 `pi install npm:@goodali/pi-dispatch` 装的是 `v0.12.0`，已经包含 demo、`/dispatch` 和判词卡。
+demo 打印三个后续命令：`npx @goodali/pi-dispatch demo --case liar` 看谎报样张的完整判词卡；把包装进 pi 之后可以用 `/dispatch`（见[安装](#安装)）；第三个 `pi install npm:@goodali/pi-dispatch` 装的是 `v0.13.0`，已经包含 demo、`/dispatch` 和判词卡。
 
 要查自己的日志，把路径交给 `session-audit`。它只读你给的日志输入，不碰别的日志：多数格式给一个文件，Kimi、omp 这类格式可以给会话目录。在装好包的 pi 里敲 `/dispatch <任务>`：随包安装的提示词模板会教模型怎么调 `dispatch_task`，跑完又怎么照实转述 `deliverable` 判词。
 
@@ -69,10 +69,10 @@ demo 打印三个后续命令：`npx @goodali/pi-dispatch demo --case liar` 看�
 
 两种装法，两份产物。核对日期 2026-12-23：
 
-- `pi install npm:@goodali/pi-dispatch` 装最新已发布版本（本文写作时为 `v0.12.0`），自带扩展、`session-audit`、demo、`/dispatch` 提示词、判词卡参数和 `--all`。
+- `pi install npm:@goodali/pi-dispatch` 装最新已发布版本（本文写作时为 `v0.13.0`），自带扩展、`session-audit`、demo、`/dispatch` 提示词、判词卡参数和 `--all`。
 - `pi install git:github.com/a1121611810/pi-dispatch` 装默认分支 `main`，功能与上面相同。
 
-要钉版本：git 装法在末尾加 `@v0.12.0`，npm 装法加 `@0.12.0`。
+要钉版本：git 装法在末尾加 `@v0.13.0`，npm 装法加 `@0.13.0`。
 
 ### 不装 pi 也能查日志
 

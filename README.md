@@ -47,7 +47,7 @@ and one `pnpm lint` run, so that report gets `UNVERIFIED`. The demo never reads 
 
 The demo prints three follow-ups. `npx @goodali/pi-dispatch demo --case liar` shows the lying sample's
 full card. `/dispatch` works once the package is installed in pi (see [Install](#install)). The third,
-`pi install npm:@goodali/pi-dispatch`, installs `v0.12.0`, which includes the demo, `/dispatch`, and
+`pi install npm:@goodali/pi-dispatch`, installs `v0.13.0`, which includes the demo, `/dispatch`, and
 the verdict card.
 
 To audit one of your own logs, pass its path to `session-audit`. It reads the log input you supply,
@@ -79,13 +79,13 @@ Audit (after the fact, anywhere)
 
 Two install paths, two builds. Checked 2026-12-23:
 
-- `pi install npm:@goodali/pi-dispatch` installs the latest published release (`v0.12.0` at the time
+- `pi install npm:@goodali/pi-dispatch` installs the latest published release (`v0.13.0` at the time
   of writing). It includes the extension, `session-audit`, the demo, the `/dispatch` prompt, the
   verdict card flags, and `--all`.
 - `pi install git:github.com/a1121611810/pi-dispatch` installs the default branch `main`, which has
   the same features.
 
-Pin to a tag: append `@v0.12.0` to the git form or `@0.12.0` to the npm form.
+Pin to a tag: append `@v0.13.0` to the git form or `@0.13.0` to the npm form.
 
 ### Audit without installing pi
 

@@ -155,7 +155,7 @@ test("打包：README 安装段不拿早于 /dispatch 的旧标签当钉版本�
     const text = readFileSync(new URL(file, root), "utf8");
     assert.equal(text.includes("v0.10.0"), false, `${file} 还留着 v0.10.0 旧标签示例`);
     assert.equal(text.includes("@0.10.0"), false, `${file} 还留着 @0.10.0 旧标签示例`);
-    assert.match(text, /@v0\.12\.0|@0\.12\.0/, `${file} 钉版本示例指向包含 /dispatch 的版本`);
+    assert.match(text, /@v0\.13\.0|@0\.13\.0/, `${file} 钉版本示例指向包含 /dispatch 的版本`);
   }
 });
 test("打包：README 给出检出运行 demo 的本地命令", () => {

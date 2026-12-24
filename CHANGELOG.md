@@ -4,11 +4,16 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
-## [0.12.0] - 2026-12-23
+## [0.13.0] - 2026-12-24
 
 #### Added
 
 - Automatic session discovery when `session-audit` or `pi-dispatch audit` omits `<file>`: `--format codex|claude|pi-session|kimi|minimax|omp` picks the newest matching session under the home directory, `opencode` uses its default database with `--session latest`, and the chosen source appears as a note in the plain, card, and `--json` output. `pi-dispatch audit` passes its arguments through to the standalone `session-audit` CLI; `--format pi` without a file exits `2` and points to `--format pi-session`. Explicit paths keep the old behavior and add no source note.
+
+## [0.12.0] - 2026-12-23
+
+#### Added
+
 - `pi-dispatch demo`: a zero-config first run that makes no model call and opens no network connection. It feeds two built-in sample logs to the audit engine and prints one screen comparing an honest report, whose claims match its receipts, with a report claiming a lexer edit and passing `pnpm test` when the receipts show only a parser write and `pnpm lint` (`UNVERIFIED`). `--case both|liar|honest` chooses the samples; `--theme dark|light`, `--width 48..100`, and `--color`/`--no-color` set the layout; `--json` prints the real audit results for scripts and CI. Exit code `0` on success, `2` on a usage error.
 - A verdict card for `session-audit`, on by default in a terminal: a verdict banner, a ✓/✗ row for each claim and receipt, mismatch reasons, and receipts. Piped or redirected output keeps the old plain-text format. `--card` forces the card and `--plain` forces the old format; `--color`/`--no-color`, `--theme dark|light`, and `--width 48..100` control color, palette, and width; `--all` shows every claim and receipt instead of the first 8 of each. `--json` keeps its record format, and exit codes do not change. Below 48 columns the card drops its border and wraps instead of dropping the verdict. Each claim keeps its strength (`ran` vs `passed`), tool claims are checked against tool receipts, and control characters in log text are shown as escapes.
 - A bundled `/dispatch` prompt, installed with the package as a pi prompt. It tells the model how to call `dispatch_task`, record `taskId`, handle rejected, synchronous, and asynchronous results, read the answer from the output when the record only gives a path, and report `deliverable` and `acceptance` from the record.

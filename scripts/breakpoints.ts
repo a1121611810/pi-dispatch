@@ -8084,7 +8084,7 @@ const CASES: Breakpoint[] = [
   {
     feature: "README 安装段不拿早于 /dispatch 的旧标签当钉版本示例",
     file: "README.md",
-    from: "Pin to a tag: append `@v0.12.0` to the git form or `@0.12.0` to the npm form.",
+    from: "Pin to a tag: append `@v0.13.0` to the git form or `@0.13.0` to the npm form.",
     to: "Pin to a tag: append `@v0.10.0` to the git form or `@0.10.0` to the npm form.",
     test: "test/packaging.test.ts",
     red: "打包：README 安装段不拿早于 /dispatch 的旧标签当钉版本示例",
