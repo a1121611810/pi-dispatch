@@ -2,7 +2,7 @@
 //
 // 只做定位：返回交给 session-audit 的原始输入（文件或会话目录），不解析内容。
 // 失败一律返回 null，由 CLI 统一给退出码 2 和搜索根目录提示。
-import { readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 export type DiscoverFormat =
@@ -130,20 +130,38 @@ function minimaxSessions(root: string): Candidate[] {
   return out;
 }
 
+/** 某格式在省略文件时搜索的根目录（或根目录说明文本）。 */
+export function sessionSearchRoot(format: DiscoverFormat, home: string, cwd: string): string {
+  if (format === "codex") return join(home, ".codex", "sessions");
+  if (format === "claude") return join(home, ".claude", "projects", claudeSlug(cwd));
+  if (format === "pi-session") return join(home, ".pi", "agent", "sessions", claudeSlug(cwd));
+  if (format === "kimi")
+    return [join(home, ".kimi-code", "sessions"), join(home, ".kimi", "sessions")].join(" 或 ");
+  if (format === "minimax") return join(home, ".minimax", "v2", "sessions");
+  if (format === "omp") return join(home, ".omp", "agent", "sessions");
+  if (format === "opencode") return join(home, ".local", "share", "opencode", "opencode.db");
+  return join(home, ".pi", "agent", "sessions");
+}
+
 export function discoverLatestSession(
   format: DiscoverFormat,
   opts: DiscoverOptions,
 ): DiscoveredSession | null {
   const { home, cwd } = opts;
-  if (format === "codex") return newest(scan(join(home, ".codex", "sessions")));
+  if (format === "codex") return newest(scan(sessionSearchRoot(format, home, cwd)));
   if (format === "claude") {
     // shortcut: 只按 claudeSlug(cwd) 精确找目录；cwd 含非 ASCII 字符时真实目录名
     // 可能与本机 slug 规则不同，这里直接返回 null（CLI 退 2 提示显式传文件），
     // 不做模糊匹配。等确认更多 harness 的 slug 变体或需要模糊回退时再升级。
-    const root = join(home, ".claude", "projects", claudeSlug(cwd));
+    const root = sessionSearchRoot(format, home, cwd);
     return newest(scan(root, 2, (relativePath) => isClaudeMain(relativePath)));
   }
-  if (format === "pi-session") return newest(scan(join(home, ".pi", "agent", "sessions")));
+  if (format === "pi-session") {
+    // 只扫当前 cwd 的分桶，绝不回退全局扫最新（否则会审到别的项目会话）。
+    const bucket = sessionSearchRoot(format, home, cwd);
+    if (!existsSync(bucket)) return null;
+    return newest(scan(bucket));
+  }
   if (format === "kimi") return newest(kimiSessions(home));
   if (format === "minimax")
     return newest(minimaxSessions(join(home, ".minimax", "v2", "sessions")));

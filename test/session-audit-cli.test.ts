@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { discoverLatestSession } from "../src/bin/discover-session.ts";
+import { claudeSlug, discoverLatestSession } from "../src/bin/discover-session.ts";
 import { displayWidth } from "../src/bin/verdict-card.ts";
 import { makeV2Db } from "./helpers/opencode-db.ts";
 
@@ -820,10 +820,9 @@ test("CLI：坏参数先点名出错的选项，再给一条示例与 --help", (
   assert.match(bad.stderr, /示例：session-audit \.\/session\.jsonl --format claude/);
   assert.match(bad.stderr, /--help/);
   assert.doesNotMatch(bad.stderr, /^用法：/m);
-  const noFormat = run(["./session.jsonl"]);
+  const noFormat = run(["./nonexistent-auto-file.jsonl"]);
   assert.equal(noFormat.status, 2);
-  assert.match(noFormat.stderr, /^session-audit: 缺少参数 --format <格式>/m);
-  assert.match(noFormat.stderr, /--help/);
+  assert.match(noFormat.stderr, /auto 已尝试|读不了/);
   const badFormat = run(["./session.jsonl", "--format", "nope"]);
   assert.equal(badFormat.status, 2);
   assert.match(badFormat.stderr, /^session-audit: --format 只认 .*：nope/m);
@@ -1079,9 +1078,10 @@ test("CLI 显式文件：不追加自动来源 note", () => {
 
 test("CLI 无文件：pi-session 缺少 dispatch:turn 提示可见", () => {
   const home = mkdtempSync(join(tmpdir(), "session-audit-home-"));
-  const path = join(home, ".pi", "agent", "sessions", "bucket", "s.jsonl");
+  const bucket = claudeSlug(process.cwd());
+  const path = join(home, ".pi", "agent", "sessions", bucket, "s.jsonl");
   try {
-    mkdirSync(join(home, ".pi", "agent", "sessions", "bucket"), { recursive: true });
+    mkdirSync(join(home, ".pi", "agent", "sessions", bucket), { recursive: true });
     writeFileSync(
       path,
       JSON.stringify({

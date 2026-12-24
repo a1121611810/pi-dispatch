@@ -209,21 +209,23 @@ test("自动发现 omp：选中桶下 mtime 最新的 jsonl", () => {
   }
 });
 
-test("自动发现 pi-session：选中会话目录下 mtime 最新文件", () => {
+test("自动发现 pi-session：选中当前 cwd 分桶下 mtime 最新文件", () => {
   const home = mkdtempSync(join(tmpdir(), "discover-session-"));
   try {
-    const rootDir = join(home, ".pi", "agent", "sessions");
-    const bucketA = join(rootDir, "bucket_a");
-    const bucketB = join(rootDir, "bucket_b");
+    const bucketA = join(home, ".pi", "agent", "sessions", claudeSlug("/work/a"));
+    const bucketB = join(home, ".pi", "agent", "sessions", claudeSlug("/work/b"));
     mkdirSync(bucketA, { recursive: true });
     mkdirSync(bucketB, { recursive: true });
     const older = join(bucketA, "a.jsonl");
-    const newer = join(bucketB, "b.jsonl");
+    const newer = join(bucketA, "b.jsonl");
+    const other = join(bucketB, "other.jsonl");
     writeFileSync(older, "{}\n", "utf8");
     writeFileSync(newer, "{}\n", "utf8");
+    writeFileSync(other, "{}\n", "utf8");
     utimesSync(older, oldTime, oldTime);
-    utimesSync(newer, newTime, newTime);
-    const got = discoverLatestSession("pi-session", { home, cwd: "/work" });
+    utimesSync(newer, midTime, midTime);
+    utimesSync(other, newTime, newTime);
+    const got = discoverLatestSession("pi-session", { home, cwd: "/work/a" });
     assert.equal(got?.target ?? "", newer);
   } finally {
     rmSync(home, { recursive: true, force: true });

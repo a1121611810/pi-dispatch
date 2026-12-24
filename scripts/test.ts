@@ -54,6 +54,7 @@ export function passedCount(output: string): number | undefined {
  * 不清就每次泄约 650MB。清单变长时改这里一处即可。
  */
 export const TMP_LEFTOVER_PREFIXES = [
+  "dispatch-init-",
   "dispatch-store-",
   "dispatch-board-",
   "dispatch-git-",

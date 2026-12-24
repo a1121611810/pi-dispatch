@@ -1330,7 +1330,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "离线面给同一个答案（同一条 note）",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: "    if (failure) result.notes.push(failureNote(failure));",
     to: "    if (failure) void failure;",
     test: "test/child-failure.test.ts",
@@ -5029,7 +5029,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "omp：目录入参解析到同名兄弟 .jsonl",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: '  return `${file.replace(/\\/+$/, "")}.jsonl`;',
     to: "  return file;",
     test: "test/session-audit-cli.test.ts",
@@ -5038,7 +5038,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "kimi：目录入参解析到 agents/main",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     // minimax 接入后这行变成 `format !== "kimi" && format !== "minimax"`，锚点跟着改；
     // to 只放开 kimi（让 minimax 仍走 if 后面），这样这条只杀 kimi 那一条用例。
     from: '  if (format !== "kimi" && format !== "minimax" && format !== "omp") return file;',
@@ -5094,7 +5094,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "kimi：`--format kimi` 走到 normalizeKimi",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: "  kimi: normalizeKimi,",
     to: "  kimi: normalizePi,",
     test: "test/session-audit-cli.test.ts",
@@ -5197,7 +5197,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "minimax：目录入参解析到 messages.jsonl",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: '  if (format === "minimax") return join(file, "messages.jsonl");',
     to: '  if (format === "minimax") return file;',
     test: "test/session-audit-cli.test.ts",
@@ -5206,7 +5206,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "minimax：--format minimax 走到 normalizeMinimax",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: "  minimax: normalizeMinimax,",
     to: "  minimax: normalizePi,",
     test: "test/session-audit-cli.test.ts",
@@ -5367,7 +5367,7 @@ const CASES: Breakpoint[] = [
   // ── omp：CLI 接线 ────────────────────────────────────────────────────────
   {
     feature: "omp：--format omp 走到 normalizeOmp",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: "  omp: normalizeOmp,",
     to: "  omp: normalizePi,",
     test: "test/session-audit-cli.test.ts",
@@ -5376,7 +5376,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "零事件判据忽略 meta",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: '    events.filter((event) => event.kind !== "meta").length === 0 &&',
     to: "    events.length === 0 &&",
     test: "test/session-audit-cli.test.ts",
@@ -5876,7 +5876,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "不可核对的 PTC 命令条数写进 notes",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: "  if (uncheckedPtc > 0)",
     to: "  if (false && uncheckedPtc > 0)",
     test: "test/session-audit-cli.test.ts",
@@ -5885,7 +5885,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "不可核对条数 > 0 才算（不是 > 1）",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: "  if (uncheckedPtc > 0)",
     to: "  if (uncheckedPtc > 1)",
     test: "test/session-audit-cli.test.ts",
@@ -5894,7 +5894,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "不可核对条数只在 > 0 时写进 notes",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: "  if (uncheckedPtc > 0)",
     to: "  if (uncheckedPtc >= 0)",
     test: "test/session-audit-cli.test.ts",
@@ -5903,7 +5903,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "非 minimax 的 uncheckedPtc 缺省记 0 不是 1",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: ".uncheckedPtc ?? 0;",
     to: ".uncheckedPtc ?? 1;",
     test: "test/session-audit-cli.test.ts",
@@ -6821,7 +6821,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "session-audit CLI 接结构化自述",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: "  if (structured.claims != null) options.claims = structured.claims;",
     to: "  if (false) options.claims = structured.claims;",
     test: "test/audit-structured-claims.test.ts",
@@ -7068,7 +7068,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "CLI pi-session 格式走 normalize-pi-session 入口",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: '  "pi-session": normalizePiSession,',
     to: '  "pi-session": normalizePi,',
     test: "test/parallelism-metric.test.ts",
@@ -7957,8 +7957,8 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "判词卡：pi 原生结构化自述也保留声称强度",
-    file: "src/bin/session-audit.ts",
-    from: "        ? (structured.claims?.commands ?? [])",
+    file: "src/bin/audit-runner.ts",
+    from: "      ? (structured.claims?.commands ?? [])",
     to: "        ? []",
     test: "test/audit-structured-claims.test.ts",
     red: "CLI：pi 原生结构化自述的判词卡保留声称强度（声称跑通 vs 收据 exit 1）",
@@ -8093,7 +8093,7 @@ const CASES: Breakpoint[] = [
   {
     feature: "自动发现 codex：选中 mtime 最新的 jsonl",
     file: "src/bin/discover-session.ts",
-    from: '  if (format === "codex") return newest(scan(join(home, ".codex", "sessions")));',
+    from: '  if (format === "codex") return newest(scan(sessionSearchRoot(format, home, cwd)));',
     to: '  if (format === "codex") return null;',
     test: "test/discover-session.test.ts",
     red: "自动发现 codex：选中 mtime 最新的 jsonl",
@@ -8102,7 +8102,7 @@ const CASES: Breakpoint[] = [
   {
     feature: "自动发现 claude：只搜当前 cwd 的 slug 目录",
     file: "src/bin/discover-session.ts",
-    from: '    const root = join(home, ".claude", "projects", claudeSlug(cwd));',
+    from: "    const root = sessionSearchRoot(format, home, cwd);",
     to: '    const root = join(home, ".claude", "projects");',
     test: "test/discover-session.test.ts",
     red: "自动发现 claude：只搜当前 cwd 的 slug 目录",
@@ -8137,7 +8137,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "自动发现 kimi：目录经 resolveInput 只取 agents/main",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: '  if (format === "kimi") return join(file, "agents", "main", "wire.jsonl");',
     to: '  if (format === "kimi") return join(file, "agents", "agent-1", "wire.jsonl");',
     test: "test/discover-session.test.ts",
@@ -8174,10 +8174,10 @@ const CASES: Breakpoint[] = [
   {
     feature: "自动发现 pi-session：选中会话目录下 mtime 最新文件",
     file: "src/bin/discover-session.ts",
-    from: '  if (format === "pi-session") return newest(scan(join(home, ".pi", "agent", "sessions")));',
-    to: '  if (format === "pi-session") return null;',
+    from: "    return newest(scan(bucket));",
+    to: "    return null;",
     test: "test/discover-session.test.ts",
-    red: "自动发现 pi-session：选中会话目录下 mtime 最新文件",
+    red: "自动发现 pi-session：选中当前 cwd 分桶下 mtime 最新文件",
     why: "pi-session 分支不找候选 ⇒ 省略文件时永远得不到最近会话",
   },
   {
@@ -8191,25 +8191,25 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "CLI 无文件：--format pi 退 2 并提示 pi-session",
-    file: "src/bin/session-audit.ts",
-    from: '  if (file === undefined && fmt === "pi") return failPiNoFile();',
-    to: "  if (false) return failPiNoFile();",
+    file: "src/bin/audit-runner.ts",
+    from: '  if (!autoFormat && formatOpt === "pi") return piNoFileOutcome();',
+    to: "  if (false) return piNoFileOutcome();",
     test: "test/session-audit-cli.test.ts",
     red: "CLI 无文件：--format pi 退 2 并提示 pi-session",
     why: "不拒绝 --format pi ⇒ 落到通用未找到提示，用户不知道要改用 pi-session",
   },
   {
     feature: "CLI 无文件：找不到候选时退 2 并打印搜索根目录",
-    file: "src/bin/session-audit.ts",
-    from: "    if (discovered === null) return failNoCandidate(fmt, search);",
-    to: "    if (false) return failNoCandidate(fmt, search);",
+    file: "src/bin/audit-runner.ts",
+    from: "    if (discovered === null) return noCandidateOutcome(fmt, search);",
+    to: "    if (false) return noCandidateOutcome(fmt, search);",
     test: "test/session-audit-cli.test.ts",
     red: "CLI 无文件：找不到候选时退 2 并打印搜索根目录",
     why: "空候选继续解引用 ⇒ 只报内部错误，用户看不到搜索根目录与显式传文件提示",
   },
   {
     feature: "CLI 无文件：判词输出与 --json 都带来源路径",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: "  if (autoSource !== undefined) result.notes.push(sourceNote(fmt, autoSource, autoDetail));",
     to: "  if (false) result.notes.push(sourceNote(fmt, autoSource, autoDetail));",
     test: "test/session-audit-cli.test.ts",
@@ -8218,7 +8218,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "CLI 显式文件：不追加自动来源 note",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: "  if (autoSource !== undefined) result.notes.push(sourceNote(fmt, autoSource, autoDetail));",
     to: "  if (true) result.notes.push(sourceNote(fmt, autoSource, autoDetail));",
     test: "test/session-audit-cli.test.ts",
@@ -8227,7 +8227,7 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "CLI 无文件：pi-session 缺少 dispatch:turn 提示可见",
-    file: "src/bin/session-audit.ts",
+    file: "src/bin/audit-runner.ts",
     from: '  if (autoSource !== undefined && fmt === "pi-session") result.notes.push(PI_SESSION_HINT);',
     to: "  if (false) result.notes.push(PI_SESSION_HINT);",
     test: "test/session-audit-cli.test.ts",
@@ -8236,8 +8236,8 @@ const CASES: Breakpoint[] = [
   },
   {
     feature: "CLI 无文件：opencode 默认库配 session latest 能出判词",
-    file: "src/bin/session-audit.ts",
-    from: '  const latestOrGiven = parsed.values.session ?? "latest";',
+    file: "src/bin/audit-runner.ts",
+    from: '  const latestOrGiven = opts.session ?? "latest";',
     to: '  const latestOrGiven = parsed.values.session ?? "missing-session";',
     test: "test/session-audit-cli.test.ts",
     red: "CLI 无文件：opencode 默认库配 session latest 能出判词",
@@ -8260,6 +8260,115 @@ const CASES: Breakpoint[] = [
     test: "test/demo-cli.test.ts",
     red: "pi-dispatch --help：同时说明 demo 与 audit",
     why: "帮助不写 audit 子命令 ⇒ 用户不知道可以从 pi-dispatch 直接审会话",
+  },
+  {
+    feature: "审计入口 strict：--strict 把只读 unclaimed 收紧为退出 1",
+    file: "src/bin/audit-runner.ts",
+    from: "    if (strict || touched) return 1;",
+    to: "    if (touched) return 1;",
+    test: "test/audit-runner.test.ts",
+    red: "审计核心：--strict 把只读 unclaimed 收紧为退出 1（默认只读 unclaimed 退 0）",
+    redKeyword: "ERR_ASSERTION",
+    why: "strict 被忽略 ⇒ 显式要求严格核对时，零自述的只读会话仍报退 0 通过",
+  },
+
+  {
+    feature: "审计入口 unclaimed：路径维动过手收据使 unclaimed 退 1",
+    file: "src/bin/audit-runner.ts",
+    from: "result.receipts.paths.length > 0",
+    to: "false",
+    test: "test/audit-runner.test.ts",
+    red: "审计核心：零自述但有写盘路径收据的 unclaimed 退 1（三维 touched 各自独立生效）",
+    redKeyword: "unclaimed",
+    why: "路径收据不算动过手 ⇒ 写完文件不说改了哪里的 unclaimed 会话退 0 假通过",
+  },
+
+  {
+    feature: "审计入口零事件：非 meta 事件为零判 exitCode 2 而非 absent 退 1",
+    file: "src/bin/audit-runner.ts",
+    from: "  if (isZeroEventFailure(events, upstream, runError)) {",
+    to: "  if (false && isZeroEventFailure(events, upstream, runError)) {",
+    test: "test/audit-runner.test.ts",
+    red: "审计核心：只有 meta 事件的日志判 exitCode 2 并给出零事件原因与 hint",
+    redKeyword: "一条事件都没认出来",
+    why: "只有 meta 的日志落进判词层得 absent 退 1 ⇒ 无法解析的文件被当成「零自述动过手」",
+  },
+
+  {
+    feature: "审计摘要 summarizeAudit：默认 mismatch 条数上限 20 且总长可控",
+    file: "src/bin/audit-runner.ts",
+    from: "  const maxItems = limits?.maxItems ?? 20;",
+    to: "  const maxItems = limits?.maxItems ?? 100000;",
+    test: "test/audit-runner.test.ts",
+    red: "审计核心：summarizeAudit 一万条 mismatch 截断到默认上限且 JSON 不超过 4KB",
+    redKeyword: "mismatch",
+    why: "摘要上限放大到十万 ⇒ 一万条 mismatch 全塞进工具结果，上下文爆炸",
+  },
+
+  {
+    feature: "审计摘要 summarizeAudit：omitted 如实报告省略条数",
+    file: "src/bin/audit-runner.ts",
+    from: "omitted: { paths: omittedPaths, commands: omittedCommands }",
+    to: "omitted: { paths: 0, commands: 0 }",
+    test: "test/audit-runner.test.ts",
+    red: "审计核心：summarizeAudit 精确报告剩余 omitted 条数与 truncated 真值表",
+    redKeyword: "omitted",
+    why: "omitted 恒 0 ⇒ 模型以为 mismatch 已列全，实际还有几千条被悄悄截掉",
+  },
+
+  {
+    feature: "审计摘要 summarizeAudit：notes 全量透传不丢来源与坏行备注",
+    file: "src/bin/audit-runner.ts",
+    from: "    notes: [...result.notes],",
+    to: "    notes: [],",
+    test: "test/audit-runner.test.ts",
+    red: "审计核心：summarizeAudit 保留来源与坏行等全部备注（不丢 notes 顺序与内容）",
+    redKeyword: "notes",
+    why: "notes 恒空 ⇒ 摘要丢掉来源路径与坏行计数，用户不知道审了哪份日志、跳过多少行",
+  },
+
+  {
+    feature: "审计核心 runAudit：零事件错误分支给原原因且不污染进程输出",
+    file: "src/bin/audit-runner.ts",
+    from: "        reason: `这份文件一条事件都没认出来（${fmt}）：${inputPath}`,",
+    to: "        reason: `解析完成（${fmt}）：${inputPath}`,",
+    test: "test/audit-runner.test.ts",
+    red: "审计核心：runAudit 错误分支返回 exitCode 2 且绝不写 stdout/stderr/console",
+    redKeyword: "一条事件都没认出来",
+    why: "错误原因被吞成成功文案 ⇒ 调用方拿不到「为什么退 2」，排查只能瞎猜",
+  },
+
+  {
+    feature: "pi-session 自动发现：只搜当前 cwd 的 slug 分桶根",
+    file: "src/bin/discover-session.ts",
+    from: '  if (format === "pi-session") return join(home, ".pi", "agent", "sessions", claudeSlug(cwd));',
+    to: '  if (format === "pi-session") return join(home, ".pi", "agent", "sessions");',
+    test: "test/audit-runner.test.ts",
+    red: "pi-session 自动发现：按 cwd 分桶选本目录 A，切到 B 选 B（不串台他项目更新的日志）",
+    redKeyword: "fileA",
+    why: "分桶根退化为全局 sessions 根 ⇒ cwd A 自动审到 cwd B 的更新会话（跨项目串台）",
+  },
+
+  {
+    feature: "pi-session 自动发现：分桶缺失时拒绝回退全局扫描",
+    file: "src/bin/discover-session.ts",
+    from: "    if (!existsSync(bucket)) return null;",
+    to: '    if (!existsSync(bucket)) return newest(scan(join(home, ".pi", "agent", "sessions")));',
+    test: "test/audit-runner.test.ts",
+    red: "pi-session 自动发现：本目录分桶缺失时拒绝回退全局返回 null 且 runAudit 退 2",
+    redKeyword: "null",
+    why: "分桶不存在时回退全局最新 ⇒ 本目录从没开过会话却拿他项目日志出判词",
+  },
+
+  {
+    feature: "审计核心 format 校验：显式非法 format 拦截退 2 不误放",
+    file: "src/bin/audit-runner.ts",
+    from: "!(AUDIT_FORMATS as readonly string[]).includes(formatOpt)",
+    to: "(AUDIT_FORMATS as readonly string[]).includes(formatOpt)",
+    test: "test/audit-runner.test.ts",
+    red: "审计核心：--format 白名单放行合法格式与 auto 且拒绝非法 format（退 2 原文案）",
+    redKeyword: "--format",
+    why: "白名单判断反相 ⇒ 合法 claude 被当非法退 2，非法格式反被放行",
   },
 ];
 
