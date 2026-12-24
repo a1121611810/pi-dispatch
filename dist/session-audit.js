@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { copyFileSync, createReadStream, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import * as nodePath from "node:path";
 import { join, posix as posix$1 } from "node:path";
 import { parseArgs } from "node:util";
 import * as posix from "node:path/posix";
-import { tmpdir } from "node:os";
 // src/core/match.ts
 /**
 * 交付核对：自述的路径和收据里的路径是不是同一个文件。
@@ -3853,6 +3853,113 @@ function childFailureOf(input) {
 function failureNote(failure) {
 	return failure.kind === "startup" ? `孩子没能开工：${failure.message}` : `孩子这一轮以错误收尾：${failure.message}`;
 }
+// src/bin/discover-session.ts
+/**
+* Claude Code 的项目目录名：cwd 里每个非字母数字字符都换成一个横线。
+* 例：`/a/b/.config/c` → `-a-b--config-c`。
+*/
+function claudeSlug(cwd) {
+	return cwd.replaceAll(/[^A-Za-z0-9]/g, "-");
+}
+function readDir(dir) {
+	try {
+		return readdirSync(dir);
+	} catch {
+		return [];
+	}
+}
+function mtimeMs(path) {
+	try {
+		return statSync(path).mtimeMs;
+	} catch {
+		return Number.NEGATIVE_INFINITY;
+	}
+}
+function newest(candidates) {
+	candidates.sort((a, b) => b.mtime - a.mtime);
+	const best = candidates[0];
+	return best === void 0 ? null : { target: best.target };
+}
+function isClaudeMain(relativePath) {
+	const segments = relativePath.split("/");
+	const base = segments[segments.length - 1] ?? "";
+	return !segments.includes("subagents") && !base.startsWith("agent-");
+}
+/** 递归收集 `*.jsonl`，最多下钻 maxDepth 层（根目录算 0）。 */
+function scan(root, maxDepth = Number.POSITIVE_INFINITY, accept) {
+	const out = [];
+	const walk = (dir, relative, depth) => {
+		for (const name of readDir(dir)) {
+			const full = join(dir, name);
+			const relativePath = relative === "" ? name : `${relative}/${name}`;
+			let info;
+			try {
+				info = statSync(full);
+			} catch {
+				continue;
+			}
+			if (info.isDirectory()) {
+				if (depth < maxDepth) walk(full, relativePath, depth + 1);
+			} else if (info.isFile() && name.endsWith(".jsonl") && (accept === void 0 || accept(relativePath, name))) out.push({
+				target: full,
+				mtime: info.mtimeMs
+			});
+		}
+	};
+	walk(root, "", 0);
+	return out;
+}
+function kimiSessions(home) {
+	const out = [];
+	const roots = [join(home, ".kimi-code", "sessions"), join(home, ".kimi", "sessions")];
+	for (const root of roots) for (const bucket of readDir(root)) {
+		const bucketDir = join(root, bucket);
+		let bucketInfo;
+		try {
+			bucketInfo = statSync(bucketDir);
+		} catch {
+			continue;
+		}
+		if (!bucketInfo.isDirectory()) continue;
+		for (const entry of readDir(bucketDir)) {
+			if (!entry.startsWith("session_")) continue;
+			const sessionDir = join(bucketDir, entry);
+			out.push({
+				target: sessionDir,
+				mtime: mtimeMs(sessionDir)
+			});
+		}
+	}
+	return out;
+}
+function minimaxSessions(root) {
+	const out = [];
+	const walk = (dir, depth) => {
+		for (const base of readDir(dir)) {
+			if (!!base.startsWith(".")) continue;
+			const full = join(dir, base);
+			const nextDepth = depth + 1;
+			if (nextDepth === 4) out.push({
+				target: full,
+				mtime: mtimeMs(full)
+			});
+			else walk(full, nextDepth);
+		}
+	};
+	walk(root, 0);
+	return out;
+}
+function discoverLatestSession(format, opts) {
+	const { home, cwd } = opts;
+	if (format === "codex") return newest(scan(join(home, ".codex", "sessions")));
+	if (format === "claude") return newest(scan(join(home, ".claude", "projects", claudeSlug(cwd)), 2, (relativePath) => isClaudeMain(relativePath)));
+	if (format === "pi-session") return newest(scan(join(home, ".pi", "agent", "sessions")));
+	if (format === "kimi") return newest(kimiSessions(home));
+	if (format === "minimax") return newest(minimaxSessions(join(home, ".minimax", "v2", "sessions")));
+	if (format === "omp") return newest(scan(join(home, ".omp", "agent", "sessions"), 2));
+	if (format === "opencode") return { target: join(home, ".local", "share", "opencode", "opencode.db") };
+	return null;
+}
 // src/bin/opencode-source.ts
 const LINE = (table, data) => JSON.stringify({
 	table,
@@ -4548,7 +4655,7 @@ const NORMALIZERS = {
 	omp: normalizeOmp,
 	opencode: normalizeOpencode
 };
-const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict] [--card|--plain] [--color|--no-color] [--theme dark|light] [--width N] [--all]
+const USAGE = `用法：session-audit [<file.jsonl|opencode.db>] --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict] [--card|--plain] [--color|--no-color] [--theme dark|light] [--width N] [--all]
 
   0  verified；或 unclaimed 且没有路径/工具收据、收据未截断（只有命令收据的只读会话也退 0）
   1  partial / unverified / absent；或 unclaimed 但动过手（有路径或工具收据，或收据被截断）；--strict 时任何 unclaimed
@@ -4569,7 +4676,9 @@ opencode 还要指定会话（id 是 ses_… 随机串，用 --list 先看一眼
 
 示例：
   session-audit ./session.jsonl --format claude
-  session-audit ./session.jsonl --format claude --card --width 64 --theme light`;
+  session-audit --format codex
+  session-audit --format claude --card --width 64 --theme light`;
+const PI_SESSION_HINT = "pi-session 的命令/路径收据来自 dispatch:turn；未开扩展记录的会话不会判 verified";
 /**
 * kimi 的日志在会话目录四层下面：`<session>/agents/main/wire.jsonl`。
 * 只拼主代理这一条，绝不 glob `agents/agent-*`——那是子代理侧链，并进来就成了另一份账。
@@ -4635,6 +4744,29 @@ function flagError(message) {
 	console.error(`session-audit: ${message}`);
 	console.error("示例：session-audit ./session.jsonl --format claude");
 	console.error("全部选项：session-audit --help");
+}
+function failPiNoFile() {
+	flagError("--format pi 审子代理事件流需要显式传 <file>；审 pi 会话请改用 --format pi-session");
+	return 2;
+}
+function discoveryRoot(format, opts) {
+	const { home, cwd } = opts;
+	if (format === "codex") return join(home, ".codex", "sessions");
+	if (format === "claude") return join(home, ".claude", "projects", claudeSlug(cwd));
+	if (format === "pi-session") return join(home, ".pi", "agent", "sessions");
+	if (format === "kimi") return [join(home, ".kimi-code", "sessions"), join(home, ".kimi", "sessions")].join(" 或 ");
+	if (format === "minimax") return join(home, ".minimax", "v2", "sessions");
+	if (format === "omp") return join(home, ".omp", "agent", "sessions");
+	if (format === "opencode") return join(home, ".local", "share", "opencode", "opencode.db");
+	return join(home, ".pi", "agent", "sessions");
+}
+function failNoCandidate(format, opts) {
+	flagError(`在 ${discoveryRoot(format, opts)} 未找到 ${format} 会话；可显式传 <file> 指定日志`);
+	return 2;
+}
+function sourceNote(format, source, detail) {
+	if (format === "opencode") return `来源 ${source ?? ""}（session: ${detail}）`;
+	return `来源 ${source ?? ""}（mtime ${detail}）`;
 }
 function exitCodeOf(result, strict) {
 	if (result.deliverable === "verified") return 0;
@@ -4729,8 +4861,8 @@ async function main(argv) {
 	const cardTheme = parsed.values.theme === "light" ? "light" : "dark";
 	const file = parsed.positionals[0];
 	const format = parsed.values.format;
-	if (file === void 0 || format === void 0) {
-		flagError(`缺少参数 ${[file === void 0 ? "<file.jsonl>" : "", format === void 0 ? "--format <格式>" : ""].filter((part) => part !== "").join(" ")}`);
+	if (format === void 0) {
+		flagError("缺少参数 --format <格式>");
 		return 2;
 	}
 	if (!FORMATS.includes(format)) {
@@ -4738,27 +4870,56 @@ async function main(argv) {
 		return 2;
 	}
 	const fmt = format;
+	if (file === void 0 && fmt === "pi") return failPiNoFile();
+	const auto = file === void 0;
+	const latestOrGiven = parsed.values.session ?? "latest";
+	const effectiveSession = auto && fmt === "opencode" ? latestOrGiven : parsed.values.session;
+	let inputPath;
+	if (file === void 0) {
+		const search = {
+			home: homedir(),
+			cwd: parsed.values.cwd ?? process.cwd()
+		};
+		const discovered = discoverLatestSession(fmt, search);
+		if (discovered === null) return failNoCandidate(fmt, search);
+		inputPath = discovered.target;
+	} else inputPath = file;
+	let autoSource;
+	let autoDetail = "";
 	let lines;
 	if (fmt === "opencode") try {
-		const source = await readOpencodeSource(file, {
-			...parsed.values.session !== void 0 ? { session: parsed.values.session } : {},
+		const source = await readOpencodeSource(inputPath, {
+			...effectiveSession !== void 0 ? { session: effectiveSession } : {},
 			list: parsed.values.list === true
 		});
 		if (source.listText !== void 0) {
-			console.log(source.listText);
+			if (auto) console.log(`来源 ${inputPath}（session: list）\n${source.listText}`);
+			else console.log(source.listText);
 			return 0;
 		}
 		lines = source.lines;
+		if (auto) {
+			autoSource = inputPath;
+			autoDetail = parsed.values.list === true ? "list" : effectiveSession ?? "latest";
+		}
 	} catch (error) {
 		console.error(error instanceof Error ? error.message : String(error));
 		return 2;
 	}
 	else {
-		const target = resolveInput(file, fmt);
+		const target = resolveInput(inputPath, fmt);
+		if (auto) {
+			autoSource = target;
+			try {
+				autoDetail = statSync(target).mtime.toISOString();
+			} catch {
+				autoDetail = "";
+			}
+		}
 		try {
 			lines = await readLines(target);
 		} catch {
-			console.error(target === file ? `读不了 ${file}` : `读不了 ${target}（来自目录 ${file}）`);
+			console.error(target === inputPath ? `读不了 ${inputPath}` : `读不了 ${target}（来自目录 ${inputPath}）`);
 			return 2;
 		}
 	}
@@ -4775,7 +4936,7 @@ async function main(argv) {
 		else if (fmt === "minimax") hint = "\n  minimax 只认 user/assistant/toolResult；只有 custom / compactionSummary 的会话不支持";
 		else if (fmt === "omp") hint = "\n  omp 只读 type:\"message\"（session 只用来取 cwd）；只有 custom / model_usage / model_change / thinking_level_change / title 的会话不支持";
 		else if (fmt === "opencode") hint = "\n  opencode 只读 user/assistant 正文与 tool part；空会话、或只有 system / synthetic / idle 的会话不支持";
-		console.error(`这份文件一条事件都没认出来（${fmt}）：${file}${hint}`);
+		console.error(`这份文件一条事件都没认出来（${fmt}）：${inputPath}${hint}`);
 		return 2;
 	}
 	const options = { ...upstream };
@@ -4815,6 +4976,8 @@ async function main(argv) {
 	if (nested > 0) result.notes.push(`execute 内嵌 ${nested} 次工具调用（无退出码，不计收据）`);
 	const uncheckedPtc = normalized.uncheckedPtc ?? 0;
 	if (uncheckedPtc > 0) result.notes.push(`${uncheckedPtc} 条 PTC 命令无可核对的退出码，未参与核对`);
+	if (autoSource !== void 0) result.notes.push(sourceNote(fmt, autoSource, autoDetail));
+	if (autoSource !== void 0 && fmt === "pi-session") result.notes.push(PI_SESSION_HINT);
 	if (parsed.values.json === true) console.log(JSON.stringify(result, null, 2));
 	else if (parsed.values.card === true || parsed.values.plain !== true && process.stdout.isTTY === true) {
 		const isTty = process.stdout.isTTY === true;

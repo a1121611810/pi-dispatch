@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 // `pi-dispatch demo`：装完第一眼。判词必须由真正的 audit() 算出，不是写死的文案。
 // 每条对应 scripts/breakpoints.ts 的一条破坏点。
 import { test } from "node:test";
@@ -269,4 +272,34 @@ test("demo：30 列也不把包名劈成两个参数，放不下就交给终端�
     assert.equal(text.includes("npm:@goodali/pi- \\"), false, `${width} 列包名不能带续行符劈开`);
     assert.equal(text.includes("npm:@goodali/pi-"), true);
   }
+});
+
+test("pi-dispatch audit：参数原样透传给 session-audit", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-dispatch-audit-"));
+  const path = join(dir, "s.jsonl");
+  const lines = [
+    JSON.stringify({
+      type: "item.completed",
+      item: { type: "file_change", changes: [{ path: "/repo/src/a.ts" }] },
+    }),
+    JSON.stringify({
+      type: "item.completed",
+      item: { type: "agent_message", text: "改了 `src/a.ts`。" },
+    }),
+  ];
+  try {
+    writeFileSync(path, lines.join("\n"), "utf8");
+    const out = run(["audit", path, "--format", "codex", "--json"]);
+    assert.equal(out.status, 0, out.stderr);
+    const parsed = JSON.parse(out.stdout) as { deliverable: string };
+    assert.equal(parsed.deliverable, "verified");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pi-dispatch --help：同时说明 demo 与 audit", () => {
+  const help = run(["--help"]);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /demo[\s\S]*audit/);
 });

@@ -89,12 +89,31 @@ Pin to a tag: append `@v0.12.0` to the git form or `@0.12.0` to the npm form.
 
 ### Audit without installing pi
 
-If you only want to check existing logs, skip the extension. The CLI runs straight from the published
-package:
+If you only want to check existing logs, skip the extension. The short command runs straight from the
+published package and picks the latest session for that format:
 
 ```bash
+npx @goodali/pi-dispatch audit --format codex
+```
+
+`--format` is still required; when `<file>` is omitted, `audit` looks for the most recently modified
+session for that format (codex under `~/.codex/sessions`, claude under
+`~/.claude/projects/<slug of --cwd>`, kimi under `~/.kimi-code/sessions` or `~/.kimi/sessions`,
+minimax under `~/.minimax/v2/sessions`, omp under `~/.omp/agent/sessions`, pi-session under
+`~/.pi/agent/sessions`, and opencode's default database at `~/.local/share/opencode/opencode.db`
+with `--session latest` when you did not pass `--session`). The chosen source and its mtime (or
+opencode session) appear as a note at the end of the output. Pass `<file>` explicitly to audit a
+specific log, with either `audit` or the standalone `session-audit` binary:
+
+```bash
+npx @goodali/pi-dispatch audit ./session.jsonl --format codex
 npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 ```
+
+Limits when `<file>` is omitted: `--format pi` needs an explicit file, because it audits subagent
+event streams rather than pi sessions (use `--format pi-session` for those). `pi-session` needs the
+`dispatch:turn` receipts this extension records; transcripts without them will not come back
+`verified`. `claude` discovery filters by `--cwd` (default: the current directory).
 
 Replace `codex` with your log's format. [The section "Checking a log that pi did not produce" below](#checking-a-log-that-pi-did-not-produce)
 lists all formats and flags.
@@ -216,7 +235,7 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex --json
 The plain-text render prints in Chinese (`判词 verified  自述 2 路径 / 1 命令`). `--json` is the
 language-neutral form.
 
-- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`: which log shape to read. `kimi` takes either the `wire.jsonl` or the session directory (it resolves `agents/main/wire.jsonl`). `minimax` reads `messages.jsonl` from the per-session directory under `~/.minimax/v2/sessions/YYYY/MM/DD/` (it auto-detects both `execution`/`ptc`/`flat` layouts). `omp` reads `~/.omp/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl` and accepts the sibling directory too; successful omp commands carry no `details.exitCode`, so most receipts come from `details.trace.status`. `opencode` reads `~/.local/share/opencode/opencode.db` (v2) or the v1 `storage/` JSON tree. On the SQLite database it **requires a session**: `--session <id>` or `--session latest`, with `--list` to see candidates; it copies the database and any `-wal`/`-shm` sidecars to a temporary directory and reads the selected session there. A single DB holds 100+ sessions, so no session means exit 2. On the legacy v1 JSON tree, the directory is read as a whole and `--session`/`--list` are ignored: give it a tree that contains only the session you mean to audit.
+- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`: which log shape to read. `kimi` takes either the `wire.jsonl` or the session directory (it resolves `agents/main/wire.jsonl`). `minimax` reads `messages.jsonl` from the per-session directory under `~/.minimax/v2/sessions/YYYY/MM/DD/` (it auto-detects both `execution`/`ptc`/`flat` layouts). `omp` reads `~/.omp/agent/sessions/<bucket>/<timestamp>_<uuid>.jsonl` and accepts the sibling directory too; successful omp commands carry no `details.exitCode`, so most receipts come from `details.trace.status`. `opencode` reads `~/.local/share/opencode/opencode.db` (v2) or the v1 `storage/` JSON tree. When you pass the SQLite database explicitly it **still requires a session**: `--session <id>` or `--session latest`, with `--list` to see candidates; when `<file>` is omitted the default database selects `--session latest`. It copies the database and any `-wal`/`-shm` sidecars to a temporary directory and reads the selected session there. A single DB holds 100+ sessions, so an explicit database with no session means exit 2. On the legacy v1 JSON tree, the directory is read as a whole and `--session`/`--list` are ignored: give it a tree that contains only the session you mean to audit.
 - `--cwd DIR`: base for relative paths in claims.
 - `--max N`: keep only the first N path receipts and the last N command and tool-call receipts
   (default: keep all).

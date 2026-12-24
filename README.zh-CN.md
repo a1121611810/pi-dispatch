@@ -76,11 +76,28 @@ demo 打印三个后续命令：`npx @goodali/pi-dispatch demo --case liar` 看�
 
 ### 不装 pi 也能查日志
 
-只查已有日志的话，不用装扩展，命令行直接从已发布包里跑：
+只查已有日志的话，不用装扩展，短命令直接从已发布包里跑，并按格式自动选最近一次会话：
 
 ```bash
+npx @goodali/pi-dispatch audit --format codex
+```
+
+`--format` 仍然必填；省略 `<file>` 时，`audit` 会按该格式找最近修改的会话（codex 在
+`~/.codex/sessions`，claude 在 `~/.claude/projects/<按 --cwd 生成的 slug>`，kimi 在
+`~/.kimi-code/sessions` 或 `~/.kimi/sessions`，minimax 在 `~/.minimax/v2/sessions`，omp 在
+`~/.omp/agent/sessions`，pi-session 在 `~/.pi/agent/sessions`，opencode 用默认库
+`~/.local/share/opencode/opencode.db` 且没给 `--session` 时补 `latest`）。选中来源与 mtime
+（opencode 是会话选择）会在输出末尾作为备注出现。要审指定日志就显式传 `<file>`，用 `audit` 或
+独立的 `session-audit` 都行：
+
+```bash
+npx @goodali/pi-dispatch audit ./session.jsonl --format codex
 npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 ```
+
+省略文件时的限制：`--format pi` 仍需显式传文件，因为它审的是子代理事件流，审 pi 会话请用
+`--format pi-session`；`pi-session` 依赖本扩展写入的 `dispatch:turn` 回执，没开扩展记录的会话不会判
+`verified`；`claude` 按 `--cwd` 过滤（默认当前目录）。
 
 把 `codex` 换成你那份日志的格式；下面[「查 pi 没产出的日志」一节](#查-pi-没产出的日志)列出所有格式和参数。
 
@@ -177,7 +194,7 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 # 判词 verified    自述 2 路径 / 1 命令   收据 2 路径 / 3 命令
 ```
 
-- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`：读哪种日志；`kimi` 可以给 `wire.jsonl`，也可以直接给会话目录（自动取 `agents/main/wire.jsonl`）；`minimax` 读 `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`（自动识别 execution / ptc / flat 三种布局）；`omp` 读 `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`，也可以给同名目录；omp 成功的命令没有 `details.exitCode`，收据主要来自 `details.trace.status`；`opencode` 读 `~/.local/share/opencode/opencode.db`（v2）或 v1 的 `storage/` JSON 树。读 SQLite 库时**必须同时指定会话**：`--session <id>` / `--session latest`，不知道 id 就先 `--list`；它会把数据库连同 `-wal`/`-shm` 伴随文件复制到临时目录，再读选中的会话。一个库里有 100+ 个会话，所以没给会话直接退 2。读 v1 的旧 JSON 树时会把整个目录当一份日志读，`--session`/`--list` 不起作用：请给它一个只含目标会话的目录。
+- `--format codex|claude|pi|pi-session|kimi|minimax|omp|opencode`：读哪种日志；`kimi` 可以给 `wire.jsonl`，也可以直接给会话目录（自动取 `agents/main/wire.jsonl`）；`minimax` 读 `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`（自动识别 execution / ptc / flat 三种布局）；`omp` 读 `~/.omp/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`，也可以给同名目录；omp 成功的命令没有 `details.exitCode`，收据主要来自 `details.trace.status`；`opencode` 读 `~/.local/share/opencode/opencode.db`（v2）或 v1 的 `storage/` JSON 树。显式传 SQLite 库时**仍必须同时指定会话**：`--session <id>` / `--session latest`，不知道 id 就先 `--list`；省略 `<file>` 时默认库会自动补 `--session latest`。它会把数据库连同 `-wal`/`-shm` 伴随文件复制到临时目录，再读选中的会话。一个库里有 100+ 个会话，所以显式传库但没给会话直接退 2。读 v1 的旧 JSON 树时会把整个目录当一份日志读，`--session`/`--list` 不起作用：请给它一个只含目标会话的目录。
 - `--cwd DIR`：解析自述里相对路径的基准；
 - `--max N`：只留最先 N 条路径收据、最近 N 条命令收据与工具调用收据（默认全留）；
 - `--json`：完整记录；`--strict`：把 `unclaimed` 也当失败。

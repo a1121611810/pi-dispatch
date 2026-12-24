@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // CLI 层：退出码是给 CI 用的契约，必须稳定。
@@ -10,17 +10,23 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { discoverLatestSession } from "../src/bin/discover-session.ts";
 import { displayWidth } from "../src/bin/verdict-card.ts";
+import { makeV2Db } from "./helpers/opencode-db.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
-function run(args: string[]): { status: number | null; stdout: string; stderr: string } {
+function run(
+  args: string[],
+  env: Record<string, string> = {},
+): { status: number | null; stdout: string; stderr: string } {
   const child = spawnSync(
     process.execPath,
     ["--experimental-strip-types", "src/bin/session-audit.ts", ...args],
     {
       cwd: root,
       encoding: "utf8",
+      env: { ...process.env, ...env },
       // 大输出用例（--json 截断）要越过 spawnSync 默认 1 MB 的 maxBuffer
       maxBuffer: 16 * 1024 * 1024,
     },
@@ -990,4 +996,135 @@ test("CLI：--max 1 截断后仍在留存的复合收据，说结果不可单独
     assert.match(card.stdout, /✗ 跑了 pnpm test（声称跑通）\s+无法单独核对这条命令的结果/);
     assert.doesNotMatch(card.stdout, /留存收据里没有这条命令/);
   });
+});
+
+test("CLI 无文件：--format pi 退 2 并提示 pi-session", () => {
+  const home = mkdtempSync(join(tmpdir(), "session-audit-home-"));
+  try {
+    const result = run(["--format", "pi"], { HOME: home });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /--format pi[\s\S]*pi-session/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("CLI 无文件：找不到候选时退 2 并打印搜索根目录", () => {
+  const home = mkdtempSync(join(tmpdir(), "session-audit-home-"));
+  try {
+    const result = run(["--format", "codex"], { HOME: home });
+    assert.equal(result.status, 2);
+    assert.match(
+      result.stderr,
+      new RegExp(join(home, ".codex", "sessions").replaceAll("/", "\\/")),
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("CLI 无文件：判词输出与 --json 都带来源路径", () => {
+  const home = mkdtempSync(join(tmpdir(), "session-audit-home-"));
+  const path = join(home, ".codex", "sessions", "2026", "s.jsonl");
+  const lines = [
+    JSON.stringify({
+      type: "item.completed",
+      item: { type: "file_change", changes: [{ path: "/repo/src/a.ts" }] },
+    }),
+    JSON.stringify({
+      type: "item.completed",
+      item: { type: "agent_message", text: "改了 `src/a.ts`。" },
+    }),
+  ];
+  try {
+    mkdirSync(join(home, ".codex", "sessions", "2026"), { recursive: true });
+    writeFileSync(path, lines.join("\n"), "utf8");
+    const plain = run(["--format", "codex", "--plain"], { HOME: home });
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.match(plain.stdout, new RegExp(`判词 verified[\\s\\S]*来源 [^\\n]*s\\.jsonl`));
+    const json = run(["--format", "codex", "--json"], { HOME: home });
+    const parsed = JSON.parse(json.stdout) as { deliverable: string; notes: string[] };
+    assert.match(parsed.notes.join("\n"), new RegExp("来源 .*s\\.jsonl"));
+    assert.equal(parsed.deliverable, "verified");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("CLI 显式文件：不追加自动来源 note", () => {
+  const home = mkdtempSync(join(tmpdir(), "session-audit-home-"));
+  const path = join(home, ".codex", "sessions", "s.jsonl");
+  const lines = [
+    JSON.stringify({
+      type: "item.completed",
+      item: { type: "file_change", changes: [{ path: "/repo/src/a.ts" }] },
+    }),
+    JSON.stringify({
+      type: "item.completed",
+      item: { type: "agent_message", text: "改了 `src/a.ts`。" },
+    }),
+  ];
+  try {
+    mkdirSync(join(home, ".codex", "sessions"), { recursive: true });
+    writeFileSync(path, lines.join("\n"), "utf8");
+    const plain = run([path, "--format", "codex", "--plain"], { HOME: home });
+    assert.equal(plain.stdout.includes("来源"), false);
+    const json = run([path, "--format", "codex", "--json"], { HOME: home });
+    const parsed = JSON.parse(json.stdout) as { notes: string[] };
+    assert.equal(parsed.notes.join("\n").includes("来源"), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("CLI 无文件：pi-session 缺少 dispatch:turn 提示可见", () => {
+  const home = mkdtempSync(join(tmpdir(), "session-audit-home-"));
+  const path = join(home, ".pi", "agent", "sessions", "bucket", "s.jsonl");
+  try {
+    mkdirSync(join(home, ".pi", "agent", "sessions", "bucket"), { recursive: true });
+    writeFileSync(
+      path,
+      JSON.stringify({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "text", text: "读完了。" }] },
+      }),
+      "utf8",
+    );
+    const result = run(["--format", "pi-session", "--json"], { HOME: home });
+    const parsed = JSON.parse(result.stdout) as { deliverable: string; notes: string[] };
+    assert.ok(parsed.notes.some((note) => note.includes("dispatch:turn")));
+    assert.notEqual(parsed.deliverable, "verified");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("CLI 无文件：opencode 默认库配 session latest 能出判词", () => {
+  const home = mkdtempSync(join(tmpdir(), "session-audit-home-"));
+  const fx = makeV2Db(true, true);
+  try {
+    mkdirSync(join(home, ".local", "share", "opencode"), { recursive: true });
+    const defaultDb = join(home, ".local", "share", "opencode", "opencode.db");
+    copyFileSync(fx.db, defaultDb);
+    const discovered = discoverLatestSession("opencode", { home, cwd: "/work" });
+    assert.equal(discovered?.target ?? "", defaultDb);
+    const auto = run(["--format", "opencode", "--json"], { HOME: home });
+    assert.equal(auto.status, 0, auto.stderr);
+    const autoResult = JSON.parse(auto.stdout) as {
+      deliverable: string;
+      receipts: { commands: unknown[] };
+    };
+    const explicit = run(["--format", "opencode", "--session", "latest", "--json"], {
+      HOME: home,
+    });
+    assert.equal(explicit.status, 0, explicit.stderr);
+    const explicitResult = JSON.parse(explicit.stdout) as { deliverable: string };
+    assert.equal(autoResult.deliverable, explicitResult.deliverable);
+    assert.ok(autoResult.receipts.commands.length > 0);
+    const list = run(["--format", "opencode", "--list"], { HOME: home });
+    assert.equal(list.status, 0, list.stderr);
+  } finally {
+    fx.cleanup();
+    rmSync(home, { recursive: true, force: true });
+  }
 });

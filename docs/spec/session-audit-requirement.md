@@ -319,9 +319,11 @@ type SessionEvent =
 ## CLI
 
 ```
-session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--json]
+session-audit [<file.jsonl|opencode.db>] --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--json]
 session-audit <opencode.db> --format opencode --session <id>|latest | --list
 ```
+
+省略 `<file>` 时按 `--format` 自动发现最近会话（`--format pi` 拒绝并要求传文件）；opencode 默认库在未给 `--session` 时补 `latest`。
 
 退出码：
 

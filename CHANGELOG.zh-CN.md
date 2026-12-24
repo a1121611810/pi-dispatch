@@ -9,6 +9,7 @@
 
 #### 新增
 
+- `session-audit` 或 `pi-dispatch audit` 省略 `<file>` 时自动发现最近会话：`--format codex|claude|pi-session|kimi|minimax|omp` 在主目录下按 mtime 选对应格式的最新会话，`opencode` 用默认库并自动补 `--session latest`，选中来源会作为备注出现在纯文本、判词卡和 `--json` 输出里。`pi-dispatch audit` 把参数原样透传给独立的 `session-audit` CLI；无文件的 `--format pi` 退 `2` 并提示改用 `--format pi-session`。显式传路径保持原行为，不追加来源备注。
 - `pi-dispatch demo`：零配置的首次运行命令，不调模型，也不联网。它把两份内置样例日志交给审计引擎，一屏对比两份报告：一份老实交付，自述都能在收据里对上；一份声称改了 lexer、`pnpm test` 通过，而收据里只有一次 parser 写入和 `pnpm lint`，判词是 `UNVERIFIED`。`--case both|liar|honest` 选样张；`--theme dark|light`、`--width 48..100`、`--color`/`--no-color` 调排版与颜色；`--json` 把真实审计结果原样输出给脚本和 CI。成功退出 `0`，用法错误退出 `2`。
 - `session-audit` 的判词卡在终端里默认开启：顶部是判词横幅，下面逐条列出自述与收据的 ✓/✗、对不上的原因和收据。管道或重定向输出仍是原来的纯文本格式。`--card` 强制画卡，`--plain` 强制旧格式；`--color`/`--no-color`、`--theme dark|light`、`--width 48..100` 控制颜色、深浅主题和宽度；`--all` 展开全部自述与收据（默认各显示前 8 条）。`--json` 的记录格式不变，退出码也不变。终端窄于 48 列时，判词卡去掉边框并折行，不丢判词。每条自述保留声称强度（`ran` 声称跑过，`passed` 声称跑通），工具自述按工具调用收据核对，日志里的控制字符会转义后显示。
 - 随包安装的 `/dispatch` 提示词模板，作为 pi 提示词注册。它教模型怎么调 `dispatch_task`、记下 `taskId`、处理被拒、同步返回和异步在跑三种结果，记录只给产出路径时用工具读出答案，以及按记录汇报 `deliverable` 和 `acceptance`。

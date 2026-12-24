@@ -5,6 +5,7 @@
 //   1  partial / unverified / absent
 //   2  解析不了这份文件（不可读 / 一条事件都没认出来 / --format 不认识）
 import { createReadStream, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -26,6 +27,7 @@ import { normalizePiSession } from "../audit/normalize-pi-session.ts";
 import { extractReportFromText } from "../core/child-contract.ts";
 import { childFailureOf, failureNote } from "../core/child-failure.ts";
 import type { ChildReport } from "../core/delivery-types.ts";
+import { claudeSlug, discoverLatestSession } from "./discover-session.ts";
 import { readOpencodeSource } from "./opencode-source.ts";
 import { renderVerdictCard, type Theme } from "./verdict-card.ts";
 
@@ -59,7 +61,7 @@ const NORMALIZERS: Record<Format, Normalizer> = {
   opencode: normalizeOpencode,
 };
 
-const USAGE = `用法：session-audit <file.jsonl|opencode.db> --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict] [--card|--plain] [--color|--no-color] [--theme dark|light] [--width N] [--all]
+const USAGE = `用法：session-audit [<file.jsonl|opencode.db>] --format codex|claude|pi|pi-session|kimi|minimax|omp|opencode [--cwd DIR] [--max N] [--json] [--strict] [--card|--plain] [--color|--no-color] [--theme dark|light] [--width N] [--all]
 
   0  verified；或 unclaimed 且没有路径/工具收据、收据未截断（只有命令收据的只读会话也退 0）
   1  partial / unverified / absent；或 unclaimed 但动过手（有路径或工具收据，或收据被截断）；--strict 时任何 unclaimed
@@ -80,7 +82,11 @@ opencode 还要指定会话（id 是 ses_… 随机串，用 --list 先看一眼
 
 示例：
   session-audit ./session.jsonl --format claude
-  session-audit ./session.jsonl --format claude --card --width 64 --theme light`;
+  session-audit --format codex
+  session-audit --format claude --card --width 64 --theme light`;
+
+const PI_SESSION_HINT =
+  "pi-session 的命令/路径收据来自 dispatch:turn；未开扩展记录的会话不会判 verified";
 
 /**
  * kimi 的日志在会话目录四层下面：`<session>/agents/main/wire.jsonl`。
@@ -161,6 +167,34 @@ function flagError(message: string): void {
   console.error("全部选项：session-audit --help");
 }
 
+function failPiNoFile(): number {
+  flagError("--format pi 审子代理事件流需要显式传 <file>；审 pi 会话请改用 --format pi-session");
+  return 2;
+}
+
+function discoveryRoot(format: Format, opts: { home: string; cwd: string }): string {
+  const { home, cwd } = opts;
+  if (format === "codex") return join(home, ".codex", "sessions");
+  if (format === "claude") return join(home, ".claude", "projects", claudeSlug(cwd));
+  if (format === "pi-session") return join(home, ".pi", "agent", "sessions");
+  if (format === "kimi")
+    return [join(home, ".kimi-code", "sessions"), join(home, ".kimi", "sessions")].join(" 或 ");
+  if (format === "minimax") return join(home, ".minimax", "v2", "sessions");
+  if (format === "omp") return join(home, ".omp", "agent", "sessions");
+  if (format === "opencode") return join(home, ".local", "share", "opencode", "opencode.db");
+  return join(home, ".pi", "agent", "sessions");
+}
+
+function failNoCandidate(format: Format, opts: { home: string; cwd: string }): number {
+  flagError(`在 ${discoveryRoot(format, opts)} 未找到 ${format} 会话；可显式传 <file> 指定日志`);
+  return 2;
+}
+
+function sourceNote(format: Format, source: string | undefined, detail: string): string {
+  if (format === "opencode") return `来源 ${source ?? ""}（session: ${detail}）`;
+  return `来源 ${source ?? ""}（mtime ${detail}）`;
+}
+
 function exitCodeOf(result: AuditResult, strict: boolean): number {
   if (result.deliverable === "verified") return 0;
   if (result.deliverable === "unclaimed") {
@@ -235,14 +269,8 @@ async function main(argv: string[]): Promise<number> {
 
   const file = parsed.positionals[0];
   const format = parsed.values.format;
-  if (file === undefined || format === undefined) {
-    const missing = [
-      file === undefined ? "<file.jsonl>" : "",
-      format === undefined ? "--format <格式>" : "",
-    ]
-      .filter((part) => part !== "")
-      .join(" ");
-    flagError(`缺少参数 ${missing}`);
+  if (format === undefined) {
+    flagError("缺少参数 --format <格式>");
     return 2;
   }
   if (!(FORMATS as readonly string[]).includes(format)) {
@@ -251,30 +279,60 @@ async function main(argv: string[]): Promise<number> {
   }
 
   const fmt = format as Format;
+  if (file === undefined && fmt === "pi") return failPiNoFile();
+  const auto = file === undefined;
+  const latestOrGiven = parsed.values.session ?? "latest";
+  const effectiveSession = auto && fmt === "opencode" ? latestOrGiven : parsed.values.session;
+  let inputPath: string;
+  if (file === undefined) {
+    const search = { home: homedir(), cwd: parsed.values.cwd ?? process.cwd() };
+    const discovered = discoverLatestSession(fmt, search);
+    if (discovered === null) return failNoCandidate(fmt, search);
+    inputPath = discovered.target;
+  } else {
+    inputPath = file;
+  }
+  let autoSource: string | undefined;
+  let autoDetail = "";
   let lines: string[];
   if (fmt === "opencode") {
     // opencode 的来源是「一个库 + 一个会话选择」，读不成行流 —— 在 readLines 之前分流。
     // 归一化仍走同一张 NORMALIZERS 表：reader 负责把 db 摊成 JSONL 行。
     try {
-      const source = await readOpencodeSource(file, {
-        ...(parsed.values.session !== undefined ? { session: parsed.values.session } : {}),
+      const source = await readOpencodeSource(inputPath, {
+        ...(effectiveSession !== undefined ? { session: effectiveSession } : {}),
         list: parsed.values.list === true,
       });
       if (source.listText !== undefined) {
-        console.log(source.listText);
+        if (auto) console.log(`来源 ${inputPath}（session: list）\n${source.listText}`);
+        else console.log(source.listText);
         return 0;
       }
       lines = source.lines;
+      if (auto) {
+        autoSource = inputPath;
+        autoDetail = parsed.values.list === true ? "list" : (effectiveSession ?? "latest");
+      }
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       return 2;
     }
   } else {
-    const target = resolveInput(file, fmt);
+    const target = resolveInput(inputPath, fmt);
+    if (auto) {
+      autoSource = target;
+      try {
+        autoDetail = statSync(target).mtime.toISOString();
+      } catch {
+        autoDetail = "";
+      }
+    }
     try {
       lines = await readLines(target);
     } catch {
-      console.error(target === file ? `读不了 ${file}` : `读不了 ${target}（来自目录 ${file}）`);
+      console.error(
+        target === inputPath ? `读不了 ${inputPath}` : `读不了 ${target}（来自目录 ${inputPath}）`,
+      );
       return 2;
     }
   }
@@ -327,7 +385,7 @@ async function main(argv: string[]): Promise<number> {
       hint =
         "\n  opencode 只读 user/assistant 正文与 tool part；" +
         "空会话、或只有 system / synthetic / idle 的会话不支持";
-    console.error(`这份文件一条事件都没认出来（${fmt}）：${file}${hint}`);
+    console.error(`这份文件一条事件都没认出来（${fmt}）：${inputPath}${hint}`);
     return 2;
   }
 
@@ -403,6 +461,8 @@ async function main(argv: string[]): Promise<number> {
   const uncheckedPtc = (normalized as { uncheckedPtc?: number }).uncheckedPtc ?? 0;
   if (uncheckedPtc > 0)
     result.notes.push(`${uncheckedPtc} 条 PTC 命令无可核对的退出码，未参与核对`);
+  if (autoSource !== undefined) result.notes.push(sourceNote(fmt, autoSource, autoDetail));
+  if (autoSource !== undefined && fmt === "pi-session") result.notes.push(PI_SESSION_HINT);
 
   if (parsed.values.json === true) console.log(JSON.stringify(result, null, 2));
   else if (

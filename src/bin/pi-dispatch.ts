@@ -1,15 +1,18 @@
 // `pi-dispatch` 命令行入口：装完第一个该敲的命令。
 //
-// 目前只有一个子命令 demo（也是默认）：零配置、不调模型、不开网络，
-// 用包里的审计引擎现场对两份样张下判词。退出码：0 成功，2 用法错误。
+// 子命令：demo（默认，零配置、不调模型、不开网络，用包里的审计引擎现场对两份样张下判词）
+// 与 audit（原样透传给同级的 session-audit CLI）。退出码：0 成功，2 用法错误。
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import { demoJson, renderDemo, type DemoSelection } from "./demo.ts";
 import type { Theme } from "./verdict-card.ts";
 
-const USAGE = `用法：pi-dispatch demo [--case both|liar|honest] [--color|--no-color] [--theme dark|light] [--width N] [--json]
+const USAGE = `用法：pi-dispatch <子命令> [选项]
 
   demo                       一屏对比：内置老实与谎报两份样例，判词由审计引擎现场算出
+  audit                      审一份会话日志（省略文件时自动选最近会话；参数与离线审计 CLI 相同）
   --case <both|liar|honest>  默认 both 一屏对比；liar / honest 看该样张的完整判词卡
   --width <48..100>          排版宽度（默认终端宽度，认不到或窄于 48 列时自动收窄）
   --theme <dark|light>       配色主题（默认 dark；浅色终端配 light）
@@ -77,7 +80,7 @@ function parse(argv: string[], isTty: boolean, env: NodeJS.ProcessEnv): ParseRes
   if (values.help === true)
     return { help: true, color: false, which: "both", theme: "dark", json: false };
   const command = positionals[0] ?? "demo";
-  if (command !== "demo") return { error: `未知子命令：${command}（目前只有 demo）` };
+  if (command !== "demo") return { error: `未知子命令：${command}（可用子命令：demo、audit）` };
   if (positionals.length > 1) return { error: `多余的参数：${positionals.slice(1).join(" ")}` };
   const which = (values.case ?? "both") as DemoSelection;
   if (!CASES.includes(which)) return { error: `--case 只认 both|liar|honest：${values.case}` };
@@ -108,7 +111,18 @@ function parse(argv: string[], isTty: boolean, env: NodeJS.ProcessEnv): ParseRes
   };
 }
 
+function runAuditPassthrough(args: string[]): number {
+  const isTs = import.meta.url.endsWith(".ts");
+  const script = new URL(isTs ? "./session-audit.ts" : "./session-audit.js", import.meta.url);
+  const argv = isTs
+    ? ["--experimental-strip-types", fileURLToPath(script), ...args]
+    : [fileURLToPath(script), ...args];
+  const result = spawnSync(process.execPath, argv, { stdio: "inherit", env: process.env });
+  return result.status ?? 2;
+}
+
 function main(argv: string[]): number {
+  if (argv[0] === "audit") return runAuditPassthrough(argv.slice(1));
   const stdout = process.stdout;
   const parsed = parse(argv, Boolean(stdout.isTTY), process.env);
   if ("error" in parsed) {
