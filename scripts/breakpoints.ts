@@ -8370,6 +8370,27 @@ const CASES: Breakpoint[] = [
     redKeyword: "--format",
     why: "白名单判断反相 ⇒ 合法 claude 被当非法退 2，非法格式反被放行",
   },
+  {
+    feature: "原生工具 resolveToolInput：无 file 默认审当前会话",
+    file: "src/audit-extension.ts",
+    from: "  if (args.file === undefined && formatOk && currentSessionFile) {",
+    to: "  if (args.file === undefined && formatOk && false) {",
+    test: "test/audit-extension.test.ts",
+    red: "原生扩展 resolveToolInput：无 file 默认审当前会话且保留其余参数，显式参数不改道",
+    redKeyword: "pi-session",
+    why: "无参调用不映射当前会话文件 ⇒ session_audit 无参时丢掉「审当前会话」语义，改去全局乱找",
+  },
+
+  {
+    feature: "原生工具 toToolResult：exitCode 2 在 details 里给出 reason 与 hint",
+    file: "src/audit-extension.ts",
+    from: "    outcome.exitCode === 2",
+    to: "    false",
+    test: "test/audit-extension.test.ts",
+    red: "原生扩展 toToolResult：exitCode 2 错误在 text 与 details 里给出 reason 与 hint 且不 throw",
+    redKeyword: "reason",
+    why: "exitCode 2 走成功分支访问 outcome.result ⇒ 运行期 TypeError 崩掉工具调用，模型看不到失败原因",
+  },
 ];
 
 /** 数一个子串在文本里出现几次。 */

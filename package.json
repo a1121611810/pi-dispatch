@@ -103,7 +103,8 @@
   "pi": {
     "image": "https://raw.githubusercontent.com/a1121611810/pi-dispatch/main/assets/social-preview.png",
     "extensions": [
-      "./dist/index.js"
+      "./dist/index.js",
+      "./dist/audit-extension.js"
     ],
     "prompts": [
       "./prompts/*.md"

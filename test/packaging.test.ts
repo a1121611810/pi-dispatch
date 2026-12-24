@@ -60,7 +60,11 @@ test("打包：CHANGELOG.zh-CN.md 进 files，且相对产物路径成立", () =
 });
 
 test("打包：pi 入口被 files 覆盖（否则装出来是空包）", () => {
-  assert.deepEqual(pi.extensions, ["./dist/index.js"]);
+  assert.deepEqual(pi.extensions, ["./dist/index.js", "./dist/audit-extension.js"]);
+  const extEntry = readFileSync(new URL("dist/audit-extension.js", root), "utf8");
+  assert.ok(extEntry.includes("session_audit"), "审计扩展产物含 session_audit 注册");
+  assert.ok(extEntry.includes("registerCommand"), "审计扩展产物含 /audit 命令注册");
+  assert.doesNotMatch(extEntry.split("\n")[0] ?? "", /^#!/, "pi 扩展产物不带 shebang");
   assert.ok(
     pkgFiles.some((f) => f.startsWith("dist/")),
     "pi 入口必须落在 files 里",

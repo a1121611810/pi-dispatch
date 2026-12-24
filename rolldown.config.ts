@@ -1,13 +1,14 @@
 import { defineConfig } from "rolldown";
 
-// 五个入口：
-//   dist/index.js          pi 扩展（宿主提供 @earendil-works/*，不能打进产物）
+// 七个入口：
+//   dist/index.js          pi 派发扩展（宿主提供 @earendil-works/*，不能打进产物）
+//   dist/audit-extension.js pi 原生审计扩展（session_audit 工具 + /audit 命令）
 //   dist/audit.js          会话审计的库面
 //   dist/pi-dispatch.js    门面 CLI（带 shebang，package.json 的 bin 指向它）
 //   dist/session-audit.js  CLI（带 shebang，package.json 的 bin 指向它）
 //   dist/playbook.js       playbook CLI（带 shebang，package.json 的 bin 指向它）
 //   dist/pi-dispatch-config.js  config CLI（带 shebang，package.json 的 bin 指向它）
-// 扩展入口不 import 审计模块——它的产物必须逐字节不变。
+// src/index.ts 不 import 审计模块——dist/index.js 必须逐字节不变。
 export default defineConfig([
   {
     input: "src/index.ts",
@@ -46,6 +47,12 @@ export default defineConfig([
       format: "esm",
       banner: "#!/usr/bin/env node",
     },
+  },
+  {
+    input: "src/audit-extension.ts",
+    platform: "node",
+    external: [/^@earendil-works\//, "@ast-grep/napi"],
+    output: { file: "dist/audit-extension.js", format: "esm" },
   },
   {
     input: "src/bin/config.ts",
