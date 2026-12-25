@@ -95,6 +95,11 @@ export function auditOutcomeLines(outcome: RunAuditOutcome): string[] {
   return [outcome.reason, ...(outcome.hint !== undefined ? outcome.hint.split("\n") : [])];
 }
 
+/** 把审计行包进 text 代码围栏，避免聊天 Markdown 吞掉换行。 */
+export function auditCardText(lines: readonly string[]): string {
+  return `\`\`\`text\n${lines.join("\n")}\n\`\`\``;
+}
+
 export function registerAuditExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: SESSION_AUDIT_TOOL_NAME,
@@ -114,18 +119,28 @@ export function registerAuditExtension(pi: ExtensionAPI): void {
     description: "审计会话日志自述与工具收据是否一致（空参数审当前会话，clear 清除）",
     handler: async (args, ctx) => {
       if (!ctx.hasUI) return;
+      const useCard = ctx.mode !== "tui" && process.env.ORCA_STRUCTURED_SESSION === "1";
+      const emit = (lines: string[]): boolean => {
+        if (!useCard) return false;
+        pi.sendMessage(
+          { customType: "audit-output", content: auditCardText(lines), display: true },
+          { triggerTurn: false },
+        );
+        return true;
+      };
       const plan = parseAuditCommandArgs(args, ctx.sessionManager.getSessionFile());
       if (plan.clear === true) {
-        ctx.ui.setWidget(AUDIT_WIDGET_KEY, undefined);
+        if (!useCard) ctx.ui.setWidget(AUDIT_WIDGET_KEY, undefined);
         return;
       }
       if (plan.usage !== undefined) {
-        ctx.ui.setWidget(AUDIT_WIDGET_KEY, [plan.usage]);
+        if (!emit([plan.usage])) ctx.ui.setWidget(AUDIT_WIDGET_KEY, [plan.usage]);
         return;
       }
       const opts = plan.opts ?? {};
       const outcome = await runAudit({ ...opts, cwd: opts.cwd ?? ctx.cwd });
-      ctx.ui.setWidget(AUDIT_WIDGET_KEY, auditOutcomeLines(outcome));
+      const lines = auditOutcomeLines(outcome);
+      if (!emit(lines)) ctx.ui.setWidget(AUDIT_WIDGET_KEY, lines);
     },
   });
 }

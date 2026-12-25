@@ -189,13 +189,20 @@ interface CapturedCommand {
   handler: (args: string, ctx: unknown) => Promise<void>;
 }
 
+interface CapturedSend {
+  message: { customType: string; content: string; display: boolean };
+  options: { triggerTurn: boolean };
+}
+
 function fakePi(): {
   pi: ExtensionAPI;
   tools: CapturedTool[];
   commands: Map<string, CapturedCommand>;
+  sent: CapturedSend[];
 } {
   const tools: CapturedTool[] = [];
   const commands = new Map<string, CapturedCommand>();
+  const sent: CapturedSend[] = [];
   const pi = {
     registerTool(def: CapturedTool) {
       tools.push(def);
@@ -203,18 +210,23 @@ function fakePi(): {
     registerCommand(name: string, def: CapturedCommand) {
       commands.set(name, def);
     },
+    sendMessage(message: CapturedSend["message"], options: CapturedSend["options"]) {
+      sent.push({ message, options });
+    },
   } as unknown as ExtensionAPI;
-  return { pi, tools, commands };
+  return { pi, tools, commands, sent };
 }
 
 function fakeCtx(opts: {
   hasUI: boolean;
   cwd: string;
   sessionFile?: string;
+  mode?: string;
   widgets: Array<string[] | undefined>;
 }) {
   return {
     hasUI: opts.hasUI,
+    mode: opts.mode ?? "tui",
     cwd: opts.cwd,
     sessionManager: { getSessionFile: () => opts.sessionFile },
     ui: {
@@ -224,6 +236,18 @@ function fakeCtx(opts: {
       },
     },
   };
+}
+
+async function withOrcaEnv(value: string | undefined, fn: () => Promise<void>): Promise<void> {
+  const prev = process.env.ORCA_STRUCTURED_SESSION;
+  try {
+    if (value === undefined) delete process.env.ORCA_STRUCTURED_SESSION;
+    else process.env.ORCA_STRUCTURED_SESSION = value;
+    await fn();
+  } finally {
+    if (prev === undefined) delete process.env.ORCA_STRUCTURED_SESSION;
+    else process.env.ORCA_STRUCTURED_SESSION = prev;
+  }
 }
 
 test("原生扩展注册 session_audit 与 /audit：工具默认审当前 pi 会话，description 防重复调用", async () => {
@@ -323,6 +347,111 @@ test("原生扩展注册 session_audit 与 /audit：工具默认审当前 pi 会
     registerAuditExtension(second.pi);
     assert.equal(second.tools.length, 1);
     assert.equal(second.commands.size, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("/audit Orca 卡片模式：审日志结果走 sendMessage 代码块且不调 setWidget", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "audit-orca-card-"));
+  try {
+    const file = unverifiedFixture(dir);
+    await withOrcaEnv("1", async () => {
+      const { pi, commands, sent } = fakePi();
+      auditExtensionEntry(pi);
+      const widgets: Array<string[] | undefined> = [];
+      const ctx = fakeCtx({ hasUI: true, mode: "rpc", cwd: dir, widgets });
+      await commands.get("audit")!.handler(file, ctx);
+      const first = sent[0];
+      assert.deepEqual(
+        {
+          widgetsCount: widgets.length,
+          msgCount: sent.length,
+          customType: first?.message.customType,
+          display: first?.message.display,
+          triggerTurn: first?.options.triggerTurn,
+          fenced:
+            first?.message.content.startsWith("```text\n") &&
+            first.message.content.endsWith("\n```"),
+          hasVerdict: first?.message.content.includes("判词 unverified") ?? false,
+        },
+        {
+          widgetsCount: 0,
+          msgCount: 1,
+          customType: "audit-output",
+          display: true,
+          triggerTurn: false,
+          fenced: true,
+          hasVerdict: true,
+        },
+      );
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("/audit Orca 卡片模式：非法参数用法提示走卡片", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "audit-orca-usage-"));
+  try {
+    await withOrcaEnv("1", async () => {
+      const { pi, commands, sent } = fakePi();
+      auditExtensionEntry(pi);
+      const widgets: Array<string[] | undefined> = [];
+      const ctx = fakeCtx({ hasUI: true, mode: "rpc", cwd: dir, widgets });
+      await commands.get("audit")!.handler("--nope", ctx);
+      assert.deepEqual(widgets, []);
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]?.message.content.includes(AUDIT_USAGE_LINE), "卡片 content 含用法行");
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("/audit Orca 卡片模式：clear 不调用 setWidget 也不发消息", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "audit-orca-clear-"));
+  try {
+    const file = unverifiedFixture(dir);
+    await withOrcaEnv("1", async () => {
+      const { pi, commands, sent } = fakePi();
+      auditExtensionEntry(pi);
+      const widgets: Array<string[] | undefined> = [];
+      const ctx = fakeCtx({ hasUI: true, mode: "rpc", cwd: dir, widgets });
+      const cmd = commands.get("audit")!;
+      await cmd.handler(file, ctx);
+      const beforeSends = sent.length;
+      const beforeWidgets = widgets.length;
+      await cmd.handler("clear", ctx);
+      assert.deepEqual(
+        { sendDelta: sent.length - beforeSends, widgetDelta: widgets.length - beforeWidgets },
+        { sendDelta: 0, widgetDelta: 0 },
+      );
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("/audit 非 Orca RPC：结果仍走 setWidget 不发消息卡", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "audit-non-orca-"));
+  try {
+    const file = unverifiedFixture(dir);
+    await withOrcaEnv(undefined, async () => {
+      const { pi, commands, sent } = fakePi();
+      auditExtensionEntry(pi);
+      const widgets: Array<string[] | undefined> = [];
+      const ctx = fakeCtx({ hasUI: true, mode: "rpc", cwd: dir, widgets });
+      await commands.get("audit")!.handler(file, ctx);
+      assert.deepEqual(
+        {
+          widgetCount: widgets.length,
+          hasVerdict: widgets[0]?.join("\n").includes("判词 unverified"),
+          sendCount: sent.length,
+        },
+        { widgetCount: 1, hasVerdict: true, sendCount: 0 },
+      );
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

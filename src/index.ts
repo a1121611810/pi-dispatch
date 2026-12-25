@@ -754,17 +754,37 @@ function doneWhenOutcomeText(outcome: DoneWhenOutcome): string {
 }
 
 /** 父方的三个工具。与会话生命周期分开：注册一次，闭包读 current()。 */
+// shortcut: 依赖 Orca 环境变量 ORCA_STRUCTURED_SESSION=1 识别原生会话；Orca 提供公开宿主标识后改用公开标识
+export function deliverSteerFeedback(
+  pi: ExtensionAPI,
+  mode: string | undefined,
+  env: NodeJS.ProcessEnv,
+  uiNotify: (message: string, level: "info" | "warning" | "error") => void,
+  message: string,
+  level: "info" | "warning" | "error",
+): void {
+  if (mode !== "tui" && env.ORCA_STRUCTURED_SESSION === "1") {
+    pi.sendMessage(
+      { customType: "dispatch-feedback", content: message, display: true },
+      { triggerTurn: false },
+    );
+    return;
+  }
+  uiNotify(message, level);
+}
+
 /** 人类在 TUI/RPC 里直接转向；只做交互，校验全交给 engine.steer / planSteer。 */
 export function registerSteerCommand(pi: ExtensionAPI, current: () => TaskEngine): void {
   pi.registerCommand("steer", {
     description: "给在飞子代理插一句话（只承诺 sent）",
     handler: async (args, ctx) => {
       if (!ctx.hasUI) return;
+      const uiNotify = ctx.ui.notify.bind(ctx.ui);
       let engine: TaskEngine;
       try {
         engine = current();
       } catch {
-        ctx.ui.notify("派单引擎未就绪", "error");
+        deliverSteerFeedback(pi, ctx.mode, process.env, uiNotify, "派单引擎未就绪", "error");
         return;
       }
       await runSteerCommand({
@@ -772,7 +792,11 @@ export function registerSteerCommand(pi: ExtensionAPI, current: () => TaskEngine
         args,
         owner: currentOwner(),
         records: engine.registry.list(),
-        ui: ctx.ui,
+        ui: {
+          select: (t, o) => ctx.ui.select(t, o),
+          input: (t, p) => ctx.ui.input(t, p),
+          notify: (m, l) => deliverSteerFeedback(pi, ctx.mode, process.env, uiNotify, m, l),
+        },
         steer: (taskId, text) => engine.steer(taskId, text),
       });
     },

@@ -8904,17 +8904,29 @@ function doneWhenOutcomeText(outcome) {
 	}
 }
 /** 父方的三个工具。与会话生命周期分开：注册一次，闭包读 current()。 */
+function deliverSteerFeedback(pi, mode, env, uiNotify, message, level) {
+	if (mode !== "tui" && env.ORCA_STRUCTURED_SESSION === "1") {
+		pi.sendMessage({
+			customType: "dispatch-feedback",
+			content: message,
+			display: true
+		}, { triggerTurn: false });
+		return;
+	}
+	uiNotify(message, level);
+}
 /** 人类在 TUI/RPC 里直接转向；只做交互，校验全交给 engine.steer / planSteer。 */
 function registerSteerCommand(pi, current) {
 	pi.registerCommand("steer", {
 		description: "给在飞子代理插一句话（只承诺 sent）",
 		handler: async (args, ctx) => {
 			if (!ctx.hasUI) return;
+			const uiNotify = ctx.ui.notify.bind(ctx.ui);
 			let engine;
 			try {
 				engine = current();
 			} catch {
-				ctx.ui.notify("派单引擎未就绪", "error");
+				deliverSteerFeedback(pi, ctx.mode, process.env, uiNotify, "派单引擎未就绪", "error");
 				return;
 			}
 			await runSteerCommand({
@@ -8922,7 +8934,11 @@ function registerSteerCommand(pi, current) {
 				args,
 				owner: currentOwner(),
 				records: engine.registry.list(),
-				ui: ctx.ui,
+				ui: {
+					select: (t, o) => ctx.ui.select(t, o),
+					input: (t, p) => ctx.ui.input(t, p),
+					notify: (m, l) => deliverSteerFeedback(pi, ctx.mode, process.env, uiNotify, m, l)
+				},
 				steer: (taskId, text) => engine.steer(taskId, text)
 			});
 		}
@@ -9503,4 +9519,4 @@ function safe(fn) {
 		return;
 	}
 }
-export { READ_DEFAULT_CONTEXT_LINES, READ_DEFAULT_MAX_CHARS, acceptanceHint, anchoredRead, piDispatchEntry as default, deliver, doneWhenHint, dupCriteriaHint, excerptDeliverable, isGitRepoAt, lineHash, registerSteerCommand, registerWriteGate, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode, whyCoverageHint, whyUnverifiedHint };
+export { READ_DEFAULT_CONTEXT_LINES, READ_DEFAULT_MAX_CHARS, acceptanceHint, anchoredRead, piDispatchEntry as default, deliver, deliverSteerFeedback, doneWhenHint, dupCriteriaHint, excerptDeliverable, isGitRepoAt, lineHash, registerSteerCommand, registerWriteGate, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode, whyCoverageHint, whyUnverifiedHint };

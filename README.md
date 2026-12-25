@@ -165,7 +165,12 @@ threshold is 5 minutes by default. You can configure it, and 0 turns it off.
 Stopping one child leaves the others running.
 
 **Steer.** `dispatch_steer` writes into a mailbox the child reads at its next turn boundary. In-flight
-tool calls keep running. Up to 4096 characters per message, 16 messages per task.
+tool calls keep running. Up to 4096 characters per message, 16 messages per task. Feedback from the `/steer`
+slash command goes through `ctx.ui.notify` in TUI and non-Orca RPC hosts, and through a read-only custom card
+(`dispatch-feedback`, `display: true`, `triggerTurn: false`) in Orca native sessions where the host drops `notify`.
+Slash commands must be sent over RPC `prompt` (extension commands execute immediately there, even while streaming);
+sending slash text over the RPC `steer` channel does not run extension commands — send a plain instruction asking
+the model to call `dispatch_steer` instead.
 
 **Keep a ledger.** Every accepted dispatch writes a record under `~/.pi/dispatch/<project bucket>/`,
 with atomic writes, compressed archives, and restore on restart. A dispatch rejected before it gets
@@ -278,6 +283,9 @@ All four entry points call the same audit logic and return the same verdicts and
    `omitted` count and full notes), and an `unverified` verdict is returned normally rather than thrown as a
    tool crash. Type `/audit` to audit the current session, `/audit codex` (or `auto`, `claude`, etc.) to
    discover by format, `/audit <file>` to audit a specific file, and `/audit clear` to clear the panel.
+   In Orca native sessions (`mode !== "tui"` with `ORCA_STRUCTURED_SESSION=1`), `/audit` results and usage
+   hints are posted into the chat stream as read-only fenced code-block cards (`display: true`, `triggerTurn: false`),
+   and `/audit clear` is a silent no-op (no resident panel to clear); TUI and non-Orca RPC hosts keep the widget.
 3. **MCP server** — `pi-dispatch mcp` starts a stdio MCP server exposing one tool, `audit_session` (bundled
    into the package, so no dev dependencies are needed). Prefer native `session_audit` when your host already
    has it. `audit_session` marks `isError: true` only when the audit itself cannot run (exit code `2`), never

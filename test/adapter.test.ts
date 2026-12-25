@@ -1954,6 +1954,7 @@ test("steer 命令：hasUI=false 时静默，不碰引擎", async () => {
   const notes: string[] = [];
   await commands.get("steer")!.handler("改", {
     hasUI: false,
+    mode: "tui",
     ui: { notify: (message: string) => notes.push(message) },
   });
   assert.deepEqual(notes, []);
@@ -1965,6 +1966,7 @@ test("steer 命令：没有活动会话时报错原文，不抛", async () => {
   const notes: Array<[string, string]> = [];
   await commands.get("steer")!.handler("改", {
     hasUI: true,
+    mode: "tui",
     ui: { notify: (message: string, level: string) => notes.push([message, level]) },
   });
   assert.deepEqual(notes, [["派单引擎未就绪", "error"]]);

@@ -4823,6 +4823,10 @@ function auditOutcomeLines(outcome) {
 	if (outcome.ok) return renderPlain(outcome.result).split("\n");
 	return [outcome.reason, ...outcome.hint !== void 0 ? outcome.hint.split("\n") : []];
 }
+/** 把审计行包进 text 代码围栏，避免聊天 Markdown 吞掉换行。 */
+function auditCardText(lines) {
+	return `\`\`\`text\n${lines.join("\n")}\n\`\`\``;
+}
 function registerAuditExtension(pi) {
 	pi.registerTool({
 		name: SESSION_AUDIT_TOOL_NAME,
@@ -4841,25 +4845,35 @@ function registerAuditExtension(pi) {
 		description: "审计会话日志自述与工具收据是否一致（空参数审当前会话，clear 清除）",
 		handler: async (args, ctx) => {
 			if (!ctx.hasUI) return;
+			const useCard = ctx.mode !== "tui" && process.env.ORCA_STRUCTURED_SESSION === "1";
+			const emit = (lines) => {
+				if (!useCard) return false;
+				pi.sendMessage({
+					customType: "audit-output",
+					content: auditCardText(lines),
+					display: true
+				}, { triggerTurn: false });
+				return true;
+			};
 			const plan = parseAuditCommandArgs(args, ctx.sessionManager.getSessionFile());
 			if (plan.clear === true) {
-				ctx.ui.setWidget(AUDIT_WIDGET_KEY, void 0);
+				if (!useCard) ctx.ui.setWidget(AUDIT_WIDGET_KEY, void 0);
 				return;
 			}
 			if (plan.usage !== void 0) {
-				ctx.ui.setWidget(AUDIT_WIDGET_KEY, [plan.usage]);
+				if (!emit([plan.usage])) ctx.ui.setWidget(AUDIT_WIDGET_KEY, [plan.usage]);
 				return;
 			}
 			const opts = plan.opts ?? {};
-			const outcome = await runAudit({
+			const lines = auditOutcomeLines(await runAudit({
 				...opts,
 				cwd: opts.cwd ?? ctx.cwd
-			});
-			ctx.ui.setWidget(AUDIT_WIDGET_KEY, auditOutcomeLines(outcome));
+			}));
+			if (!emit(lines)) ctx.ui.setWidget(AUDIT_WIDGET_KEY, lines);
 		}
 	});
 }
 function auditExtensionEntry(pi) {
 	registerAuditExtension(pi);
 }
-export { AUDIT_USAGE_LINE, AUDIT_WIDGET_KEY, SESSION_AUDIT_TOOL_NAME, auditOutcomeLines, auditExtensionEntry as default, parseAuditCommandArgs, registerAuditExtension, resolveToolInput, toToolResult };
+export { AUDIT_USAGE_LINE, AUDIT_WIDGET_KEY, SESSION_AUDIT_TOOL_NAME, auditCardText, auditOutcomeLines, auditExtensionEntry as default, parseAuditCommandArgs, registerAuditExtension, resolveToolInput, toToolResult };

@@ -142,7 +142,11 @@ pi 更新面板里的版本说明按终端语言显示。启动 pi 前设 `PI_DI
 **能停。** `dispatch_stop` 把排队中的抽掉，对在跑的先 SIGTERM 再 SIGKILL。停一个不影响别的。
 
 **转向。** `dispatch_steer` 往信箱里写一条，孩子在下一个回合边界读到后调整方向。在飞的工具
-调用照常跑完。单条最多 4096 字符，一个任务最多 16 条。
+调用照常跑完。单条最多 4096 字符，一个任务最多 16 条。`/steer` 斜杠命令的反馈在 TUI 与非 Orca RPC 下走
+`ctx.ui.notify`，在 Orca 原生会话下走只读卡片反馈（宿主丢弃 `notify`，卡片带 `display: true`、
+`triggerTurn: false`）。斜杠命令必须经 RPC `prompt` 通道发送（即使流式中也立即执行扩展命令）；若在流式中经
+RPC `steer` 通道发斜杠文本，pi 协议不会执行扩展命令，可改用普通自然语言指令让模型调用 `dispatch_steer`
+工具兜底。
 
 **留痕。** 每次被接受的派发在 `~/.pi/dispatch/<项目桶>/` 落一条记录，原子写、压缩归档、重启
 恢复。被闸挡下、或被一次性宿主容量检查退回的派发，在拿到编号之前就返回了，不留记录。
@@ -221,7 +225,9 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
    里有原生工具时优先用 `session_audit`：进程内直跑，不传 `file` 默认审当前会话。工具文本是紧凑摘要（每维
    最多 20 条对不上、命令每条截到 200 字符，带 `omitted` 计数与完整 notes），判 `unverified` 也正常返回不抛异常。
    `/audit` 空参数审当前会话，`/audit codex`（或 `auto`、`claude` 等）按格式自动发现，`/audit <文件>` 审指定
-   文件，`/audit clear` 清除面板。
+   文件，`/audit clear` 清除面板。在 Orca 原生会话（`mode !== "tui"` 且 `ORCA_STRUCTURED_SESSION=1`）下，
+   `/audit` 的结果与用法提示会以只读代码块卡片（`display: true`、`triggerTurn: false`）发进聊天流，`/audit clear`
+   为静默 no-op（无常驻面板可清）；TUI 与非 Orca RPC 宿主保持原有 widget 面板。
 3. **MCP server** — `pi-dispatch mcp` 启动 stdio MCP server，只暴露一个工具 `audit_session`（已打进包产物，不依赖
    devDependencies）。宿主已有原生 `session_audit` 时优先用原生工具。`audit_session` 只在审计跑不起来（退出码
    `2`）时带 `isError: true`，判 `unverified`（退出码 `1`）绝不带。
