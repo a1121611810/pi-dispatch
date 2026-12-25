@@ -15,6 +15,53 @@ import {
   type RunAuditOutcome,
 } from "./bin/audit-runner.ts";
 
+/** Orca 宿主 V1 审计结果纯数据摘要的严格上限（与宿主 audit-output-summary.ts 对齐）。 */
+const AUDIT_SUMMARY_KIND = "pi-dispatch.audit";
+const AUDIT_SUMMARY_CARD_TOKEN = "audit-summary@1";
+const AUDIT_SUMMARY_MAX_ITEM_CHARS = 200;
+const AUDIT_SUMMARY_MAX_NOTES = 20;
+const AUDIT_SUMMARY_MAX_NOTE_CHARS = 300;
+const AUDIT_SUMMARY_MAX_SOURCE_FILE_CHARS = 1024;
+const AUDIT_SUMMARY_MAX_BYTES = 8 * 1024;
+/* eslint-disable no-control-regex */
+const AUDIT_SUMMARY_UNSAFE_CHARS =
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/;
+/* eslint-enable no-control-regex */
+
+function isSafeAuditText(value: string, maxChars: number): boolean {
+  return value.length <= maxChars && !AUDIT_SUMMARY_UNSAFE_CHARS.test(value);
+}
+
+/**
+ * 真实 runAudit 成功结果 → 宿主 V1 纯数据摘要（同一 outcome，不从文字回解析）。
+ * 宿主帧头 8 KiB、外层 32 KiB，摘要守住 8 KiB 即远低于外层上限。
+ * 列表超过 20 条时由 summarizeAudit 记入 omitted 与 truncated；
+ * 单条路径/命令超 200 字、备注超 20 条或 300 字、来源文件超 1024 字、含不安全控制字符、
+ * 或序列化超过 8 KiB 时返回 undefined，调用方只发一次原文字，不静默丢关键语义。
+ */
+export function auditSummaryDetails(outcome: RunAuditOutcome): Record<string, unknown> | undefined {
+  if (!outcome.ok) return undefined;
+  const { result, source } = outcome;
+  if (
+    result.notes.length > AUDIT_SUMMARY_MAX_NOTES ||
+    !isSafeAuditText(source.file, AUDIT_SUMMARY_MAX_SOURCE_FILE_CHARS) ||
+    !result.mismatch.paths.every((p) => isSafeAuditText(p, AUDIT_SUMMARY_MAX_ITEM_CHARS)) ||
+    !result.mismatch.commands.every((c) => isSafeAuditText(c, AUDIT_SUMMARY_MAX_ITEM_CHARS)) ||
+    !result.notes.every((n) => isSafeAuditText(n, AUDIT_SUMMARY_MAX_NOTE_CHARS))
+  ) {
+    return undefined;
+  }
+  const summary = summarizeAudit(outcome);
+  const details = {
+    kind: AUDIT_SUMMARY_KIND,
+    schemaVersion: 1,
+    summary: { ...summary, source: { ...summary.source, auto: source.auto } },
+  };
+  return Buffer.byteLength(JSON.stringify(summary), "utf8") <= AUDIT_SUMMARY_MAX_BYTES
+    ? details
+    : undefined;
+}
+
 export const SESSION_AUDIT_TOOL_NAME = "session_audit";
 export const AUDIT_WIDGET_KEY = "session-audit";
 export const AUDIT_USAGE_LINE =
@@ -120,10 +167,15 @@ export function registerAuditExtension(pi: ExtensionAPI): void {
     handler: async (args, ctx) => {
       if (!ctx.hasUI) return;
       const useCard = ctx.mode !== "tui" && process.env.ORCA_STRUCTURED_SESSION === "1";
-      const emit = (lines: string[]): boolean => {
+      const emit = (lines: string[], details?: Record<string, unknown>): boolean => {
         if (!useCard) return false;
         pi.sendMessage(
-          { customType: "audit-output", content: auditCardText(lines), display: true },
+          {
+            customType: "audit-output",
+            content: auditCardText(lines),
+            display: true,
+            ...(details === undefined ? {} : { details }),
+          },
           { triggerTurn: false },
         );
         return true;
@@ -140,7 +192,11 @@ export function registerAuditExtension(pi: ExtensionAPI): void {
       const opts = plan.opts ?? {};
       const outcome = await runAudit({ ...opts, cwd: opts.cwd ?? ctx.cwd });
       const lines = auditOutcomeLines(outcome);
-      if (!emit(lines)) ctx.ui.setWidget(AUDIT_WIDGET_KEY, lines);
+      const details =
+        process.env.ORCA_CHAT_EXTENSION_CARDS === AUDIT_SUMMARY_CARD_TOKEN
+          ? auditSummaryDetails(outcome)
+          : undefined;
+      if (!emit(lines, details)) ctx.ui.setWidget(AUDIT_WIDGET_KEY, lines);
     },
   });
 }
