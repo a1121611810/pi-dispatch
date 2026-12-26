@@ -46,10 +46,10 @@ export function cleanCardText(value: string, maxChars: number): string {
   return `${chars.slice(0, Math.max(0, maxChars - 1)).join("")}…`;
 }
 
-// 绝对路径识别：file://、Windows 盘符、POSIX `/` 与 `~/`（出现在文本边界或引号/反引号后）。
+// 绝对路径识别：file://、Windows 盘符、UNC `\\`、POSIX `/` 与 `~/`（含中文紧贴斜杠/引号/反引号等边界）。
 // 只要命中就把整项替换为占位符，不再试图解析带空格/引号/后缀的路径，避免漏掉家目录后缀。
 const ABSOLUTE_PATH_RE =
-  /file:\/\/|[A-Za-z]:[\\/]|(?:^|[\s"'`(=:,，。；：、（【[])(?:\/(?![\s/])|~\/)/i;
+  /file:\/\/|[A-Za-z]:[\\/]|\\\\|(?:^|[\s"'`(=:,，。；：、（【[\u4e00-\u9fff])(?:\/(?![\s/])|~\/)/i;
 
 function hasAbsolutePath(value: string): boolean {
   return ABSOLUTE_PATH_RE.test(value);

@@ -854,3 +854,29 @@ test("审计静态卡真实 runAudit：家目录唯一标记日志路径整项�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("审计静态卡脱敏：中文紧贴斜杠与 UNC 路径整项遮盖并保留相对路径与转义", () => {
+  const marker = "MARKER_CJK_UNC_6b2e";
+  const samples = [
+    `来源/Users/${marker}/develop/${marker}/synthetic-audit-log.jsonl`,
+    `改了/Users/${marker}/develop/${marker}/secret.txt`,
+    `路径/opt/${marker}/secret.txt`,
+    `\\\\server\\share\\${marker}\\secret.txt`,
+    `见\\\\server\\share\\${marker}\\secret.txt`,
+    `file:///opt/${marker}/secret.txt`,
+  ];
+  for (const sample of samples) {
+    const out = cardText(sample, 200);
+    assert.equal(out, "&lt;路径&gt;", `应整项替换: ${sample} -> ${out}`);
+    assert.ok(!out.includes(marker), `marker leaked: ${out}`);
+    assert.ok(!out.includes("synthetic-audit-log.jsonl"), `suffix leaked: ${out}`);
+    assert.ok(!out.includes("secret.txt"), `suffix leaked: ${out}`);
+    assert.ok(!out.includes("server"), `UNC host leaked: ${out}`);
+  }
+  assert.equal(cardText("src/普通相对.ts", 200), "src/普通相对.ts");
+  assert.equal(cardText("改了 `src/ok.ts`", 200), "改了 `src/ok.ts`");
+  assert.equal(
+    cardText("<script>alert('x')</script>", 200),
+    "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;",
+  );
+});

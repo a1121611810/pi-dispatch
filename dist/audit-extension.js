@@ -19,7 +19,7 @@ function cleanCardText(value, maxChars) {
 	if (chars.length <= maxChars) return cleaned;
 	return `${chars.slice(0, Math.max(0, maxChars - 1)).join("")}…`;
 }
-const ABSOLUTE_PATH_RE = /file:\/\/|[A-Za-z]:[\\/]|(?:^|[\s"'`(=:,，。；：、（【[])(?:\/(?![\s/])|~\/)/i;
+const ABSOLUTE_PATH_RE = /file:\/\/|[A-Za-z]:[\\/]|\\\\|(?:^|[\s"'`(=:,，。；：、（【[\u4e00-\u9fff])(?:\/(?![\s/])|~\/)/i;
 function hasAbsolutePath(value) {
 	return ABSOLUTE_PATH_RE.test(value);
 }
