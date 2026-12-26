@@ -56,6 +56,23 @@ export interface TaskNotification {
   droppedNotifications?: number;
 }
 
+/** dispatch_task 的 auditOnComplete 附加到既有完成通知上的私有载荷标识（只进 details，不进正文/LLM 直接字段）。 */
+export const AUDIT_COMPLETION_DETAILS_KIND = "pi-dispatch.audit-completion";
+
+export interface AuditCompletionTaskRef {
+  taskId: string;
+  status: string;
+  outputPath?: string;
+  outputTruncated?: boolean;
+}
+
+export interface AuditCompletionDetails {
+  kind: typeof AUDIT_COMPLETION_DETAILS_KIND;
+  schemaVersion: 1;
+  tasksDir: string;
+  tasks: AuditCompletionTaskRef[];
+}
+
 export const NOTIFICATION_BATCH_MAX_BYTES = 100 * 1024;
 
 /** 待投递队列的上限：超了丢最旧的（丢的条数随下一批带出去）。 */

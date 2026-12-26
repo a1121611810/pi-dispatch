@@ -1,7 +1,15 @@
 // pi 原生审计扩展测试：直接 import ../src/audit-extension.ts（源码，不碰 dist）。
 // 只 import type 引 pi 类型，运行期不加载 pi 包、不碰宿主配置。
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -33,6 +41,10 @@ import {
   summarizeAudit,
   type RunAuditOutcome,
 } from "../src/bin/audit-runner.ts";
+import {
+  AUDIT_COMPLETION_DETAILS_KIND,
+  type AuditCompletionTaskRef,
+} from "../src/core/notifications.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const claudeLine = (type: string, blocks: unknown[]): string =>
@@ -203,17 +215,21 @@ interface CapturedSend {
   options: { triggerTurn: boolean; deliverAs?: string };
 }
 
+type EventHandler = (event: unknown, ctx: unknown) => unknown;
+
 function fakePi(): {
   pi: ExtensionAPI;
   tools: CapturedTool[];
   commands: Map<string, CapturedCommand>;
   sent: CapturedSend[];
   hooks: string[];
+  eventHandlers: Map<string, EventHandler[]>;
 } {
   const tools: CapturedTool[] = [];
   const commands = new Map<string, CapturedCommand>();
   const sent: CapturedSend[] = [];
   const hooks: string[] = [];
+  const eventHandlers = new Map<string, EventHandler[]>();
   const pi = {
     registerTool(def: CapturedTool) {
       tools.push(def);
@@ -221,14 +237,24 @@ function fakePi(): {
     registerCommand(name: string, def: CapturedCommand) {
       commands.set(name, def);
     },
-    on(name: string) {
+    on(name: string, handler: EventHandler) {
       hooks.push(name);
+      const list = eventHandlers.get(name) ?? [];
+      list.push(handler);
+      eventHandlers.set(name, list);
+      return () => {
+        const cur = eventHandlers.get(name) ?? [];
+        eventHandlers.set(
+          name,
+          cur.filter((h) => h !== handler),
+        );
+      };
     },
     sendMessage(message: CapturedSend["message"], options: CapturedSend["options"]) {
       sent.push({ message, options });
     },
   } as unknown as ExtensionAPI;
-  return { pi, tools, commands, sent, hooks };
+  return { pi, tools, commands, sent, hooks, eventHandlers };
 }
 
 function fakeCtx(opts: {
@@ -523,8 +549,12 @@ test("/audit Orca 原生会话：真实 runAudit 成功结果写静态卡并只�
       await cmd.handler(file, ctx);
 
       assert.deepEqual(
-        { widgets: widgets.length, sends: sent.length, hooks },
-        { widgets: 0, sends: 1, hooks: [] },
+        {
+          widgets: widgets.length,
+          sends: sent.length,
+          turnHooks: hooks.filter((h) => h === "turn_end" || h === "agent_end"),
+        },
+        { widgets: 0, sends: 1, turnHooks: [] },
       );
       const msg = sent[0]!.message;
       const opts = sent[0]!.options;
@@ -583,7 +613,7 @@ test("/audit Orca 原生会话：缺目录/非可信/不可写/审计失败只�
   const realScratch = join(dir, "scratch-real");
   mkdirSync(realScratch, { recursive: true });
   const linkScratch = join(dir, "scratch-link");
-  const { symlinkSync, chmodSync, readdirSync } = await import("node:fs");
+  const { chmodSync } = await import("node:fs");
   symlinkSync(realScratch, linkScratch);
   const readonlyScratch = join(dir, "scratch-ro");
   mkdirSync(readonlyScratch, { recursive: true });
@@ -610,7 +640,7 @@ test("/audit Orca 原生会话：缺目录/非可信/不可写/审计失败只�
             name: item.name,
             widgets: widgets.length,
             sends: sent.length,
-            hooks: hooks.length,
+            hooks: hooks.filter((h) => h === "turn_end" || h === "agent_end").length,
             customType: sent[0]?.message.customType,
             display: sent[0]?.message.display,
             triggerTurn: sent[0]?.options.triggerTurn,
@@ -654,8 +684,12 @@ test("/audit Orca 原生会话：模型故意不出卡时不补发第二次通�
       // 没有 turn_end / agent_end 之类回调，助手不按通知出卡也不会被扩展补发。
       await new Promise((resolve) => setTimeout(resolve, 25));
       assert.deepEqual(
-        { sends: sent.length, hooks, widgetCount: widgets.length },
-        { sends: 1, hooks: [], widgetCount: 0 },
+        {
+          sends: sent.length,
+          turnHooks: hooks.filter((h) => h === "turn_end" || h === "agent_end"),
+          widgetCount: widgets.length,
+        },
+        { sends: 1, turnHooks: [], widgetCount: 0 },
       );
     });
   } finally {
@@ -713,7 +747,6 @@ test("审计静态卡写盘：非 ok 不写、symlink 不写、独占唯一文�
   const dir = mkdtempSync(join(tmpdir(), "audit-card-write-"));
   const scratch = join(dir, "scratch");
   mkdirSync(scratch, { recursive: true });
-  const { symlinkSync, readdirSync } = await import("node:fs");
   const link = join(dir, "link");
   symlinkSync(scratch, link);
   try {
@@ -879,4 +912,418 @@ test("审计静态卡脱敏：中文紧贴斜杠与 UNC 路径整项遮盖并保
     cardText("<script>alert('x')</script>", 200),
     "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;",
   );
+});
+
+// ── 任务完成审计卡（auditOnComplete opt-in，仅挂 message_end 原地增强既有通知）────────
+
+function piTaskLog(tasksDir: string, taskId: string, customLines?: string[]): string {
+  const dir = join(tasksDir, taskId);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "output.log");
+  const lines = customLines ?? [
+    JSON.stringify({
+      type: "tool_execution_start",
+      toolName: "bash",
+      toolCallId: "call-1",
+      args: { command: "pnpm test" },
+    }),
+    JSON.stringify({
+      type: "tool_execution_end",
+      toolCallId: "call-1",
+      result: { structuredContent: { exit_code: 0 } },
+      isError: false,
+    }),
+    JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "text",
+            text: "改了 `src/missing-audit-target.ts` 和 `src/<script>alert('x')</script>.ts`，跑了 `node /opt/private/cmd.sh`。",
+          },
+        ],
+      },
+    }),
+  ];
+  writeFileSync(file, `${lines.join("\n")}\n`, "utf8");
+  return file;
+}
+
+function taskNoticeMessage(
+  tasksDir: string,
+  tasks: AuditCompletionTaskRef[],
+  content = "· 任务 orig succeeded",
+) {
+  return {
+    role: "custom",
+    customType: "dispatch-notifications",
+    content,
+    display: true,
+    details: {
+      kind: AUDIT_COMPLETION_DETAILS_KIND,
+      schemaVersion: 1 as const,
+      tasksDir,
+      tasks,
+    },
+  };
+}
+
+type MessageEndResult = { message?: { content?: string } } | undefined;
+
+async function callMessageEnd(
+  eventHandlers: Map<string, EventHandler[]>,
+  message: unknown,
+  ctx: unknown,
+): Promise<MessageEndResult> {
+  const handler = eventHandlers.get("message_end")?.[0];
+  assert.ok(handler, "注册 message_end 处理器");
+  return (await handler({ type: "message_end", message }, ctx)) as MessageEndResult;
+}
+
+function countOccurrences(text: string, needle: string): number {
+  return text.split(needle).length - 1;
+}
+
+test("任务完成审计：真实 pi stdout runAudit 出卡，通知含卡片指令且不带原始路径/命令/日志", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "task-audit-card-ok-"));
+  const tasksDir = join(dir, "tasks");
+  const scratch = join(dir, "scratch");
+  mkdirSync(scratch, { recursive: true });
+  const taskId = "task-real-ok-0001";
+  try {
+    const file = piTaskLog(tasksDir, taskId);
+    await withCardEnv({ orca: "1", scratch, session: "sess-task-ok" }, async () => {
+      const { pi, eventHandlers } = fakePi();
+      const audited: Array<{ file?: string; format?: string }> = [];
+      let writes = 0;
+      registerAuditExtension(pi, {
+        runAudit: async (opts) => {
+          audited.push(opts);
+          return await runAudit(opts);
+        },
+        writeCard: (outcome, opts) => {
+          writes += 1;
+          return writeAuditCardPage(outcome, opts);
+        },
+      });
+      const ctx = { mode: "rpc", cwd: dir };
+      const msg = taskNoticeMessage(tasksDir, [{ taskId, status: "succeeded", outputPath: file }]);
+      const result = await callMessageEnd(eventHandlers, msg, ctx);
+      assert.ok(result?.message, "返回替换后的同一消息");
+      const content = result.message.content ?? "";
+      assert.ok(content.startsWith("· 任务 orig succeeded"));
+      assert.match(
+        content,
+        /::orca-visual\{file="audit-card-[a-f0-9]{8}-[a-f0-9]{16}\.html" title="会话审计结果"\}/,
+      );
+      assert.ok(content.includes("判词「未核实」") || content.includes("判词「部分核实」"));
+      assert.deepEqual(audited, [{ file, format: "pi", cwd: dir }]);
+      assert.equal(writes, 1);
+
+      // 通知只给裸文件名/白话判词/整数，不送路径、命令或原文。
+      for (const forbidden of [
+        "src/missing-audit-target.ts",
+        "node /opt/private",
+        "/opt/private",
+        tasksDir,
+        "output.log",
+        "<script",
+      ]) {
+        assert.ok(!content.includes(forbidden), `通知泄露：${forbidden}`);
+      }
+      const htmlFiles = readdirSync(scratch).filter((name) => name.endsWith(".html"));
+      assert.equal(htmlFiles.length, 1);
+      const html = readFileSync(join(scratch, htmlFiles[0]!), "utf8");
+      assert.ok(html.includes("src/missing-audit-target.ts"), "卡片保留相对待核对路径");
+      assert.ok(
+        html.includes("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;.ts"),
+        "卡片转义脚本路径",
+      );
+      assert.ok(!html.includes("<script"));
+      assert.ok(!html.includes("/opt/private"));
+      assert.ok(!html.includes(tasksDir));
+
+      // 同批并发/重复终态同一 taskId：只认领一次、只跑一次审计、只写一张卡。
+      const beforeAudited = audited.length;
+      const msg2 = taskNoticeMessage(tasksDir, [{ taskId, status: "succeeded", outputPath: file }]);
+      const both = await Promise.all([
+        callMessageEnd(eventHandlers, msg2, ctx),
+        callMessageEnd(eventHandlers, msg2, ctx),
+      ]);
+      assert.equal(both.filter(Boolean).length, 0, "已认领 taskId 不再产生第二次修改");
+      assert.equal(audited.length, beforeAudited);
+      assert.equal(readdirSync(scratch).filter((name) => name.endsWith(".html")).length, 1);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("任务完成审计：普通/无载荷消息不改原文且零审计读取；重复 taskId 并发只跑一次", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "task-audit-plain-"));
+  const tasksDir = join(dir, "tasks");
+  const scratch = join(dir, "scratch");
+  mkdirSync(scratch, { recursive: true });
+  try {
+    const file = piTaskLog(tasksDir, "task-dup-race-1");
+    await withCardEnv({ orca: "1", scratch, session: "sess-plain" }, async () => {
+      const { pi, eventHandlers } = fakePi();
+      let readCalls = 0;
+      registerAuditExtension(pi, {
+        runAudit: async (opts) => {
+          readCalls += 1;
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return await runAudit(opts);
+        },
+      });
+      const ctx = { mode: "rpc", cwd: dir };
+      const plain = {
+        role: "custom",
+        customType: "dispatch-notifications",
+        content: "· 普通任务 done",
+        display: true,
+      };
+      const restored = taskNoticeMessage(tasksDir, [], "· 恢复任务 succeeded");
+      assert.equal(await callMessageEnd(eventHandlers, plain, ctx), undefined);
+      const restoredOut = await callMessageEnd(eventHandlers, restored, ctx);
+      assert.equal(restoredOut, undefined);
+      assert.equal(readCalls, 0);
+      assert.equal(readdirSync(scratch).length, 0);
+
+      // 并发两条通知携带同一新 taskId：只有一条被修改。
+      const shared = taskNoticeMessage(tasksDir, [
+        { taskId: "task-dup-race-1", status: "failed", outputPath: file },
+      ]);
+      const pair = await Promise.all([
+        callMessageEnd(eventHandlers, shared, ctx),
+        callMessageEnd(eventHandlers, shared, ctx),
+      ]);
+      assert.equal(pair.filter(Boolean).length, 1);
+      assert.equal(readCalls, 1);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("任务完成审计：取消/失联/截断/缺文件/路径不符/symlink/空文件只在原通知给短原因且不读日志", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "task-audit-skip-"));
+  const tasksDir = join(dir, "tasks");
+  const scratch = join(dir, "scratch");
+  mkdirSync(scratch, { recursive: true });
+  try {
+    const okFile = piTaskLog(tasksDir, "good-log");
+    piTaskLog(tasksDir, "task-wrongpath");
+    const symlinkTaskDir = join(tasksDir, "task-symlink");
+    mkdirSync(symlinkTaskDir, { recursive: true });
+    symlinkSync(okFile, join(symlinkTaskDir, "output.log"));
+    const emptyFile = piTaskLog(tasksDir, "task-empty", [""]);
+    writeFileSync(emptyFile, "", "utf8");
+    const dirAsFileDir = join(tasksDir, "task-dirfile", "output.log");
+    mkdirSync(dirAsFileDir, { recursive: true });
+
+    const cases: Array<{ task: AuditCompletionTaskRef; expectRead: boolean }> = [
+      {
+        task: {
+          taskId: "task-cancel",
+          status: "canceled",
+          outputPath: piTaskLog(tasksDir, "task-cancel"),
+        },
+        expectRead: false,
+      },
+      {
+        task: { taskId: "task-lost", status: "lost", outputPath: piTaskLog(tasksDir, "task-lost") },
+        expectRead: false,
+      },
+      {
+        task: {
+          taskId: "task-trunc",
+          status: "succeeded",
+          outputPath: okFile,
+          outputTruncated: true,
+        },
+        expectRead: false,
+      },
+      { task: { taskId: "task-nopath", status: "succeeded" }, expectRead: false },
+      {
+        task: { taskId: "task-wrongpath", status: "succeeded", outputPath: okFile },
+        expectRead: false,
+      },
+      {
+        task: {
+          taskId: "task-symlink",
+          status: "succeeded",
+          outputPath: join(tasksDir, "task-symlink", "output.log"),
+        },
+        expectRead: false,
+      },
+      {
+        task: { taskId: "task-dirfile", status: "succeeded", outputPath: dirAsFileDir },
+        expectRead: false,
+      },
+      {
+        task: { taskId: "task-empty", status: "succeeded", outputPath: emptyFile },
+        expectRead: false,
+      },
+      {
+        task: {
+          taskId: "task-missing",
+          status: "failed",
+          outputPath: join(tasksDir, "task-missing", "output.log"),
+        },
+        expectRead: false,
+      },
+      { task: { taskId: "../escape", status: "succeeded", outputPath: okFile }, expectRead: false },
+    ];
+
+    await withCardEnv({ orca: "1", scratch, session: "sess-skip" }, async () => {
+      const { pi, eventHandlers } = fakePi();
+      let readCalls = 0;
+      registerAuditExtension(pi, {
+        runAudit: async (opts) => {
+          readCalls += 1;
+          return await runAudit(opts);
+        },
+      });
+      const ctx = { mode: "rpc", cwd: dir };
+      for (const item of cases) {
+        const before = readCalls;
+        const result = await callMessageEnd(
+          eventHandlers,
+          taskNoticeMessage(tasksDir, [item.task], "· 原通知正文"),
+          ctx,
+        );
+        assert.ok(result?.message, `应附短原因：${item.task.taskId}`);
+        const text = result.message.content ?? "";
+        assert.ok(text.startsWith("· 原通知正文"));
+        assert.ok(text.includes("审计卡未出"));
+        assert.ok(!text.includes("::orca-visual{"));
+        assert.ok(!text.includes(tasksDir));
+        assert.equal(readCalls - before, item.expectRead ? 1 : 0, item.task.taskId);
+      }
+
+      // 非空但不是 pi 事件流：跑 1 次格式固定的 pi runAudit，判退 2 后只在原通知附文字原因。
+      const badFile = piTaskLog(tasksDir, "task-badfmt", ["not json", "still bad"]);
+      const beforeBad = readCalls;
+      const badRes = await callMessageEnd(
+        eventHandlers,
+        taskNoticeMessage(tasksDir, [
+          { taskId: "task-badfmt", status: "succeeded", outputPath: badFile },
+        ]),
+        ctx,
+      );
+      assert.equal(readCalls - beforeBad, 1);
+      assert.ok(badRes?.message?.content?.includes("审计卡未出"));
+      assert.ok(!badRes?.message?.content?.includes("::orca-visual{"));
+
+      // 非 Orca 原生会话即使 opt-in 也不读日志。
+      await withCardEnv({ orca: undefined, scratch, session: "sess-non-orca" }, async () => {
+        const beforeNonOrca = readCalls;
+        const f = piTaskLog(tasksDir, "task-non-orca");
+        const res = await callMessageEnd(
+          eventHandlers,
+          taskNoticeMessage(tasksDir, [
+            { taskId: "task-non-orca", status: "succeeded", outputPath: f },
+          ]),
+          ctx,
+        );
+        assert.equal(readCalls - beforeNonOrca, 0);
+        assert.ok(res?.message?.content?.includes("非 Orca 原生会话"));
+      });
+      assert.equal(readdirSync(scratch).filter((name) => name.endsWith(".html")).length, 0);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("任务完成审计：并发合批同次触发只认领导、出卡数不超过宿主 8 张上限，超出仅文字", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "task-audit-cap-"));
+  const tasksDir = join(dir, "tasks");
+  const scratch = join(dir, "scratch");
+  mkdirSync(scratch, { recursive: true });
+  const tasks: AuditCompletionTaskRef[] = [];
+  for (let i = 0; i < 10; i += 1) {
+    const id = `task-cap-${String(i).padStart(4, "0")}`;
+    tasks.push({ taskId: id, status: "succeeded", outputPath: piTaskLog(tasksDir, id) });
+  }
+  try {
+    await withCardEnv({ orca: "1", scratch, session: "sess-cap" }, async () => {
+      const { pi, eventHandlers } = fakePi();
+      let reads = 0;
+      let writes = 0;
+      registerAuditExtension(pi, {
+        runAudit: async (opts) => {
+          reads += 1;
+          return await runAudit(opts);
+        },
+        writeCard: (outcome, opts) => {
+          writes += 1;
+          return writeAuditCardPage(outcome, opts);
+        },
+      });
+      const ctx = { mode: "rpc", cwd: dir };
+      const res = await callMessageEnd(eventHandlers, taskNoticeMessage(tasksDir, tasks), ctx);
+      const content = res?.message?.content ?? "";
+      assert.equal(countOccurrences(content, "::orca-visual{"), 8);
+      assert.equal(reads, 8);
+      assert.equal(writes, 8);
+      assert.ok(content.includes("超出单回复卡片上限（共 2 个任务）"));
+      assert.equal(readdirSync(scratch).length, 8);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("任务完成审计：异步审计中旧会话 shutdown 后不再替换通知也不写卡", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "task-audit-stale-"));
+  const tasksDir = join(dir, "tasks");
+  const scratch = join(dir, "scratch");
+  mkdirSync(scratch, { recursive: true });
+  const taskId = "task-stale-session";
+  try {
+    const file = piTaskLog(tasksDir, taskId);
+    const precomputed = await runAudit({ file, format: "pi" });
+    assert.equal(precomputed.ok, true);
+    await withCardEnv({ orca: "1", scratch, session: "sess-old" }, async () => {
+      const { pi, eventHandlers } = fakePi();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered!: () => void;
+      const enteredP = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      let writes = 0;
+      registerAuditExtension(pi, {
+        runAudit: async () => {
+          entered();
+          await gate;
+          return precomputed;
+        },
+        writeCard: (outcome, opts) => {
+          writes += 1;
+          return writeAuditCardPage(outcome, opts);
+        },
+      });
+      const pending = callMessageEnd(
+        eventHandlers,
+        taskNoticeMessage(tasksDir, [{ taskId, status: "succeeded", outputPath: file }]),
+        { mode: "rpc", cwd: dir },
+      );
+      await enteredP;
+      for (const h of eventHandlers.get("session_shutdown") ?? [])
+        await h({}, { mode: "rpc", cwd: dir });
+      release();
+      const result = await pending;
+      assert.equal(result, undefined);
+      assert.equal(writes, 0);
+      assert.equal(readdirSync(scratch).length, 0);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -6524,6 +6524,8 @@ function exitDetail(exitCode, stderrTail) {
 	return clipped ? `exit code ${exitCode} — ${clipped}` : `exit code ${exitCode}`;
 }
 // src/core/notifications.ts
+/** dispatch_task 的 auditOnComplete 附加到既有完成通知上的私有载荷标识（只进 details，不进正文/LLM 直接字段）。 */
+const AUDIT_COMPLETION_DETAILS_KIND = "pi-dispatch.audit-completion";
 const NOTIFICATION_BATCH_MAX_BYTES = 102400;
 /** 待投递队列的上限：超了丢最旧的（丢的条数随下一批带出去）。 */
 const NOTIFICATION_PENDING_MAX = 1e3;
@@ -8561,6 +8563,10 @@ const DISPATCH_TASK_SCHEMA = {
 			type: "boolean",
 			description: "false = 这一单不注入项目经验手册（playbook）。缺省注入：playbook.md 存在且非空时，历史经验块领头进子代理的 user message。"
 		},
+		auditOnComplete: {
+			type: "boolean",
+			description: "仅明确 true 时，本会话该任务在成功/失败且有合格本任务日志的终态里，随既有完成通知附带审计卡（默认 false）。授权只在当前会话内存，不持久化、不随恢复继承；取消/失联/截断/无合格日志只在原通知附短原因。"
+		},
 		dependsOn: {
 			type: "array",
 			items: { type: "string" },
@@ -8629,6 +8635,8 @@ function piDispatchEntry(pi) {
 	});
 }
 /** 按 engine 存：registerTools 每次读 current()，不会把派发记到旧会话账上。 */
+/** 当前会话的 auditOnComplete 授权（按 engine 隔离，只留内存，清理时删除，绝不写 TaskRecord/磁盘）。 */
+const sessionAuditAuthByEngine = /* @__PURE__ */ new WeakMap();
 const turnStates = /* @__PURE__ */ new WeakMap();
 function argsRecord(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -8652,7 +8660,8 @@ function flushTurnReceipt(pi, state, cwd) {
 function startSession(pi, ctx) {
 	const notifications = new NotificationCenter();
 	const projectRoot = findProjectRoot(ctx.cwd);
-	const storage = new Storage(defaultRootDir(), projectRoot);
+	const rootDir = defaultRootDir();
+	const storage = new Storage(rootDir, projectRoot);
 	const repoRoot = resolveRepoRoot(projectRoot);
 	let repoIsGit;
 	const configState = loadConfigState(storage, defaultRootDir());
@@ -8696,8 +8705,18 @@ function startSession(pi, ctx) {
 		flushTimer = setTimeout(() => {
 			flushTimer = void 0;
 			if (closed) return;
-			deliver(pi, notifications);
+			deliver(pi, notifications, deliverAudit);
 		}, 0);
+	};
+	const auditAuth = {
+		tasksDir: join(rootDir, storage.bucket, "tasks"),
+		opted: /* @__PURE__ */ new Set()
+	};
+	sessionAuditAuthByEngine.set(engine, auditAuth);
+	const deliverAudit = {
+		tasksDir: auditAuth.tasksDir,
+		isOptedIn: (taskId) => auditAuth.opted.has(taskId),
+		getRecord: (taskId) => engine.registry.get(taskId)
 	};
 	notifications.attach(engine.registry, scheduleFlush);
 	const detachTui = ctx.mode === "tui" ? attachTuiSurface({
@@ -8723,7 +8742,7 @@ function startSession(pi, ctx) {
 		turnState.startArgs.delete(event.toolCallId);
 	});
 	const offTurn = pi.on("turn_end", () => {
-		deliver(pi, notifications);
+		deliver(pi, notifications, deliverAudit);
 		try {
 			flushTurnReceipt(pi, turnState, ctx.cwd);
 		} catch {}
@@ -8745,6 +8764,8 @@ function startSession(pi, ctx) {
 			offShutdown();
 			detachTui?.();
 			turnStates.delete(engine);
+			sessionAuditAuthByEngine.delete(engine);
+			auditAuth.opted.clear();
 		}
 	};
 }
@@ -8815,7 +8836,7 @@ function isGitRepoAt(repoRoot) {
 	}
 }
 /** 把待投递的通知按批发出。best-effort：失败不阻塞 turn。 */
-function deliver(pi, notifications) {
+function deliver(pi, notifications, audit) {
 	for (const batch of notifications.drain()) {
 		const text = batch.map((n) => {
 			const partial = n.deliveryPartial ?? n.verifyPartial;
@@ -8842,12 +8863,33 @@ function deliver(pi, notifications) {
 			].join("");
 			return `· 任务 ${n.taskId.slice(0, 8)}… ${n.status}（${new Date(n.at).toLocaleTimeString()}）${hint}`;
 		}).join("\n");
+		const opted = audit === void 0 ? [] : batch.filter((n) => audit.isOptedIn(n.taskId));
+		const details = audit !== void 0 && opted.length > 0 ? {
+			kind: AUDIT_COMPLETION_DETAILS_KIND,
+			schemaVersion: 1,
+			tasksDir: audit.tasksDir,
+			tasks: opted.map((n) => {
+				const record = audit.getRecord(n.taskId);
+				return {
+					taskId: n.taskId,
+					status: n.status,
+					...record?.outputPath !== void 0 ? { outputPath: record.outputPath } : {},
+					...record?.outputTruncated ? { outputTruncated: true } : {}
+				};
+			})
+		} : void 0;
+		const message = details === void 0 ? {
+			customType: "dispatch-notifications",
+			content: text,
+			display: true
+		} : {
+			customType: "dispatch-notifications",
+			content: text,
+			display: true,
+			details
+		};
 		try {
-			Promise.resolve(pi.sendMessage({
-				customType: "dispatch-notifications",
-				content: text,
-				display: true
-			}, {
+			Promise.resolve(pi.sendMessage(message, {
 				triggerTurn: true,
 				deliverAs: "followUp"
 			})).catch(() => {});
@@ -9029,6 +9071,7 @@ function registerTools(pi, current, projectRoot, hostMode, config) {
 			const state = turnStates.get(engine);
 			const othersActive = engine.registry.list().filter((record) => record.status === "running" || record.status === "queued").length;
 			const outcome = await engine.dispatch(input);
+			if (a.auditOnComplete === true && outcome.status !== "rejected" && "taskId" in outcome && typeof outcome.taskId === "string") sessionAuditAuthByEngine.get(engine)?.opted.add(outcome.taskId);
 			const seatsFree = hostMode === "one-shot" ? void 0 : engine.seatsFree();
 			if (state !== void 0) state.dispatches.push({
 				seatsFree,

@@ -425,7 +425,15 @@ quickly; verify before relying on any claim here._
 
 Optional `dispatch_task` parameters include `why`, `readOnly` (`strict` or `lenient`), `model`,
 `thinkingLevel`, `timeoutMs`, `projectContext`, `allowScripts`, `isolation`, `blackboard`,
-`category`, `playbook`, `dependsOn`, `doneWhen`, and `usageBudget`.
+`category`, `playbook`, `auditOnComplete`, `dependsOn`, `doneWhen`, and `usageBudget`.
+
+`auditOnComplete` defaults to `false`. Only when explicitly set to `true` in the current session, a
+`succeeded`/`failed` task with a non-empty, untruncated regular `output.log` at its expected task storage
+path is audited in-process as `pi` during the existing completion notification; the audit extension
+augments that same notification via Pi's `message_end` event so the normal reply can show up to 8 static
+`::orca-visual` cards. Opt-in state lives only in session memory (never persisted or inherited on resume).
+Canceled/lost/truncated/missing/non-regular logs and tasks past the card limit add only a short reason to
+the original notification; ordinary and resumed tasks are not read and their notification text is unchanged.
 
 `thinkingLevel` sets the child's thinking depth. When omitted, the engine picks the lowest
 thinking level the child model supports (for example `low` on deepseek-flash). If the model is not

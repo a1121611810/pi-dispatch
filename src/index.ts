@@ -38,7 +38,11 @@ import {
 import type { DoneWhenOutcome, DoneWhenReport, WhyCoverage } from "./core/delivery-types.ts";
 import { DEFAULT_ENGINE_VALUES, TaskEngine } from "./core/engine.ts";
 import { parseDepth } from "./core/gates.ts";
-import { NotificationCenter } from "./core/notifications.ts";
+import {
+  AUDIT_COMPLETION_DETAILS_KIND,
+  NotificationCenter,
+  type AuditCompletionDetails,
+} from "./core/notifications.ts";
 import type { DispatchResult } from "./core/record-types.ts";
 import { TaskRegistry } from "./core/registry.ts";
 import { parseSteerLines, steerWire, type SteerTally } from "./core/steer.ts";
@@ -307,6 +311,11 @@ const DISPATCH_TASK_SCHEMA = {
       description:
         "false = 这一单不注入项目经验手册（playbook）。缺省注入：playbook.md 存在且非空时，历史经验块领头进子代理的 user message。",
     },
+    auditOnComplete: {
+      type: "boolean",
+      description:
+        "仅明确 true 时，本会话该任务在成功/失败且有合格本任务日志的终态里，随既有完成通知附带审计卡（默认 false）。授权只在当前会话内存，不持久化、不随恢复继承；取消/失联/截断/无合格日志只在原通知附短原因。",
+    },
     dependsOn: {
       type: "array",
       items: { type: "string" },
@@ -413,6 +422,11 @@ interface TurnAuditState {
 }
 
 /** 按 engine 存：registerTools 每次读 current()，不会把派发记到旧会话账上。 */
+/** 当前会话的 auditOnComplete 授权（按 engine 隔离，只留内存，清理时删除，绝不写 TaskRecord/磁盘）。 */
+const sessionAuditAuthByEngine = new WeakMap<
+  TaskEngine,
+  { tasksDir: string; opted: Set<string> }
+>();
 const turnStates = new WeakMap<TaskEngine, TurnAuditState>();
 
 function argsRecord(value: unknown): Record<string, unknown> {
@@ -444,11 +458,8 @@ export function startSession(
 ): { engine: TaskEngine; cleanup: () => void } {
   const notifications = new NotificationCenter();
   const projectRoot = findProjectRoot(ctx.cwd);
-  const storage = new Storage(
-    // 外壳注入存储根：~/.pi/dispatch（核心不知道默认该落哪）
-    defaultRootDir(),
-    projectRoot,
-  );
+  const rootDir = defaultRootDir();
+  const storage = new Storage(rootDir, projectRoot);
   // git 根：projectRoot 认 .git 或 .pi，可能不是 git 根 ⇒ 真问一次 git。
   // 问不出来（非 git 仓）⇒ 隔离能力关闭（安检 9 会拒 isolation=worktree）。
   const repoRoot = resolveRepoRoot(projectRoot);
@@ -503,8 +514,18 @@ export function startSession(
     flushTimer = setTimeout(() => {
       flushTimer = undefined;
       if (closed) return;
-      deliver(pi, notifications);
+      deliver(pi, notifications, deliverAudit);
     }, 0);
+  };
+  const auditAuth = {
+    tasksDir: join(rootDir, storage.bucket, "tasks"),
+    opted: new Set<string>(),
+  };
+  sessionAuditAuthByEngine.set(engine, auditAuth);
+  const deliverAudit = {
+    tasksDir: auditAuth.tasksDir,
+    isOptedIn: (taskId: string): boolean => auditAuth.opted.has(taskId),
+    getRecord: (taskId: string) => engine.registry.get(taskId),
   };
   notifications.attach(engine.registry, scheduleFlush);
 
@@ -532,7 +553,7 @@ export function startSession(
 
   // turn 边界兜底投递（按 100 KB 分批）；同一钩子里落本回合收据。
   const offTurn = pi.on("turn_end", () => {
-    deliver(pi, notifications);
+    deliver(pi, notifications, deliverAudit);
     try {
       flushTurnReceipt(pi, turnState, ctx.cwd);
     } catch {
@@ -556,6 +577,8 @@ export function startSession(
       offShutdown();
       detachTui?.();
       turnStates.delete(engine);
+      sessionAuditAuthByEngine.delete(engine);
+      auditAuth.opted.clear();
     },
   };
 }
@@ -616,8 +639,18 @@ export function isGitRepoAt(repoRoot: string | undefined): boolean {
   }
 }
 
+export interface DeliverAuditContext {
+  tasksDir: string;
+  isOptedIn: (taskId: string) => boolean;
+  getRecord: (taskId: string) => { outputPath?: string; outputTruncated?: boolean } | undefined;
+}
+
 /** 把待投递的通知按批发出。best-effort：失败不阻塞 turn。 */
-export function deliver(pi: ExtensionAPI, notifications: NotificationCenter): void {
+export function deliver(
+  pi: ExtensionAPI,
+  notifications: NotificationCenter,
+  audit?: DeliverAuditContext,
+): void {
   for (const batch of notifications.drain()) {
     const text = batch
       .map((n) => {
@@ -676,14 +709,33 @@ export function deliver(pi: ExtensionAPI, notifications: NotificationCenter): vo
         return `· 任务 ${n.taskId.slice(0, 8)}… ${n.status}（${new Date(n.at).toLocaleTimeString()}）${hint}`;
       })
       .join("\n");
+    const opted = audit === undefined ? [] : batch.filter((n) => audit.isOptedIn(n.taskId));
+    const details: AuditCompletionDetails | undefined =
+      audit !== undefined && opted.length > 0
+        ? {
+            kind: AUDIT_COMPLETION_DETAILS_KIND,
+            schemaVersion: 1,
+            tasksDir: audit.tasksDir,
+            tasks: opted.map((n) => {
+              const record = audit.getRecord(n.taskId);
+              return {
+                taskId: n.taskId,
+                status: n.status,
+                ...(record?.outputPath !== undefined ? { outputPath: record.outputPath } : {}),
+                ...(record?.outputTruncated ? { outputTruncated: true } : {}),
+              };
+            }),
+          }
+        : undefined;
+    const message =
+      details === undefined
+        ? { customType: "dispatch-notifications", content: text, display: true }
+        : { customType: "dispatch-notifications", content: text, display: true, details };
     try {
       // 空闲时 triggerTurn 主动开新回合；父会话忙时 followUp 排在当前回合之后。
       // 同步 throw 与异步 reject（如会话已关闭）都吞掉：通知是 best-effort。
       void Promise.resolve(
-        pi.sendMessage(
-          { customType: "dispatch-notifications", content: text, display: true },
-          { triggerTurn: true, deliverAs: "followUp" },
-        ),
+        pi.sendMessage(message, { triggerTurn: true, deliverAs: "followUp" }),
       ).catch(() => {});
     } catch {
       // 通知是 best-effort：失败不阻塞 turn
@@ -895,6 +947,7 @@ function registerTools(
         blackboard?: boolean;
         category?: string;
         playbook?: boolean;
+        auditOnComplete?: boolean;
         dependsOn?: string[];
         usageBudget?: {
           maxUsd?: number;
@@ -935,6 +988,14 @@ function registerTools(
         .list()
         .filter((record) => record.status === "running" || record.status === "queued").length;
       const outcome = await engine.dispatch(input);
+      if (
+        a.auditOnComplete === true &&
+        outcome.status !== "rejected" &&
+        "taskId" in outcome &&
+        typeof outcome.taskId === "string"
+      ) {
+        sessionAuditAuthByEngine.get(engine)?.opted.add(outcome.taskId);
+      }
       // 座位读数：一次性宿主（print/json）结构上不可能并行 ⇒ 没有读数（undefined，不是 0）。
       const seatsFree = hostMode === "one-shot" ? undefined : engine.seatsFree();
       if (state !== undefined) {

@@ -1,6 +1,9 @@
 // pi 原生审计扩展入口（独立扩展文件，不进 dist/index.js）：
 // 注册 session_audit 工具与 /audit 命令，进程内直跑 runAudit，不经子进程。
 
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { auditCardNotification, writeAuditCardPage } from "./audit-card-page.ts";
@@ -15,6 +18,12 @@ import {
   type RunAuditOptions,
   type RunAuditOutcome,
 } from "./bin/audit-runner.ts";
+import {
+  AUDIT_COMPLETION_DETAILS_KIND,
+  type AuditCompletionDetails,
+  type AuditCompletionTaskRef,
+} from "./core/notifications.ts";
+import { isSafeTaskId } from "./core/storage/paths.ts";
 
 export const SESSION_AUDIT_TOOL_NAME = "session_audit";
 export const AUDIT_WIDGET_KEY = "session-audit";
@@ -101,7 +110,178 @@ export function auditCardText(lines: readonly string[]): string {
   return `\`\`\`text\n${lines.join("\n")}\n\`\`\``;
 }
 
-export function registerAuditExtension(pi: ExtensionAPI): void {
+/** Orca SKILL.md：单回复最多 8 张 ::orca-visual。 */
+export const ORCA_VISUAL_MAX_PER_REPLY = 8;
+/** 单条完成通知里最多展开审计的任务数；其余只合并成一行短原因，避免正文膨胀。 */
+const AUDIT_COMPLETION_MAX_TASKS = 32;
+
+export interface TaskAuditDeps {
+  runAudit?: typeof runAudit;
+  writeCard?: typeof writeAuditCardPage;
+}
+
+function parseAuditCompletionDetails(value: unknown): AuditCompletionDetails | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Partial<AuditCompletionDetails>;
+  if (
+    raw.kind !== AUDIT_COMPLETION_DETAILS_KIND ||
+    raw.schemaVersion !== 1 ||
+    typeof raw.tasksDir !== "string" ||
+    !isAbsolute(raw.tasksDir) ||
+    !Array.isArray(raw.tasks)
+  ) {
+    return undefined;
+  }
+  const tasks: AuditCompletionTaskRef[] = [];
+  for (const item of raw.tasks) {
+    if (!item || typeof item !== "object") continue;
+    const t = item as Partial<AuditCompletionTaskRef>;
+    if (typeof t.taskId !== "string" || typeof t.status !== "string") continue;
+    tasks.push({
+      taskId: t.taskId,
+      status: t.status,
+      ...(typeof t.outputPath === "string" ? { outputPath: t.outputPath } : {}),
+      ...(t.outputTruncated === true ? { outputTruncated: true } : {}),
+    });
+  }
+  return {
+    kind: AUDIT_COMPLETION_DETAILS_KIND,
+    schemaVersion: 1,
+    tasksDir: raw.tasksDir,
+    tasks,
+  };
+}
+
+/** 只认 <tasksDir>/<taskId>/output.log 的非 symlink 普通文件且非空，解析后仍须在同一任务目录内。 */
+function verifyTaskLogFile(
+  tasksDir: string,
+  taskId: string,
+  outputPath: unknown,
+): { ok: true; file: string } | { ok: false } {
+  if (!isAbsolute(tasksDir) || !isSafeTaskId(taskId)) return { ok: false };
+  if (typeof outputPath !== "string" || !isAbsolute(outputPath)) return { ok: false };
+  const taskDir = join(tasksDir, taskId);
+  const expected = join(taskDir, "output.log");
+  if (resolve(outputPath) !== resolve(expected)) return { ok: false };
+  try {
+    const rootStat = lstatSync(tasksDir);
+    if (!rootStat.isDirectory()) return { ok: false };
+    const rootReal = realpathSync(tasksDir);
+    const dirStat = lstatSync(taskDir);
+    if (!dirStat.isDirectory()) return { ok: false };
+    const dirReal = realpathSync(taskDir);
+    if (dirname(dirReal) !== rootReal) return { ok: false };
+    const fileStat = lstatSync(expected);
+    if (!fileStat.isFile() || fileStat.size <= 0) return { ok: false };
+    const fileReal = realpathSync(expected);
+    if (dirname(fileReal) !== dirReal || basename(fileReal) !== "output.log") return { ok: false };
+    return { ok: true, file: expected };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function registerAuditExtension(pi: ExtensionAPI, taskDeps?: TaskAuditDeps): void {
+  const runAuditTask = taskDeps?.runAudit ?? runAudit;
+  const writeCard = taskDeps?.writeCard ?? writeAuditCardPage;
+  let generation = 0;
+  let claimedTaskIds = new Set<string>();
+
+  // 会话切换/关闭使在途异步审计失效：返回 undefined ⇒ 原完成通知不被替换。
+  pi.on("session_start", () => {
+    generation += 1;
+    claimedTaskIds = new Set();
+  });
+  pi.on("session_shutdown", () => {
+    generation += 1;
+    claimedTaskIds.clear();
+  });
+
+  // 窄事件绑定：只处理既有 dispatch-notifications 的 message_end，原地增强其正文。
+  // 不另发 custom message、不改 triggerTurn/deliverAs ⇒ 只复用既有那一次完成回合。
+  pi.on("message_end", async (event, ctx) => {
+    const message = event.message;
+    if (message.role !== "custom" || message.customType !== "dispatch-notifications") return;
+    const details = parseAuditCompletionDetails(message.details);
+    if (details === undefined) return;
+    const gen = generation;
+    const baseContent = typeof message.content === "string" ? message.content : "";
+    const reasonCounts = new Map<string, number>();
+    const notices: string[] = [];
+    const addReason = (reason: string): void => {
+      reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
+    };
+    if (details.tasks.length > AUDIT_COMPLETION_MAX_TASKS) {
+      addReason(
+        `超出单批处理上限（另 ${details.tasks.length - AUDIT_COMPLETION_MAX_TASKS} 个未处理）`,
+      );
+    }
+    let cards = 0;
+    for (const item of details.tasks.slice(0, AUDIT_COMPLETION_MAX_TASKS)) {
+      if (claimedTaskIds.has(item.taskId)) continue;
+      // 同步先认领再 await：并发 drain / 重复终态不会重复审计或重复写卡。
+      claimedTaskIds.add(item.taskId);
+      if (item.status !== "succeeded" && item.status !== "failed") {
+        addReason("任务取消或失联，未审日志");
+        continue;
+      }
+      if (ctx?.mode === "tui" || process.env.ORCA_STRUCTURED_SESSION !== "1") {
+        addReason("非 Orca 原生会话");
+        continue;
+      }
+      if (item.outputTruncated) {
+        addReason("子任务日志已截断");
+        continue;
+      }
+      const checked = verifyTaskLogFile(details.tasksDir, item.taskId, item.outputPath);
+      if (!checked.ok) {
+        addReason("日志缺失、位置不符或非普通文件");
+        continue;
+      }
+      if (cards >= ORCA_VISUAL_MAX_PER_REPLY) {
+        addReason("超出单回复卡片上限");
+        continue;
+      }
+      let outcome: RunAuditOutcome;
+      try {
+        outcome = await runAuditTask({
+          file: checked.file,
+          format: "pi",
+          ...(ctx?.cwd !== undefined ? { cwd: ctx.cwd } : {}),
+        });
+      } catch {
+        if (gen !== generation) return;
+        addReason("审计执行失败");
+        continue;
+      }
+      if (gen !== generation) return;
+      if (!outcome.ok) {
+        addReason("日志无可审计的 pi 事件");
+        continue;
+      }
+      if (outcome.result.truncated) {
+        addReason("审计证据截断");
+        continue;
+      }
+      const written = writeCard(outcome, { env: process.env });
+      if (gen !== generation) return;
+      if (!written.ok) {
+        addReason("视觉目录不可写或预生成失败");
+        continue;
+      }
+      cards += 1;
+      notices.push(auditCardNotification(outcome, written.file));
+    }
+    if (gen !== generation) return;
+    const parts: string[] = [];
+    for (const notice of notices) parts.push(`\n${notice}`);
+    for (const [reason, count] of reasonCounts) {
+      parts.push(`\n｜审计卡未出：${reason}${count > 1 ? `（共 ${count} 个任务）` : ""}`);
+    }
+    if (parts.length === 0) return;
+    return { message: { ...message, content: `${baseContent}${parts.join("")}` } };
+  });
+
   pi.registerTool({
     name: SESSION_AUDIT_TOOL_NAME,
     label: "审计会话",

@@ -337,7 +337,12 @@ _包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前�
 
 `dispatch_task` 的可选参数有 `why`、`readOnly`（`strict` 或 `lenient`）、`model`、`thinkingLevel`、
 `timeoutMs`、`projectContext`、`allowScripts`、`isolation`、`blackboard`、`category`、
-`playbook`、`dependsOn`、`doneWhen`、`usageBudget`。
+`playbook`、`auditOnComplete`、`dependsOn`、`doneWhen`、`usageBudget`。
+
+`auditOnComplete` 默认 `false`。仅当前会话显式传 `true` 时，`succeeded`/`failed` 且在本任务预期存储路径有非空、未截断
+普通 `output.log` 的任务，在既有完成通知投递期间于进程内按 `pi` 格式审计，由审计扩展通过 Pi `message_end`
+事件原地增强同一通知，让正常回复内嵌最多 8 张静态 `::orca-visual` 卡；授权只留会话内存（不持久化、恢复不继承）。
+取消/失联/截断/缺日志/非普通文件与超出卡数只在原通知附短文字原因；普通与恢复任务不查日志、原文不变。
 
 `thinkingLevel` 覆盖子代理的思考深度。不传时引擎取该模型支持的最低思考档（例如 deepseek-flash 取 `low`）；模型不在目录里就不强加档位，沿用会话默认。显式传值时仍按目录校验，只降不升。
 

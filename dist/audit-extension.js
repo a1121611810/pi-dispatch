@@ -1,7 +1,7 @@
-import { createHash, randomBytes } from "node:crypto";
-import { accessSync, closeSync, constants, copyFileSync, createReadStream, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { accessSync, closeSync, constants, copyFileSync, createReadStream, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import * as nodePath from "node:path";
-import { isAbsolute, join, posix as posix$1, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, posix as posix$1, resolve } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import * as posix from "node:path/posix";
 const UNSAFE_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\u2028\u2029]/g;
@@ -3248,6 +3248,16 @@ function normalizeUsage(usage) {
 	}
 	return Object.keys(out).length > 0 ? out : void 0;
 }
+// src/core/c0.ts
+/**
+* C0 控制字符（NUL 等）不许进 argv / 附加块 / 信箱 / 编号。
+* \n \t \r 放行——它们是正常的文本换行与制表。
+*/
+const C0_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
+/** 文本里有 C0 控制字符吗（\n \t \r 不算）。 */
+function hasC0(text) {
+	return C0_RE.test(text);
+}
 // src/core/steer.ts
 /** 首行标记：整行必须正好是标记——正文/前后缀伪造不算。 */
 const STEER_MARKER_RE = /^\[pi-dispatch-steer #(\d+)\]$/;
@@ -4997,6 +5007,24 @@ function summarizeAudit(outcome, limits) {
 		notes: [...result.notes]
 	};
 }
+// src/core/notifications.ts
+/** dispatch_task 的 auditOnComplete 附加到既有完成通知上的私有载荷标识（只进 details，不进正文/LLM 直接字段）。 */
+const AUDIT_COMPLETION_DETAILS_KIND = "pi-dispatch.audit-completion";
+// src/core/storage/paths.ts
+/** 编号上限：UUID 是 36 字符，留一倍余量。超长的编号一律拒。 */
+const MAX_TASK_ID_CHARS = 128;
+/**
+* 编号会拼进路径——有 / \ .. 就拒绝。
+* 空串、`.`、`..`、C0 控制字符、超长一律拒：
+* 空编号会让 removeTrace 删掉 tasks 根目录（删光所有任务产出）。
+*/
+function isSafeTaskId(taskId) {
+	if (typeof taskId !== "string") return false;
+	if (taskId === "" || taskId === "." || taskId === "..") return false;
+	if (taskId.length > MAX_TASK_ID_CHARS) return false;
+	if (taskId.includes("/") || taskId.includes("\\") || taskId.includes("..")) return false;
+	return !hasC0(taskId);
+}
 // src/audit-extension.ts
 const SESSION_AUDIT_TOOL_NAME = "session_audit";
 const AUDIT_WIDGET_KEY = "session-audit";
@@ -5059,7 +5087,149 @@ function auditOutcomeLines(outcome) {
 function auditCardText(lines) {
 	return `\`\`\`text\n${lines.join("\n")}\n\`\`\``;
 }
-function registerAuditExtension(pi) {
+/** Orca SKILL.md：单回复最多 8 张 ::orca-visual。 */
+const ORCA_VISUAL_MAX_PER_REPLY = 8;
+/** 单条完成通知里最多展开审计的任务数；其余只合并成一行短原因，避免正文膨胀。 */
+const AUDIT_COMPLETION_MAX_TASKS = 32;
+function parseAuditCompletionDetails(value) {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return void 0;
+	const raw = value;
+	if (raw.kind !== "pi-dispatch.audit-completion" || raw.schemaVersion !== 1 || typeof raw.tasksDir !== "string" || !isAbsolute(raw.tasksDir) || !Array.isArray(raw.tasks)) return;
+	const tasks = [];
+	for (const item of raw.tasks) {
+		if (!item || typeof item !== "object") continue;
+		const t = item;
+		if (typeof t.taskId !== "string" || typeof t.status !== "string") continue;
+		tasks.push({
+			taskId: t.taskId,
+			status: t.status,
+			...typeof t.outputPath === "string" ? { outputPath: t.outputPath } : {},
+			...t.outputTruncated === true ? { outputTruncated: true } : {}
+		});
+	}
+	return {
+		kind: AUDIT_COMPLETION_DETAILS_KIND,
+		schemaVersion: 1,
+		tasksDir: raw.tasksDir,
+		tasks
+	};
+}
+/** 只认 <tasksDir>/<taskId>/output.log 的非 symlink 普通文件且非空，解析后仍须在同一任务目录内。 */
+function verifyTaskLogFile(tasksDir, taskId, outputPath) {
+	if (!isAbsolute(tasksDir) || !isSafeTaskId(taskId)) return { ok: false };
+	if (typeof outputPath !== "string" || !isAbsolute(outputPath)) return { ok: false };
+	const taskDir = join(tasksDir, taskId);
+	const expected = join(taskDir, "output.log");
+	if (resolve(outputPath) !== resolve(expected)) return { ok: false };
+	try {
+		if (!lstatSync(tasksDir).isDirectory()) return { ok: false };
+		const rootReal = realpathSync(tasksDir);
+		if (!lstatSync(taskDir).isDirectory()) return { ok: false };
+		const dirReal = realpathSync(taskDir);
+		if (dirname(dirReal) !== rootReal) return { ok: false };
+		const fileStat = lstatSync(expected);
+		if (!fileStat.isFile() || fileStat.size <= 0) return { ok: false };
+		const fileReal = realpathSync(expected);
+		if (dirname(fileReal) !== dirReal || basename(fileReal) !== "output.log") return { ok: false };
+		return {
+			ok: true,
+			file: expected
+		};
+	} catch {
+		return { ok: false };
+	}
+}
+function registerAuditExtension(pi, taskDeps) {
+	const runAuditTask = taskDeps?.runAudit ?? runAudit;
+	const writeCard = taskDeps?.writeCard ?? writeAuditCardPage;
+	let generation = 0;
+	let claimedTaskIds = /* @__PURE__ */ new Set();
+	pi.on("session_start", () => {
+		generation += 1;
+		claimedTaskIds = /* @__PURE__ */ new Set();
+	});
+	pi.on("session_shutdown", () => {
+		generation += 1;
+		claimedTaskIds.clear();
+	});
+	pi.on("message_end", async (event, ctx) => {
+		const message = event.message;
+		if (message.role !== "custom" || message.customType !== "dispatch-notifications") return;
+		const details = parseAuditCompletionDetails(message.details);
+		if (details === void 0) return;
+		const gen = generation;
+		const baseContent = typeof message.content === "string" ? message.content : "";
+		const reasonCounts = /* @__PURE__ */ new Map();
+		const notices = [];
+		const addReason = (reason) => {
+			reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
+		};
+		if (details.tasks.length > AUDIT_COMPLETION_MAX_TASKS) addReason(`超出单批处理上限（另 ${details.tasks.length - AUDIT_COMPLETION_MAX_TASKS} 个未处理）`);
+		let cards = 0;
+		for (const item of details.tasks.slice(0, AUDIT_COMPLETION_MAX_TASKS)) {
+			if (claimedTaskIds.has(item.taskId)) continue;
+			claimedTaskIds.add(item.taskId);
+			if (item.status !== "succeeded" && item.status !== "failed") {
+				addReason("任务取消或失联，未审日志");
+				continue;
+			}
+			if (ctx?.mode === "tui" || process.env.ORCA_STRUCTURED_SESSION !== "1") {
+				addReason("非 Orca 原生会话");
+				continue;
+			}
+			if (item.outputTruncated) {
+				addReason("子任务日志已截断");
+				continue;
+			}
+			const checked = verifyTaskLogFile(details.tasksDir, item.taskId, item.outputPath);
+			if (!checked.ok) {
+				addReason("日志缺失、位置不符或非普通文件");
+				continue;
+			}
+			if (cards >= 8) {
+				addReason("超出单回复卡片上限");
+				continue;
+			}
+			let outcome;
+			try {
+				outcome = await runAuditTask({
+					file: checked.file,
+					format: "pi",
+					...ctx?.cwd !== void 0 ? { cwd: ctx.cwd } : {}
+				});
+			} catch {
+				if (gen !== generation) return;
+				addReason("审计执行失败");
+				continue;
+			}
+			if (gen !== generation) return;
+			if (!outcome.ok) {
+				addReason("日志无可审计的 pi 事件");
+				continue;
+			}
+			if (outcome.result.truncated) {
+				addReason("审计证据截断");
+				continue;
+			}
+			const written = writeCard(outcome, { env: process.env });
+			if (gen !== generation) return;
+			if (!written.ok) {
+				addReason("视觉目录不可写或预生成失败");
+				continue;
+			}
+			cards += 1;
+			notices.push(auditCardNotification(outcome, written.file));
+		}
+		if (gen !== generation) return;
+		const parts = [];
+		for (const notice of notices) parts.push(`\n${notice}`);
+		for (const [reason, count] of reasonCounts) parts.push(`\n｜审计卡未出：${reason}${count > 1 ? `（共 ${count} 个任务）` : ""}`);
+		if (parts.length === 0) return;
+		return { message: {
+			...message,
+			content: `${baseContent}${parts.join("")}`
+		} };
+	});
 	pi.registerTool({
 		name: SESSION_AUDIT_TOOL_NAME,
 		label: "审计会话",
@@ -5123,4 +5293,4 @@ function registerAuditExtension(pi) {
 function auditExtensionEntry(pi) {
 	registerAuditExtension(pi);
 }
-export { AUDIT_USAGE_LINE, AUDIT_WIDGET_KEY, SESSION_AUDIT_TOOL_NAME, auditCardText, auditOutcomeLines, auditExtensionEntry as default, parseAuditCommandArgs, registerAuditExtension, resolveToolInput, toToolResult };
+export { AUDIT_USAGE_LINE, AUDIT_WIDGET_KEY, ORCA_VISUAL_MAX_PER_REPLY, SESSION_AUDIT_TOOL_NAME, auditCardText, auditOutcomeLines, auditExtensionEntry as default, parseAuditCommandArgs, registerAuditExtension, resolveToolInput, toToolResult };

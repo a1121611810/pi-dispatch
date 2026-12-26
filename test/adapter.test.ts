@@ -2552,3 +2552,202 @@ test("适配层：depth>0 时有 astEdit env 才注册 ast_edit（坏 env 不注
   );
   assert.deepEqual([...broken.keys()], ["child_report"], "坏 env 不注册（fail-closed）");
 });
+
+test("适配层：dispatch_task schema 暴露 auditOnComplete（布尔、默认 false 语义）", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-aoc-schema-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const { pi, handlers, tools } = fakePi();
+    entry(pi as never);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(home));
+    const def = tools.get("dispatch_task") as {
+      parameters: { properties: Record<string, { type?: string; description?: string }> };
+    };
+    const prop = def.parameters.properties.auditOnComplete;
+    assert.ok(prop, "schema 含 auditOnComplete");
+    assert.equal(prop.type, "boolean");
+    assert.match(prop.description ?? "", /默认 false/);
+    assert.match(prop.description ?? "", /当前会话内存|不持久化/);
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});
+
+test("适配层：deliver 普通任务不改文案/时序/参数，仅 opt-in 任务进 details", async () => {
+  const runBatchAsync = async (withAudit: boolean) => {
+    const registry = new TaskRegistry();
+    const notifications = new NotificationCenter();
+    notifications.attach(registry);
+    const records = new Map<string, TaskRecord>();
+    for (const [id, status, outputPath] of [
+      [
+        "task-opt-deliver",
+        "succeeded",
+        join("/tmp/expected-tasks", "task-opt-deliver", "output.log"),
+      ],
+      [
+        "task-plain-deliver",
+        "failed",
+        join("/tmp/expected-tasks", "task-plain-deliver", "output.log"),
+      ],
+    ] as const) {
+      const rec = { id, status, task: "t", finishedAt: 1700000000000, outputPath } as TaskRecord;
+      records.set(id, rec);
+      await registry.submit({ kind: "spawn", record: rec });
+    }
+    const sent: Array<{ message: Record<string, unknown>; options: unknown }> = [];
+    const pi = {
+      sendMessage(message: Record<string, unknown>, options: unknown) {
+        sent.push({ message, options });
+      },
+    };
+    deliver(
+      pi as never,
+      notifications,
+      withAudit
+        ? {
+            tasksDir: "/tmp/expected-tasks",
+            isOptedIn: (id) => id === "task-opt-deliver",
+            getRecord: (id) => records.get(id),
+          }
+        : undefined,
+    );
+    return sent;
+  };
+  const plain = await runBatchAsync(false);
+  const mixed = await runBatchAsync(true);
+  assert.equal(mixed.length, 1);
+  assert.deepEqual(mixed[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.equal(mixed[0]!.message.content, plain[0]!.message.content, "既有正文文案逐字不变");
+  assert.equal(plain[0]!.message.details, undefined, "无 audit 上下文时连 details 键都不加");
+  const details = mixed[0]!.message.details as {
+    kind: string;
+    schemaVersion: number;
+    tasks: Array<{ taskId: string; status: string; outputPath?: string }>;
+  };
+  assert.equal(details.kind, "pi-dispatch.audit-completion");
+  assert.equal(details.schemaVersion, 1);
+  assert.deepEqual(details.tasks, [
+    {
+      taskId: "task-opt-deliver",
+      status: "succeeded",
+      outputPath: join("/tmp/expected-tasks", "task-opt-deliver", "output.log"),
+    },
+  ]);
+
+  // 只有普通任务时即便传了 audit 上下文也不挂 details。
+  const registry = new TaskRegistry();
+  const notifications = new NotificationCenter();
+  notifications.attach(registry);
+  await registry.submit({
+    kind: "spawn",
+    record: { id: "only-plain-1", status: "succeeded", task: "t", finishedAt: 1700000000000 },
+  });
+  const onlyPlainSent: Array<Record<string, unknown>> = [];
+  deliver(
+    { sendMessage: (m: Record<string, unknown>) => onlyPlainSent.push(m) } as never,
+    notifications,
+    {
+      tasksDir: "/tmp/expected-tasks",
+      isOptedIn: () => false,
+      getRecord: () => undefined,
+    },
+  );
+  assert.ok(!("details" in onlyPlainSent[0]!));
+});
+
+test("适配层：auditOnComplete 授权只在当前会话内存，普通、拒单与恢复任务不进完成通知载荷", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-adapter-aoc-home-"));
+  const project = mkdtempSync(join(tmpdir(), "dispatch-adapter-aoc-proj-"));
+  mkdirSync(join(project, ".pi"), { recursive: true });
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  const originalDispatch = TaskEngine.prototype.dispatch;
+  let seq = 0;
+  let capturedRegistry: TaskRegistry | undefined;
+  TaskEngine.prototype.dispatch = function (this: TaskEngine, input: { task: string }) {
+    capturedRegistry = this.registry;
+    if (input.task === "reject-me") {
+      return Promise.resolve({ status: "rejected", errorMessage: "no" } as never);
+    }
+    seq += 1;
+    const id = seq === 1 ? "taskAopt111" : "taskBplain222";
+    return this.registry
+      .submit({
+        kind: "spawn",
+        record: { id, status: "running", task: input.task, startedAt: Date.now() },
+      })
+      .then(() => ({ status: "queued", taskId: id, whySuppressed: false }) as never);
+  } as typeof TaskEngine.prototype.dispatch;
+
+  try {
+    const { pi, handlers, tools, customSent } = fakePi();
+    entry(pi as never);
+    await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(project));
+    const def = tools.get("dispatch_task") as {
+      execute: (id: string, args: unknown) => Promise<unknown>;
+    };
+    await def.execute("c1", { taskDescription: "opt", auditOnComplete: true });
+    await def.execute("c2", { taskDescription: "plain" });
+    await def.execute("c3", { taskDescription: "reject-me", auditOnComplete: true });
+    assert.ok(capturedRegistry);
+    const engine = { registry: capturedRegistry! };
+    const tasksRoot = join(
+      home,
+      ".pi",
+      "dispatch",
+      encodeBucket(findProjectRoot(project)),
+      "tasks",
+    );
+    const pathFor = (id: string) => join(tasksRoot, id, "output.log");
+    for (const id of ["taskAopt111", "taskBplain222"]) {
+      await engine.registry.submit({ kind: "attach-output", id, outputPath: pathFor(id) });
+      await engine.registry.submit({ kind: "transition", id, to: "succeeded" });
+    }
+    // 恢复进来的 running 记录再转终态：不在本会话 opted Set 里。
+    await engine.registry.submit({
+      kind: "restore",
+      record: { id: "taskCrest333", status: "running", task: "old", startedAt: Date.now() },
+    });
+    await engine.registry.submit({
+      kind: "attach-output",
+      id: "taskCrest333",
+      outputPath: pathFor("taskCrest333"),
+    });
+    await engine.registry.submit({ kind: "transition", id: "taskCrest333", to: "succeeded" });
+
+    for (let i = 0; i < 200 && customSent.length === 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const found = customSent.find((s) =>
+      String((s.message as { content?: string }).content ?? "").includes("taskAopt"),
+    );
+    assert.ok(found, "收到终态完成通知");
+    const msg = found.message as {
+      customType?: string;
+      content?: string;
+      details?: { tasks: Array<{ taskId: string; status: string; outputPath?: string }> };
+    };
+    assert.equal(msg.customType, "dispatch-notifications");
+    assert.deepEqual(
+      msg.details?.tasks.map((t) => t.taskId),
+      ["taskAopt111"],
+    );
+    assert.deepEqual(msg.details?.tasks[0], {
+      taskId: "taskAopt111",
+      status: "succeeded",
+      outputPath: pathFor("taskAopt111"),
+    });
+    assert.ok(msg.content?.includes("taskBpla"), "普通任务原文仍在同一条通知里");
+    assert.ok(msg.content?.includes("taskCres"), "恢复任务原文仍在同一条通知里");
+    assert.deepEqual(found.options, { triggerTurn: true, deliverAs: "followUp" });
+    assert.equal(customSent.length, 1, "合批后只发一条完成通知");
+    for (const h of handlers.get("session_shutdown") ?? []) await h(undefined, fakeCtx(project));
+  } finally {
+    TaskEngine.prototype.dispatch = originalDispatch;
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  }
+});
