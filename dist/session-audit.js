@@ -4452,7 +4452,7 @@ function shapeOf(events) {
 	return events.filter((event) => event.kind !== "meta").map((event) => event.kind === "tool" ? `tool:${event.name}` : event.kind).join(",");
 }
 /** 读取输入（或 opencode db）成行流；失败返回 exitCode 2 outcome。 */
-async function loadLog(inputPath, format, auto, session) {
+async function loadLog(inputPath, format, auto, session, preloadedLines) {
 	if (format === "opencode") try {
 		const source = await readOpencodeSource(inputPath, { session });
 		const detail = session ?? "latest";
@@ -4487,7 +4487,7 @@ async function loadLog(inputPath, format, auto, session) {
 			ok: true,
 			log: {
 				inputPath: target,
-				lines: await readLines(target),
+				lines: format === "pi" && preloadedLines !== void 0 ? [...preloadedLines] : await readLines(target),
 				...auto ? { autoSource: target } : {},
 				autoDetail: detail
 			}
@@ -4504,7 +4504,7 @@ async function loadLog(inputPath, format, auto, session) {
 	}
 }
 async function auditOne(inputPath, format, opts, withSource, includeFormatNote) {
-	const loaded = await loadLog(inputPath, format, withSource, opts.session);
+	const loaded = await loadLog(inputPath, format, withSource, opts.session, opts.preloadedLines);
 	if (!loaded.ok) return {
 		outcome: loaded.outcome,
 		nonMetaEvents: 0,

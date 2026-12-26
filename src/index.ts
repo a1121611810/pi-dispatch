@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,6 +46,11 @@ import {
 } from "./core/notifications.ts";
 import type { DispatchResult } from "./core/record-types.ts";
 import { TaskRegistry } from "./core/registry.ts";
+import {
+  clearAuditSessionToken,
+  getAuditSessionToken,
+  setAuditSessionToken,
+} from "./core/session-token.ts";
 import { parseSteerLines, steerWire, type SteerTally } from "./core/steer.ts";
 import { Storage } from "./core/storage.ts";
 import { findProjectRoot } from "./core/storage/paths.ts";
@@ -517,6 +523,9 @@ export function startSession(
       deliver(pi, notifications, deliverAudit);
     }, 0);
   };
+  // 原会话私有 token：完成通知 details 带它，新会话启动后旧通知即失效。
+  const sessionToken = randomBytes(12).toString("hex");
+  setAuditSessionToken(sessionToken);
   const auditAuth = {
     tasksDir: join(rootDir, storage.bucket, "tasks"),
     opted: new Set<string>(),
@@ -579,6 +588,7 @@ export function startSession(
       turnStates.delete(engine);
       sessionAuditAuthByEngine.delete(engine);
       auditAuth.opted.clear();
+      clearAuditSessionToken(sessionToken);
     },
   };
 }
@@ -715,6 +725,9 @@ export function deliver(
         ? {
             kind: AUDIT_COMPLETION_DETAILS_KIND,
             schemaVersion: 1,
+            ...(getAuditSessionToken() !== undefined
+              ? { sessionToken: getAuditSessionToken() }
+              : {}),
             tasksDir: audit.tasksDir,
             tasks: opted.map((n) => {
               const record = audit.getRecord(n.taskId);

@@ -1,11 +1,11 @@
 import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as nodePath from "node:path";
 import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import { Lang, parse } from "@ast-grep/napi";
-import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:os";
 import { createGunzip, gunzipSync, gzipSync } from "node:zlib";
 // src/ast-edit/paths.ts
@@ -6986,6 +6986,23 @@ var TaskRegistry = class {
 		};
 	}
 };
+// src/core/session-token.ts
+const SESSION_TOKEN_KEY = Symbol.for("pi-dispatch.audit-session-token");
+/** 当前活动会话的私有 token；undefined = 尚无活动会话或会话已清理。 */
+function getAuditSessionToken() {
+	const value = globalThis[SESSION_TOKEN_KEY];
+	return typeof value === "string" && value !== "" ? value : void 0;
+}
+/** 设置（或清除）当前会话 token。 */
+function setAuditSessionToken(token) {
+	const global = globalThis;
+	if (token === void 0 || token === "") delete global[SESSION_TOKEN_KEY];
+	else global[SESSION_TOKEN_KEY] = token;
+}
+/** 仅当仍是自己设置的 token 时清除，避免旧会话 cleanup 抹掉新会话 token。 */
+function clearAuditSessionToken(token) {
+	if (getAuditSessionToken() === token) setAuditSessionToken(void 0);
+}
 // src/dispatch-guidance.ts
 /** dispatch_task 的描述：正面判据 + 否定式清单 + 等待方式（方案 F1a）。 */
 const DISPATCH_TASK_DESCRIPTION = "派一个子代理出去干活。立刻返回编号（长驻宿主）或等它跑完返回结果（一次性宿主）。互不依赖的活一次多派几条、并行跑：判据是互不共享待改文件、没有先后、不需要彼此的结果。反过来，有依赖先后、要改同一个文件或同一 worktree、需要先看上一条结果再决定的，不要并行——用 dependsOn 声明依赖让引擎排队，或自己串行并写明理由。派完结束回合等终态通知下一回合到，不要轮询；写任务并行时各给 isolation:worktree（只读任务可给 readOnly:strict）。验收标准用 doneWhen 传（逐条判据 + 该跑的验证命令）：它进孩子的提示词，孩子跑完后按真实命令收据回报命中情况。";
@@ -8708,6 +8725,8 @@ function startSession(pi, ctx) {
 			deliver(pi, notifications, deliverAudit);
 		}, 0);
 	};
+	const sessionToken = randomBytes(12).toString("hex");
+	setAuditSessionToken(sessionToken);
 	const auditAuth = {
 		tasksDir: join(rootDir, storage.bucket, "tasks"),
 		opted: /* @__PURE__ */ new Set()
@@ -8766,6 +8785,7 @@ function startSession(pi, ctx) {
 			turnStates.delete(engine);
 			sessionAuditAuthByEngine.delete(engine);
 			auditAuth.opted.clear();
+			clearAuditSessionToken(sessionToken);
 		}
 	};
 }
@@ -8867,6 +8887,7 @@ function deliver(pi, notifications, audit) {
 		const details = audit !== void 0 && opted.length > 0 ? {
 			kind: AUDIT_COMPLETION_DETAILS_KIND,
 			schemaVersion: 1,
+			...getAuditSessionToken() !== void 0 ? { sessionToken: getAuditSessionToken() } : {},
 			tasksDir: audit.tasksDir,
 			tasks: opted.map((n) => {
 				const record = audit.getRecord(n.taskId);

@@ -1,4 +1,4 @@
-import { accessSync, closeSync, constants, copyFileSync, createReadStream, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { accessSync, closeSync, constants, copyFileSync, createReadStream, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import * as nodePath from "node:path";
 import { basename, dirname, isAbsolute, join, posix as posix$1, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
@@ -4709,7 +4709,7 @@ function shapeOf(events) {
 	return events.filter((event) => event.kind !== "meta").map((event) => event.kind === "tool" ? `tool:${event.name}` : event.kind).join(",");
 }
 /** 读取输入（或 opencode db）成行流；失败返回 exitCode 2 outcome。 */
-async function loadLog(inputPath, format, auto, session) {
+async function loadLog(inputPath, format, auto, session, preloadedLines) {
 	if (format === "opencode") try {
 		const source = await readOpencodeSource(inputPath, { session });
 		const detail = session ?? "latest";
@@ -4744,7 +4744,7 @@ async function loadLog(inputPath, format, auto, session) {
 			ok: true,
 			log: {
 				inputPath: target,
-				lines: await readLines(target),
+				lines: format === "pi" && preloadedLines !== void 0 ? [...preloadedLines] : await readLines(target),
 				...auto ? { autoSource: target } : {},
 				autoDetail: detail
 			}
@@ -4761,7 +4761,7 @@ async function loadLog(inputPath, format, auto, session) {
 	}
 }
 async function auditOne(inputPath, format, opts, withSource, includeFormatNote) {
-	const loaded = await loadLog(inputPath, format, withSource, opts.session);
+	const loaded = await loadLog(inputPath, format, withSource, opts.session, opts.preloadedLines);
 	if (!loaded.ok) return {
 		outcome: loaded.outcome,
 		nonMetaEvents: 0,
@@ -5010,6 +5010,13 @@ function summarizeAudit(outcome, limits) {
 // src/core/notifications.ts
 /** dispatch_task 的 auditOnComplete 附加到既有完成通知上的私有载荷标识（只进 details，不进正文/LLM 直接字段）。 */
 const AUDIT_COMPLETION_DETAILS_KIND = "pi-dispatch.audit-completion";
+// src/core/session-token.ts
+const SESSION_TOKEN_KEY = Symbol.for("pi-dispatch.audit-session-token");
+/** 当前活动会话的私有 token；undefined = 尚无活动会话或会话已清理。 */
+function getAuditSessionToken() {
+	const value = globalThis[SESSION_TOKEN_KEY];
+	return typeof value === "string" && value !== "" ? value : void 0;
+}
 // src/core/storage/paths.ts
 /** 编号上限：UUID 是 36 字符，留一倍余量。超长的编号一律拒。 */
 const MAX_TASK_ID_CHARS = 128;
@@ -5089,6 +5096,8 @@ function auditCardText(lines) {
 }
 /** Orca SKILL.md：单回复最多 8 张 ::orca-visual。 */
 const ORCA_VISUAL_MAX_PER_REPLY = 8;
+/** 与 storage.MAX_OUTPUT_BYTES 同量级：只读有界的一段，超限直接回退原文字。 */
+const AUDIT_TASK_LOG_MAX_BYTES = 16777216;
 /** 单条完成通知里最多展开审计的任务数；其余只合并成一行短原因，避免正文膨胀。 */
 const AUDIT_COMPLETION_MAX_TASKS = 32;
 function parseAuditCompletionDetails(value) {
@@ -5111,32 +5120,56 @@ function parseAuditCompletionDetails(value) {
 		kind: AUDIT_COMPLETION_DETAILS_KIND,
 		schemaVersion: 1,
 		tasksDir: raw.tasksDir,
+		...typeof raw.sessionToken === "string" && raw.sessionToken !== "" ? { sessionToken: raw.sessionToken } : {},
 		tasks
 	};
 }
-/** 只认 <tasksDir>/<taskId>/output.log 的非 symlink 普通文件且非空，解析后仍须在同一任务目录内。 */
+/**
+* 一次安全打开并读完同一份有界数据：O_NOFOLLOW 打开、fstat 确认普通文件且有界、
+* lstat/dev+ino 确认仍是预期路径同一文件、realpath 确认仍在同一任务目录内。
+* 返回的行流直接交给审计层，不再按路径二次打开（消除校验与读取之间的替换间隙）。
+*/
 function verifyTaskLogFile(tasksDir, taskId, outputPath) {
 	if (!isAbsolute(tasksDir) || !isSafeTaskId(taskId)) return { ok: false };
 	if (typeof outputPath !== "string" || !isAbsolute(outputPath)) return { ok: false };
 	const taskDir = join(tasksDir, taskId);
 	const expected = join(taskDir, "output.log");
 	if (resolve(outputPath) !== resolve(expected)) return { ok: false };
+	let fd;
 	try {
 		if (!lstatSync(tasksDir).isDirectory()) return { ok: false };
 		const rootReal = realpathSync(tasksDir);
 		if (!lstatSync(taskDir).isDirectory()) return { ok: false };
 		const dirReal = realpathSync(taskDir);
 		if (dirname(dirReal) !== rootReal) return { ok: false };
-		const fileStat = lstatSync(expected);
-		if (!fileStat.isFile() || fileStat.size <= 0) return { ok: false };
+		fd = openSync(expected, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+		const fdStat = fstatSync(fd);
+		if (!fdStat.isFile() || fdStat.size <= 0 || fdStat.size > AUDIT_TASK_LOG_MAX_BYTES) return { ok: false };
+		const pathStat = lstatSync(expected);
+		if (!pathStat.isFile() || pathStat.dev !== fdStat.dev || pathStat.ino !== fdStat.ino) return { ok: false };
 		const fileReal = realpathSync(expected);
 		if (dirname(fileReal) !== dirReal || basename(fileReal) !== "output.log") return { ok: false };
+		const buf = Buffer.alloc(fdStat.size);
+		let total = 0;
+		while (total < fdStat.size) {
+			const chunk = readSync(fd, buf, total, fdStat.size - total, total);
+			if (chunk <= 0) break;
+			total += chunk;
+		}
+		if (total !== fdStat.size) return { ok: false };
+		const lines = buf.toString("utf8").split("\n");
+		if (lines.at(-1) === "") lines.pop();
 		return {
 			ok: true,
-			file: expected
+			file: expected,
+			lines
 		};
 	} catch {
 		return { ok: false };
+	} finally {
+		if (fd !== void 0) try {
+			closeSync(fd);
+		} catch {}
 	}
 }
 function registerAuditExtension(pi, taskDeps) {
@@ -5156,7 +5189,8 @@ function registerAuditExtension(pi, taskDeps) {
 		const message = event.message;
 		if (message.role !== "custom" || message.customType !== "dispatch-notifications") return;
 		const details = parseAuditCompletionDetails(message.details);
-		if (details === void 0) return;
+		const currentToken = getAuditSessionToken();
+		if (details === void 0 || details.sessionToken === void 0 || currentToken === void 0 || details.sessionToken !== currentToken) return;
 		const gen = generation;
 		const baseContent = typeof message.content === "string" ? message.content : "";
 		const reasonCounts = /* @__PURE__ */ new Map();
@@ -5195,6 +5229,7 @@ function registerAuditExtension(pi, taskDeps) {
 				outcome = await runAuditTask({
 					file: checked.file,
 					format: "pi",
+					preloadedLines: checked.lines,
 					...ctx?.cwd !== void 0 ? { cwd: ctx.cwd } : {}
 				});
 			} catch {

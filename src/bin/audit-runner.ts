@@ -41,6 +41,11 @@ export type AuditFormat = (typeof AUDIT_FORMATS)[number];
 
 export interface RunAuditOptions {
   file?: string;
+  /**
+   * 调用方已从安全描述符读到的行流（仅 format=pi 显式文件使用）。
+   * 复用同一 auditOne 审计路径，不再按路径重开文件。
+   */
+  preloadedLines?: readonly string[];
   format?: AuditFormat | "auto";
   cwd?: string;
   session?: string;
@@ -316,6 +321,7 @@ async function loadLog(
   format: AuditFormat,
   auto: boolean,
   session: string | undefined,
+  preloadedLines?: readonly string[],
 ): Promise<{ ok: true; log: PreparedLog } | { ok: false; outcome: RunAuditOutcome }> {
   if (format === "opencode") {
     try {
@@ -347,7 +353,10 @@ async function loadLog(
     detail = "";
   }
   try {
-    const lines = await readLines(target);
+    const lines =
+      format === "pi" && preloadedLines !== undefined
+        ? [...preloadedLines]
+        : await readLines(target);
     const log: PreparedLog = {
       inputPath: target,
       lines,
@@ -383,7 +392,7 @@ async function auditOne(
   withSource: boolean,
   includeFormatNote: boolean,
 ): Promise<AuditAttempt> {
-  const loaded = await loadLog(inputPath, format, withSource, opts.session);
+  const loaded = await loadLog(inputPath, format, withSource, opts.session, opts.preloadedLines);
   if (!loaded.ok) return { outcome: loaded.outcome, nonMetaEvents: 0, shape: "" };
   const { log } = loaded;
   const fmt = format;

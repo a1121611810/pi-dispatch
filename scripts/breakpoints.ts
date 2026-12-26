@@ -8814,10 +8814,10 @@ const CASES: Breakpoint[] = [
     why: "路径相等闸去掉 ⇒ 指向他任务日志仍可能通过后续存在性检查",
   },
   {
-    feature: "任务审计拒绝 symlink 与非普通/空文件",
+    feature: "任务审计拒绝非普通与空文件",
     file: "src/audit-extension.ts",
-    from: "    if (!fileStat.isFile() || fileStat.size <= 0) return { ok: false };",
-    to: "    if (fileStat.size <= 0) return { ok: false };",
+    from: "    if (!fdStat.isFile() || fdStat.size <= 0 || fdStat.size > AUDIT_TASK_LOG_MAX_BYTES) {",
+    to: "    if (!fdStat.isFile() || fdStat.size < -1 || fdStat.size > AUDIT_TASK_LOG_MAX_BYTES) {",
     test: "test/audit-extension.test.ts",
     red: "任务完成审计：取消/失联/截断/缺文件/路径不符/symlink/空文件只在原通知给短原因且不读日志",
     why: "symlink 不被 lstat 拒绝 ⇒ 任务目录里的链接可把任意文件当本任务日志读",
@@ -8849,8 +8849,34 @@ const CASES: Breakpoint[] = [
     red: "任务完成审计：异步审计中旧会话 shutdown 后不再替换通知也不写卡",
     why: "异步后不比代次 ⇒ 会话已关闭仍替换旧通知并写卡",
   },
-];
-/** 数一个子串在文本里出现几次。 */
+  {
+    feature: "任务审计只读安全打开的行流，不再按路径二次打开",
+    file: "src/audit-extension.ts",
+    from: "          preloadedLines: checked.lines,",
+    to: "          preloadedLines: undefined,",
+    test: "test/audit-extension.test.ts",
+    red: "任务完成审计：校验后路径被替换仍只审同一份安全打开数据（TOCTOU 留红）",
+    why: "二次按路径打开 ⇒ 校验与读取间隙可被替换成他处日志",
+  },
+  {
+    feature: "任务审计校验原会话私有 token 才认领通知",
+    file: "src/audit-extension.ts",
+    from: "      details.sessionToken !== currentToken",
+    to: "      false",
+    test: "test/audit-extension.test.ts",
+    red: "任务完成审计：旧会话构造的通知在新 session_start 后交付不得被新会话认领（原会话留红）",
+    why: "不比原会话 token ⇒ 旧会话通知在新会话里被误认领并读旧日志",
+  },
+  {
+    feature: "完成通知 details 带原会话私有 token",
+    file: "src/index.ts",
+    from: "              ? { sessionToken: getAuditSessionToken() }",
+    to: "              ? { sessionToken: undefined }",
+    test: "test/adapter.test.ts",
+    red: "适配层：auditOnComplete 授权只在当前会话内存，普通、拒单与恢复任务不进完成通知载荷",
+    why: "通知不带当前会话 token ⇒ 审计扩展无法识别原会话，或误认旧通知",
+  },
+]; /** 数一个子串在文本里出现几次。 */
 function countOf(haystack: string, needle: string): number {
   return haystack.split(needle).length - 1;
 }

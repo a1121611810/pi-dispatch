@@ -33,6 +33,7 @@ import { TaskEngine } from "../src/core/engine.ts";
 import { NOTIFICATION_PENDING_MAX, NotificationCenter } from "../src/core/notifications.ts";
 import type { TaskRecord } from "../src/core/record-types.ts";
 import { TaskRegistry } from "../src/core/registry.ts";
+import { getAuditSessionToken, setAuditSessionToken } from "../src/core/session-token.ts";
 import { Storage } from "../src/core/storage.ts";
 import { encodeBucket, findProjectRoot } from "../src/core/storage/paths.ts";
 import entry, {
@@ -2576,86 +2577,94 @@ test("适配层：dispatch_task schema 暴露 auditOnComplete（布尔、默认 
 });
 
 test("适配层：deliver 普通任务不改文案/时序/参数，仅 opt-in 任务进 details", async () => {
-  const runBatchAsync = async (withAudit: boolean) => {
+  const prevToken = getAuditSessionToken();
+  setAuditSessionToken("sess-deliver-tok");
+  try {
+    const runBatchAsync = async (withAudit: boolean) => {
+      const registry = new TaskRegistry();
+      const notifications = new NotificationCenter();
+      notifications.attach(registry);
+      const records = new Map<string, TaskRecord>();
+      for (const [id, status, outputPath] of [
+        [
+          "task-opt-deliver",
+          "succeeded",
+          join("/tmp/expected-tasks", "task-opt-deliver", "output.log"),
+        ],
+        [
+          "task-plain-deliver",
+          "failed",
+          join("/tmp/expected-tasks", "task-plain-deliver", "output.log"),
+        ],
+      ] as const) {
+        const rec = { id, status, task: "t", finishedAt: 1700000000000, outputPath } as TaskRecord;
+        records.set(id, rec);
+        await registry.submit({ kind: "spawn", record: rec });
+      }
+      const sent: Array<{ message: Record<string, unknown>; options: unknown }> = [];
+      const pi = {
+        sendMessage(message: Record<string, unknown>, options: unknown) {
+          sent.push({ message, options });
+        },
+      };
+      deliver(
+        pi as never,
+        notifications,
+        withAudit
+          ? {
+              tasksDir: "/tmp/expected-tasks",
+              isOptedIn: (id) => id === "task-opt-deliver",
+              getRecord: (id) => records.get(id),
+            }
+          : undefined,
+      );
+      return sent;
+    };
+    const plain = await runBatchAsync(false);
+    const mixed = await runBatchAsync(true);
+    assert.equal(mixed.length, 1);
+    assert.deepEqual(mixed[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
+    assert.equal(mixed[0]!.message.content, plain[0]!.message.content, "既有正文文案逐字不变");
+    assert.equal(plain[0]!.message.details, undefined, "无 audit 上下文时连 details 键都不加");
+    const details = mixed[0]!.message.details as {
+      kind: string;
+      schemaVersion: number;
+      sessionToken?: string;
+      tasks: Array<{ taskId: string; status: string; outputPath?: string }>;
+    };
+    assert.equal(details.kind, "pi-dispatch.audit-completion");
+    assert.equal(details.schemaVersion, 1);
+    assert.equal(details.sessionToken, "sess-deliver-tok");
+    assert.deepEqual(details.tasks, [
+      {
+        taskId: "task-opt-deliver",
+        status: "succeeded",
+        outputPath: join("/tmp/expected-tasks", "task-opt-deliver", "output.log"),
+      },
+    ]);
+
+    // 只有普通任务时即便传了 audit 上下文也不挂 details。
     const registry = new TaskRegistry();
     const notifications = new NotificationCenter();
     notifications.attach(registry);
-    const records = new Map<string, TaskRecord>();
-    for (const [id, status, outputPath] of [
-      [
-        "task-opt-deliver",
-        "succeeded",
-        join("/tmp/expected-tasks", "task-opt-deliver", "output.log"),
-      ],
-      [
-        "task-plain-deliver",
-        "failed",
-        join("/tmp/expected-tasks", "task-plain-deliver", "output.log"),
-      ],
-    ] as const) {
-      const rec = { id, status, task: "t", finishedAt: 1700000000000, outputPath } as TaskRecord;
-      records.set(id, rec);
-      await registry.submit({ kind: "spawn", record: rec });
-    }
-    const sent: Array<{ message: Record<string, unknown>; options: unknown }> = [];
-    const pi = {
-      sendMessage(message: Record<string, unknown>, options: unknown) {
-        sent.push({ message, options });
-      },
-    };
+    await registry.submit({
+      kind: "spawn",
+      record: { id: "only-plain-1", status: "succeeded", task: "t", finishedAt: 1700000000000 },
+    });
+    const onlyPlainSent: Array<Record<string, unknown>> = [];
     deliver(
-      pi as never,
+      { sendMessage: (m: Record<string, unknown>) => onlyPlainSent.push(m) } as never,
       notifications,
-      withAudit
-        ? {
-            tasksDir: "/tmp/expected-tasks",
-            isOptedIn: (id) => id === "task-opt-deliver",
-            getRecord: (id) => records.get(id),
-          }
-        : undefined,
+      {
+        tasksDir: "/tmp/expected-tasks",
+        isOptedIn: () => false,
+        getRecord: () => undefined,
+      },
     );
-    return sent;
-  };
-  const plain = await runBatchAsync(false);
-  const mixed = await runBatchAsync(true);
-  assert.equal(mixed.length, 1);
-  assert.deepEqual(mixed[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
-  assert.equal(mixed[0]!.message.content, plain[0]!.message.content, "既有正文文案逐字不变");
-  assert.equal(plain[0]!.message.details, undefined, "无 audit 上下文时连 details 键都不加");
-  const details = mixed[0]!.message.details as {
-    kind: string;
-    schemaVersion: number;
-    tasks: Array<{ taskId: string; status: string; outputPath?: string }>;
-  };
-  assert.equal(details.kind, "pi-dispatch.audit-completion");
-  assert.equal(details.schemaVersion, 1);
-  assert.deepEqual(details.tasks, [
-    {
-      taskId: "task-opt-deliver",
-      status: "succeeded",
-      outputPath: join("/tmp/expected-tasks", "task-opt-deliver", "output.log"),
-    },
-  ]);
-
-  // 只有普通任务时即便传了 audit 上下文也不挂 details。
-  const registry = new TaskRegistry();
-  const notifications = new NotificationCenter();
-  notifications.attach(registry);
-  await registry.submit({
-    kind: "spawn",
-    record: { id: "only-plain-1", status: "succeeded", task: "t", finishedAt: 1700000000000 },
-  });
-  const onlyPlainSent: Array<Record<string, unknown>> = [];
-  deliver(
-    { sendMessage: (m: Record<string, unknown>) => onlyPlainSent.push(m) } as never,
-    notifications,
-    {
-      tasksDir: "/tmp/expected-tasks",
-      isOptedIn: () => false,
-      getRecord: () => undefined,
-    },
-  );
-  assert.ok(!("details" in onlyPlainSent[0]!));
+    assert.ok(!("details" in onlyPlainSent[0]!));
+  } finally {
+    setAuditSessionToken(prevToken);
+  }
 });
 
 test("适配层：auditOnComplete 授权只在当前会话内存，普通、拒单与恢复任务不进完成通知载荷", async () => {
@@ -2728,7 +2737,10 @@ test("适配层：auditOnComplete 授权只在当前会话内存，普通、拒�
     const msg = found.message as {
       customType?: string;
       content?: string;
-      details?: { tasks: Array<{ taskId: string; status: string; outputPath?: string }> };
+      details?: {
+        sessionToken?: string;
+        tasks: Array<{ taskId: string; status: string; outputPath?: string }>;
+      };
     };
     assert.equal(msg.customType, "dispatch-notifications");
     assert.deepEqual(
@@ -2742,9 +2754,19 @@ test("适配层：auditOnComplete 授权只在当前会话内存，普通、拒�
     });
     assert.ok(msg.content?.includes("taskBpla"), "普通任务原文仍在同一条通知里");
     assert.ok(msg.content?.includes("taskCres"), "恢复任务原文仍在同一条通知里");
+    assert.equal(msg.details?.sessionToken, getAuditSessionToken(), "details 带当前会话 token");
     assert.deepEqual(found.options, { triggerTurn: true, deliverAs: "followUp" });
     assert.equal(customSent.length, 1, "合批后只发一条完成通知");
+    const oldToken = getAuditSessionToken();
+    assert.ok(oldToken, "startSession 设置了会话 token");
+    assert.equal(msg.details?.sessionToken, oldToken);
     for (const h of handlers.get("session_shutdown") ?? []) await h(undefined, fakeCtx(project));
+    for (const h of handlers.get("session_start") ?? []) await h(undefined, fakeCtx(project));
+    const newToken = getAuditSessionToken();
+    assert.ok(
+      newToken && newToken !== oldToken,
+      "旧 session cleanup 后新 session_start 换新 token",
+    );
   } finally {
     TaskEngine.prototype.dispatch = originalDispatch;
     if (oldHome === undefined) delete process.env.HOME;

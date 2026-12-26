@@ -8,6 +8,7 @@ import {
   readdirSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -45,6 +46,7 @@ import {
   AUDIT_COMPLETION_DETAILS_KIND,
   type AuditCompletionTaskRef,
 } from "../src/core/notifications.ts";
+import { getAuditSessionToken, setAuditSessionToken } from "../src/core/session-token.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const claudeLine = (type: string, blocks: unknown[]): string =>
@@ -283,7 +285,7 @@ async function withOrcaEnv(value: string | undefined, fn: () => Promise<void>): 
 }
 
 async function withCardEnv(
-  opts: { orca?: string; scratch?: string; session?: string },
+  opts: { orca?: string; scratch?: string; session?: string; token?: string },
   fn: () => Promise<void>,
 ): Promise<void> {
   const keys = [
@@ -292,6 +294,7 @@ async function withCardEnv(
     "ORCA_AGENT_SESSION_ID",
   ] as const;
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const prevToken = getAuditSessionToken();
   const set = (key: string, value: string | undefined) => {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -300,9 +303,11 @@ async function withCardEnv(
     set("ORCA_STRUCTURED_SESSION", opts.orca);
     set("ORCA_CHAT_SCRATCH_DIR", opts.scratch);
     set("ORCA_AGENT_SESSION_ID", opts.session);
+    setAuditSessionToken(opts.token ?? "sess-fixed-token");
     await fn();
   } finally {
     for (const key of keys) set(key, prev[key]);
+    setAuditSessionToken(prevToken);
   }
 }
 
@@ -916,11 +921,8 @@ test("审计静态卡脱敏：中文紧贴斜杠与 UNC 路径整项遮盖并保
 
 // ── 任务完成审计卡（auditOnComplete opt-in，仅挂 message_end 原地增强既有通知）────────
 
-function piTaskLog(tasksDir: string, taskId: string, customLines?: string[]): string {
-  const dir = join(tasksDir, taskId);
-  mkdirSync(dir, { recursive: true });
-  const file = join(dir, "output.log");
-  const lines = customLines ?? [
+function piLogLines(claimText: string): string[] {
+  return [
     JSON.stringify({
       type: "tool_execution_start",
       toolName: "bash",
@@ -937,15 +939,21 @@ function piTaskLog(tasksDir: string, taskId: string, customLines?: string[]): st
       type: "message_end",
       message: {
         role: "assistant",
-        content: [
-          {
-            type: "text",
-            text: "改了 `src/missing-audit-target.ts` 和 `src/<script>alert('x')</script>.ts`，跑了 `node /opt/private/cmd.sh`。",
-          },
-        ],
+        content: [{ type: "text", text: claimText }],
       },
     }),
   ];
+}
+
+function piTaskLog(tasksDir: string, taskId: string, customLines?: string[]): string {
+  const dir = join(tasksDir, taskId);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "output.log");
+  const lines =
+    customLines ??
+    piLogLines(
+      "改了 `src/missing-audit-target.ts` 和 `src/<script>alert('x')</script>.ts`，跑了 `node /opt/private/cmd.sh`。",
+    );
   writeFileSync(file, `${lines.join("\n")}\n`, "utf8");
   return file;
 }
@@ -954,6 +962,7 @@ function taskNoticeMessage(
   tasksDir: string,
   tasks: AuditCompletionTaskRef[],
   content = "· 任务 orig succeeded",
+  extraDetails: Record<string, unknown> = {},
 ) {
   return {
     role: "custom",
@@ -965,6 +974,8 @@ function taskNoticeMessage(
       schemaVersion: 1 as const,
       tasksDir,
       tasks,
+      ...(getAuditSessionToken() !== undefined ? { sessionToken: getAuditSessionToken() } : {}),
+      ...extraDetails,
     },
   };
 }
@@ -995,7 +1006,12 @@ test("任务完成审计：真实 pi stdout runAudit 出卡，通知含卡片指
     const file = piTaskLog(tasksDir, taskId);
     await withCardEnv({ orca: "1", scratch, session: "sess-task-ok" }, async () => {
       const { pi, eventHandlers } = fakePi();
-      const audited: Array<{ file?: string; format?: string }> = [];
+      const audited: Array<{
+        file?: string;
+        format?: string;
+        cwd?: string;
+        preloadedLines?: readonly string[];
+      }> = [];
       let writes = 0;
       registerAuditExtension(pi, {
         runAudit: async (opts) => {
@@ -1018,7 +1034,13 @@ test("任务完成审计：真实 pi stdout runAudit 出卡，通知含卡片指
         /::orca-visual\{file="audit-card-[a-f0-9]{8}-[a-f0-9]{16}\.html" title="会话审计结果"\}/,
       );
       assert.ok(content.includes("判词「未核实」") || content.includes("判词「部分核实」"));
-      assert.deepEqual(audited, [{ file, format: "pi", cwd: dir }]);
+      assert.equal(audited.length, 1);
+      assert.equal(audited[0]?.file, file);
+      assert.equal(audited[0]?.format, "pi");
+      assert.equal(audited[0]?.cwd, dir);
+      assert.ok(
+        Array.isArray(audited[0]?.preloadedLines) && audited[0]!.preloadedLines!.length > 0,
+      );
       assert.equal(writes, 1);
 
       // 通知只给裸文件名/白话判词/整数，不送路径、命令或原文。
@@ -1324,6 +1346,121 @@ test("任务完成审计：异步审计中旧会话 shutdown 后不再替换通�
       assert.equal(readdirSync(scratch).length, 0);
     });
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("任务完成审计：校验后路径被替换仍只审同一份安全打开数据（TOCTOU 留红）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "task-audit-toctou-"));
+  const tasksDir = join(dir, "tasks");
+  const scratch = join(dir, "scratch");
+  mkdirSync(scratch, { recursive: true });
+  const taskId = "task-toctou-swap";
+  try {
+    const file = piTaskLog(tasksDir, taskId, piLogLines("改了 `src/original-claim.ts`。"));
+    const outside = join(dir, "outside.log");
+    writeFileSync(outside, `${piLogLines("改了 `src/outside-secret.ts`。").join("\n")}\n`, "utf8");
+    await withCardEnv({ orca: "1", scratch, session: "sess-toctou" }, async () => {
+      const { pi, eventHandlers } = fakePi();
+      let swaps = 0;
+      let sawPreloaded = false;
+      registerAuditExtension(pi, {
+        runAudit: async (opts) => {
+          swaps += 1;
+          // 校验通过后、审计读取前：把预期路径换成指向他处日志的符号链接。
+          unlinkSync(file);
+          symlinkSync(outside, file);
+          if (Array.isArray(opts.preloadedLines) && opts.preloadedLines.length > 0) {
+            sawPreloaded = true;
+          }
+          return await runAudit(opts);
+        },
+      });
+      const res = await callMessageEnd(
+        eventHandlers,
+        taskNoticeMessage(tasksDir, [{ taskId, status: "succeeded", outputPath: file }]),
+        { mode: "rpc", cwd: dir },
+      );
+      assert.equal(swaps, 1);
+      assert.ok(sawPreloaded, "审计层应收到安全打开读到的同一份行，而不是再按路径打开");
+      const content = res?.message?.content ?? "";
+      assert.match(content, /::orca-visual\{file="audit-card-/);
+      const cardName = /audit-card-[a-f0-9]{8}-[a-f0-9]{16}\.html/.exec(content)![0];
+      const html = readFileSync(join(scratch, cardName), "utf8");
+      assert.ok(html.includes("src/original-claim.ts"), "应审原文件内容");
+      assert.ok(!html.includes("src/outside-secret.ts"), "不得读到替换后的他处日志");
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("任务完成审计：旧会话构造的通知在新 session_start 后交付不得被新会话认领（原会话留红）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "task-audit-stale-notice-"));
+  const tasksDir = join(dir, "tasks");
+  const scratch = join(dir, "scratch");
+  mkdirSync(scratch, { recursive: true });
+  const taskId = "task-stale-delivery";
+  const TOKEN_KEY = Symbol.for("pi-dispatch.audit-session-token");
+  const g = globalThis as Record<symbol, unknown>;
+  try {
+    const file = piTaskLog(tasksDir, taskId, piLogLines("改了 `src/stale-old-claim.ts`。"));
+    await withCardEnv({ orca: "1", scratch, session: "sess-stale-notice" }, async () => {
+      const { pi, eventHandlers } = fakePi();
+      let reads = 0;
+      let writes = 0;
+      registerAuditExtension(pi, {
+        runAudit: async (opts) => {
+          reads += 1;
+          return await runAudit(opts);
+        },
+        writeCard: (outcome, opts) => {
+          writes += 1;
+          return writeAuditCardPage(outcome, opts);
+        },
+      });
+      const ctx = { mode: "rpc", cwd: dir };
+      // 旧会话：构造通知载荷（带旧会话 token）。
+      g[TOKEN_KEY] = "sess-old-1";
+      for (const h of eventHandlers.get("session_start") ?? []) await h({}, ctx);
+      const oldNotice = taskNoticeMessage(
+        tasksDir,
+        [{ taskId, status: "succeeded", outputPath: file }],
+        "· 原完成通知正文",
+        { sessionToken: "sess-old-1" },
+      );
+      // 新会话启动：token 换成新会话的，随后旧通知才被交付。
+      for (const h of eventHandlers.get("session_start") ?? []) await h({}, ctx);
+      g[TOKEN_KEY] = "sess-new-2";
+      const res = await callMessageEnd(eventHandlers, oldNotice, ctx);
+      assert.equal(res, undefined, "旧会话通知应原样忽略审计");
+      assert.equal(reads, 0, "不得读取旧会话任务日志");
+      assert.equal(writes, 0, "不得为旧通知写卡");
+      assert.equal(readdirSync(scratch).length, 0);
+      // 新会话自己的通知（带新 token）仍正常审计出卡。
+      const newNotice = taskNoticeMessage(
+        tasksDir,
+        [
+          {
+            taskId: "task-new-session-ok",
+            status: "succeeded",
+            outputPath: piTaskLog(
+              tasksDir,
+              "task-new-session-ok",
+              piLogLines("改了 `src/new-session-claim.ts`。"),
+            ),
+          },
+        ],
+        "· 新会话通知正文",
+        { sessionToken: "sess-new-2" },
+      );
+      const okRes = await callMessageEnd(eventHandlers, newNotice, ctx);
+      assert.ok(okRes?.message?.content?.includes("::orca-visual{"));
+      assert.equal(reads, 1);
+      assert.equal(writes, 1);
+    });
+  } finally {
+    delete g[TOKEN_KEY];
     rmSync(dir, { recursive: true, force: true });
   }
 });

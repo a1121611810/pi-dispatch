@@ -69,6 +69,8 @@ export interface AuditCompletionTaskRef {
 export interface AuditCompletionDetails {
   kind: typeof AUDIT_COMPLETION_DETAILS_KIND;
   schemaVersion: 1;
+  /** 构造该通知的原会话私有 token（只留内存，换新会话后不匹配即忽略审计）。 */
+  sessionToken?: string;
   tasksDir: string;
   tasks: AuditCompletionTaskRef[];
 }
