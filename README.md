@@ -283,9 +283,12 @@ All four entry points call the same audit logic and return the same verdicts and
    `omitted` count and full notes), and an `unverified` verdict is returned normally rather than thrown as a
    tool crash. Type `/audit` to audit the current session, `/audit codex` (or `auto`, `claude`, etc.) to
    discover by format, `/audit <file>` to audit a specific file, and `/audit clear` to clear the panel.
-   In Orca native sessions (`mode !== "tui"` with `ORCA_STRUCTURED_SESSION=1`), `/audit` results and usage
-   hints are posted into the chat stream as read-only fenced code-block cards (`display: true`, `triggerTurn: false`),
-   and `/audit clear` is a silent no-op (no resident panel to clear); TUI and non-Orca RPC hosts keep the widget.
+   In Orca native sessions (`mode !== "tui"` with `ORCA_STRUCTURED_SESSION=1`), a successful `/audit` that can
+   write a static HTML card into the current chat visual scratch directory wakes the current assistant once
+   (`triggerTurn: true`, `followUp`) so the normal reply shows the inline card; if scratch is missing, untrusted
+   or unwritable, the audit fails, or card pre-generation fails, it posts the existing fenced text once without
+   waking the assistant. Usage hints stay fenced text, and `/audit clear` is a silent no-op (no resident panel to
+   clear); TUI and non-Orca RPC hosts keep the widget.
 3. **MCP server** — `pi-dispatch mcp` starts a stdio MCP server exposing one tool, `audit_session` (bundled
    into the package, so no dev dependencies are needed). Prefer native `session_audit` when your host already
    has it. `audit_session` marks `isError: true` only when the audit itself cannot run (exit code `2`), never

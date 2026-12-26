@@ -225,9 +225,10 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
    里有原生工具时优先用 `session_audit`：进程内直跑，不传 `file` 默认审当前会话。工具文本是紧凑摘要（每维
    最多 20 条对不上、命令每条截到 200 字符，带 `omitted` 计数与完整 notes），判 `unverified` 也正常返回不抛异常。
    `/audit` 空参数审当前会话，`/audit codex`（或 `auto`、`claude` 等）按格式自动发现，`/audit <文件>` 审指定
-   文件，`/audit clear` 清除面板。在 Orca 原生会话（`mode !== "tui"` 且 `ORCA_STRUCTURED_SESSION=1`）下，
-   `/audit` 的结果与用法提示会以只读代码块卡片（`display: true`、`triggerTurn: false`）发进聊天流，`/audit clear`
-   为静默 no-op（无常驻面板可清）；TUI 与非 Orca RPC 宿主保持原有 widget 面板。
+   文件，`/audit clear` 清除面板。在 Orca 原生会话（`mode !== "tui"` 且 `ORCA_STRUCTURED_SESSION=1`）下，`/audit` 审日志
+   成功且能在当前聊天视觉目录写好静态 HTML 卡时，只唤起当前助手一次（`triggerTurn: true`、`followUp`）随正常回复
+   输出内嵌卡；scratch 缺失/不可信/不可写、审计失败或预生成失败时只发一次原有代码块文字、不唤起助手；用法提示
+   仍发代码块，`/audit clear` 为静默 no-op（无常驻面板可清）。TUI 与非 Orca RPC 宿主保持原有 widget 面板。
 3. **MCP server** — `pi-dispatch mcp` 启动 stdio MCP server，只暴露一个工具 `audit_session`（已打进包产物，不依赖
    devDependencies）。宿主已有原生 `session_audit` 时优先用原生工具。`audit_session` 只在审计跑不起来（退出码
    `2`）时带 `isError: true`，判 `unverified`（退出码 `1`）绝不带。

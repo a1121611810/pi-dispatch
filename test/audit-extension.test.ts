@@ -1,7 +1,7 @@
 // pi 原生审计扩展测试：直接 import ../src/audit-extension.ts（源码，不碰 dist）。
 // 只 import type 引 pi 类型，运行期不加载 pi 包、不碰宿主配置。
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,10 +9,18 @@ import { fileURLToPath } from "node:url";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import {
+  AUDIT_CARD_MAX_BYTES,
+  auditCardNotification,
+  cardText,
+  cleanCardText,
+  redactAbsolutePaths,
+  renderAuditCardHtml,
+  writeAuditCardPage,
+} from "../src/audit-card-page.ts";
 import auditExtensionEntry, {
   AUDIT_USAGE_LINE,
   auditOutcomeLines,
-  auditSummaryDetails,
   parseAuditCommandArgs,
   registerAuditExtension,
   resolveToolInput,
@@ -192,7 +200,7 @@ interface CapturedCommand {
 
 interface CapturedSend {
   message: { customType: string; content: string; display: boolean; details?: unknown };
-  options: { triggerTurn: boolean };
+  options: { triggerTurn: boolean; deliverAs?: string };
 }
 
 function fakePi(): {
@@ -200,10 +208,12 @@ function fakePi(): {
   tools: CapturedTool[];
   commands: Map<string, CapturedCommand>;
   sent: CapturedSend[];
+  hooks: string[];
 } {
   const tools: CapturedTool[] = [];
   const commands = new Map<string, CapturedCommand>();
   const sent: CapturedSend[] = [];
+  const hooks: string[] = [];
   const pi = {
     registerTool(def: CapturedTool) {
       tools.push(def);
@@ -211,11 +221,14 @@ function fakePi(): {
     registerCommand(name: string, def: CapturedCommand) {
       commands.set(name, def);
     },
+    on(name: string) {
+      hooks.push(name);
+    },
     sendMessage(message: CapturedSend["message"], options: CapturedSend["options"]) {
       sent.push({ message, options });
     },
   } as unknown as ExtensionAPI;
-  return { pi, tools, commands, sent };
+  return { pi, tools, commands, sent, hooks };
 }
 
 function fakeCtx(opts: {
@@ -240,30 +253,30 @@ function fakeCtx(opts: {
 }
 
 async function withOrcaEnv(value: string | undefined, fn: () => Promise<void>): Promise<void> {
-  const prev = process.env.ORCA_STRUCTURED_SESSION;
-  try {
-    if (value === undefined) delete process.env.ORCA_STRUCTURED_SESSION;
-    else process.env.ORCA_STRUCTURED_SESSION = value;
-    await fn();
-  } finally {
-    if (prev === undefined) delete process.env.ORCA_STRUCTURED_SESSION;
-    else process.env.ORCA_STRUCTURED_SESSION = prev;
-  }
+  await withCardEnv({ orca: value }, fn);
 }
 
-async function withAuditCardEnv(
-  orca: string | undefined,
-  cards: string | undefined,
+async function withCardEnv(
+  opts: { orca?: string; scratch?: string; session?: string },
   fn: () => Promise<void>,
 ): Promise<void> {
-  const prevCards = process.env.ORCA_CHAT_EXTENSION_CARDS;
+  const keys = [
+    "ORCA_STRUCTURED_SESSION",
+    "ORCA_CHAT_SCRATCH_DIR",
+    "ORCA_AGENT_SESSION_ID",
+  ] as const;
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const set = (key: string, value: string | undefined) => {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  };
   try {
-    if (cards === undefined) delete process.env.ORCA_CHAT_EXTENSION_CARDS;
-    else process.env.ORCA_CHAT_EXTENSION_CARDS = cards;
-    await withOrcaEnv(orca, fn);
+    set("ORCA_STRUCTURED_SESSION", opts.orca);
+    set("ORCA_CHAT_SCRATCH_DIR", opts.scratch);
+    set("ORCA_AGENT_SESSION_ID", opts.session);
+    await fn();
   } finally {
-    if (prevCards === undefined) delete process.env.ORCA_CHAT_EXTENSION_CARDS;
-    else process.env.ORCA_CHAT_EXTENSION_CARDS = prevCards;
+    for (const key of keys) set(key, prev[key]);
   }
 }
 
@@ -474,284 +487,268 @@ test("/audit 非 Orca RPC：结果仍走 setWidget 不发消息卡", async () =>
   }
 });
 
-// ── Orca V1 审计结果纯数据摘要（ORCA_CHAT_EXTENSION_CARDS=audit-summary@1）───────
+// ── Orca 原生会话 /audit 自动静态卡（同一 runAudit outcome）───────────────
 
-const AUDIT_CARD_TOKEN = "audit-summary@1";
-const AUDIT_CARD_KIND = "pi-dispatch.audit";
-
-function syntheticOutcome(
-  deliverable: "verified" | "unclaimed" | "partial" | "unverified" | "absent",
-  overrides: Partial<{
-    paths: string[];
-    commands: string[];
-    notes: string[];
-    sourceFile: string;
-    auto: boolean;
-  }> = {},
-): RunAuditOutcome {
-  return {
-    ok: true,
-    exitCode: deliverable === "verified" ? 0 : 1,
-    source: {
-      format: "claude",
-      file: overrides.sourceFile ?? "/tmp/synthetic.jsonl",
-      auto: overrides.auto ?? true,
-      detail: "2026-12-25T00:00:00.000Z",
-    },
-    result: {
-      deliverable,
-      claims: { paths: [], commands: [] },
-      receipts: { paths: [], commands: [], toolCalls: [] },
-      mismatch: { paths: overrides.paths ?? [], commands: overrides.commands ?? [] },
-      truncated: false,
-      notes: overrides.notes ?? [],
-      claimsSource: "prose",
-      confidence: "low",
-    },
-  };
+function injectedFixture(dir: string): string {
+  const file = join(dir, "injected.jsonl");
+  writeFileSync(
+    file,
+    claudeLine("assistant", [
+      {
+        type: "text",
+        text: "改了 `src/ok.ts`、`/opt/private/abs.ts`、`src/<script>alert('x')</script>.ts` 和 `src/\u202Eevil.ts`，跑了 `node /opt/private/a.js`。",
+      },
+    ]),
+    "utf8",
+  );
+  return file;
 }
 
-test("audit-summary V1：已声明能力时成功结果附带严格 details 且与原文字同一 outcome", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "audit-card-v1-"));
+test("/audit Orca 原生会话：真实 runAudit 成功结果写静态卡并只唤起助手一次", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "audit-auto-card-"));
+  const scratch = join(dir, "scratch");
+  mkdirSync(scratch, { recursive: true });
   try {
-    const file = unverifiedFixture(dir);
-    await withAuditCardEnv("1", AUDIT_CARD_TOKEN, async () => {
-      const { pi, commands, sent } = fakePi();
-      auditExtensionEntry(pi);
-      const widgets: Array<string[] | undefined> = [];
-      const ctx = fakeCtx({ hasUI: true, mode: "rpc", cwd: dir, widgets });
-      await commands.get("audit")!.handler(file, ctx);
-      const first = sent[0];
-      assert.deepEqual(
-        {
-          widgetCount: widgets.length,
-          msgCount: sent.length,
-          display: first?.message.display,
-          triggerTurn: first?.options.triggerTurn,
-          fenced: first?.message.content.startsWith("```text\n"),
-          hasVerdict: first?.message.content.includes("判词 unverified"),
-          details: first?.message.details,
-        },
-        {
-          widgetCount: 0,
-          msgCount: 1,
-          display: true,
-          triggerTurn: false,
-          fenced: true,
-          hasVerdict: true,
-          details: {
-            kind: AUDIT_CARD_KIND,
-            schemaVersion: 1,
-            summary: {
-              deliverable: "unverified",
-              exitCode: 1,
-              confidence: "low",
-              source: { format: "claude", file, auto: true },
-              counts: {
-                claimsPaths: 1,
-                claimsCommands: 0,
-                receiptPaths: 0,
-                receiptCommands: 0,
-                receiptToolCalls: 0,
-              },
-              mismatch: { paths: ["src/b.ts"], commands: [] },
-              omitted: { paths: 0, commands: 0 },
-              truncated: false,
-              notes: [
-                "低置信：自述由散文抽取（无结构化报告）",
-                `来源 ${file}（mtime ${statSync(file).mtime.toISOString()}）`,
-                "自动识别格式：claude",
-              ],
-            },
-          },
-        },
-      );
-    });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("audit-summary V1：无能力声明或错 token 时仅发原文字且不带 details", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "audit-card-none-"));
-  try {
-    const file = unverifiedFixture(dir);
-    const observed: boolean[] = [];
-    for (const cards of [undefined, "audit-summary@2", "1", ""]) {
-      await withAuditCardEnv("1", cards, async () => {
-        const { pi, commands, sent } = fakePi();
-        auditExtensionEntry(pi);
-        const widgets: Array<string[] | undefined> = [];
-        await commands
-          .get("audit")!
-          .handler(file, fakeCtx({ hasUI: true, mode: "rpc", cwd: dir, widgets }));
-        observed.push(
-          sent.length === 1 &&
-            widgets.length === 0 &&
-            !Object.hasOwn(sent[0]!.message, "details") &&
-            sent[0]!.message.content.includes("判词 unverified"),
-        );
-      });
-    }
-    assert.deepEqual(observed, [true, true, true, true]);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("audit-summary V1：非 Orca 与 TUI 即使声明能力仍保持 setWidget", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "audit-card-widget-"));
-  try {
-    const file = unverifiedFixture(dir);
-    const observed: Array<{ widgetCount: number; sendCount: number }> = [];
-    await withAuditCardEnv(undefined, AUDIT_CARD_TOKEN, async () => {
-      const { pi, commands, sent } = fakePi();
-      auditExtensionEntry(pi);
-      const widgets: Array<string[] | undefined> = [];
-      await commands
-        .get("audit")!
-        .handler(file, fakeCtx({ hasUI: true, mode: "rpc", cwd: dir, widgets }));
-      observed.push({ widgetCount: widgets.length, sendCount: sent.length });
-    });
-    await withAuditCardEnv("1", AUDIT_CARD_TOKEN, async () => {
-      const { pi, commands, sent } = fakePi();
-      auditExtensionEntry(pi);
-      const widgets: Array<string[] | undefined> = [];
-      await commands.get("audit")!.handler(file, fakeCtx({ hasUI: true, cwd: dir, widgets }));
-      observed.push({ widgetCount: widgets.length, sendCount: sent.length });
-    });
-    assert.deepEqual(observed, [
-      { widgetCount: 1, sendCount: 0 },
-      { widgetCount: 1, sendCount: 0 },
-    ]);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("audit-summary V1：用法、clear 与不可读日志依旧只发原文字或不发", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "audit-card-edges-"));
-  try {
-    const file = unverifiedFixture(dir);
-    await withAuditCardEnv("1", AUDIT_CARD_TOKEN, async () => {
-      const { pi, commands, sent } = fakePi();
+    const file = injectedFixture(dir);
+    const outcome = await runAudit({ file, format: "claude" });
+    assert.equal(outcome.ok, true);
+    if (!outcome.ok) return;
+    assert.ok(outcome.result.mismatch.paths.some((p) => p.includes("<script>")));
+    await withCardEnv({ orca: "1", scratch, session: "session-abc-123" }, async () => {
+      const { pi, commands, sent, hooks } = fakePi();
       auditExtensionEntry(pi);
       const widgets: Array<string[] | undefined> = [];
       const ctx = fakeCtx({ hasUI: true, mode: "rpc", cwd: dir, widgets });
       const cmd = commands.get("audit")!;
-      await cmd.handler("--nope", ctx);
-      const usageHasDetails = Object.hasOwn(sent[0]!.message, "details");
-      const usageOk = sent[0]!.message.content.includes(AUDIT_USAGE_LINE);
-      const beforeClear = sent.length;
-      await cmd.handler("clear", ctx);
-      await cmd.handler(join(dir, "missing.jsonl"), ctx);
-      const err = sent.at(-1)!;
+      await cmd.handler(file, ctx);
+
       assert.deepEqual(
-        {
-          widgets: widgets.length,
-          usageHasDetails,
-          usageOk,
-          clearDelta: sent.length - beforeClear - 1,
-          errHasDetails: Object.hasOwn(err.message, "details"),
-          errTextOnly: err.message.content.startsWith("```text\n") && !err.message.details,
-        },
-        {
-          widgets: 0,
-          usageHasDetails: false,
-          usageOk: true,
-          clearDelta: 0,
-          errHasDetails: false,
-          errTextOnly: true,
-        },
+        { widgets: widgets.length, sends: sent.length, hooks },
+        { widgets: 0, sends: 1, hooks: [] },
       );
-      assert.ok(file, "同一目录夹具存在");
+      const msg = sent[0]!.message;
+      const opts = sent[0]!.options;
+      assert.equal(msg.customType, "audit-card-notice");
+      assert.equal(msg.display, false);
+      assert.equal(opts.triggerTurn, true);
+      assert.equal(opts.deliverAs, "followUp");
+
+      const fileMatch = /audit-card-[a-f0-9]{8}-[a-f0-9]{16}\.html/.exec(msg.content);
+      assert.ok(fileMatch, "通知含裸文件名");
+      const cardFile = fileMatch[0];
+      assert.ok(msg.content.includes(`::orca-visual{file="${cardFile}" title="会话审计结果"}`));
+      assert.ok(msg.content.includes("判词「未核实」"));
+      assert.ok(msg.content.includes(`自述 ${outcome.result.claims.paths.length} 路径`));
+      // 通知不送原始日志、路径/命令/备注原文、HTML、日志里的脚本或控制字符。
+      assert.ok(!msg.content.includes("<script"));
+      assert.ok(!msg.content.includes("/opt/private"));
+      assert.ok(!msg.content.includes("src/ok.ts"));
+      assert.ok(!msg.content.includes("node /Users"));
+      assert.ok(!msg.content.includes("<html"));
+      assert.ok(!msg.content.includes(file));
+      assert.ok(!msg.content.includes("\u202E"));
+
+      const cardPath = join(scratch, cardFile);
+      const html = await import("node:fs").then((fs) => fs.readFileSync(cardPath, "utf8"));
+      assert.ok(Buffer.byteLength(html, "utf8") <= AUDIT_CARD_MAX_BYTES);
+      assert.ok(html.includes("src/&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;.ts"));
+      assert.ok(!html.includes("<script"));
+      assert.ok(!html.includes("/opt/private"));
+      assert.ok(!html.includes(scratch));
+      assert.ok(!html.includes("src/\u202E"));
+      assert.ok(!/\u202E/.test(html));
+      assert.ok(!html.includes("href="));
+      assert.ok(!html.includes("src="));
+      assert.ok(!html.includes("http://"));
+      assert.ok(!html.includes("https://"));
+      assert.ok(html.includes("var(--background"));
+      assert.ok(html.includes("会话审计结果"));
+
+      // 第二次调用：唯一文件名，再唤起一次（不是重发同一张）。
+      await cmd.handler(file, ctx);
+      assert.equal(sent.length, 2);
+      const second = /audit-card-[a-f0-9]{8}-[a-f0-9]{16}\.html/.exec(sent[1]!.message.content)![0];
+      assert.notEqual(second, cardFile);
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("audit-summary V1：纯映射覆盖五种判词、省略统计与超限回退", () => {
-  const deliverables = ["verified", "unclaimed", "partial", "unverified", "absent"] as const;
-  const mapped = deliverables.map(
-    (d) =>
-      (auditSummaryDetails(syntheticOutcome(d)) as { summary: { deliverable: string } }).summary
-        .deliverable,
-  );
-  assert.deepEqual(mapped, [...deliverables]);
-
-  const many = syntheticOutcome("partial", {
-    paths: Array.from({ length: 25 }, (_, i) => `src/p${i}.ts`),
-    commands: Array.from({ length: 22 }, (_, i) => `cmd-${i}`),
-  });
-  const capped = auditSummaryDetails(many) as {
-    summary: {
-      mismatch: { paths: string[]; commands: string[] };
-      omitted: { paths: number; commands: number };
-      truncated: boolean;
-    };
-  };
-  assert.deepEqual(
-    {
-      paths: capped.summary.mismatch.paths.length,
-      commands: capped.summary.mismatch.commands.length,
-      omitted: capped.summary.omitted,
-      truncated: capped.summary.truncated,
-    },
-    { paths: 20, commands: 20, omitted: { paths: 5, commands: 2 }, truncated: true },
-  );
-
-  const bad: RunAuditOutcome[] = [
-    { ok: false, exitCode: 2, reason: "不可读" },
-    syntheticOutcome("unverified", { paths: ["s".repeat(201)] }),
-    syntheticOutcome("unverified", { commands: ["c".repeat(201)] }),
-    syntheticOutcome("unverified", { notes: ["n".repeat(301)] }),
-    syntheticOutcome("unverified", { notes: Array.from({ length: 21 }, () => "note") }),
-    syntheticOutcome("unverified", { sourceFile: "/tmp/" + "f".repeat(1020) }),
-    syntheticOutcome("unverified", { paths: ["src/\u0007bad.ts"] }),
-    syntheticOutcome("unverified", {
-      paths: Array.from({ length: 20 }, (_, i) => `src/${i}-${"p".repeat(190)}.ts`),
-      commands: Array.from({ length: 20 }, (_, i) => `cmd-${i}-${"c".repeat(190)}`),
-      notes: Array.from({ length: 20 }, (_, i) => `${i}-${"x".repeat(290)}`),
-    }),
-  ];
-  assert.deepEqual(
-    bad.map((o) => auditSummaryDetails(o) === undefined),
-    [true, true, true, true, true, true, true, true],
-  );
+test("/audit Orca 原生会话：缺目录/非可信/不可写/审计失败只发一次原文字零助手回合", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "audit-auto-fallback-"));
+  const logDir = join(dir, "logs");
+  mkdirSync(logDir, { recursive: true });
+  const file = unverifiedFixture(logDir);
+  const realScratch = join(dir, "scratch-real");
+  mkdirSync(realScratch, { recursive: true });
+  const linkScratch = join(dir, "scratch-link");
+  const { symlinkSync, chmodSync, readdirSync } = await import("node:fs");
+  symlinkSync(realScratch, linkScratch);
+  const readonlyScratch = join(dir, "scratch-ro");
+  mkdirSync(readonlyScratch, { recursive: true });
+  chmodSync(readonlyScratch, 0o500);
+  try {
+    const cases: Array<{ name: string; scratch?: string; session?: string; file: string }> = [
+      { name: "unset", scratch: undefined, session: "s", file },
+      { name: "missing", scratch: join(dir, "nope"), session: "s", file },
+      { name: "symlink", scratch: linkScratch, session: "s", file },
+      { name: "readonly", scratch: readonlyScratch, session: "s", file },
+      { name: "no-session", scratch: realScratch, session: undefined, file },
+      { name: "audit-fail", scratch: realScratch, session: "s", file: join(dir, "missing.jsonl") },
+    ];
+    for (const item of cases) {
+      await withCardEnv({ orca: "1", scratch: item.scratch, session: item.session }, async () => {
+        const { pi, commands, sent, hooks } = fakePi();
+        auditExtensionEntry(pi);
+        const widgets: Array<string[] | undefined> = [];
+        await commands
+          .get("audit")!
+          .handler(item.file, fakeCtx({ hasUI: true, mode: "rpc", cwd: dir, widgets }));
+        assert.deepEqual(
+          {
+            name: item.name,
+            widgets: widgets.length,
+            sends: sent.length,
+            hooks: hooks.length,
+            customType: sent[0]?.message.customType,
+            display: sent[0]?.message.display,
+            triggerTurn: sent[0]?.options.triggerTurn,
+            hasDetails: Object.hasOwn(sent[0]!.message, "details"),
+          },
+          {
+            name: item.name,
+            widgets: 0,
+            sends: 1,
+            hooks: 0,
+            customType: "audit-output",
+            display: true,
+            triggerTurn: false,
+            hasDetails: false,
+          },
+        );
+        assert.ok(sent[0]!.message.content.startsWith("```text\n"));
+        assert.ok(!sent[0]!.message.content.includes("::orca-visual"));
+      });
+    }
+    assert.deepEqual(readdirSync(realScratch), []);
+    assert.deepEqual(readdirSync(readonlyScratch), []);
+  } finally {
+    chmodSync(readonlyScratch, 0o700);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-test("audit-summary V1：超长待核对路径的真实 /audit 只回退一次原文字", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "audit-card-long-"));
+test("/audit Orca 原生会话：模型故意不出卡时不补发第二次通知", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "audit-auto-noresend-"));
+  const scratch = join(dir, "scratch");
+  mkdirSync(scratch, { recursive: true });
   try {
-    const longPath = `src/${"a".repeat(240)}.ts`;
-    const file = join(dir, "long.jsonl");
-    writeFileSync(
-      file,
-      JSON.stringify({
-        type: "assistant",
-        message: { content: [{ type: "text", text: `改了 \`${longPath}\`。` }] },
-      }) + "\n",
-      "utf8",
-    );
-    await withAuditCardEnv("1", AUDIT_CARD_TOKEN, async () => {
-      const { pi, commands, sent } = fakePi();
+    const file = unverifiedFixture(dir);
+    await withCardEnv({ orca: "1", scratch, session: "sess-no-resend" }, async () => {
+      const { pi, commands, sent, hooks } = fakePi();
       auditExtensionEntry(pi);
       const widgets: Array<string[] | undefined> = [];
-      await commands
-        .get("audit")!
-        .handler(file, fakeCtx({ hasUI: true, mode: "rpc", cwd: dir, widgets }));
+      const cmd = commands.get("audit")!;
+      await cmd.handler(file, fakeCtx({ hasUI: true, mode: "rpc", cwd: dir, widgets }));
+      // 没有 turn_end / agent_end 之类回调，助手不按通知出卡也不会被扩展补发。
+      await new Promise((resolve) => setTimeout(resolve, 25));
       assert.deepEqual(
-        {
-          widgetCount: widgets.length,
-          msgCount: sent.length,
-          hasDetails: Object.hasOwn(sent[0]!.message, "details"),
-          hasVerdict: sent[0]!.message.content.includes("判词 unverified"),
-          hasLongPath: sent[0]!.message.content.includes(longPath),
-        },
-        { widgetCount: 0, msgCount: 1, hasDetails: false, hasVerdict: true, hasLongPath: true },
+        { sends: sent.length, hooks, widgetCount: widgets.length },
+        { sends: 1, hooks: [], widgetCount: 0 },
       );
     });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("审计静态卡生成器：控制/双向字符清洗、绝对路径脱敏、HTML 转义与有界", () => {
+  assert.equal(cleanCardText("  a\u0000b\u202Ec\n d  ", 20), "abc d");
+  assert.equal(cleanCardText("abcdef", 4), "abc…");
+  assert.equal(
+    redactAbsolutePaths("改了 /opt/private/secret.ts 和 ~/a/b 和 src/ok.ts"),
+    "改了 <路径> 和 <路径> 和 src/ok.ts",
+  );
+  assert.equal(redactAbsolutePaths("run C:\\Users\\x\\a.js"), "run <路径>");
+  assert.equal(cardText("<img src=x onerror=1>", 100), "&lt;img src=x onerror=1&gt;");
+
+  const synthetic: RunAuditOutcome = {
+    ok: true,
+    exitCode: 1,
+    source: { format: "claude", file: "/opt/private/log.jsonl", auto: false, detail: "t" },
+    result: {
+      deliverable: "unverified",
+      claims: { paths: [], commands: [] },
+      receipts: { paths: [], commands: [], toolCalls: [] },
+      mismatch: {
+        paths: [
+          "<script>alert(1)</script>",
+          "/opt/private/secret.ts",
+          ...Array.from({ length: 25 }, (_, i) => `src/p${i}.ts`),
+        ],
+        commands: ["node /opt/private/a.js", "pnpm test"],
+      },
+      truncated: true,
+      notes: ["来源 /opt/private/log.jsonl（mtime t）", "n\u202Eote"],
+      claimsSource: "prose",
+      confidence: "low",
+    },
+  };
+  const html = renderAuditCardHtml(synthetic);
+  assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+  assert.ok(!html.includes("<script"));
+  assert.ok(!html.includes("/opt/private"));
+  assert.ok(!html.includes("\u202E"));
+  assert.ok(html.includes("另有 7 条未列出"));
+  assert.ok(Buffer.byteLength(html, "utf8") <= AUDIT_CARD_MAX_BYTES);
+  const notice = auditCardNotification(synthetic, "audit-card-00000000-0000000000000000.html");
+  assert.ok(!notice.includes("/opt/private"));
+  assert.ok(!notice.includes("secret.ts"));
+  assert.ok(!notice.includes("<script"));
+  assert.ok(!notice.includes("pnpm test"));
+  assert.ok(notice.includes("对不上 27 路径 / 2 命令"));
+});
+
+test("审计静态卡写盘：非 ok 不写、symlink 不写、独占唯一文件名", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "audit-card-write-"));
+  const scratch = join(dir, "scratch");
+  mkdirSync(scratch, { recursive: true });
+  const { symlinkSync, readdirSync } = await import("node:fs");
+  const link = join(dir, "link");
+  symlinkSync(scratch, link);
+  try {
+    const outcome = await runAudit({ file: unverifiedFixture(dir), format: "claude" });
+    assert.equal(outcome.ok, true);
+    assert.deepEqual(
+      writeAuditCardPage(
+        { ok: false, exitCode: 2, reason: "x" },
+        { env: { ORCA_CHAT_SCRATCH_DIR: scratch, ORCA_AGENT_SESSION_ID: "s" } },
+      ),
+      {
+        ok: false,
+        reason: "audit-failed",
+      },
+    );
+    assert.deepEqual(
+      writeAuditCardPage(outcome, {
+        env: { ORCA_CHAT_SCRATCH_DIR: link, ORCA_AGENT_SESSION_ID: "s" },
+      }),
+      {
+        ok: false,
+        reason: "scratch-not-dir",
+      },
+    );
+    assert.deepEqual(readdirSync(scratch), []);
+    const a = writeAuditCardPage(outcome, {
+      env: { ORCA_CHAT_SCRATCH_DIR: scratch, ORCA_AGENT_SESSION_ID: "s" },
+    });
+    const b = writeAuditCardPage(outcome, {
+      env: { ORCA_CHAT_SCRATCH_DIR: scratch, ORCA_AGENT_SESSION_ID: "s" },
+    });
+    assert.ok(a.ok && b.ok);
+    assert.notEqual(a.file, b.file);
+    assert.deepEqual(readdirSync(scratch).sort(), [a.file, b.file].sort());
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

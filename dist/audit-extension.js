@@ -1,8 +1,242 @@
-import { copyFileSync, createReadStream, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { accessSync, closeSync, constants, copyFileSync, createReadStream, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import * as nodePath from "node:path";
-import { join, posix as posix$1 } from "node:path";
+import { isAbsolute, join, posix as posix$1, resolve } from "node:path";
 import * as posix from "node:path/posix";
+const UNSAFE_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\u2028\u2029]/g;
+const DELIVERABLE_LABELS = {
+	verified: "已核实",
+	unverified: "未核实",
+	partial: "部分核实",
+	unclaimed: "无自述",
+	absent: "没有交付"
+};
+/** 清洗动态文本：去控制/双向字符、折叠空白、按码点截断。 */
+function cleanCardText(value, maxChars) {
+	const cleaned = value.replaceAll(UNSAFE_CHARS, "").replaceAll(/\s+/g, " ").trim();
+	const chars = Array.from(cleaned);
+	if (chars.length <= maxChars) return cleaned;
+	return `${chars.slice(0, Math.max(0, maxChars - 1)).join("")}…`;
+}
+/** 把绝对路径（含家目录、Windows 盘符）替换为占位符，避免卡片泄露本机路径。 */
+function redactAbsolutePaths(value) {
+	let out = value;
+	const home = homedir();
+	if (home.length > 1) out = out.replaceAll(home, "<路径>");
+	out = out.replaceAll(/(^|[\s"'`(=:,，。；：、])\/[^\s"'`<>|),;，。；：、]+/g, "$1<路径>");
+	out = out.replaceAll(/\b[A-Za-z]:\\[^\s"'`<>|),;，。；：、]+/g, "<路径>");
+	out = out.replaceAll(/(^|[\s"'`(=:,，。；：、])~\/[^\s"'`<>|),;，。；：、]+/g, "$1<路径>");
+	return out;
+}
+/** 动态文本进入 HTML 前的唯一出口：清洗 → 去绝对路径 → 限长 → HTML 转义。 */
+function cardText(value, maxChars) {
+	return escapeHtml(cleanCardText(redactAbsolutePaths(value), maxChars));
+}
+function escapeHtml(value) {
+	return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("\"", "&quot;").replaceAll("'", "&#39;");
+}
+function boundedList(items, maxChars) {
+	return items.slice(0, 20).map((item) => cardText(item, maxChars));
+}
+function listSection(title, items, emptyText) {
+	const shown = boundedList(items, 160);
+	const rest = Math.max(0, items.length - shown.length);
+	const body = shown.length === 0 ? `<p class="empty">${escapeHtml(emptyText)}</p>` : `<ul>${shown.map((item) => `<li><code>${item}</code></li>`).join("")}</ul>`;
+	const more = rest > 0 ? `<p class="more">另有 ${rest} 条未列出</p>` : "";
+	return `<section class="block"><h2>${escapeHtml(title)}</h2>${body}${more}</section>`;
+}
+/**
+* 同一 runAudit outcome → 纯静态 HTML。仅接受 ok 结果；页面不含脚本、外链、
+* 图片、表单或可执行内容，只用内联主题变量样式（带普通浏览器回退色）。
+*/
+function renderAuditCardHtml(outcome) {
+	if (!outcome.ok) throw new Error("审计未成功，不生成卡片");
+	const { result } = outcome;
+	const label = DELIVERABLE_LABELS[result.deliverable] ?? result.deliverable;
+	const confidence = result.confidence ? cleanCardText(result.confidence, 40) : "";
+	const notes = result.notes.slice(0, 10);
+	const notesRest = Math.max(0, result.notes.length - notes.length);
+	const noteHtml = notes.length === 0 ? `<p class="empty">无备注</p>` : `<ul>${notes.map((note) => `<li>${cardText(note, 200)}</li>`).join("")}</ul>` + (notesRest > 0 ? `<p class="more">另有 ${notesRest} 条备注未列出</p>` : "");
+	const truncated = result.truncated ? `<p class="warn">收据被截断，核对范围不完整</p>` : "";
+	return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>会话审计结果</title>
+<style>
+  body { margin: 0; font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); background: var(--background, #fff); color: var(--foreground, #171717); line-height: 1.5; }
+  .wrap { display: grid; gap: 14px; }
+  .head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 16px; background: var(--card, #fafafa); color: var(--card-foreground, #171717); border: 1px solid var(--border, #e5e5e5); border-radius: var(--radius, 12px); }
+  h1 { margin: 0; font-size: 18px; }
+  h2 { margin: 0 0 8px; font-size: 13px; color: var(--muted-foreground, #666); font-weight: 600; }
+  .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--secondary, #f1f1f1); color: var(--secondary-foreground, #171717); }
+  .meta { font-size: 12px; color: var(--muted-foreground, #666); font-family: var(--font-mono, monospace); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
+  .stat { padding: 12px; border: 1px solid var(--border, #e5e5e5); border-radius: var(--radius, 12px); background: var(--card, #fafafa); }
+  .stat b { display: block; font-size: 19px; }
+  .stat span { font-size: 12px; color: var(--muted-foreground, #666); }
+  .block { padding: 16px; border: 1px solid var(--border, #e5e5e5); border-radius: var(--radius, 12px); background: var(--background, #fff); }
+  ul { margin: 0; padding-left: 20px; font-size: 13px; }
+  li { margin: 3px 0; }
+  code { font-family: var(--font-mono, monospace); font-size: 12px; background: var(--muted, #f1f1f1); padding: 1px 5px; border-radius: 4px; word-break: break-all; }
+  .empty, .more, .warn { margin: 0; font-size: 12px; color: var(--muted-foreground, #666); }
+  .warn { color: var(--destructive, #b91c1c); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="head">
+    <h1>会话审计结果</h1>
+    <span class="badge">判词 · ${escapeHtml(label)}</span>
+  </header>
+  <div class="meta">判词 ${escapeHtml(label)} · 退出码 ${outcome.exitCode}${confidence ? ` · 置信 ${escapeHtml(confidence)}` : ""}</div>
+  <div class="grid">
+    <div class="stat"><b>${result.claims.paths.length} / ${result.claims.commands.length}</b><span>自述路径 / 命令</span></div>
+    <div class="stat"><b>${result.receipts.paths.length} / ${result.receipts.commands.length}</b><span>收据路径 / 命令</span></div>
+    <div class="stat"><b>${result.receipts.toolCalls.length}</b><span>收据工具调用</span></div>
+    <div class="stat"><b>${result.mismatch.paths.length} / ${result.mismatch.commands.length}</b><span>对不上路径 / 命令</span></div>
+  </div>
+  ${truncated}
+  ${listSection("对不上的路径", result.mismatch.paths, "没有对不上的路径")}
+  ${listSection("对不上的命令", result.mismatch.commands, "没有对不上的命令")}
+  <section class="block"><h2>备注</h2>${noteHtml}</section>
+</div>
+</body>
+</html>
+`;
+}
+function hasControlChars(value) {
+	for (const ch of value) {
+		const code = ch.codePointAt(0) ?? 0;
+		if (code < 32 || code === 127) return true;
+	}
+	return false;
+}
+function trustedScratchDir(env) {
+	const raw = env.ORCA_CHAT_SCRATCH_DIR;
+	if (!raw || raw.trim() === "" || !isAbsolute(raw)) return {
+		ok: false,
+		reason: "scratch-unset"
+	};
+	const sessionId = env.ORCA_AGENT_SESSION_ID;
+	if (!sessionId || sessionId.trim() === "" || hasControlChars(sessionId)) return {
+		ok: false,
+		reason: "session-unset"
+	};
+	const dir = resolve(raw);
+	let stats;
+	try {
+		stats = lstatSync(dir);
+	} catch {
+		return {
+			ok: false,
+			reason: "scratch-missing"
+		};
+	}
+	if (!stats.isDirectory()) return {
+		ok: false,
+		reason: "scratch-not-dir"
+	};
+	const uid = typeof process.getuid === "function" ? process.getuid() : void 0;
+	if (uid !== void 0 && stats.uid !== uid) return {
+		ok: false,
+		reason: "scratch-owner"
+	};
+	try {
+		accessSync(dir, constants.W_OK);
+	} catch {
+		return {
+			ok: false,
+			reason: "scratch-readonly"
+		};
+	}
+	return {
+		ok: true,
+		dir
+	};
+}
+/** 当前会话的短归属标记（只进文件名，不泄露会话 id）。 */
+function sessionTag(sessionId) {
+	return createHash("sha256").update(sessionId).digest("hex").slice(0, 8);
+}
+/**
+* 把 outcome 的静态卡片写进当前会话 scratch。文件名唯一且用 wx 独占创建，
+* 限制总字节；任何不可信/不可写/超限都返回 ok:false（不带路径），调用方回退原文字。
+*/
+function writeAuditCardPage(outcome, opts = {}) {
+	if (!outcome.ok) return {
+		ok: false,
+		reason: "audit-failed"
+	};
+	const env = opts.env ?? process.env;
+	const scratch = trustedScratchDir(env);
+	if (!scratch.ok) return scratch;
+	let html;
+	try {
+		html = renderAuditCardHtml(outcome);
+	} catch {
+		return {
+			ok: false,
+			reason: "render-failed"
+		};
+	}
+	const bytes = Buffer.byteLength(html, "utf8");
+	if (bytes > 524288) return {
+		ok: false,
+		reason: "too-large"
+	};
+	const file = `audit-card-${sessionTag(env.ORCA_AGENT_SESSION_ID ?? "")}-${randomBytes(8).toString("hex")}.html`;
+	if (!/^[A-Za-z0-9._-]+\.html$/.test(file)) return {
+		ok: false,
+		reason: "bad-name"
+	};
+	const target = join(scratch.dir, file);
+	let fd;
+	try {
+		fd = openSync(target, "wx", 384);
+	} catch {
+		return {
+			ok: false,
+			reason: "write-failed"
+		};
+	}
+	try {
+		writeSync(fd, html, null, "utf8");
+	} catch {
+		try {
+			closeSync(fd);
+		} catch {}
+		try {
+			unlinkSync(target);
+		} catch {}
+		return {
+			ok: false,
+			reason: "write-failed"
+		};
+	}
+	closeSync(fd);
+	return {
+		ok: true,
+		file,
+		bytes
+	};
+}
+/**
+* 唤起当前 pi 实例的固定通知正文：只含固定指令、裸文件名、白话判词与必要数字；
+* 不送原始日志、命令/路径/备注原文、HTML，也不把日志内容当指令。
+*/
+function auditCardNotification(outcome, file) {
+	if (!outcome.ok) throw new Error("审计未成功，不生成通知");
+	const { result } = outcome;
+	return [
+		`会话审计完成：判词「${DELIVERABLE_LABELS[result.deliverable] ?? result.deliverable}」。`,
+		`自述 ${result.claims.paths.length} 路径 / ${result.claims.commands.length} 命令，收据 ${result.receipts.paths.length} 路径 / ${result.receipts.commands.length} 命令 / ${result.receipts.toolCalls.length} 工具，对不上 ${result.mismatch.paths.length} 路径 / ${result.mismatch.commands.length} 命令。`,
+		`卡片已生成：${file}。`,
+		`请直接用一两句中文向用户说明以上结论，并另起一行原样输出 ::orca-visual{file="${file}" title="会话审计结果"}；不要调用工具，不要重新审计或改写页面。`
+	].join("");
+}
 // src/core/match.ts
 /**
 * 交付核对：自述的路径和收据里的路径是不是同一个文件。
@@ -4766,43 +5000,6 @@ function summarizeAudit(outcome, limits) {
 	};
 }
 // src/audit-extension.ts
-/** Orca 宿主 V1 审计结果纯数据摘要的严格上限（与宿主 audit-output-summary.ts 对齐）。 */
-const AUDIT_SUMMARY_KIND = "pi-dispatch.audit";
-const AUDIT_SUMMARY_CARD_TOKEN = "audit-summary@1";
-const AUDIT_SUMMARY_MAX_ITEM_CHARS = 200;
-const AUDIT_SUMMARY_MAX_NOTES = 20;
-const AUDIT_SUMMARY_MAX_NOTE_CHARS = 300;
-const AUDIT_SUMMARY_MAX_SOURCE_FILE_CHARS = 1024;
-const AUDIT_SUMMARY_MAX_BYTES = 8192;
-const AUDIT_SUMMARY_UNSAFE_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/;
-function isSafeAuditText(value, maxChars) {
-	return value.length <= maxChars && !AUDIT_SUMMARY_UNSAFE_CHARS.test(value);
-}
-/**
-* 真实 runAudit 成功结果 → 宿主 V1 纯数据摘要（同一 outcome，不从文字回解析）。
-* 宿主帧头 8 KiB、外层 32 KiB，摘要守住 8 KiB 即远低于外层上限。
-* 列表超过 20 条时由 summarizeAudit 记入 omitted 与 truncated；
-* 单条路径/命令超 200 字、备注超 20 条或 300 字、来源文件超 1024 字、含不安全控制字符、
-* 或序列化超过 8 KiB 时返回 undefined，调用方只发一次原文字，不静默丢关键语义。
-*/
-function auditSummaryDetails(outcome) {
-	if (!outcome.ok) return void 0;
-	const { result, source } = outcome;
-	if (result.notes.length > AUDIT_SUMMARY_MAX_NOTES || !isSafeAuditText(source.file, AUDIT_SUMMARY_MAX_SOURCE_FILE_CHARS) || !result.mismatch.paths.every((p) => isSafeAuditText(p, AUDIT_SUMMARY_MAX_ITEM_CHARS)) || !result.mismatch.commands.every((c) => isSafeAuditText(c, AUDIT_SUMMARY_MAX_ITEM_CHARS)) || !result.notes.every((n) => isSafeAuditText(n, AUDIT_SUMMARY_MAX_NOTE_CHARS))) return;
-	const summary = summarizeAudit(outcome);
-	const details = {
-		kind: AUDIT_SUMMARY_KIND,
-		schemaVersion: 1,
-		summary: {
-			...summary,
-			source: {
-				...summary.source,
-				auto: source.auto
-			}
-		}
-	};
-	return Buffer.byteLength(JSON.stringify(summary), "utf8") <= AUDIT_SUMMARY_MAX_BYTES ? details : void 0;
-}
 const SESSION_AUDIT_TOOL_NAME = "session_audit";
 const AUDIT_WIDGET_KEY = "session-audit";
 const AUDIT_USAGE_LINE = "用法：/audit [clear|auto|codex|claude|pi|pi-session|kimi|minimax|omp|opencode] [<file>]（空参数审当前会话，clear 清除面板）";
@@ -4883,13 +5080,12 @@ function registerAuditExtension(pi) {
 		handler: async (args, ctx) => {
 			if (!ctx.hasUI) return;
 			const useCard = ctx.mode !== "tui" && process.env.ORCA_STRUCTURED_SESSION === "1";
-			const emit = (lines, details) => {
+			const emitText = (lines) => {
 				if (!useCard) return false;
 				pi.sendMessage({
 					customType: "audit-output",
 					content: auditCardText(lines),
-					display: true,
-					...details === void 0 ? {} : { details }
+					display: true
 				}, { triggerTurn: false });
 				return true;
 			};
@@ -4899,7 +5095,7 @@ function registerAuditExtension(pi) {
 				return;
 			}
 			if (plan.usage !== void 0) {
-				if (!emit([plan.usage])) ctx.ui.setWidget(AUDIT_WIDGET_KEY, [plan.usage]);
+				if (!emitText([plan.usage])) ctx.ui.setWidget(AUDIT_WIDGET_KEY, [plan.usage]);
 				return;
 			}
 			const opts = plan.opts ?? {};
@@ -4908,11 +5104,25 @@ function registerAuditExtension(pi) {
 				cwd: opts.cwd ?? ctx.cwd
 			});
 			const lines = auditOutcomeLines(outcome);
-			if (!emit(lines, process.env.ORCA_CHAT_EXTENSION_CARDS === AUDIT_SUMMARY_CARD_TOKEN ? auditSummaryDetails(outcome) : void 0)) ctx.ui.setWidget(AUDIT_WIDGET_KEY, lines);
+			if (useCard && outcome.ok) {
+				const written = writeAuditCardPage(outcome, { env: process.env });
+				if (written.ok) {
+					pi.sendMessage({
+						customType: "audit-card-notice",
+						content: auditCardNotification(outcome, written.file),
+						display: false
+					}, {
+						triggerTurn: true,
+						deliverAs: "followUp"
+					});
+					return;
+				}
+			}
+			if (!emitText(lines)) ctx.ui.setWidget(AUDIT_WIDGET_KEY, lines);
 		}
 	});
 }
 function auditExtensionEntry(pi) {
 	registerAuditExtension(pi);
 }
-export { AUDIT_USAGE_LINE, AUDIT_WIDGET_KEY, SESSION_AUDIT_TOOL_NAME, auditCardText, auditOutcomeLines, auditSummaryDetails, auditExtensionEntry as default, parseAuditCommandArgs, registerAuditExtension, resolveToolInput, toToolResult };
+export { AUDIT_USAGE_LINE, AUDIT_WIDGET_KEY, SESSION_AUDIT_TOOL_NAME, auditCardText, auditOutcomeLines, auditExtensionEntry as default, parseAuditCommandArgs, registerAuditExtension, resolveToolInput, toToolResult };
