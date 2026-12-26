@@ -4,6 +4,18 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.15.0] - 2026-12-26
+
+#### Added
+
+- In Orca native sessions, a successful `/audit` that can build a static HTML card now wakes the assistant once so the normal reply shows the card inline. That wake-up can make one extra model request. When the chat visual scratch directory is missing, untrusted, or unwritable, or the audit or card pre-generation fails, `/audit` posts the existing fenced text once instead and does not wake the assistant. Usage hints stay fenced text, and `/audit clear` is a silent no-op because there is no resident panel to clear. TUI and non-Orca RPC hosts keep the existing widget, and no Orca host files are changed.
+- `dispatch_task` accepts an optional `auditOnComplete` parameter, default `false`. Only when you explicitly pass `true` for a task in the current session, a `succeeded` or `failed` task with its own non-empty, untruncated log at the expected task path gets an in-process audit attached to the existing completion notification, letting the normal reply show up to 8 static cards. The opt-in stays in session memory and is not persisted or inherited on resume; ordinary and resumed tasks are not audited and their notification text is unchanged. Canceled, lost, truncated, or missing logs, and tasks past the card limit, add only a short reason to the original notification.
+- `/steer` feedback in Orca native sessions uses a read-only card that displays without waking the assistant, because the host drops the usual notification; TUI and non-Orca RPC hosts keep their existing feedback. To run slash commands there, send them over the RPC `prompt` channel — sending slash text over the RPC `steer` channel does not run extension commands.
+
+#### Fixed
+
+- Audit cards redact whole absolute paths in log text, including paths next to CJK characters and UNC paths, before showing the card to the assistant.
+
 ## [0.14.0] - 2026-12-24
 
 #### Added

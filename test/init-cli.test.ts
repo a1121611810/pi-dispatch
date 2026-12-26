@@ -1091,14 +1091,14 @@ test("resolveSkillSource：开发态真实路径找到文件、dist 布局 ../sk
   );
 });
 
-test("Skill 与包接线契约：pi.skills、files、version 0.14.0、SKILL.md frontmatter 精确与正文规则", () => {
+test("Skill 与包接线契约：pi.skills、files、version 0.15.0、SKILL.md frontmatter 精确与正文规则", () => {
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
     version: string;
     files: string[];
     pi: { skills?: string[]; extensions: string[] };
     scripts: Record<string, string>;
   };
-  assert.equal(pkg.version, "0.14.0");
+  assert.equal(pkg.version, "0.15.0");
   assert.ok(pkg.files.includes("skills/"));
   assert.deepEqual(pkg.pi.skills, ["./skills"]);
   assert.equal(pkg.scripts["check:mutations"], "node scripts/check-mutations.ts");
