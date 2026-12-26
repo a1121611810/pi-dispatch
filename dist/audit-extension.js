@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, closeSync, constants, copyFileSync, createReadStream, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
 import * as nodePath from "node:path";
 import { isAbsolute, join, posix as posix$1, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
 import * as posix from "node:path/posix";
 const UNSAFE_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\u2028\u2029]/g;
 const DELIVERABLE_LABELS = {
@@ -19,15 +19,13 @@ function cleanCardText(value, maxChars) {
 	if (chars.length <= maxChars) return cleaned;
 	return `${chars.slice(0, Math.max(0, maxChars - 1)).join("")}…`;
 }
-/** 把绝对路径（含家目录、Windows 盘符）替换为占位符，避免卡片泄露本机路径。 */
+const ABSOLUTE_PATH_RE = /file:\/\/|[A-Za-z]:[\\/]|(?:^|[\s"'`(=:,，。；：、（【[])(?:\/(?![\s/])|~\/)/i;
+function hasAbsolutePath(value) {
+	return ABSOLUTE_PATH_RE.test(value);
+}
+/** 含绝对路径（含家目录后缀、带空格引用、file://、Windows、~/）的整项替换为占位符；相对路径原样保留。 */
 function redactAbsolutePaths(value) {
-	let out = value;
-	const home = homedir();
-	if (home.length > 1) out = out.replaceAll(home, "<路径>");
-	out = out.replaceAll(/(^|[\s"'`(=:,，。；：、])\/[^\s"'`<>|),;，。；：、]+/g, "$1<路径>");
-	out = out.replaceAll(/\b[A-Za-z]:\\[^\s"'`<>|),;，。；：、]+/g, "<路径>");
-	out = out.replaceAll(/(^|[\s"'`(=:,，。；：、])~\/[^\s"'`<>|),;，。；：、]+/g, "$1<路径>");
-	return out;
+	return hasAbsolutePath(value) ? "<路径>" : value;
 }
 /** 动态文本进入 HTML 前的唯一出口：清洗 → 去绝对路径 → 限长 → HTML 转义。 */
 function cardText(value, maxChars) {

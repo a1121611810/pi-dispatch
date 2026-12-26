@@ -2,7 +2,7 @@
 // 只 import type 引 pi 类型，运行期不加载 pi 包、不碰宿主配置。
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -666,11 +666,10 @@ test("/audit Orca 原生会话：模型故意不出卡时不补发第二次通�
 test("审计静态卡生成器：控制/双向字符清洗、绝对路径脱敏、HTML 转义与有界", () => {
   assert.equal(cleanCardText("  a\u0000b\u202Ec\n d  ", 20), "abc d");
   assert.equal(cleanCardText("abcdef", 4), "abc…");
-  assert.equal(
-    redactAbsolutePaths("改了 /opt/private/secret.ts 和 ~/a/b 和 src/ok.ts"),
-    "改了 <路径> 和 <路径> 和 src/ok.ts",
-  );
-  assert.equal(redactAbsolutePaths("run C:\\Users\\x\\a.js"), "run <路径>");
+  assert.equal(redactAbsolutePaths("/opt/private/secret.ts"), "<路径>");
+  assert.equal(redactAbsolutePaths("~/a/b"), "<路径>");
+  assert.equal(redactAbsolutePaths("src/ok.ts"), "src/ok.ts");
+  assert.equal(redactAbsolutePaths("run C:\\Users\\x\\a.js"), "<路径>");
   assert.equal(cardText("<img src=x onerror=1>", 100), "&lt;img src=x onerror=1&gt;");
 
   const synthetic: RunAuditOutcome = {
@@ -749,6 +748,108 @@ test("审计静态卡写盘：非 ok 不写、symlink 不写、独占唯一文�
     assert.ok(a.ok && b.ok);
     assert.notEqual(a.file, b.file);
     assert.deepEqual(readdirSync(scratch).sort(), [a.file, b.file].sort());
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("审计静态卡脱敏：家目录全路径/带空格/Windows/~/file:// 整项不泄露且保留相对路径", () => {
+  const home = homedir();
+  const marker = "MARKER_HOME_SUFFIX_9f3a7c";
+  const homeFile = `${home}/develop/${marker}/synthetic-audit-log.jsonl`;
+  const quoted = `cat "${home}/My Docs/${marker}/with space.log"`;
+  const samples = [
+    homeFile,
+    `来源 ${homeFile}（mtime t）`,
+    quoted,
+    `file://${home}/develop/${marker}/synthetic-audit-log.jsonl`,
+    `file:///opt/${marker}/synthetic-audit-log.jsonl`,
+    `C:\\Users\\${marker}\\secret.txt`,
+    `~/develop/${marker}/secret.txt`,
+    `/opt/${marker}/secret.txt`,
+    `echo /opt/${marker}/my secret.txt`,
+  ];
+  for (const sample of samples) {
+    const out = cardText(sample, 200);
+    assert.ok(!out.includes(marker), `marker leaked from ${sample}: ${out}`);
+    assert.ok(!out.includes("synthetic-audit-log.jsonl"), `suffix leaked: ${out}`);
+    assert.ok(!out.includes("secret.txt"), `suffix leaked: ${out}`);
+    assert.ok(!out.includes("with space"), `space path leaked: ${out}`);
+  }
+  assert.equal(cardText("src/ok.ts", 200), "src/ok.ts");
+  assert.equal(cardText("pnpm test", 200), "pnpm test");
+
+  const synthetic: RunAuditOutcome = {
+    ok: true,
+    exitCode: 1,
+    source: { format: "claude", file: homeFile, auto: false, detail: "t" },
+    result: {
+      deliverable: "unverified",
+      claims: { paths: [], commands: [] },
+      receipts: { paths: [], commands: [], toolCalls: [] },
+      mismatch: { paths: [homeFile, "src/ok.ts"], commands: [quoted] },
+      truncated: false,
+      notes: [`来源 ${homeFile}（mtime t）`, `file://${homeFile}`],
+      claimsSource: "prose",
+      confidence: "low",
+    },
+  };
+  const html = renderAuditCardHtml(synthetic);
+  const notice = auditCardNotification(synthetic, "audit-card-00000000-0000000000000000.html");
+  for (const [name, text] of [
+    ["html", html],
+    ["notice", notice],
+  ] as const) {
+    assert.ok(!text.includes(marker), `${name} leaked marker`);
+    assert.ok(!text.includes("synthetic-audit-log.jsonl"), `${name} leaked suffix`);
+    assert.ok(!text.includes("with space"), `${name} leaked spaced path`);
+    assert.ok(!text.includes("develop"), `${name} leaked home suffix directory`);
+  }
+  assert.ok(html.includes("src/ok.ts"), "相对待核对路径仍应展示");
+});
+
+test("审计静态卡真实 runAudit：家目录唯一标记日志路径整项不出现在卡片与通知", async () => {
+  const marker = "MARKER_REAL_RUNAUDIT_c4e91b";
+  const dir = mkdtempSync(join(homedir(), `.audit-card-${marker}-`));
+  const scratch = join(dir, "scratch");
+  mkdirSync(scratch, { recursive: true });
+  try {
+    const file = join(dir, "synthetic-audit-log.jsonl");
+    writeFileSync(
+      file,
+      claudeLine("assistant", [
+        { type: "text", text: `改了 \`src/keep-relative.ts\` 和 \`${file}\`。` },
+      ]),
+      "utf8",
+    );
+    const outcome = await runAudit({ file, format: "claude" });
+    assert.equal(outcome.ok, true);
+    if (!outcome.ok) return;
+    const html = renderAuditCardHtml(outcome);
+    assert.ok(html.includes("src/keep-relative.ts"), "相对路径应保留");
+    assert.ok(!html.includes(marker), "卡片泄露唯一家目录标记");
+    assert.ok(!html.includes("synthetic-audit-log.jsonl"), "卡片泄露日志文件名后缀");
+    assert.ok(!html.includes(dir), "卡片泄露家目录绝对路径");
+    await withCardEnv({ orca: "1", scratch, session: "sess-marker" }, async () => {
+      const { pi, commands, sent } = fakePi();
+      auditExtensionEntry(pi);
+      const widgets: Array<string[] | undefined> = [];
+      await commands
+        .get("audit")!
+        .handler(file, fakeCtx({ hasUI: true, mode: "rpc", cwd: dir, widgets }));
+      assert.equal(sent.length, 1);
+      const msg = sent[0]!.message.content;
+      assert.ok(!msg.includes(marker), "通知泄露唯一家目录标记");
+      assert.ok(!msg.includes("synthetic-audit-log.jsonl"), "通知泄露日志文件名后缀");
+      assert.ok(!msg.includes(dir), "通知泄露家目录绝对路径");
+      assert.ok(msg.includes("::orca-visual{"));
+      const cardFile = /audit-card-[a-f0-9]{8}-[a-f0-9]{16}\.html/.exec(msg)![0];
+      const writtenHtml = (await import("node:fs")).readFileSync(join(scratch, cardFile), "utf8");
+      assert.ok(writtenHtml.includes("src/keep-relative.ts"), "落盘卡片保留相对路径");
+      assert.ok(!writtenHtml.includes(marker), "落盘卡片泄露唯一家目录标记");
+      assert.ok(!writtenHtml.includes("synthetic-audit-log.jsonl"), "落盘卡片泄露日志后缀");
+      assert.ok(!writtenHtml.includes(dir), "落盘卡片泄露家目录绝对路径");
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

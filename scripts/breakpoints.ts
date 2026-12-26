@@ -8708,11 +8708,20 @@ const CASES: Breakpoint[] = [
   {
     feature: "审计卡片脱敏绝对路径",
     file: "src/audit-card-page.ts",
-    from: "  let out = value;",
-    to: "  let out = value;\n  if (value.length > -1) return value;",
+    from: '  return hasAbsolutePath(value) ? "<路径>" : value;',
+    to: "  return value;",
     test: "test/audit-extension.test.ts",
     red: "审计静态卡生成器：控制/双向字符清洗、绝对路径脱敏、HTML 转义与有界",
     why: "脱敏直接返回原文 ⇒ 卡片泄露本机绝对路径",
+  },
+  {
+    feature: "审计卡片整项脱敏家目录后缀与 file:///空格引用",
+    file: "src/audit-card-page.ts",
+    from: "  /file:\\/\\/|[A-Za-z]:[\\\\/]|(?:^|[\\s\"'`(=:,，。；：、（【[])(?:\\/(?![\\s/])|~\\/)/i;",
+    to: "  /(?:^|[\\s])\\/[^\\s]+/;",
+    test: "test/audit-extension.test.ts",
+    red: "审计静态卡脱敏：家目录全路径/带空格/Windows/~/file:// 整项不泄露且保留相对路径",
+    why: "只认空白后的 POSIX 前缀会漏掉引号内带空格路径、file://、~/ 与 Windows，或留下家目录后缀",
   },
   {
     feature: "审计卡片文件名每次唯一",

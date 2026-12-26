@@ -12,7 +12,6 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
 import type { AuditResult } from "./audit/index.ts";
@@ -47,18 +46,18 @@ export function cleanCardText(value: string, maxChars: number): string {
   return `${chars.slice(0, Math.max(0, maxChars - 1)).join("")}…`;
 }
 
-/** 把绝对路径（含家目录、Windows 盘符）替换为占位符，避免卡片泄露本机路径。 */
+// 绝对路径识别：file://、Windows 盘符、POSIX `/` 与 `~/`（出现在文本边界或引号/反引号后）。
+// 只要命中就把整项替换为占位符，不再试图解析带空格/引号/后缀的路径，避免漏掉家目录后缀。
+const ABSOLUTE_PATH_RE =
+  /file:\/\/|[A-Za-z]:[\\/]|(?:^|[\s"'`(=:,，。；：、（【[])(?:\/(?![\s/])|~\/)/i;
+
+function hasAbsolutePath(value: string): boolean {
+  return ABSOLUTE_PATH_RE.test(value);
+}
+
+/** 含绝对路径（含家目录后缀、带空格引用、file://、Windows、~/）的整项替换为占位符；相对路径原样保留。 */
 export function redactAbsolutePaths(value: string): string {
-  let out = value;
-  const home = homedir();
-  if (home.length > 1) out = out.replaceAll(home, "<路径>");
-  // POSIX 绝对路径（前边界不是路径字符/字母数字）；不碰相对路径和普通斜杠。
-  out = out.replaceAll(/(^|[\s"'`(=:,，。；：、])\/[^\s"'`<>|),;，。；：、]+/g, "$1<路径>");
-  // Windows 盘符绝对路径。
-  out = out.replaceAll(/\b[A-Za-z]:\\[^\s"'`<>|),;，。；：、]+/g, "<路径>");
-  // ~/ 家目录简写。
-  out = out.replaceAll(/(^|[\s"'`(=:,，。；：、])~\/[^\s"'`<>|),;，。；：、]+/g, "$1<路径>");
-  return out;
+  return hasAbsolutePath(value) ? "<路径>" : value;
 }
 
 /** 动态文本进入 HTML 前的唯一出口：清洗 → 去绝对路径 → 限长 → HTML 转义。 */
@@ -169,6 +168,10 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
+// 信任边界：会话归属只依赖宿主 Orca 向当前进程注入的 ORCA_CHAT_SCRATCH_DIR 与
+// ORCA_AGENT_SESSION_ID 两个字段，不从配置/目录名猜路径，也不改宿主。它们不是 pi session id；
+// 文件名里的 tag 只是对 ORCA_AGENT_SESSION_ID 的哈希命名空间，不宣称与 pi session id 等价。
+// 目录本身仍必须是非 symlink 的目录、属主为当前 uid、可写。
 function trustedScratchDir(
   env: NodeJS.ProcessEnv,
 ): { ok: true; dir: string } | { ok: false; reason: string } {
