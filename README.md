@@ -53,7 +53,7 @@ the verdict card.
 To audit one of your own logs, pass its path to `session-audit`. It reads the log input you supply,
 not your other logs: one file for most formats, or a session directory for some formats such as Kimi
 and omp. In pi, type `/dispatch <task>`: the bundled prompt tells the model how to call
-`dispatch_task` and how to report the `deliverable` verdict from receipts.
+`dispatch_task` and how to report the `deliverable` check result from execution records.
 
 ## How it works
 
@@ -153,9 +153,9 @@ Without a named locale, English is used.
 
 ## Dispatch
 
-**Queue.** Seats come from a memory pool: available memory, minus a reserve of 10% of total memory.
-Each seat is 512 MiB or 2% of total, whichever is larger. In a long-lived host, tasks wait in FIFO
-order when the seats run out. A one-shot host cannot free a seat, so it returns
+**Queue.** Concurrency slots come from a memory pool: available memory, minus a reserve of 10% of total memory.
+Each slot is 512 MiB or 2% of total, whichever is larger. In a long-lived host, tasks wait in FIFO
+order when slots run out. A one-shot host cannot free a slot, so it returns
 `machine is too tight` instead of waiting.
 
 **Watch.** The engine shuts down a child that has no activity and no tool call in flight. The
@@ -164,7 +164,7 @@ threshold is 5 minutes by default. You can configure it, and 0 turns it off.
 **Stop.** `dispatch_stop` removes a queued task, or sends SIGTERM then SIGKILL to a running one.
 Stopping one child leaves the others running.
 
-**Steer.** `dispatch_steer` writes into a mailbox the child reads at its next turn boundary. In-flight
+**Steer.** `dispatch_steer` writes into a mailbox the child reads after the current turn's tool calls finish. In-flight
 tool calls keep running. Up to 4096 characters per message, 16 messages per task. Feedback from the `/steer`
 slash command goes through `ctx.ui.notify` in TUI and non-Orca RPC hosts, and through a read-only custom card
 (`dispatch-feedback`, `display: true`, `triggerTurn: false`) in Orca native sessions where the host drops `notify`.
@@ -200,12 +200,12 @@ classification.
 
 ## Audit
 
-The final report a child writes is a claim. The receipts are what pi observed it do. A dispatch
+The final report a child writes is a claim. The execution records show what pi actually saw it do. A dispatch
 ends with two values that are computed separately:
 
 - `status`: the process outcome. An exit code decides `succeeded` or `failed`; `canceled` (removed
   from the queue before running) and `lost` (reconciled away) are lifecycle outcomes with no exit
-  code behind them. None of these is a quality verdict.
+  code behind them. None of these judges report quality.
 - `deliverable`: whether claims are supported by receipts.
 
 | `deliverable` | Meaning                                                                                               |
@@ -398,7 +398,7 @@ Two defaults separate this package from the alternatives:
 
 |                         | pi-dispatch                                            | A configured concurrency cap       |
 | ----------------------- | ------------------------------------------------------ | ---------------------------------- |
-| When a child waits      | seats sized from available memory, minus a 10% reserve | the number you wrote down          |
+| When a child waits      | slots sized from available memory, minus a 10% reserve | the number you wrote down          |
 | What a dispatch returns | exit code **plus** a verdict checked against receipts  | exit code plus the child's summary |
 
 The packages above also check work, either by running a command you configure or by asking other
@@ -532,7 +532,7 @@ judgement. The child then answers line by line, in the same order, in the report
 were asked, how many were answered, and the numbers of the unanswered ones. A single-line `why`
 gets no coverage field, since one question has no "which one was missed". The record, the terminal
 notification, `dispatch_list`, and the offline session audit all show it. Online and offline audit
-always give the same text the same verdict.
+always give the same text the same result.
 
 **Two reminders at acceptance time.** Both only remind; neither rejects a dispatch:
 `whyDupCriteria` when a criterion is written in `why` as well as in the acceptance criteria, and
@@ -655,7 +655,7 @@ against it.
 
 `dependsOn` takes task ids. The dispatch waits for them.
 
-**Rejected at acceptance** when an id is unknown: no record is written and no seat is taken.
+**Rejected at acceptance** when an id is unknown: no record is written and no slot is taken.
 Declare real data or file dependencies only. Independent work should be dispatched in parallel.
 
 **Queued** while a dependency is still running. A blocked task does not hold up the tasks behind
@@ -689,7 +689,7 @@ the board is just noise.
 
 ## Dispatch limits
 
-- **Steering lands at a turn boundary.** A long tool call in progress is not interrupted; the
+- **Steering lands after the current tool calls finish.** A long tool call in progress is not interrupted; the
   message enters the child's context after the current tool batch finishes. `sent` only means the
   message reached the mailbox. Delivery is a separate receipt state: `queued`, `delivered`, `seen`,
   `undelivered`.
@@ -699,12 +699,12 @@ the board is just noise.
   delivered steer, the record is marked stale and loses its short-window eligibility.
 - **One-shot hosts have no steering window.** In `print` and `json` the parent is blocked inside
   `dispatch_task`, so steering only makes sense in `rpc` and `tui`.
-- **Notifications arrive at a turn boundary.** In long-lived hosts the completion notification is
+- **Notifications arrive on the next turn.** In long-lived hosts the completion notification is
   delivered on the _next_ turn, so a child finishing at the end of turn N is seen at turn N+1.
 - **A synchronous wait can be long.** In `print` and `json` the parent's tool call stays open for the
   child's whole run. `timeoutMs` and the stall check bound it.
-- **Zero seats returns immediately.** Under memory pressure `seatCap` is 0. No child in this process
-  can finish and free a seat, so the dispatch returns "machine is too tight" rather than hanging.
+- **Zero slots available: return immediately.** Under memory pressure `seatCap` is 0. No child in this process
+  can finish and free a slot, so the dispatch returns "machine is too tight" rather than hanging.
 - **`readOnly: "strict"` is not a sandbox.** It blocks writes, not reads.
 
 ## Documentation
