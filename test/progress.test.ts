@@ -29,7 +29,13 @@ import { TaskRegistry } from "../src/core/registry.ts";
 import { piChildHost } from "../src/host/pi-host.ts";
 import { buildPiArgv, CHILD_PROGRESS_SCHEMA, createStreamParser } from "../src/host/pi-protocol.ts";
 import entry, { startSession } from "../src/index.ts";
-import { PROGRESS_ENTRY_TYPE, renderProgressLines } from "../src/tui.ts";
+import {
+  PROGRESS_ENTRY_TYPE,
+  progressDisplayColumns,
+  progressTaskLabel,
+  renderProgressEntry,
+  renderProgressLines,
+} from "../src/tui.ts";
 import { fakeChildHost } from "./helpers/child-host.ts";
 
 function toolEvent(type: string, fields: Record<string, unknown>): string {
@@ -828,12 +834,12 @@ test("进展卡片接线：tui 实时写 dispatch:progress 且 sendMessage=0，�
         ) as { render(width: number): string[] };
         const rendered = component.render(120).join("\n");
         assert.ok(rendered.includes("里程碑甲") && rendered.includes("协议验证正文已通过"));
-        assert.ok(rendered.includes("task-abc"));
+        assert.ok(!rendered.includes("task-abcdef123") && !rendered.includes("task-abc"));
         const plainLines = renderProgressLines(
           { taskId: "t-1", title: "T", body: "B", at: 1 },
           { fg: (_c, text) => text },
         );
-        assert.deepEqual(plainLines, ["[子代理 t-1] T", "  B"]);
+        assert.deepEqual(plainLines, ["▏T", "B"]);
         // appendEntry 抛错时静默吞掉，不影响派发
         const failing = makeProgressFakePi(true);
         const s2 = startSession(
@@ -945,3 +951,152 @@ test("进展卡片开关：progressUpdates=false 与非 tui 模式都不订阅�
       listeners.restore();
     }
   }));
+
+const TAG_RE = /<\/?(?:accent|text|muted)>/g;
+const stripTags = (s: string): string => s.replaceAll(TAG_RE, "");
+const taggedTheme = {
+  fg: (color: "accent" | "text" | "muted", text: string): string => `<${color}>${text}</${color}>`,
+};
+
+test("进展卡片新版式：▏title · label、accent 仅细线、title 正文色、label/正文 muted、不显示裸 ID，旧记录兼容", () => {
+  const calls: Array<{ color: string; text: string }> = [];
+  const theme = {
+    fg(color: "accent" | "text" | "muted", text: string): string {
+      calls.push({ color, text });
+      return taggedTheme.fg(color, text);
+    },
+  };
+  const lines = renderProgressLines(
+    {
+      taskId: "task-xyz-999999",
+      title: "接口联调通了",
+      label: "登录联调",
+      body: "正文第一行",
+      at: 1,
+    },
+    theme,
+    120,
+  );
+  assert.equal(stripTags(lines[0]!), "▏接口联调通了 · 登录联调");
+  assert.equal(lines[0], "<accent>▏</accent><text>接口联调通了</text><muted> · 登录联调</muted>");
+  assert.equal(lines[1], "<muted>正文第一行</muted>");
+  assert.ok(calls.filter((c) => c.color === "accent").every((c) => c.text === "▏"));
+  assert.ok(!lines.join("\n").includes("task-xyz"), "卡片不裸露任务 ID");
+  assert.equal(progressTaskLabel("登录联调：跑完整链路并汇报"), "登录联调");
+  assert.equal(progressTaskLabel("支付回调重试"), "支付回调重试");
+  assert.equal(progressTaskLabel("  \n "), undefined);
+
+  // 旧版 JSONL 没有 label：只画标题，不拼 undefined、不回落裸 ID
+  const legacy = renderProgressLines(
+    { taskId: "legacy-id-123456", title: "旧卡片标题", body: "旧正文", at: 1 },
+    taggedTheme,
+    120,
+  );
+  assert.equal(stripTags(legacy[0]!), "▏旧卡片标题");
+  assert.ok(!legacy.join("\n").includes("legacy-id"));
+});
+
+test("进展卡片 label 接线：appendEntry 带 registry 提炼的可选 label，渲染不重复裸任务 ID", () =>
+  withTempHome((home) => {
+    const listeners = captureProgressListeners();
+    const fake = makeProgressFakePi();
+    entry(fake.pi as never);
+    try {
+      const session = startSession(
+        fake.pi as never,
+        {
+          cwd: home,
+          mode: "tui",
+          ui: { setWidget() {}, setStatus() {} },
+        } as never,
+      );
+      const originalGet = session.engine.registry.get.bind(session.engine.registry);
+      try {
+        session.engine.registry.get = ((id: string) =>
+          id === "task-abcdef123"
+            ? { id, task: "登录联调：验证扫码与密码登录链路", status: "running" }
+            : originalGet(id)) as typeof session.engine.registry.get;
+        listeners.captured[0]!({
+          taskId: "task-abcdef123",
+          title: "接口联调通了",
+          body: "登录接口与回调联调均已通过",
+          at: 123,
+        });
+        const data = (fake.appended[0] as { data: Record<string, unknown> }).data;
+        assert.equal(data.label, "登录联调");
+        assert.equal(data.taskId, "task-abcdef123", "任务身份仍保留在条目数据里，不凭空删掉");
+        const renderer = fake.renderers.get(PROGRESS_ENTRY_TYPE)!;
+        const component = renderer(
+          { type: "custom", customType: PROGRESS_ENTRY_TYPE, data } as never,
+          { expanded: false } as never,
+          { fg: (_c: string, text: string) => text } as never,
+        ) as { render(width: number): string[] };
+        const text = component.render(80).join("\n");
+        assert.ok(text.includes("▏接口联调通了 · 登录联调"));
+        assert.ok(!text.includes("task-abcdef123") && !text.includes("task-abc"));
+      } finally {
+        session.engine.registry.get = originalGet;
+        session.cleanup();
+      }
+    } finally {
+      listeners.restore();
+    }
+  }));
+
+test("进展卡片折行：120/36/14/8 列均不溢出，长标题不越界、正文悬挂缩进两列且一字不丢", () => {
+  const longTitle = "接口联调通了与订单回调重试验证全部完成：超长标题不能在窄终端溢出边界 ABCDEFGH";
+  const body =
+    "中英文 mixed 正文混合超长英文串 https://example.com/api/v1/login?code=abc123&redirect=/home 与中文续写，必须完整折行显示而不能硬截断丢失任何一个字，确保末尾标记 ZZZ 清晰可见。";
+  const theme = taggedTheme;
+  for (const width of [120, 36, 14, 8]) {
+    const component = renderProgressLines(
+      { taskId: "t-id-123456789", title: longTitle, label: "登录联调", body, at: 1 },
+      theme,
+      width,
+    );
+    for (const line of component) {
+      assert.ok(
+        progressDisplayColumns(stripTags(line)) <= width,
+        `宽度 ${width} 列时行「${stripTags(line)}」不得越界`,
+      );
+    }
+    const titleOnly = renderProgressLines(
+      { taskId: "t", title: longTitle, body: "", at: 1 },
+      theme,
+      width,
+    );
+    const rebuiltTitle = titleOnly.map((line) => stripTags(line).slice(1)).join("");
+    assert.equal(rebuiltTitle, longTitle, `标题在 ${width} 列折行后内容完整`);
+  }
+
+  // 短标题单行时专测正文悬挂缩进：首行不额外缩进，续行统一 2 列，拼回后与原段落完全相等
+  for (const width of [36, 14, 8]) {
+    const lines = renderProgressLines(
+      { taskId: "t-id-123456789", title: "T", label: "标", body, at: 1 },
+      theme,
+      width,
+    );
+    assert.equal(stripTags(lines[0]!), "▏T · 标");
+    const bodyLines = lines.slice(1).map(stripTags);
+    assert.ok(bodyLines.length > 1, `正文在 ${width} 列下应折成多行`);
+    assert.ok(bodyLines[1]!.startsWith("  "), "续行悬挂缩进两列");
+    const rebuilt = bodyLines.map((line, i) => (i === 0 ? line : line.slice(2))).join("");
+    assert.equal(rebuilt, body, `正文在 ${width} 列不硬截、不丢字`);
+  }
+
+  // 组件 render(width) 动态吃宿主宽度，而不是固定宽度或 Text 默认内边距
+  const component = renderProgressEntry!(
+    {
+      type: "custom",
+      customType: PROGRESS_ENTRY_TYPE,
+      data: { taskId: "id", title: longTitle, label: "短标", body, at: 1 },
+    } as never,
+    { expanded: false } as never,
+    { fg: (_c: string, text: string) => text } as never,
+  ) as { render(width: number): string[] };
+  const narrow = component.render(36);
+  const wide = component.render(80);
+  assert.ok(narrow.every((line) => progressDisplayColumns(line) <= 36));
+  assert.ok(wide.every((line) => progressDisplayColumns(line) <= 80));
+  assert.ok(narrow.length > wide.length, "组件 render(width) 应按传入宽度实时折行");
+});

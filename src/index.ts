@@ -82,6 +82,7 @@ import {
   attachTuiSurface,
   currentOwner,
   PROGRESS_ENTRY_TYPE,
+  progressTaskLabel,
   renderProgressEntry,
   runSteerCommand,
 } from "./tui.ts";
@@ -538,11 +539,14 @@ export function startSession(
       ? engine.onProgress((progress) => {
           if (closed || generation !== sessionGeneration || engine !== sessionEngine) return;
           try {
+            const task = engine.registry.get(progress.taskId)?.task;
+            const label = task !== undefined ? progressTaskLabel(task) : undefined;
             pi.appendEntry(PROGRESS_ENTRY_TYPE, {
               taskId: progress.taskId,
               title: progress.title,
               body: progress.body,
               at: progress.at,
+              ...(label !== undefined ? { label } : {}),
             });
           } catch {
             // best-effort：落卡失败不影响派发

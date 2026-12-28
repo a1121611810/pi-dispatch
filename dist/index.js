@@ -8241,27 +8241,113 @@ const TUI_WIDGET_KEY = "pi-dispatch";
 const TUI_STATUS_KEY = "pi-dispatch";
 /** 父会话 JSONL 里的 customType：普通 custom 条目，只显示、不进模型上下文。 */
 const PROGRESS_ENTRY_TYPE = "dispatch:progress";
-/** 紧凑进展卡的纯文本行（首行短标 + title，下面 body 全显，不做折叠状态记忆）。 */
-function renderProgressLines(data, theme) {
-	return [theme.fg("accent", `[子代理 ${data.taskId.slice(0, 8)}] ${data.title}`), ...data.body.split("\n").map((line) => line === "" ? "  " : theme.fg("muted", `  ${line}`))];
+const PROGRESS_BAR = "▏";
+new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, "g");
+const WIDE_CHAR_RE = /[\u1100-\u115f\u2329\u232a\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1faff}\u{20000}-\u{3fffd}]/u;
+/** 从既有 task 原文提炼短标（优先冒号/括号前的短主题，如「登录联调：…」→「登录联调」），不拿任务 ID 冒充。 */
+function progressTaskLabel(task) {
+	const firstLine = task.split("\n").map((line) => line.trim()).find((line) => line !== "");
+	if (firstLine === void 0) return void 0;
+	const head = (firstLine.split(/[：:—（(]/, 1)[0] ?? "").trim();
+	const source = (head.length >= 2 ? head : firstLine).replaceAll(/\s+/g, " ").trim();
+	const chars = Array.from(source).slice(0, 14).join("").trim();
+	return chars.length > 0 ? chars : void 0;
+}
+/** 从队首取一行（不超过 cap 列，且至少取 1 个字符；cap ≥ 2 时含宽字符也不超 cap）。 */
+function takeRow(chars, cap) {
+	let width = 0;
+	let taken = 0;
+	for (const item of chars) {
+		const w = WIDE_CHAR_RE.test(item.ch) ? 2 : 1;
+		if (taken > 0 && width + w > cap) break;
+		width += w;
+		taken += 1;
+		if (width >= cap) break;
+	}
+	return [chars.slice(0, taken), chars.slice(taken)];
+}
+/** 按显示列宽折行：capacity ≥ 2 时任何一行都不超 capacity。 */
+function wrapChars(chars, capacity) {
+	if (chars.length === 0) return [[]];
+	const lines = [];
+	let rest = chars;
+	while (rest.length > 0) {
+		const [row, next] = takeRow(rest, capacity);
+		lines.push(row);
+		rest = next;
+	}
+	return lines;
+}
+function renderStyledChars(chars, theme) {
+	let out = "";
+	let index = 0;
+	while (index < chars.length) {
+		const muted = chars[index].muted;
+		let end = index + 1;
+		while (end < chars.length && chars[end].muted === muted) end += 1;
+		const run = chars.slice(index, end).map((c) => c.ch).join("");
+		out += muted ? theme.fg("muted", run) : theme.fg("text", run);
+		index = end;
+	}
+	return out;
+}
+/**
+* 新版紧凑进展卡（标题前置）：首行 `▏title · label`（accent 只给细线；title 正文色；label 与正文 muted），
+* 正文全显不硬截、按真实显示列宽折行且续行悬挂缩进 2 列。纯函数，便于测宽屏/窄屏/超窄屏。
+*/
+function renderProgressLines(data, theme, width = 120) {
+	const maxWidth = Math.max(6, Math.floor(width) || 120);
+	const label = data.label?.trim();
+	const suffix = label ? ` · ${label}` : "";
+	const headerRows = wrapChars([...Array.from(data.title, (ch) => ({
+		ch,
+		muted: false
+	})), ...Array.from(suffix, (ch) => ({
+		ch,
+		muted: true
+	}))], maxWidth - 1);
+	const bar = theme.fg("accent", PROGRESS_BAR);
+	const headerLines = headerRows.map((row, index) => (index === 0 ? bar : " ") + renderStyledChars(row, theme));
+	const bodyLines = [];
+	for (const paragraph of data.body.replaceAll("	", "  ").split("\n")) {
+		let rest = Array.from(paragraph, (ch) => ({
+			ch,
+			muted: true
+		}));
+		let first = true;
+		while (rest.length > 0) {
+			const indent = first ? "" : "  ";
+			const [row, next] = takeRow(rest, first ? maxWidth : maxWidth - 2);
+			bodyLines.push(indent + theme.fg("muted", row.map((c) => c.ch).join("")));
+			rest = next;
+			first = false;
+		}
+	}
+	return [...headerLines, ...bodyLines];
 }
 function progressCardDataOf(value) {
 	if (value === null || typeof value !== "object" || Array.isArray(value)) return void 0;
 	const v = value;
 	if (typeof v.taskId !== "string" || typeof v.title !== "string" || typeof v.body !== "string" || typeof v.at !== "number") return;
+	const label = typeof v.label === "string" && v.label.trim() !== "" ? v.label : void 0;
 	return {
 		taskId: v.taskId,
 		title: v.title,
 		body: v.body,
-		at: v.at
+		at: v.at,
+		...label ? { label } : {}
 	};
 }
-/** 工厂层注册一次的 entry renderer：实时 entry_appended 与重开回放共用。 */
+/**
+* 工厂层注册一次的 entry renderer：实时 entry_appended 与重开回放共用。
+* 用零内边距自绘组件而非 pi-tui Text：Text 默认 paddingX=1/paddingY=1 在窄屏吃掉两列，
+* 且包未顶层链接；这里每次 render(width) 都按宿主给的当前宽度实时折行，不加背景高亮。
+*/
 const renderProgressEntry = (entry, _options, theme) => {
 	const data = progressCardDataOf(entry.data);
 	if (!data) return void 0;
 	return {
-		render: () => renderProgressLines(data, theme),
+		render: (width) => renderProgressLines(data, theme, width),
 		invalidate() {}
 	};
 };
@@ -8937,11 +9023,14 @@ function startSession(pi, ctx) {
 	const offProgress = ctx.mode === "tui" && engineConfig.progressUpdates !== false ? engine.onProgress((progress) => {
 		if (closed || generation !== sessionGeneration || engine !== sessionEngine) return;
 		try {
+			const task = engine.registry.get(progress.taskId)?.task;
+			const label = task !== void 0 ? progressTaskLabel(task) : void 0;
 			pi.appendEntry(PROGRESS_ENTRY_TYPE, {
 				taskId: progress.taskId,
 				title: progress.title,
 				body: progress.body,
-				at: progress.at
+				at: progress.at,
+				...label !== void 0 ? { label } : {}
 			});
 		} catch {}
 	}) : void 0;

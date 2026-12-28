@@ -2556,13 +2556,20 @@
             <code>registerEntryRenderer("dispatch:progress", renderProgressEntry)</code>。父
             <code>startSession</code> 仅在 <code>ctx.mode === "tui"</code> 且
             <code>progressUpdates !== false</code> 时订阅 <code>engine.onProgress</code>，调
-            <code>pi.appendEntry("dispatch:progress", { taskId, title, body, at })</code
+            <code>pi.appendEntry("dispatch:progress", { taskId, title, body, at, label? })</code
             >（best-effort，<b>绝不走 <code>sendMessage</code></b
             >，不唤醒模型）。条目是普通 <code>custom</code>（非
             <code>custom_message</code>），不进模型上下文，重开由同一 renderer 回放。回调校验
             <code>!closed</code>、会话代次与当前 engine，<code>cleanup()</code> 退订监听，防
-            <code>/new</code> / resume 后串写。渲染行由 <code>src/tui.ts</code> 的
-            <code>renderProgressLines</code> 生成（<code>[子代理 短id] title</code> + body 全显）。
+            <code>/new</code> / resume 后串写。可选 <code>label</code> 由父方用
+            <code>progressTaskLabel</code> 从既有
+            <code>record.task</code> 提炼（如「登录联调：…」→「登录联调」），不改任务数据；旧记录无
+            label 时只画标题，向后兼容且不显示裸任务 ID。渲染由 <code>src/tui.ts</code> 的
+            <code>renderProgressLines</code> / 零内边距组件 <code>render(width)</code> 完成：首行
+            <code>▏title · label</code>（accent 仅给 <code>▏</code> 细线，title 用正文色 text，label
+            与 body 用 muted），正文全显、按终端显示列宽折行（中英文按 2/1 列计）且续行悬挂缩进 2
+            列、不硬截正文，无背景满宽高亮、不折叠；不走 pi-tui Text 以免默认 paddingX/paddingY
+            吃掉窄屏列宽。
           </li>
         </ul>
       </div>
