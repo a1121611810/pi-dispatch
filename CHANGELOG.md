@@ -4,6 +4,18 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.16.0] - 2026-12-29
+
+#### Added
+
+- Child agents can call the `child_progress` tool with `title` (1 to 80 characters) and `body` (1 to 600 characters) to report a milestone, blocker, or plan change. The tool only acknowledges the call; the parent pairs the call with a successful tool result from the child log before reporting progress, so failed or unfinished calls never show up. Strict read-only mode allows the tool in `--tools`. The parent skips identical consecutive cards, keeps at least 15 seconds between cards from the same child after the first one, and caps output at 12 cards per child and 200 per session. Dropped updates never fail or stop the child. ANSI sequences and control characters other than newlines and tabs are stripped.
+- In interactive `tui` sessions, the latest progress from a running child appears in a fixed area above the input box and above the dispatch status widget. Its header starts with `进展:` immediately followed by the title and an optional dimmed task label, without printing a raw task id. The body wraps to the terminal width with a two-column hanging indent and is never cut off. The card stays in that fixed area rather than also being printed in chat. It clears as soon as its task finishes or you switch sessions; the existing dispatch status panel and completion notifications behave as before.
+- Progress is saved as an ordinary `dispatch:progress` custom entry in the session log and replayed in chat when you reopen or resume the session. These entries do not enter model context or start a model turn. Only interactive `tui` mode writes them; `rpc`, `print`, and `json` do not. Setting `progressUpdates` to false disables both the live fixed area and progress entries while leaving the child tool available. To turn this off globally, run `pi-dispatch-config set progressUpdates false`.
+
+#### Changed
+
+- Reworded the `/steer` command description and its prompts for no running task, an unknown option, and empty input, and replaced technical jargon with plain wording in the Chinese and English README prose.
+
 ## [0.15.0] - 2026-12-26
 
 #### Added

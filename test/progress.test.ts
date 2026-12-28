@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { CHILD_PROGRESS_TOOL_NAME } from "../src/core/child-contract.ts";
 import type { ChildProgress } from "../src/core/child-contract.ts";
 import type { ChildHandle, ChildHost } from "../src/core/child.ts";
-import { mergeConfigs, parseConfig, resolveConfig } from "../src/core/config.ts";
+import { describeConfig, mergeConfigs, parseConfig, resolveConfig } from "../src/core/config.ts";
 import { TaskEngine } from "../src/core/engine.ts";
 import type { EngineDeps } from "../src/core/engine.ts";
 import type { MachineReader, MachineSpec } from "../src/core/pool.ts";
@@ -1215,4 +1215,21 @@ test("进展固定区：aboveEditor 且先于派单状态键写入、任务完�
   } finally {
     detach();
   }
+});
+
+test("进展 config 来源报告：codeDefaults 默认 true 标 default，项目层 false 覆盖后标 project", () => {
+  const defaultsOnly = describeConfig(undefined, undefined, { progressUpdates: true });
+  assert.deepEqual(
+    defaultsOnly.find((row) => row.field === "progressUpdates"),
+    { field: "progressUpdates", value: true, source: "default" },
+  );
+  const overridden = describeConfig(
+    undefined,
+    { version: 1, progressUpdates: false },
+    { progressUpdates: true },
+  );
+  assert.deepEqual(
+    overridden.find((row) => row.field === "progressUpdates"),
+    { field: "progressUpdates", value: false, source: "project" },
+  );
 });
