@@ -2814,8 +2814,16 @@ function validate(raw, path) {
 		"read",
 		"astEdit",
 		"writeGate",
-		"acceptance"
+		"acceptance",
+		"progressUpdates"
 	], errors, path);
+	if (raw.progressUpdates !== void 0) {
+		const error = checkBoolean(raw.progressUpdates, "progressUpdates", path);
+		if (error !== void 0) errors.push({
+			field: "progressUpdates",
+			message: error
+		});
+	}
 	if (raw.version !== 1) errors.push({
 		field: "version",
 		message: `invalid config version: ${String(raw.version)}; expected 1; file ${describePath(path)}`
@@ -2961,6 +2969,7 @@ function mergeConfigs(globalConfig, projectConfig) {
 		...globalConfig.acceptance,
 		...projectConfig.acceptance
 	} : void 0;
+	const progressUpdates = projectConfig.progressUpdates ?? globalConfig.progressUpdates;
 	return {
 		version: 1,
 		...engine !== void 0 ? { engine } : {},
@@ -2969,7 +2978,8 @@ function mergeConfigs(globalConfig, projectConfig) {
 		...read !== void 0 ? { read } : {},
 		...astEdit !== void 0 ? { astEdit } : {},
 		...writeGate !== void 0 ? { writeGate } : {},
-		...acceptance !== void 0 ? { acceptance } : {}
+		...acceptance !== void 0 ? { acceptance } : {},
+		...progressUpdates !== void 0 ? { progressUpdates } : {}
 	};
 }
 function resolveConfig(config) {
@@ -2996,7 +3006,8 @@ function resolveConfig(config) {
 		...config.astEdit?.maxFiles !== void 0 ? { astEditMaxFiles: config.astEdit.maxFiles } : {},
 		...config.astEdit?.maxCharsPerFile !== void 0 ? { astEditMaxCharsPerFile: config.astEdit.maxCharsPerFile } : {},
 		...config.writeGate?.enabled !== void 0 ? { writeGateEnabled: config.writeGate.enabled } : {},
-		...config.acceptance?.maxRounds !== void 0 ? { acceptanceMaxRounds: config.acceptance.maxRounds } : {}
+		...config.acceptance?.maxRounds !== void 0 ? { acceptanceMaxRounds: config.acceptance.maxRounds } : {},
+		...config.progressUpdates !== void 0 ? { progressUpdates: config.progressUpdates } : {}
 	};
 }
 /** 配置对象的叶子（标量）路径。 */
@@ -7231,6 +7242,23 @@ const CHILD_REPORT_SCHEMA = {
 		"assessment"
 	]
 };
+/** 进展工具的入参形状（注册在卡 2 的 index.ts 接线，schema 与长度上限共用一份常量）。 */
+const CHILD_PROGRESS_SCHEMA = {
+	type: "object",
+	properties: {
+		title: {
+			type: "string",
+			minLength: 1,
+			maxLength: 80
+		},
+		body: {
+			type: "string",
+			minLength: 1,
+			maxLength: 600
+		}
+	},
+	required: ["title", "body"]
+};
 /**
 * 隔离契约：孩子在一个独立工作区（git worktree）里干活。
 * 分支名由引擎掌握、孩子看不到 ⇒ 只说「独立工作区」，不写具体分支名
@@ -8211,6 +8239,32 @@ function prunePlaybook(recordsDir, playbookPath, cap = {}) {
 // src/tui.ts
 const TUI_WIDGET_KEY = "pi-dispatch";
 const TUI_STATUS_KEY = "pi-dispatch";
+/** 父会话 JSONL 里的 customType：普通 custom 条目，只显示、不进模型上下文。 */
+const PROGRESS_ENTRY_TYPE = "dispatch:progress";
+/** 紧凑进展卡的纯文本行（首行短标 + title，下面 body 全显，不做折叠状态记忆）。 */
+function renderProgressLines(data, theme) {
+	return [theme.fg("accent", `[子代理 ${data.taskId.slice(0, 8)}] ${data.title}`), ...data.body.split("\n").map((line) => line === "" ? "  " : theme.fg("muted", `  ${line}`))];
+}
+function progressCardDataOf(value) {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return void 0;
+	const v = value;
+	if (typeof v.taskId !== "string" || typeof v.title !== "string" || typeof v.body !== "string" || typeof v.at !== "number") return;
+	return {
+		taskId: v.taskId,
+		title: v.title,
+		body: v.body,
+		at: v.at
+	};
+}
+/** 工厂层注册一次的 entry renderer：实时 entry_appended 与重开回放共用。 */
+const renderProgressEntry = (entry, _options, theme) => {
+	const data = progressCardDataOf(entry.data);
+	if (!data) return void 0;
+	return {
+		render: () => renderProgressLines(data, theme),
+		invalidate() {}
+	};
+};
 /** 任务行里描述的上限：CJK 全宽会折行，给终端窄窗口留余量。 */
 const SNIPPET_MAX_CHARS = 36;
 /**
@@ -8783,6 +8837,7 @@ function piDispatchEntry(pi) {
 	};
 	if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) registerSteerCommand(pi, current);
 	pi.registerMarkdownTransformer(changelogTransformer, { messageTypes: ["changelog"] });
+	pi.registerEntryRenderer(PROGRESS_ENTRY_TYPE, renderProgressEntry);
 	const depth = parseDepth(process.env.PI_DISPATCH_DEPTH);
 	try {
 		if (depth > 0) pi.on("cache_warming_decision", () => cacheWarmingDecision(depth));
@@ -8796,6 +8851,7 @@ function piDispatchEntry(pi) {
 		cleanup = void 0;
 		if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
 			registerChildReportTool(pi);
+			registerChildProgressTool(pi);
 			registerBlackboardTools(pi);
 			registerAstEditTool(pi);
 			offSteerInbox?.();
@@ -8831,6 +8887,8 @@ function flushTurnReceipt(pi, state, cwd) {
 	state.endFacts = [];
 	state.dispatches = [];
 }
+/** 每次 startSession 递增：旧会话捕获的迟到进展回调据此判代次失效。 */
+let sessionGeneration = 0;
 /** 一个会话的装配：引擎 + 通知投递 + 退订句柄。 */
 function startSession(pi, ctx) {
 	const notifications = new NotificationCenter();
@@ -8874,6 +8932,19 @@ function startSession(pi, ctx) {
 		thinkingCatalog: () => thinkingCatalogOf(ctx)
 	});
 	let closed = false;
+	const sessionEngine = engine;
+	const generation = ++sessionGeneration;
+	const offProgress = ctx.mode === "tui" && engineConfig.progressUpdates !== false ? engine.onProgress((progress) => {
+		if (closed || generation !== sessionGeneration || engine !== sessionEngine) return;
+		try {
+			pi.appendEntry(PROGRESS_ENTRY_TYPE, {
+				taskId: progress.taskId,
+				title: progress.title,
+				body: progress.body,
+				at: progress.at
+			});
+		} catch {}
+	}) : void 0;
 	let flushTimer;
 	const scheduleFlush = () => {
 		if (closed || flushTimer !== void 0) return;
@@ -8939,6 +9010,7 @@ function startSession(pi, ctx) {
 			offToolStart();
 			offToolEnd();
 			offShutdown();
+			offProgress?.();
 			detachTui?.();
 			turnStates.delete(engine);
 			sessionAuditAuthByEngine.delete(engine);
@@ -9185,7 +9257,8 @@ const CONFIG_CODE_DEFAULTS = {
 	"astEdit.maxFiles": AST_EDIT_DEFAULT_MAX_FILES,
 	"astEdit.maxCharsPerFile": AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE,
 	"writeGate.enabled": true,
-	"acceptance.maxRounds": 1
+	"acceptance.maxRounds": 1,
+	progressUpdates: true
 };
 /**
 * 读配置：全局 <存储根>/config.json + 项目桶 <存储根>/<桶>/config.json。
@@ -9570,6 +9643,22 @@ function registerChildReportTool(pi) {
 			}],
 			structuredContent: args,
 			details: { report: args }
+		})
+	});
+}
+/** 孩子的进展工具：纯 ack（不写盘、无闭包状态）；进展由父方从子 JSONL 流配对收取。 */
+function registerChildProgressTool(pi) {
+	pi.registerTool({
+		name: CHILD_PROGRESS_TOOL_NAME,
+		label: "报进展",
+		description: "在里程碑完成、遇到卡点或计划改变时用 1–2 句简述进展；不要为常规读文件或每条命令调用。进展不替代最终交付 child_report。",
+		parameters: CHILD_PROGRESS_SCHEMA,
+		execute: (_id, args) => Promise.resolve({
+			content: [{
+				type: "text",
+				text: "progress received"
+			}],
+			details: { progress: args }
 		})
 	});
 }

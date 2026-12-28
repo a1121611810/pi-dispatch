@@ -1775,6 +1775,14 @@
             <td>父方验收返工的最大轮数（0 = 只验收不返工；范围 0..3）。</td>
             <td>1</td>
           </tr>
+          <tr>
+            <td><code>progressUpdates</code></td>
+            <td>
+              父 TUI 进展卡片开关（顶层布尔）：false 时父方不写
+              <code>dispatch:progress</code>，孩子工具照常注册与回 ack。
+            </td>
+            <td>true</td>
+          </tr>
         </tbody>
       </table>
 
@@ -2496,7 +2504,7 @@
       </table>
 
       <div class="card">
-        <h3>子代理进展（child_progress，卡 1：契约 / 配对 / 节流 / 引擎通路）</h3>
+        <h3>子代理进展（child_progress：契约 / 配对 / 节流 / 引擎通路 / 父 TUI 卡片）</h3>
         <ul>
           <li>
             常量与类型在 <code>src/core/child-contract.ts</code>：<code
@@ -2539,10 +2547,22 @@
             子进程 <code>close</code> 后先
             <code>parser.finish()</code> 冲刷尾行（尾行里完整的进展仍发），随即置
             <code>settled</code>，此后宿主迟到回调一律丢弃；<code>shutdown()</code>、任务
-            <code>stopping</code>/ 终态同样丢弃；订阅者抛错被逐个吞掉，不影响派发。父 TUI
-            落卡、<code>child_progress</code> 工具注册、
-            卡片渲染与 <code>progressUpdates</code> 配置开关由卡 2 在 <code>src/index.ts</code> /
-            <code>src/tui.ts</code> 接线。
+            <code>stopping</code>/ 终态同样丢弃；订阅者抛错被逐个吞掉，不影响派发。
+          </li>
+          <li>
+            <b>父 TUI 卡片</b>：depth &gt; 0 在 <code>session_start</code> 注册
+            <code>child_progress</code>（纯 ack
+            <code>progress received</code>，不写盘）；工厂层注册一次
+            <code>registerEntryRenderer("dispatch:progress", renderProgressEntry)</code>。父
+            <code>startSession</code> 仅在 <code>ctx.mode === "tui"</code> 且
+            <code>progressUpdates !== false</code> 时订阅 <code>engine.onProgress</code>，调
+            <code>pi.appendEntry("dispatch:progress", { taskId, title, body, at })</code
+            >（best-effort，<b>绝不走 <code>sendMessage</code></b
+            >，不唤醒模型）。条目是普通 <code>custom</code>（非
+            <code>custom_message</code>），不进模型上下文，重开由同一 renderer 回放。回调校验
+            <code>!closed</code>、会话代次与当前 engine，<code>cleanup()</code> 退订监听，防
+            <code>/new</code> / resume 后串写。渲染行由 <code>src/tui.ts</code> 的
+            <code>renderProgressLines</code> 生成（<code>[子代理 短id] title</code> + body 全显）。
           </li>
         </ul>
       </div>

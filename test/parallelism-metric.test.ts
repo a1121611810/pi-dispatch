@@ -139,6 +139,7 @@ function fakePi() {
     },
     registerCommand() {},
     registerMarkdownTransformer() {},
+    registerEntryRenderer() {},
     sendMessage() {},
     sendUserMessage() {},
   };

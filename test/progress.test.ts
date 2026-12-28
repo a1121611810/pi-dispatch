@@ -4,14 +4,19 @@
 // 使数值默认值上的 `=== undefined` 分支与 `??` 变体在 0 上产生分歧，不留假等价。
 
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { CHILD_PROGRESS_TOOL_NAME } from "../src/core/child-contract.ts";
 import type { ChildProgress } from "../src/core/child-contract.ts";
 import type { ChildHandle, ChildHost } from "../src/core/child.ts";
+import { mergeConfigs, parseConfig, resolveConfig } from "../src/core/config.ts";
 import { TaskEngine } from "../src/core/engine.ts";
 import type { EngineDeps } from "../src/core/engine.ts";
 import type { MachineReader, MachineSpec } from "../src/core/pool.ts";
+import type { TaskProgress } from "../src/core/progress.ts";
 import {
   PROGRESS_BODY_MAX_CHARS,
   PROGRESS_MAX_PER_CHILD,
@@ -23,6 +28,8 @@ import {
 import { TaskRegistry } from "../src/core/registry.ts";
 import { piChildHost } from "../src/host/pi-host.ts";
 import { buildPiArgv, CHILD_PROGRESS_SCHEMA, createStreamParser } from "../src/host/pi-protocol.ts";
+import entry, { startSession } from "../src/index.ts";
+import { PROGRESS_ENTRY_TYPE, renderProgressLines } from "../src/tui.ts";
 import { fakeChildHost } from "./helpers/child-host.ts";
 
 function toolEvent(type: string, fields: Record<string, unknown>): string {
@@ -669,3 +676,272 @@ test("引擎进展通路：退订后不再收到、退订幂等；某订阅者�
     await env.engine.shutdown();
   }
 });
+
+// ── 卡 2：父 TUI 接线、生命周期守卫、配置开关与纯渲染 ──────────────────────
+
+type ProgressListener = (progress: TaskProgress) => void;
+
+function makeProgressFakePi(appendFails = false) {
+  const handlers = new Map<string, Set<(...args: never[]) => unknown>>();
+  const tools = new Map<string, Record<string, unknown>>();
+  const renderers = new Map<string, (...args: never[]) => unknown>();
+  let rendererCalls = 0;
+  const appended: Array<{ customType: string; data: unknown }> = [];
+  const sent: unknown[] = [];
+  const pi = {
+    on(event: string, handler: (...args: never[]) => unknown) {
+      const set = handlers.get(event) ?? new Set();
+      set.add(handler);
+      handlers.set(event, set);
+      return () => set.delete(handler);
+    },
+    registerTool(def: { name: string }) {
+      tools.set(def.name, def as unknown as Record<string, unknown>);
+    },
+    registerCommand() {},
+    registerMarkdownTransformer() {},
+    registerEntryRenderer(type: string, fn: (...args: never[]) => unknown) {
+      rendererCalls += 1;
+      renderers.set(type, fn);
+    },
+    appendEntry(customType: string, data: unknown) {
+      if (appendFails) throw new Error("session already closed");
+      appended.push({ customType, data });
+    },
+    sendMessage(message: unknown) {
+      sent.push(message);
+    },
+  };
+  return { pi, handlers, tools, renderers, appended, sent, rendererCalls: () => rendererCalls };
+}
+
+function withTempHome(run: (home: string) => void | Promise<void>): Promise<void> {
+  const home = mkdtempSync(join(tmpdir(), "dispatch-progress-tui-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  return Promise.resolve()
+    .then(() => run(home))
+    .finally(() => {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+      rmSync(home, { recursive: true, force: true });
+    });
+}
+
+/** 捕获 startSession 订阅的回调与活跃集合；active 集合用于验证 cleanup 真退订。 */
+function captureProgressListeners() {
+  const original = TaskEngine.prototype.onProgress;
+  const active = new Set<ProgressListener>();
+  const captured: ProgressListener[] = [];
+  TaskEngine.prototype.onProgress = function (listener: ProgressListener) {
+    active.add(listener);
+    captured.push(listener);
+    return () => active.delete(listener);
+  };
+  return {
+    active,
+    captured,
+    restore() {
+      TaskEngine.prototype.onProgress = original;
+    },
+  };
+}
+
+test("进展适配层：depth>0 注册 child_progress 纯 ack，工厂层渲染器只注册一次", () =>
+  withTempHome(async (home) => {
+    const oldDepth = process.env.PI_DISPATCH_DEPTH;
+    process.env.PI_DISPATCH_DEPTH = "1";
+    try {
+      const fake = makeProgressFakePi();
+      entry(fake.pi as never);
+      const starts = [...(fake.handlers.get("session_start") ?? [])];
+      assert.equal(starts.length, 1);
+      await starts[0]!(undefined as never, { cwd: home, mode: "rpc" } as never);
+      await starts[0]!(undefined as never, { cwd: home, mode: "rpc" } as never);
+      assert.deepEqual([...fake.tools.keys()].sort(), ["child_progress", "child_report"]);
+      assert.equal(fake.renderers.size, 1);
+      assert.equal(fake.rendererCalls(), 1, "渲染器在工厂层只注册一次，不随 session_start 叠加");
+      const progressTool = fake.tools.get(CHILD_PROGRESS_TOOL_NAME)! as {
+        parameters: unknown;
+        execute: (
+          id: string,
+          args: unknown,
+        ) => Promise<{
+          content: Array<{ type: string; text: string }>;
+          details: { progress: unknown };
+        }>;
+      };
+      assert.deepEqual(progressTool.parameters, CHILD_PROGRESS_SCHEMA);
+      const args = { title: "里程碑", body: "协议联调完成" };
+      const ack = await progressTool.execute("call-1", args);
+      assert.deepEqual(ack.content, [{ type: "text", text: "progress received" }]);
+      assert.deepEqual(ack.details, { progress: args });
+    } finally {
+      if (oldDepth === undefined) delete process.env.PI_DISPATCH_DEPTH;
+      else process.env.PI_DISPATCH_DEPTH = oldDepth;
+    }
+  }));
+
+test("进展卡片接线：tui 实时写 dispatch:progress 且 sendMessage=0，渲染器与纯函数均显示标题正文", () =>
+  withTempHome((home) => {
+    const listeners = captureProgressListeners();
+    const fake = makeProgressFakePi();
+    entry(fake.pi as never);
+    try {
+      const session = startSession(
+        fake.pi as never,
+        {
+          cwd: home,
+          mode: "tui",
+          ui: { setWidget() {}, setStatus() {} },
+        } as never,
+      );
+      try {
+        assert.equal(listeners.active.size, 1);
+        listeners.captured[0]!({
+          taskId: "task-abcdef123",
+          title: "里程碑甲",
+          body: "协议验证正文已通过",
+          at: 1_700_000_000_000,
+        });
+        assert.deepEqual(fake.appended, [
+          {
+            customType: PROGRESS_ENTRY_TYPE,
+            data: {
+              taskId: "task-abcdef123",
+              title: "里程碑甲",
+              body: "协议验证正文已通过",
+              at: 1_700_000_000_000,
+            },
+          },
+        ]);
+        assert.equal(fake.sent.length, 0, "进展落卡绝不走 sendMessage");
+        const renderer = fake.renderers.get(PROGRESS_ENTRY_TYPE)!;
+        const component = renderer(
+          {
+            type: "custom",
+            customType: PROGRESS_ENTRY_TYPE,
+            data: fake.appended[0]!.data,
+          } as never,
+          { expanded: false } as never,
+          { fg: (_c: string, text: string) => text } as never,
+        ) as { render(width: number): string[] };
+        const rendered = component.render(120).join("\n");
+        assert.ok(rendered.includes("里程碑甲") && rendered.includes("协议验证正文已通过"));
+        assert.ok(rendered.includes("task-abc"));
+        const plainLines = renderProgressLines(
+          { taskId: "t-1", title: "T", body: "B", at: 1 },
+          { fg: (_c, text) => text },
+        );
+        assert.deepEqual(plainLines, ["[子代理 t-1] T", "  B"]);
+        // appendEntry 抛错时静默吞掉，不影响派发
+        const failing = makeProgressFakePi(true);
+        const s2 = startSession(
+          failing.pi as never,
+          {
+            cwd: home,
+            mode: "tui",
+            ui: { setWidget() {}, setStatus() {} },
+          } as never,
+        );
+        listeners.captured.at(-1)!({ taskId: "x", title: "a", body: "b", at: 2 });
+        s2.cleanup();
+      } finally {
+        session.cleanup();
+      }
+    } finally {
+      listeners.restore();
+    }
+  }));
+
+test("进展卡片守卫：cleanup 退订 + closed/代次守卫，旧回调在切会话后不写新旧会话", () =>
+  withTempHome((home) => {
+    const listeners = captureProgressListeners();
+    const fake1 = makeProgressFakePi();
+    const fake2 = makeProgressFakePi();
+    try {
+      const s1 = startSession(
+        fake1.pi as never,
+        {
+          cwd: home,
+          mode: "tui",
+          ui: { setWidget() {}, setStatus() {} },
+        } as never,
+      );
+      const late1 = listeners.captured[0]!;
+      assert.equal(listeners.active.size, 1);
+      s1.cleanup();
+      assert.equal(listeners.active.size, 0, "cleanup 必须退订 engine 进展监听");
+
+      const s2 = startSession(
+        fake2.pi as never,
+        {
+          cwd: home,
+          mode: "tui",
+          ui: { setWidget() {}, setStatus() {} },
+        } as never,
+      );
+      try {
+        late1({ taskId: "old", title: "旧会话迟到", body: "不得落盘", at: 1 });
+        assert.equal(fake1.appended.length, 0, "旧会话回调不得写旧 pi");
+        assert.equal(fake2.appended.length, 0, "旧会话回调不得串进新会话");
+        listeners.active.forEach((fn) =>
+          fn({ taskId: "new", title: "新进展", body: "正文", at: 2 }),
+        );
+        assert.equal(fake2.appended.length, 1);
+        assert.equal(fake1.appended.length, 0);
+      } finally {
+        s2.cleanup();
+      }
+    } finally {
+      listeners.restore();
+    }
+  }));
+
+test("进展卡片开关：progressUpdates=false 与非 tui 模式都不订阅不写，配置解析合并遵守布尔白名单", () =>
+  withTempHome((home) => {
+    const dir = join(home, ".pi", "dispatch");
+    mkdirSync(dir, { recursive: true });
+    const configPath = join(dir, "config.json");
+    writeFileSync(configPath, JSON.stringify({ version: 1, progressUpdates: false }));
+    const listeners = captureProgressListeners();
+    try {
+      const offFake = makeProgressFakePi();
+      const offSession = startSession(
+        offFake.pi as never,
+        {
+          cwd: home,
+          mode: "tui",
+          ui: { setWidget() {}, setStatus() {} },
+        } as never,
+      );
+      assert.equal(listeners.captured.length, 0, "progressUpdates=false 不订阅");
+      offSession.cleanup();
+
+      writeFileSync(configPath, JSON.stringify({ version: 1, progressUpdates: true }));
+      const rpcFake = makeProgressFakePi();
+      const rpcSession = startSession(
+        rpcFake.pi as never,
+        {
+          cwd: home,
+          mode: "rpc",
+        } as never,
+      );
+      assert.equal(listeners.captured.length, 0, "非 tui 模式不订阅");
+      rpcSession.cleanup();
+
+      const bad = parseConfig('{"version":1,"progressUpdates":"yes"}', "t.json");
+      assert.equal(bad.ok, false, "非布尔 progressUpdates 拒绝");
+      const merged = mergeConfigs(
+        { version: 1, progressUpdates: true },
+        { version: 1, progressUpdates: false },
+      );
+      assert.equal(resolveConfig(merged).progressUpdates, false, "项目层 false 覆盖全局 true");
+      assert.equal(
+        resolveConfig(mergeConfigs(undefined, { version: 1 })).progressUpdates,
+        undefined,
+      );
+    } finally {
+      listeners.restore();
+    }
+  }));

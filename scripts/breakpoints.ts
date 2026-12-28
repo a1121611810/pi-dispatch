@@ -1747,10 +1747,11 @@ const CASES: Breakpoint[] = [
   },
   // ── 回执 tool 通道 ──────────────────────────────────────────────────────
   {
-    feature: "孩子进程只注册回执工具",
+    feature: "孩子进程只注册回执与进展工具",
     file: "src/index.ts",
     from: `    if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
       registerChildReportTool(pi);
+      registerChildProgressTool(pi);
       registerBlackboardTools(pi);
       registerAstEditTool(pi);
       offSteerInbox?.();`,
@@ -1759,8 +1760,8 @@ const CASES: Breakpoint[] = [
       registerAstEditTool(pi);
       offSteerInbox?.();`,
     test: "test/adapter.test.ts",
-    red: "适配层：子代理进程（depth>0）只注册 child_report",
-    why: "孩子拿不到回执工具，tool 通道永远不可达",
+    red: "适配层：子代理进程（depth>0）注册 child_report 与 child_progress",
+    why: "孩子拿不到回执/进展工具，tool 通道永远不可达",
   },
   {
     feature: "回执扩展要装进孩子（-e）",
@@ -9076,6 +9077,82 @@ const CASES: Breakpoint[] = [
     test: "test/progress.test.ts",
     red: "引擎进展通路：退订后不再收到、退订幂等；某订阅者抛错不影响其他订阅者",
     why: "cleanup 退订失效，旧会话监听继续收进展 ⇒ 串会话",
+  },
+  {
+    feature: "child_progress：depth>0 孩子注册进展工具",
+    file: "src/index.ts",
+    from: [
+      "      registerChildReportTool(pi);",
+      "      registerChildProgressTool(pi);",
+      "      registerBlackboardTools(pi);",
+    ].join("\n"),
+    to: ["      registerChildReportTool(pi);", "      registerBlackboardTools(pi);"].join("\n"),
+    test: "test/progress.test.ts",
+    red: "进展适配层：depth>0 注册 child_progress 纯 ack，工厂层渲染器只注册一次",
+    why: "孩子侧漏注册 child_progress ⇒ 模型想报进展也没有工具",
+  },
+  {
+    feature: "child_progress：工厂层注册一次 dispatch:progress 渲染器",
+    file: "src/index.ts",
+    from: "  pi.registerEntryRenderer(PROGRESS_ENTRY_TYPE, renderProgressEntry);",
+    to: "  void renderProgressEntry;",
+    test: "test/progress.test.ts",
+    red: "进展适配层：depth>0 注册 child_progress 纯 ack，工厂层渲染器只注册一次",
+    why: "不注册 entry renderer ⇒ 实时卡片与重开回放都不上屏",
+  },
+  {
+    feature: "child_progress：父 TUI 把放行进展落 appendEntry 而不 sendMessage",
+    file: "src/index.ts",
+    from: "            pi.appendEntry(PROGRESS_ENTRY_TYPE, {",
+    to: "            void ({",
+    test: "test/progress.test.ts",
+    red: "进展卡片接线：tui 实时写 dispatch:progress 且 sendMessage=0，渲染器与纯函数均显示标题正文",
+    why: "不写 custom 条目 ⇒ TUI 无实时卡与持久化回放",
+  },
+  {
+    feature: "child_progress：cleanup 退订引擎进展监听",
+    file: "src/index.ts",
+    from: "      offProgress?.();\n      detachTui?.();",
+    to: "      detachTui?.();",
+    test: "test/progress.test.ts",
+    red: "进展卡片守卫：cleanup 退订 + closed/代次守卫，旧回调在切会话后不写新旧会话",
+    why: "cleanup 不退订 ⇒ 旧引擎订阅挂在已关闭会话上",
+  },
+  {
+    feature: "child_progress：进展回调检查 closed 与代次防串会话",
+    file: "src/index.ts",
+    from: "          if (closed || generation !== sessionGeneration || engine !== sessionEngine) return;",
+    to: "          if (false) return;",
+    test: "test/progress.test.ts",
+    red: "进展卡片守卫：cleanup 退订 + closed/代次守卫，旧回调在切会话后不写新旧会话",
+    why: "去掉 closed/代次守卫 ⇒ /new 后旧 child 迟到进展写进新会话树",
+  },
+  {
+    feature: "child_progress：progressUpdates=false 与非 TUI 不订阅",
+    file: "src/index.ts",
+    from: '    ctx.mode === "tui" && engineConfig.progressUpdates !== false',
+    to: "    true",
+    test: "test/progress.test.ts",
+    red: "进展卡片开关：progressUpdates=false 与非 tui 模式都不订阅不写，配置解析合并遵守布尔白名单",
+    why: "开关或模式判断失效 ⇒ 关配置/RPC 模式仍写卡片",
+  },
+  {
+    feature: "child_progress：renderProgressLines 返回非空卡片行",
+    file: "src/tui.ts",
+    from: "  return [header, ...bodyLines];",
+    to: "  return [];",
+    test: "test/progress.test.ts",
+    red: "进展卡片接线：tui 实时写 dispatch:progress 且 sendMessage=0，渲染器与纯函数均显示标题正文",
+    why: "渲染器返回空 ⇒ pi CustomEntryComponent 不上屏",
+  },
+  {
+    feature: "child_progress：resolveConfig 透传 progressUpdates",
+    file: "src/core/config.ts",
+    from: "    ...(config.progressUpdates !== undefined ? { progressUpdates: config.progressUpdates } : {}),",
+    to: "    ...({}),",
+    test: "test/progress.test.ts",
+    red: "进展卡片开关：progressUpdates=false 与非 tui 模式都不订阅不写，配置解析合并遵守布尔白名单",
+    why: "resolved config 丢 progressUpdates ⇒ 配置 false 不生效",
   },
 ]; /** 数一个子串在文本里出现几次。 */
 function countOf(haystack: string, needle: string): number {

@@ -487,6 +487,9 @@ broken config fails closed instead of silently falling back to the defaults. The
   set `writeGate.enabled` to false to turn it off. It is passed to children over the environment (no new argv flags).
 - `acceptance.maxRounds` (default 1, range 0..3) caps how many times the parent reworks a child automatically after
   parent-run verification fails. `0` verifies without reworking.
+- `progressUpdates` (top-level, default true) controls parent TUI progress cards. Children can always call
+  `child_progress`; with `false` (or outside TUI mode) the parent does not append `dispatch:progress` custom
+  entries. These entries render live and on resume, never trigger a model turn, and stay out of model context.
 
 `dispatch_config` is read-only: it reports every resolved field, where the value came from (global /
 project / code default), and any config errors. A broken config still registers the tool so you can

@@ -54,6 +54,8 @@ function fakePi(
 ) {
   const handlers = new Map<string, Set<(...args: unknown[]) => unknown>>();
   const tools = new Map<string, unknown>();
+  const renderers = new Map<string, unknown>();
+  const entries: Array<{ customType: string; data: unknown }> = [];
   const commands = new Map<string, { handler: (...args: unknown[]) => unknown }>();
   const commandRegistrations: string[] = [];
   const sent: Array<{ content: unknown; options: unknown }> = [];
@@ -66,6 +68,8 @@ function fakePi(
   return {
     handlers,
     tools,
+    renderers,
+    entries,
     commands,
     commandRegistrations,
     sent,
@@ -81,6 +85,12 @@ function fakePi(
       },
       registerTool(def: { name: string }) {
         tools.set(def.name, def);
+      },
+      registerEntryRenderer(type: string, renderer: unknown) {
+        renderers.set(type, renderer);
+      },
+      appendEntry(customType: string, data: unknown) {
+        entries.push({ customType, data });
       },
       registerCommand(name: string, def: { handler: (...args: unknown[]) => unknown }) {
         commands.set(name, def);
@@ -163,7 +173,7 @@ test("适配层：session_start 触发两次后，turn_end 只剩 1 个 handler"
   }
 });
 
-test("适配层：子代理进程（depth>0）只注册 child_report", async () => {
+test("适配层：子代理进程（depth>0）注册 child_report 与 child_progress", async () => {
   const home = mkdtempSync(join(tmpdir(), "dispatch-adapter2-"));
   const oldHome = process.env.HOME;
   const oldDepth = process.env.PI_DISPATCH_DEPTH;
@@ -174,7 +184,11 @@ test("适配层：子代理进程（depth>0）只注册 child_report", async () 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     entry(pi as any);
     await [...(handlers.get("session_start") ?? [])][0]!(undefined, fakeCtx(home));
-    assert.deepEqual([...tools.keys()], ["child_report"], "孩子只拿回执工具");
+    assert.deepEqual(
+      [...tools.keys()],
+      ["child_report", "child_progress"],
+      "孩子拿回执工具与进展工具",
+    );
     assert.equal(handlers.get("turn_end")?.size ?? 0, 0, "孩子不该装通知投递");
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
@@ -1280,7 +1294,11 @@ async function withChildTools<T>(
 
 test("适配层：depth>0 时有黑板 env 才注册黑板工具", async () => {
   const plain = await withChildTools({ PI_DISPATCH_DEPTH: "1" }, (tools) => Promise.resolve(tools));
-  assert.deepEqual([...plain.keys()], ["child_report"], "没开黑板 ⇒ 孩子的工具表不变");
+  assert.deepEqual(
+    [...plain.keys()],
+    ["child_report", "child_progress"],
+    "没开黑板 ⇒ 孩子的工具表不变",
+  );
 
   const boardRoot = mkdtempSync(join(tmpdir(), "dispatch-board-"));
   const boardId = "11111111-2222-4333-8444-555555555555";
@@ -1295,7 +1313,7 @@ test("适配层：depth>0 时有黑板 env 才注册黑板工具", async () => {
   );
   assert.deepEqual(
     [...tools.keys()].sort(),
-    ["blackboard_read", "blackboard_write", "child_report"],
+    ["blackboard_read", "blackboard_write", "child_progress", "child_report"],
     "开了黑板 ⇒ 多两个黑板工具",
   );
 });
@@ -2529,7 +2547,7 @@ test("适配层：depth>0 时有 astEdit env 才注册 ast_edit（坏 env 不注
     { PI_DISPATCH_DEPTH: "1", PI_DISPATCH_AST_EDIT: '{"maxFiles":50,"maxCharsPerFile":4096}' },
     (t) => Promise.resolve(t),
   );
-  assert.deepEqual([...tools.keys()].sort(), ["ast_edit", "child_report"]);
+  assert.deepEqual([...tools.keys()].sort(), ["ast_edit", "child_progress", "child_report"]);
   const def = tools.get("ast_edit") as {
     description: string;
     parameters: { properties: Record<string, unknown> };
@@ -2551,7 +2569,11 @@ test("适配层：depth>0 时有 astEdit env 才注册 ast_edit（坏 env 不注
     { PI_DISPATCH_DEPTH: "1", PI_DISPATCH_AST_EDIT: "not-json" },
     (t) => Promise.resolve(t),
   );
-  assert.deepEqual([...broken.keys()], ["child_report"], "坏 env 不注册（fail-closed）");
+  assert.deepEqual(
+    [...broken.keys()],
+    ["child_report", "child_progress"],
+    "坏 env 不注册（fail-closed）",
+  );
 });
 
 test("适配层：dispatch_task schema 暴露 auditOnComplete（布尔、默认 false 语义）", async () => {

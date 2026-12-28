@@ -1,6 +1,8 @@
 // pi TUI 常驻面：在飞/排队状态给人看。模型面终态通知仍走 turn 边界的 sendMessage（src/index.ts deliver），不动这里。
 // 只在 ctx.mode === "tui" 时挂载；core 不 import 这里。
 
+import type { EntryRenderer } from "@earendil-works/pi-coding-agent";
+
 import type { TaskRecord } from "./core/record-types.ts";
 import type { TaskRegistry } from "./core/registry.ts";
 import { processStartMs } from "./core/storage/probe.ts";
@@ -8,6 +10,52 @@ import type { SteerOutcome, TaskStatus } from "./core/task-types.ts";
 
 export const TUI_WIDGET_KEY = "pi-dispatch";
 export const TUI_STATUS_KEY = "pi-dispatch";
+
+/** 父会话 JSONL 里的 customType：普通 custom 条目，只显示、不进模型上下文。 */
+export const PROGRESS_ENTRY_TYPE = "dispatch:progress";
+
+export interface ProgressCardData {
+  taskId: string;
+  title: string;
+  body: string;
+  at: number;
+}
+
+/** 紧凑进展卡的纯文本行（首行短标 + title，下面 body 全显，不做折叠状态记忆）。 */
+export function renderProgressLines(
+  data: ProgressCardData,
+  theme: { fg(color: "accent" | "muted", text: string): string },
+): string[] {
+  const header = theme.fg("accent", `[子代理 ${data.taskId.slice(0, 8)}] ${data.title}`);
+  const bodyLines = data.body
+    .split("\n")
+    .map((line) => (line === "" ? "  " : theme.fg("muted", `  ${line}`)));
+  return [header, ...bodyLines];
+}
+
+function progressCardDataOf(value: unknown): ProgressCardData | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const v = value as Record<string, unknown>;
+  if (
+    typeof v.taskId !== "string" ||
+    typeof v.title !== "string" ||
+    typeof v.body !== "string" ||
+    typeof v.at !== "number"
+  ) {
+    return undefined;
+  }
+  return { taskId: v.taskId, title: v.title, body: v.body, at: v.at };
+}
+
+/** 工厂层注册一次的 entry renderer：实时 entry_appended 与重开回放共用。 */
+export const renderProgressEntry: EntryRenderer = (entry, _options, theme) => {
+  const data = progressCardDataOf(entry.data);
+  if (!data) return undefined;
+  return {
+    render: () => renderProgressLines(data, theme),
+    invalidate() {},
+  };
+};
 
 /** 宿主 InteractiveMode.MAX_WIDGET_LINES = 10；超了宿主只给一行截断提示，行数预算自己守。 */
 const WIDGET_MAX_LINES = 10;
