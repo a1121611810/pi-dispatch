@@ -47,10 +47,10 @@ function rec(partial: Partial<TaskRecord> & { id: string; status: TaskStatus; ta
 
 /** 假 ui：记录调用序列（op 区分 widget/status——生产里两个槽同 key），可选全抛。 */
 function fakeUi(throwing = false) {
-  const calls: Array<{ op: string; key: string; value: string[] | string | undefined }> = [];
+  const calls: Array<{ op: string; key: string; value: unknown }> = [];
   const make =
     (op: string) =>
-    (key: string, value: string[] | string | undefined): void => {
+    (key: string, value: unknown): void => {
       if (throwing) throw new Error("ui gone");
       calls.push({ op, key, value });
     };
@@ -665,7 +665,7 @@ test("steer：别 pid/缺戳/restore 的在飞任务都不列出", async () => {
     calls.some((c) => c.startsWith("select")),
     false,
   );
-  assert.deepEqual(calls, ["notify:warning:没有在飞任务（排队中的先 dispatch_stop 再重派）"]);
+  assert.deepEqual(calls, ["notify:warning:没有正在运行的任务（排队中的先 dispatch_stop 再重派）"]);
 });
 
 test("steer：单任务 args 非空跳过 input，原文直达引擎", async () => {
@@ -741,4 +741,34 @@ test("steer：重复 label 仍按序号映射到第二项", async () => {
     }),
   );
   assert.deepEqual(seen, ["abcdef120002"]);
+});
+
+test("steer 文案：无运行目标与空输入提示写全含义，不沿用空转向/没发简写", async () => {
+  const notices: string[] = [];
+  let steerCalls = 0;
+  const ui = {
+    select: () => Promise.resolve(undefined),
+    input: () => Promise.resolve("   "),
+    notify: (message: string) => {
+      notices.push(message);
+    },
+  };
+  const steer = () => {
+    steerCalls += 1;
+    return Promise.resolve({ ok: false, error: "unexpected" } as never);
+  };
+  await runSteerCommand({ hasUI: true, args: "继续", owner: OWNER, records: [], ui, steer });
+  await runSteerCommand({
+    hasUI: true,
+    args: "   ",
+    owner: OWNER,
+    records: [rec({ id: "1111aaaa", status: "running", task: "任务" })],
+    ui,
+    steer,
+  });
+  assert.ok(
+    notices[0] === "没有正在运行的任务（排队中的先 dispatch_stop 再重派）" &&
+      notices[1] === "转向内容为空，未发送",
+  );
+  assert.equal(steerCalls, 0);
 });

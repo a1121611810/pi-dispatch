@@ -3,6 +3,7 @@
 // 只有形状住在 core：core 拿得到「孩子说了什么、动了什么、花了多少」，但不知道怎么从
 // 字节流里把它取出来——那是宿主形态（pi 的事件流），住在 src/host/pi-protocol.ts。
 
+import type { ChildProgress } from "./child-contract.ts";
 import type { ChildDelivery, ChildReport } from "./delivery-types.ts";
 import type { SteerEvidence } from "./steer.ts";
 import type { ChildUsage, TurnUsage } from "./usage-types.ts";
@@ -33,6 +34,11 @@ export interface ParsedChildStream {
   runError?: string;
   /** 运行中转向的投递证据（queue_update → user 回显 → assistant） */
   steerEvidence: SteerEvidence;
+}
+
+/** 造解析器时的可选回调：host 配对成功且跑通的进展调用（core 不碰线上字段）。 */
+export interface ChildParserOptions {
+  onProgress?: (progress: ChildProgress) => void;
 }
 
 /**

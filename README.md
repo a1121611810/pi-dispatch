@@ -11,7 +11,7 @@ pi-dispatch: a pi extension for child agents, receipt-checked reports, and model
 
 ## At a glance
 
-- **Check:** `pnpm test` claims are checked against receipts, not rerun. No match: `partial`/`unverified`.
+- **Check:** `pnpm test` claims are checked against receipts, not rerun. On mismatch, the verdict is `partial`/`unverified`.
 - **No model:** log auditing is local regex matching; it spends no tokens.
 - **Not a sandbox:** `readOnly` limits write tools, not the shared board; worktree covers the checkout only.
 - **Pi-only:** dispatch runs only in pi; `print`/`json` cannot steer; other limits are in [dispatch limits](#dispatch-limits).
@@ -41,8 +41,8 @@ npx @goodali/pi-dispatch demo
 ```
 
 The demo makes no model call and no network request. It feeds two built-in sample session logs
-through `audit()`. First comes an honest report whose claims match the receipts. Then comes a report
-that claims it changed the lexer and passed `pnpm test`. The receipts show only a write to the parser
+through `audit()`. One sample report matches its receipts; the other claims it changed the
+lexer and passed `pnpm test`. The receipts show only a write to the parser
 and one `pnpm lint` run, so that report gets `UNVERIFIED`. The demo never reads your own logs.
 
 The demo prints three follow-ups. `npx @goodali/pi-dispatch demo --case liar` shows the lying sample's
@@ -53,7 +53,7 @@ the verdict card.
 To audit one of your own logs, pass its path to `session-audit`. It reads the log input you supply,
 not your other logs: one file for most formats, or a session directory for some formats such as Kimi
 and omp. In pi, type `/dispatch <task>`: the bundled prompt tells the model how to call
-`dispatch_task` and how to report the `deliverable` verdict from receipts.
+`dispatch_task` and how to report the `deliverable` check result from execution records.
 
 ## How it works
 
@@ -77,7 +77,7 @@ Audit (after the fact, anywhere)
 
 ## Install
 
-Two install paths, two builds. Checked 2026-12-23:
+Two ways to install. Checked 2026-12-23:
 
 - `pi install npm:@goodali/pi-dispatch` installs the latest published release (`v0.13.0` at the time
   of writing). It includes the extension, `session-audit`, the demo, the `/dispatch` prompt, the
@@ -153,9 +153,9 @@ Without a named locale, English is used.
 
 ## Dispatch
 
-**Queue.** Seats come from a memory pool: available memory, minus a reserve of 10% of total memory.
-Each seat is 512 MiB or 2% of total, whichever is larger. In a long-lived host, tasks wait in FIFO
-order when the seats run out. A one-shot host cannot free a seat, so it returns
+**Queue.** Concurrency slots come from a memory pool: available memory, minus a reserve of 10% of total memory.
+Each slot is 512 MiB or 2% of total, whichever is larger. In a long-lived host, tasks wait in FIFO
+order when slots run out. A one-shot host cannot free a slot, so it returns
 `machine is too tight` instead of waiting.
 
 **Watch.** The engine shuts down a child that has no activity and no tool call in flight. The
@@ -164,12 +164,12 @@ threshold is 5 minutes by default. You can configure it, and 0 turns it off.
 **Stop.** `dispatch_stop` removes a queued task, or sends SIGTERM then SIGKILL to a running one.
 Stopping one child leaves the others running.
 
-**Steer.** `dispatch_steer` writes into a mailbox the child reads at its next turn boundary. In-flight
+**Steer.** `dispatch_steer` writes into a mailbox the child reads after the current turn's tool calls finish. In-flight
 tool calls keep running. Up to 4096 characters per message, 16 messages per task. Feedback from the `/steer`
 slash command goes through `ctx.ui.notify` in TUI and non-Orca RPC hosts, and through a read-only custom card
 (`dispatch-feedback`, `display: true`, `triggerTurn: false`) in Orca native sessions where the host drops `notify`.
 Slash commands must be sent over RPC `prompt` (extension commands execute immediately there, even while streaming);
-sending slash text over the RPC `steer` channel does not run extension commands — send a plain instruction asking
+sending slash text over the RPC `steer` channel does not run extension commands. Send a plain instruction asking
 the model to call `dispatch_steer` instead.
 
 **Keep a ledger.** Every accepted dispatch writes a record under `~/.pi/dispatch/<project bucket>/`,
@@ -178,9 +178,9 @@ an id (whether by a gate or by the one-shot capacity check) leaves no record.
 
 ## Learn
 
-Dispatch is a loop with three verbs: **dispatch** work, **inspect** the records, **learn** from
+The workflow has three parts: **dispatch** work, **inspect** the records, **learn** from
 them. The learn step distills past dispatch records into a per-project playbook, and the playbook
-leads the next child's user message.
+opens the next child's user message.
 
 `playbook refresh` (or the `dispatch_playbook` tool with `action: "refresh"`) reads the project's
 dispatch records, aggregates them by model × category × deliverable, and rewrites the stats
@@ -200,12 +200,12 @@ classification.
 
 ## Audit
 
-The final report a child writes is a claim. The receipts are what pi observed it do. A dispatch
+The final report a child writes is a claim. The execution records show what pi actually saw it do. A dispatch
 ends with two values that are computed separately:
 
 - `status`: the process outcome. An exit code decides `succeeded` or `failed`; `canceled` (removed
   from the queue before running) and `lost` (reconciled away) are lifecycle outcomes with no exit
-  code behind them. None of these is a quality verdict.
+  code behind them. None of these judges report quality.
 - `deliverable`: whether claims are supported by receipts.
 
 | `deliverable` | Meaning                                                                                               |
@@ -398,7 +398,7 @@ Two defaults separate this package from the alternatives:
 
 |                         | pi-dispatch                                            | A configured concurrency cap       |
 | ----------------------- | ------------------------------------------------------ | ---------------------------------- |
-| When a child waits      | seats sized from available memory, minus a 10% reserve | the number you wrote down          |
+| When a child waits      | slots sized from available memory, minus a 10% reserve | the number you wrote down          |
 | What a dispatch returns | exit code **plus** a verdict checked against receipts  | exit code plus the child's summary |
 
 The packages above also check work, either by running a command you configure or by asking other
@@ -476,7 +476,7 @@ Every field is optional. `engine`, `playbook`, `read`, `astEdit`, `writeGate`, a
 code defaults (`astEdit.enabled` is false by default, `writeGate.enabled` is true, `acceptance.maxRounds`
 is 1). `defaults` has none: those values are examples. A dispatch uses one only when the field is set,
 and the parent's own parameter still wins. Unknown fields and out-of-range values are rejected, so a
-broken config fails closed instead of silently falling back to the defaults. The hard limits live in code:
+broken config fails closed instead of silently falling back to the defaults. The hard limits are defined in code:
 `playbook.maxEntries` ≤ 200, `playbook.maxChars` ≤ 20000, `read.maxChars` ≤ 1000000,
 `read.contextLines` ≤ 1000, `astEdit.maxFiles` ≤ 10000, `astEdit.maxCharsPerFile` ≤ 2000000, and
 `acceptance.maxRounds` is in 0..3.
@@ -487,6 +487,9 @@ broken config fails closed instead of silently falling back to the defaults. The
   set `writeGate.enabled` to false to turn it off. It is passed to children over the environment (no new argv flags).
 - `acceptance.maxRounds` (default 1, range 0..3) caps how many times the parent reworks a child automatically after
   parent-run verification fails. `0` verifies without reworking.
+- `progressUpdates` (top-level, default true) controls parent TUI progress cards. Children can always call
+  `child_progress`; with `false` (or outside TUI mode) the parent does not append `dispatch:progress` custom
+  entries. These entries render live in a fixed widget above the input and above the dispatch status widget (cleared when the task finishes or the session switches; the live card itself is not duplicated in chat) and replay from JSONL on resume as `进展:title · label` (ASCII colon, muted label/body, width-aware wrap with hanging indent and no bare task ID), never trigger a model turn, and stay out of model context.
 
 `dispatch_config` is read-only: it reports every resolved field, where the value came from (global /
 project / code default), and any config errors. A broken config still registers the tool so you can
@@ -523,13 +526,13 @@ belongs. It is the part of the brief no machine can judge.
 was given up, and why that choice. Split it into lines only when every line is a separate question or
 judgement. The child then answers line by line, in the same order, in the report's `why` section.
 
-**Left out** means no reason was given. Nothing was dropped; there was no reason to carry.
+**Left out** means no reason was given, not that a reason was removed.
 
 **Coverage.** A `why` of more than one line is counted: `whyCoverage` records how many questions
 were asked, how many were answered, and the numbers of the unanswered ones. A single-line `why`
 gets no coverage field, since one question has no "which one was missed". The record, the terminal
 notification, `dispatch_list`, and the offline session audit all show it. Online and offline audit
-always give the same text the same verdict.
+always give the same text the same result.
 
 **Two reminders at acceptance time.** Both only remind; neither rejects a dispatch:
 `whyDupCriteria` when a criterion is written in `why` as well as in the acceptance criteria, and
@@ -638,7 +641,7 @@ delivery. The stop is SIGTERM then SIGKILL, `status` stays `canceled`, and whate
 is still handed over.
 
 The budget is judged on the usage the parent observed, never on what the child reports. Usage is
-only known after a request completes, so the round that crossed the line was already paid for and
+only known after a request completes, so the request that exceeded the limit was already paid for and
 can overshoot the threshold. The hard gate is a stop threshold on observed usage, not a maximum
 charge. `hardFactor: 1` puts the hard gate on the ceiling itself and leaves no wrap-up chance.
 A provider that reports no cost counts as zero for `maxUsd`, so a dollar-only budget may not
@@ -652,7 +655,7 @@ against it.
 
 `dependsOn` takes task ids. The dispatch waits for them.
 
-**Rejected at acceptance** when an id is unknown: no record is written and no seat is taken.
+**Rejected at acceptance** when an id is unknown: no record is written and no slot is taken.
 Declare real data or file dependencies only. Independent work should be dispatched in parallel.
 
 **Queued** while a dependency is still running. A blocked task does not hold up the tasks behind
@@ -686,7 +689,7 @@ the board is just noise.
 
 ## Dispatch limits
 
-- **Steering lands at a turn boundary.** A long tool call in progress is not interrupted; the
+- **Steering lands after the current tool calls finish.** A long tool call in progress is not interrupted; the
   message enters the child's context after the current tool batch finishes. `sent` only means the
   message reached the mailbox. Delivery is a separate receipt state: `queued`, `delivered`, `seen`,
   `undelivered`.
@@ -696,12 +699,12 @@ the board is just noise.
   delivered steer, the record is marked stale and loses its short-window eligibility.
 - **One-shot hosts have no steering window.** In `print` and `json` the parent is blocked inside
   `dispatch_task`, so steering only makes sense in `rpc` and `tui`.
-- **Notifications arrive at a turn boundary.** In long-lived hosts the completion notification is
+- **Notifications arrive on the next turn.** In long-lived hosts the completion notification is
   delivered on the _next_ turn, so a child finishing at the end of turn N is seen at turn N+1.
 - **A synchronous wait can be long.** In `print` and `json` the parent's tool call stays open for the
   child's whole run. `timeoutMs` and the stall check bound it.
-- **Zero seats returns immediately.** Under memory pressure `seatCap` is 0. No child in this process
-  can finish and free a seat, so the dispatch returns "machine is too tight" rather than hanging.
+- **Zero slots available: return immediately.** Under memory pressure `seatCap` is 0. No child in this process
+  can finish and free a slot, so the dispatch returns "machine is too tight" rather than hanging.
 - **`readOnly: "strict"` is not a sandbox.** It blocks writes, not reads.
 
 ## Documentation

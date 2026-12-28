@@ -9,10 +9,12 @@
 
 import { BLACKBOARD_READ, BLACKBOARD_WRITE } from "../core/blackboard.ts";
 import {
+  CHILD_PROGRESS_TOOL_NAME,
   CHILD_REPORT_TOOL_NAME,
   CONTRACT_BLOCK,
   buildUserMessage,
   normalizeReport,
+  type ChildProgress,
 } from "../core/child-contract.ts";
 import type { ParsedChildStream, StreamParser } from "../core/child-stream-types.ts";
 import type { ChildReport } from "../core/delivery-types.ts";
@@ -24,6 +26,7 @@ import {
 } from "../core/evidence/receipts.ts";
 import { attributableRedirectTargets } from "../core/match.ts";
 import { effectiveModel, nonEmpty } from "../core/model.ts";
+import { PROGRESS_BODY_MAX_CHARS, PROGRESS_TITLE_MAX_CHARS } from "../core/progress.ts";
 import { steerSeqFromText, textOfContent, type SteerEvidence } from "../core/steer.ts";
 import type { DoneWhenCheck, Isolation } from "../core/task-types.ts";
 import { isToolReceiptTool, toolCallArgsOf } from "../core/tool-calls.ts";
@@ -79,6 +82,16 @@ export const CHILD_REPORT_SCHEMA = {
     },
   },
   required: ["summary", "why", "assessment"],
+} as const;
+
+/** 进展工具的入参形状（注册在卡 2 的 index.ts 接线，schema 与长度上限共用一份常量）。 */
+export const CHILD_PROGRESS_SCHEMA = {
+  type: "object",
+  properties: {
+    title: { type: "string", minLength: 1, maxLength: PROGRESS_TITLE_MAX_CHARS },
+    body: { type: "string", minLength: 1, maxLength: PROGRESS_BODY_MAX_CHARS },
+  },
+  required: ["title", "body"],
 } as const;
 
 /**
@@ -216,6 +229,7 @@ function strictToolsArgv(options: BuildArgvOptions): string[] {
   const tools = [
     ...READ_ONLY_TOOLS,
     CHILD_REPORT_TOOL_NAME,
+    CHILD_PROGRESS_TOOL_NAME,
     "ast_edit",
     ...(options.allowScripts ? ["codemode"] : []),
     ...(options.blackboard ? [BLACKBOARD_READ, BLACKBOARD_WRITE] : []),
@@ -275,6 +289,8 @@ interface StreamAcc {
    * 与 pendingWrites 同一套「start 暂存、end 定去留」——失败的调用不产收据。
    */
   pendingTools: Map<string, { name: string; args?: Record<string, string> }>;
+  /** 已发起未收到 end 的 child_progress：toolCallId → 入参（与收据同一套「成了才算」）。 */
+  pendingProgress: Map<string, ChildProgress>;
 }
 
 /** 事件流里只关心这几种形状。 */
@@ -337,6 +353,7 @@ function emptyStreamAcc(limits: ReceiptLimits): StreamAcc {
     pendingSeen: [],
     pendingWrites: new Map(),
     pendingTools: new Map(),
+    pendingProgress: new Map(),
   };
 }
 
@@ -557,6 +574,38 @@ function takeToolEvent(event: StreamEvent, acc: StreamAcc): void {
       // 放行，而不是把它算成「谎报」——命令观测到了，只是没拿到结局。
       if (outcome.outcome === "unknown") acc.lostCommand = true;
     }
+  }
+}
+
+/**
+ * child_progress 的 start/end 配对：start 只认本工具 + 非空 toolCallId + 字符串入参才暂存；
+ * end 按 callId 取出即删，仅当 toolOutcomeOf 判出 ok 才回调（isError=true / unknown 都不报）。
+ */
+function takeProgressEvent(
+  event: StreamEvent,
+  acc: StreamAcc,
+  onProgress: ((progress: ChildProgress) => void) | undefined,
+): void {
+  if (!onProgress) return;
+  const callId =
+    typeof event.toolCallId === "string" && event.toolCallId !== "" ? event.toolCallId : undefined;
+  if (callId === undefined) return;
+  if (event.type === "tool_execution_start") {
+    if (event.toolName !== CHILD_PROGRESS_TOOL_NAME) return;
+    const args = event.args;
+    if (typeof args?.title !== "string" || typeof args?.body !== "string") return;
+    acc.pendingProgress.set(callId, {
+      title: args.title.slice(0, PROGRESS_TITLE_MAX_CHARS),
+      body: args.body.slice(0, PROGRESS_BODY_MAX_CHARS),
+    });
+    return;
+  }
+  if (event.type === "tool_execution_end") {
+    const pending = acc.pendingProgress.get(callId);
+    if (pending === undefined) return;
+    acc.pendingProgress.delete(callId);
+    if (toolOutcomeOf(event).outcome !== "ok") return;
+    onProgress(pending);
   }
 }
 
@@ -822,7 +871,10 @@ function finishAcc(acc: StreamAcc): ParsedChildStream {
 // 解析器的接口形状住在 core/child-stream-types.ts（core 要拿解析结果，不认识线上格式）；
 // 这里只给 pi 的那一份实现。
 
-export function createStreamParser(limits: ReceiptLimits = ONLINE_LIMITS): StreamParser {
+export function createStreamParser(
+  limits: ReceiptLimits = ONLINE_LIMITS,
+  onProgress?: (progress: ChildProgress) => void,
+): StreamParser {
   const acc = emptyStreamAcc(limits);
   let buffer = "";
   let lineNo = 0;
@@ -835,6 +887,7 @@ export function createStreamParser(limits: ReceiptLimits = ONLINE_LIMITS): Strea
       return;
     }
     consumeEvent(event, acc, lineNo);
+    takeProgressEvent(event, acc, onProgress);
   };
   const drain = (final: boolean): void => {
     let index = buffer.indexOf("\n");

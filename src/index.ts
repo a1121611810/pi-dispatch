@@ -27,7 +27,7 @@ import {
 } from "./core/acceptance.ts";
 import { BLACKBOARD_READ, BLACKBOARD_WRITE, BlackboardStore } from "./core/blackboard.ts";
 import { cacheWarmingDecision } from "./core/cache-warming.ts";
-import { CHILD_REPORT_TOOL_NAME } from "./core/child-contract.ts";
+import { CHILD_PROGRESS_TOOL_NAME, CHILD_REPORT_TOOL_NAME } from "./core/child-contract.ts";
 import {
   CONFIG_DEFAULTS,
   describeConfig,
@@ -64,7 +64,11 @@ import {
   type TurnDispatchFact,
 } from "./dispatch-guidance.ts";
 import { piChildHost } from "./host/pi-host.ts";
-import { CHILD_REPORT_SCHEMA, parseChildStream } from "./host/pi-protocol.ts";
+import {
+  CHILD_PROGRESS_SCHEMA,
+  CHILD_REPORT_SCHEMA,
+  parseChildStream,
+} from "./host/pi-protocol.ts";
 import { DEFAULT_CAP, parsePlaybook } from "./playbook/format.ts";
 import {
   defaultRootDir,
@@ -74,7 +78,16 @@ import {
   refreshPlaybook,
   resolvePlaybookCap,
 } from "./playbook/refresh.ts";
-import { attachTuiSurface, currentOwner, runSteerCommand } from "./tui.ts";
+import {
+  attachTuiSurface,
+  currentOwner,
+  markLiveOnlyProgress,
+  PROGRESS_ENTRY_TYPE,
+  type ProgressWidgetState,
+  progressTaskLabel,
+  renderProgressEntry,
+  runSteerCommand,
+} from "./tui.ts";
 import {
   DEFAULT_WRITE_GATE_ENABLED,
   WRITE_GATE_ENV,
@@ -374,6 +387,8 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
   // 更新面板按语言显示。只读 changelog 面；旧 pi 忽略 options ⇒ ctx 守卫让它原样返回。
   // 中文文件读不到时 transformer 内部静默降级留英文，不抛 ⇒ 照常注册。
   pi.registerMarkdownTransformer(changelogTransformer, { messageTypes: ["changelog"] });
+  // 进展卡片渲染器：工厂层注册一次（/new/resume 不重复），重开历史由它回放。
+  pi.registerEntryRenderer(PROGRESS_ENTRY_TYPE, renderProgressEntry);
 
   // 孩子侧关掉 cache 预热：注册在工厂层（跑一次、进程内长期有效）。
   // 父会话（depth 0）不注册 ⇒ 父会话的预热照旧（父会话长命，预热对它有价值）。
@@ -402,6 +417,7 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
     // 子代理进程（depth>0）：只装配回执工具（+开了黑板才有的黑板工具），不做宿主侧任何事
     if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
       registerChildReportTool(pi);
+      registerChildProgressTool(pi);
       registerBlackboardTools(pi);
       registerAstEditTool(pi);
       offSteerInbox?.();
@@ -456,6 +472,9 @@ function flushTurnReceipt(pi: ExtensionAPI, state: TurnAuditState, cwd: string):
   state.endFacts = [];
   state.dispatches = [];
 }
+
+/** 每次 startSession 递增：旧会话捕获的迟到进展回调据此判代次失效。 */
+let sessionGeneration = 0;
 
 /** 一个会话的装配：引擎 + 通知投递 + 退订句柄。 */
 export function startSession(
@@ -514,6 +533,34 @@ export function startSession(
   // 子代理进终态时父会话可能正空闲（没有 turn_end）：0ms 定时器合并同拍推送，主动唤醒投递；
   // turn_end 仍保留兜底。cleanup 置 closed 并取消定时器，旧引擎关停期的迟到通知不再唤醒。
   let closed = false;
+  const sessionEngine = engine;
+  const generation = ++sessionGeneration;
+  const progressWidgetState: ProgressWidgetState = {};
+  // 进展只在父 TUI 且 progressUpdates !== false 时处理：custom 落盘持久化（不唤醒模型），
+  // 实时上屏走输入框上方的固定 widget（标记 WeakSet 让本次 append 不进聊天；重开磁盘回放新引用照常进聊天）。
+  const offProgress =
+    ctx.mode === "tui" && engineConfig.progressUpdates !== false
+      ? engine.onProgress((progress) => {
+          if (closed || generation !== sessionGeneration || engine !== sessionEngine) return;
+          const task = engine.registry.get(progress.taskId)?.task;
+          const label = task !== undefined ? progressTaskLabel(task) : undefined;
+          const entryData = {
+            taskId: progress.taskId,
+            title: progress.title,
+            body: progress.body,
+            at: progress.at,
+            ...(label !== undefined ? { label } : {}),
+          };
+          markLiveOnlyProgress(entryData);
+          try {
+            pi.appendEntry(PROGRESS_ENTRY_TYPE, entryData);
+          } catch {
+            // best-effort：持久化落卡失败不影响固定区实时显示与派发
+          }
+          progressWidgetState.current = { taskId: progress.taskId, data: entryData };
+          progressWidgetState.refresh?.();
+        })
+      : undefined;
   let flushTimer: ReturnType<typeof setTimeout> | undefined;
   const scheduleFlush = (): void => {
     if (closed || flushTimer !== undefined) return;
@@ -540,7 +587,9 @@ export function startSession(
 
   // TUI 常驻面：在飞/排队给人看（模型面终态通知走 deliver 主动唤醒）
   const detachTui =
-    ctx.mode === "tui" ? attachTuiSurface({ registry: engine.registry, ui: ctx.ui }) : undefined;
+    ctx.mode === "tui"
+      ? attachTuiSurface({ registry: engine.registry, ui: ctx.ui, progress: progressWidgetState })
+      : undefined;
 
   // 一回合的审计态：end 事件不带 args，按 toolCallId 配 start.args；本回合派发读数另存一份。
   // 按 engine 存 WeakMap：registerTools 每次读 current() 拿当前会话的引擎，
@@ -584,6 +633,7 @@ export function startSession(
       offToolStart();
       offToolEnd();
       offShutdown();
+      offProgress?.();
       detachTui?.();
       turnStates.delete(engine);
       sessionAuditAuthByEngine.delete(engine);
@@ -841,7 +891,7 @@ export function deliverSteerFeedback(
 /** 人类在 TUI/RPC 里直接转向；只做交互，校验全交给 engine.steer / planSteer。 */
 export function registerSteerCommand(pi: ExtensionAPI, current: () => TaskEngine): void {
   pi.registerCommand("steer", {
-    description: "给在飞子代理插一句话（只承诺 sent）",
+    description: "给运行中的子代理补充指令（回执只确认到 sent）",
     handler: async (args, ctx) => {
       if (!ctx.hasUI) return;
       const uiNotify = ctx.ui.notify.bind(ctx.ui);
@@ -906,6 +956,7 @@ const CONFIG_CODE_DEFAULTS: Readonly<Record<string, unknown>> = {
   "astEdit.maxCharsPerFile": AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE,
   "writeGate.enabled": DEFAULT_WRITE_GATE_ENABLED,
   "acceptance.maxRounds": DEFAULT_ACCEPTANCE_MAX_ROUNDS,
+  progressUpdates: true,
 };
 
 /**
@@ -1333,6 +1384,22 @@ function registerChildReportTool(pi: ExtensionAPI): void {
         content: [{ type: "text", text: "child report received" }],
         structuredContent: args,
         details: { report: args },
+      }),
+  });
+}
+
+/** 孩子的进展工具：纯 ack（不写盘、无闭包状态）；进展由父方从子 JSONL 流配对收取。 */
+function registerChildProgressTool(pi: ExtensionAPI): void {
+  pi.registerTool({
+    name: CHILD_PROGRESS_TOOL_NAME,
+    label: "报进展",
+    description:
+      "在里程碑完成、遇到卡点或计划改变时用 1–2 句简述进展；不要为常规读文件或每条命令调用。进展不替代最终交付 child_report。",
+    parameters: CHILD_PROGRESS_SCHEMA as never,
+    execute: (_id, args) =>
+      Promise.resolve({
+        content: [{ type: "text", text: "progress received" }],
+        details: { progress: args },
       }),
   });
 }

@@ -69,6 +69,8 @@ export interface DispatchConfig {
   readonly acceptance?: {
     readonly maxRounds?: number;
   };
+  /** 父 TUI 进展卡片：默认开，false 时父方不写 dispatch:progress（孩子工具照常可用）。 */
+  readonly progressUpdates?: boolean;
 }
 
 export interface ResolvedConfig {
@@ -91,6 +93,7 @@ export interface ResolvedConfig {
   readonly astEditMaxCharsPerFile?: number;
   readonly writeGateEnabled?: boolean;
   readonly acceptanceMaxRounds?: number;
+  readonly progressUpdates?: boolean;
 }
 
 export type ConfigError = {
@@ -321,10 +324,24 @@ function validate(raw: Record<string, unknown>, path: ConfigPath): ConfigError[]
   validateObject(
     raw,
     "",
-    ["version", "engine", "defaults", "playbook", "read", "astEdit", "writeGate", "acceptance"],
+    [
+      "version",
+      "engine",
+      "defaults",
+      "playbook",
+      "read",
+      "astEdit",
+      "writeGate",
+      "acceptance",
+      "progressUpdates",
+    ],
     errors,
     path,
   );
+  if (raw.progressUpdates !== undefined) {
+    const error = checkBoolean(raw.progressUpdates, "progressUpdates", path);
+    if (error !== undefined) errors.push({ field: "progressUpdates", message: error });
+  }
   if (raw.version !== 1) {
     errors.push({
       field: "version",
@@ -509,6 +526,7 @@ export function mergeConfigs(
     globalConfig.acceptance !== undefined || projectConfig.acceptance !== undefined
       ? { ...globalConfig.acceptance, ...projectConfig.acceptance }
       : undefined;
+  const progressUpdates = projectConfig.progressUpdates ?? globalConfig.progressUpdates;
   return {
     version: 1,
     ...(engine !== undefined ? { engine } : {}),
@@ -518,6 +536,7 @@ export function mergeConfigs(
     ...(astEdit !== undefined ? { astEdit } : {}),
     ...(writeGate !== undefined ? { writeGate } : {}),
     ...(acceptance !== undefined ? { acceptance } : {}),
+    ...(progressUpdates !== undefined ? { progressUpdates } : {}),
   };
 }
 
@@ -567,6 +586,7 @@ export function resolveConfig(config: DispatchConfig | undefined): ResolvedConfi
     ...(config.acceptance?.maxRounds !== undefined
       ? { acceptanceMaxRounds: config.acceptance.maxRounds }
       : {}),
+    ...(config.progressUpdates !== undefined ? { progressUpdates: config.progressUpdates } : {}),
   };
 }
 

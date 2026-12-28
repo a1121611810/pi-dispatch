@@ -42,6 +42,6 @@ export function fakeChildHost(
       spec.cwd === undefined
         ? spawn(spec.argv, spec.env)
         : spawn(spec.argv, spec.env, { cwd: spec.cwd }),
-    parser: () => createStreamParser(),
+    parser: (opts) => createStreamParser(undefined, opts?.onProgress),
   };
 }

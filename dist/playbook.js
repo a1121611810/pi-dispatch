@@ -260,8 +260,16 @@ function validate(raw, path) {
 		"read",
 		"astEdit",
 		"writeGate",
-		"acceptance"
+		"acceptance",
+		"progressUpdates"
 	], errors, path);
+	if (raw.progressUpdates !== void 0) {
+		const error = checkBoolean(raw.progressUpdates, "progressUpdates", path);
+		if (error !== void 0) errors.push({
+			field: "progressUpdates",
+			message: error
+		});
+	}
 	if (raw.version !== 1) errors.push({
 		field: "version",
 		message: `invalid config version: ${String(raw.version)}; expected 1; file ${describePath(path)}`
@@ -407,6 +415,7 @@ function mergeConfigs(globalConfig, projectConfig) {
 		...globalConfig.acceptance,
 		...projectConfig.acceptance
 	} : void 0;
+	const progressUpdates = projectConfig.progressUpdates ?? globalConfig.progressUpdates;
 	return {
 		version: 1,
 		...engine !== void 0 ? { engine } : {},
@@ -415,7 +424,8 @@ function mergeConfigs(globalConfig, projectConfig) {
 		...read !== void 0 ? { read } : {},
 		...astEdit !== void 0 ? { astEdit } : {},
 		...writeGate !== void 0 ? { writeGate } : {},
-		...acceptance !== void 0 ? { acceptance } : {}
+		...acceptance !== void 0 ? { acceptance } : {},
+		...progressUpdates !== void 0 ? { progressUpdates } : {}
 	};
 }
 function resolveConfig(config) {
@@ -442,7 +452,8 @@ function resolveConfig(config) {
 		...config.astEdit?.maxFiles !== void 0 ? { astEditMaxFiles: config.astEdit.maxFiles } : {},
 		...config.astEdit?.maxCharsPerFile !== void 0 ? { astEditMaxCharsPerFile: config.astEdit.maxCharsPerFile } : {},
 		...config.writeGate?.enabled !== void 0 ? { writeGateEnabled: config.writeGate.enabled } : {},
-		...config.acceptance?.maxRounds !== void 0 ? { acceptanceMaxRounds: config.acceptance.maxRounds } : {}
+		...config.acceptance?.maxRounds !== void 0 ? { acceptanceMaxRounds: config.acceptance.maxRounds } : {},
+		...config.progressUpdates !== void 0 ? { progressUpdates: config.progressUpdates } : {}
 	};
 }
 function parseConfig(text, fileName) {

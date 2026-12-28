@@ -2123,6 +2123,8 @@ function escapeXmlText(text) {
 }
 /** 回执工具名——契约块与解析器共用，别写两处。 */
 const CHILD_REPORT_TOOL_NAME = "child_report";
+/** 进展工具名——孩子主动报里程碑/卡点用；v1 只进 strict 白名单，不改契约块。 */
+const CHILD_PROGRESS_TOOL_NAME = "child_progress";
 /**
 * 报告契约。刻意零 import——这里是契约的唯一持有者。
 * 报告是摘要，**交付物是正文**——不能把正文藏进 JSON 块。
@@ -2812,8 +2814,16 @@ function validate(raw, path) {
 		"read",
 		"astEdit",
 		"writeGate",
-		"acceptance"
+		"acceptance",
+		"progressUpdates"
 	], errors, path);
+	if (raw.progressUpdates !== void 0) {
+		const error = checkBoolean(raw.progressUpdates, "progressUpdates", path);
+		if (error !== void 0) errors.push({
+			field: "progressUpdates",
+			message: error
+		});
+	}
 	if (raw.version !== 1) errors.push({
 		field: "version",
 		message: `invalid config version: ${String(raw.version)}; expected 1; file ${describePath(path)}`
@@ -2959,6 +2969,7 @@ function mergeConfigs(globalConfig, projectConfig) {
 		...globalConfig.acceptance,
 		...projectConfig.acceptance
 	} : void 0;
+	const progressUpdates = projectConfig.progressUpdates ?? globalConfig.progressUpdates;
 	return {
 		version: 1,
 		...engine !== void 0 ? { engine } : {},
@@ -2967,7 +2978,8 @@ function mergeConfigs(globalConfig, projectConfig) {
 		...read !== void 0 ? { read } : {},
 		...astEdit !== void 0 ? { astEdit } : {},
 		...writeGate !== void 0 ? { writeGate } : {},
-		...acceptance !== void 0 ? { acceptance } : {}
+		...acceptance !== void 0 ? { acceptance } : {},
+		...progressUpdates !== void 0 ? { progressUpdates } : {}
 	};
 }
 function resolveConfig(config) {
@@ -2994,7 +3006,8 @@ function resolveConfig(config) {
 		...config.astEdit?.maxFiles !== void 0 ? { astEditMaxFiles: config.astEdit.maxFiles } : {},
 		...config.astEdit?.maxCharsPerFile !== void 0 ? { astEditMaxCharsPerFile: config.astEdit.maxCharsPerFile } : {},
 		...config.writeGate?.enabled !== void 0 ? { writeGateEnabled: config.writeGate.enabled } : {},
-		...config.acceptance?.maxRounds !== void 0 ? { acceptanceMaxRounds: config.acceptance.maxRounds } : {}
+		...config.acceptance?.maxRounds !== void 0 ? { acceptanceMaxRounds: config.acceptance.maxRounds } : {},
+		...config.progressUpdates !== void 0 ? { progressUpdates: config.progressUpdates } : {}
 	};
 }
 /** 配置对象的叶子（标量）路径。 */
@@ -3774,6 +3787,103 @@ function nonEmpty(value) {
 function effectiveModel(options) {
 	return nonEmpty(options.model) ?? nonEmpty(options.sessionModel);
 }
+/** 节流与配额默认值：同一 child 最小间隔 15s（首条立即放行），每孩 12 条，每会话 200 条。 */
+const PROGRESS_MIN_INTERVAL_MS = 15e3;
+const ANSI_RE = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|\u001b\[[0-?]*[ -/]*[@-~]|\u009b[0-?]*[ -/]*[@-~]|\u001b[ -/]*[@-~]/g;
+const CONTROL_RE = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g;
+/** 剥 ANSI 转义序列与 C0/C1/DEL 控制字符（保留 \n \t），去首尾空白后精确截断。 */
+function cleanProgressText(text, maxChars) {
+	return text.replaceAll(ANSI_RE, "").replaceAll(CONTROL_RE, "").trim().slice(0, maxChars);
+}
+/**
+* 每引擎（= 每会话）一个实例：跨孩子共享会话配额，按 taskId 分孩子记限频/去重/配额。
+* 只记「已放行」的上一条：被拒掉的重复/超速卡既不占配额，也不刷新限频时钟。
+*/
+var ProgressGate = class {
+	#minIntervalMs;
+	#maxPerChild;
+	#maxPerSession;
+	#now;
+	#children = /* @__PURE__ */ new Map();
+	#sessionCount = 0;
+	#dropped = {
+		session_quota: 0,
+		empty: 0,
+		child_quota: 0,
+		duplicate: 0,
+		rate_limited: 0
+	};
+	constructor(options = {}) {
+		this.#minIntervalMs = options.minIntervalMs === void 0 ? PROGRESS_MIN_INTERVAL_MS : options.minIntervalMs;
+		this.#maxPerChild = options.maxPerChild === void 0 ? 12 : options.maxPerChild;
+		this.#maxPerSession = options.maxPerSession === void 0 ? 200 : options.maxPerSession;
+		this.#now = options.now === void 0 ? Date.now : options.now;
+	}
+	/** 按丢弃原因累计的次数（快照副本）。 */
+	get dropped() {
+		return { ...this.#dropped };
+	}
+	/** 判定一张卡：会话配额 → 清洗/空卡 → 每孩配额 → 去重 → 限频 → 放行。 */
+	accept(taskId, card) {
+		const now = this.#now();
+		if (this.#sessionCount >= this.#maxPerSession) {
+			this.#dropped.session_quota += 1;
+			return {
+				ok: false,
+				reason: "session_quota"
+			};
+		}
+		const title = cleanProgressText(card.title, 80);
+		const body = cleanProgressText(card.body, 600);
+		if (title === "" || body === "") {
+			this.#dropped.empty += 1;
+			return {
+				ok: false,
+				reason: "empty"
+			};
+		}
+		const prev = this.#children.get(taskId);
+		const prevCount = prev === void 0 ? 0 : prev.count;
+		if (prevCount >= this.#maxPerChild) {
+			this.#dropped.child_quota += 1;
+			return {
+				ok: false,
+				reason: "child_quota"
+			};
+		}
+		const textKey = `${title}\n${body}`;
+		if (prev !== void 0 && prev.lastText === textKey) {
+			this.#dropped.duplicate += 1;
+			return {
+				ok: false,
+				reason: "duplicate"
+			};
+		}
+		if (prev !== void 0 && now - prev.lastAt < this.#minIntervalMs) {
+			this.#dropped.rate_limited += 1;
+			return {
+				ok: false,
+				reason: "rate_limited"
+			};
+		}
+		const count = prevCount + 1;
+		this.#children.set(taskId, {
+			lastAt: now,
+			count,
+			lastText: textKey
+		});
+		this.#sessionCount += 1;
+		return {
+			ok: true,
+			value: {
+				taskId,
+				title,
+				body,
+				at: now
+			}
+		};
+	}
+};
 // src/core/steer.ts
 /** 从逐条收据算通知/汇总用的计数。写盘 ≠ 孩子看到：只有 delivered/seen 才算送达。 */
 function tallySteers(records) {
@@ -5362,6 +5472,10 @@ var TaskEngine = class {
 	#astEdit;
 	/** 孩子侧写后语法校验门开关。 */
 	#writeGate;
+	/** 子代理进展节流器（每引擎一个 ⇒ 会话配额跨孩子共享）。 */
+	#progressGate;
+	/** 已订阅进展的监听者；回调抛错逐个吞掉，不影响解析与孩子。 */
+	#progressListeners = /* @__PURE__ */ new Set();
 	/** 父方验收返工最大轮数。 */
 	#acceptanceMaxRounds;
 	/** 父方验收的 verify 执行器。 */
@@ -5425,6 +5539,12 @@ var TaskEngine = class {
 		this.#sessionModel = deps.sessionModel;
 		this.#childHasExtension = deps.childHasExtension === true;
 		this.#now = cfg.now;
+		this.#progressGate = new ProgressGate({
+			minIntervalMs: deps.progressGate?.minIntervalMs,
+			maxPerChild: deps.progressGate?.maxPerChild,
+			maxPerSession: deps.progressGate?.maxPerSession,
+			now: this.#now
+		});
 		this.#poolOptions = deps.poolOptions ?? DEFAULT_POOL_OPTIONS;
 		this.#git = deps.git ?? execFileGit;
 		this.#repoRoot = deps.repoRoot;
@@ -5474,6 +5594,13 @@ var TaskEngine = class {
 		};
 		this.#wakeTimer = setTimeout(tick, WAKE_INTERVAL_MS);
 		this.#wakeTimer.unref();
+	}
+	/** 订阅经节流放行的子代理进展（带 taskId/at）。返回退订函数（退订幂等）。 */
+	onProgress(listener) {
+		this.#progressListeners.add(listener);
+		return () => {
+			this.#progressListeners.delete(listener);
+		};
 	}
 	/** 已交给 #runToTerminal、子进程还没起来的任务。它们也算占座，否则会超发。 */
 	#claimed = /* @__PURE__ */ new Set();
@@ -6133,7 +6260,17 @@ var TaskEngine = class {
 			this.stop(taskId, `timeout after ${timeoutMs}ms`).catch(() => {});
 		}, timeoutMs) : void 0;
 		timer?.unref();
-		const parser = this.#host.parser();
+		let exited = false;
+		let settled = false;
+		const parser = this.#host.parser({ onProgress: (progress) => {
+			if (settled || this.#teardown) return;
+			if (this.#registry.get(taskId)?.status !== "running") return;
+			const decision = this.#progressGate.accept(taskId, progress);
+			if (!decision.ok) return;
+			for (const listener of this.#progressListeners) try {
+				listener(decision.value);
+			} catch {}
+		} });
 		const activity = new ChildActivityTracker(this.#now, () => parser.openTools());
 		const stallMs = this.#stallMs > 0 ? this.#stallMs : void 0;
 		const stallGuard = stallMs ? setInterval(() => {
@@ -6144,6 +6281,7 @@ var TaskEngine = class {
 		let outputTruncated = false;
 		let lastTurns = -1;
 		child.onOutput((chunk) => {
+			if (exited || settled) return;
 			activity.push(chunk);
 			parser.push(chunk);
 			text += chunk;
@@ -6160,6 +6298,7 @@ var TaskEngine = class {
 		let stderrTail = "";
 		const exitCode = await new Promise((resolveExit) => {
 			child.onExit((code, stderr) => {
+				exited = true;
 				stderrTail = stderr;
 				resolveExit(code);
 			});
@@ -6169,6 +6308,7 @@ var TaskEngine = class {
 		if (budgetTimer) clearTimeout(budgetTimer);
 		this.#budgetTimers.delete(taskId);
 		const parsed = parser.finish();
+		settled = true;
 		const finalUsage = parsed.observedUsageTotal;
 		if (stallGuard) clearInterval(stallGuard);
 		this.#steerClosed.add(taskId);
@@ -7102,6 +7242,23 @@ const CHILD_REPORT_SCHEMA = {
 		"assessment"
 	]
 };
+/** 进展工具的入参形状（注册在卡 2 的 index.ts 接线，schema 与长度上限共用一份常量）。 */
+const CHILD_PROGRESS_SCHEMA = {
+	type: "object",
+	properties: {
+		title: {
+			type: "string",
+			minLength: 1,
+			maxLength: 80
+		},
+		body: {
+			type: "string",
+			minLength: 1,
+			maxLength: 600
+		}
+	},
+	required: ["title", "body"]
+};
 /**
 * 隔离契约：孩子在一个独立工作区（git worktree）里干活。
 * 分支名由引擎掌握、孩子看不到 ⇒ 只说「独立工作区」，不写具体分支名
@@ -7208,6 +7365,7 @@ function strictToolsArgv(options) {
 	return ["--tools", [
 		...READ_ONLY_TOOLS,
 		CHILD_REPORT_TOOL_NAME,
+		CHILD_PROGRESS_TOOL_NAME,
 		"ast_edit",
 		...options.allowScripts ? ["codemode"] : [],
 		...options.blackboard ? [BLACKBOARD_READ, BLACKBOARD_WRITE] : []
@@ -7236,7 +7394,8 @@ function emptyStreamAcc(limits) {
 		seenSteers: [],
 		pendingSeen: [],
 		pendingWrites: /* @__PURE__ */ new Map(),
-		pendingTools: /* @__PURE__ */ new Map()
+		pendingTools: /* @__PURE__ */ new Map(),
+		pendingProgress: /* @__PURE__ */ new Map()
 	};
 }
 function evidenceOf(acc) {
@@ -7396,6 +7555,32 @@ function takeToolEvent(event, acc) {
 			}
 			if (outcome.outcome === "unknown") acc.lostCommand = true;
 		}
+	}
+}
+/**
+* child_progress 的 start/end 配对：start 只认本工具 + 非空 toolCallId + 字符串入参才暂存；
+* end 按 callId 取出即删，仅当 toolOutcomeOf 判出 ok 才回调（isError=true / unknown 都不报）。
+*/
+function takeProgressEvent(event, acc, onProgress) {
+	if (!onProgress) return;
+	const callId = typeof event.toolCallId === "string" && event.toolCallId !== "" ? event.toolCallId : void 0;
+	if (callId === void 0) return;
+	if (event.type === "tool_execution_start") {
+		if (event.toolName !== "child_progress") return;
+		const args = event.args;
+		if (typeof args?.title !== "string" || typeof args?.body !== "string") return;
+		acc.pendingProgress.set(callId, {
+			title: args.title.slice(0, 80),
+			body: args.body.slice(0, 600)
+		});
+		return;
+	}
+	if (event.type === "tool_execution_end") {
+		const pending = acc.pendingProgress.get(callId);
+		if (pending === void 0) return;
+		acc.pendingProgress.delete(callId);
+		if (toolOutcomeOf(event).outcome !== "ok") return;
+		onProgress(pending);
 	}
 }
 /** 用量：自报的 cacheRead/cacheWrite/cost 缺省就不出键。逐字段 finite——NaN 会污染账。 */
@@ -7609,7 +7794,7 @@ function finishAcc(acc) {
 		steerEvidence: evidenceOf(acc)
 	};
 }
-function createStreamParser(limits = ONLINE_LIMITS) {
+function createStreamParser(limits = ONLINE_LIMITS, onProgress) {
 	const acc = emptyStreamAcc(limits);
 	let buffer = "";
 	let lineNo = 0;
@@ -7621,6 +7806,7 @@ function createStreamParser(limits = ONLINE_LIMITS) {
 			return;
 		}
 		consumeEvent(event, acc, lineNo);
+		takeProgressEvent(event, acc, onProgress);
 	};
 	const drain = (final) => {
 		let index = buffer.indexOf("\n");
@@ -7716,7 +7902,7 @@ function piChildHost(options = {}) {
 			childExtensionPath: options.childExtensionPath
 		}),
 		launch: (spec) => spawnChild(spec.argv, spec.env, spec.cwd === void 0 ? void 0 : { cwd: spec.cwd }),
-		parser: () => createStreamParser()
+		parser: (opts) => createStreamParser(void 0, opts?.onProgress)
 	};
 }
 // src/playbook/format.ts
@@ -8053,6 +8239,137 @@ function prunePlaybook(recordsDir, playbookPath, cap = {}) {
 // src/tui.ts
 const TUI_WIDGET_KEY = "pi-dispatch";
 const TUI_STATUS_KEY = "pi-dispatch";
+/** 父会话 JSONL 里的 customType：普通 custom 条目，只显示、不进模型上下文。 */
+const PROGRESS_ENTRY_TYPE = "dispatch:progress";
+const PROGRESS_WIDGET_KEY = "pi-dispatch-progress";
+const PROGRESS_PREFIX = "进展:";
+const ANSI_SGR_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, "g");
+const WIDE_CHAR_RE = /[\u1100-\u115f\u2329\u232a\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1faff}\u{20000}-\u{3fffd}]/u;
+/** 去掉 ANSI 后的真实终端显示列宽（中文 2 列、英文 1 列）。 */
+function progressDisplayColumns(text) {
+	let columns = 0;
+	for (const ch of text.replaceAll(ANSI_SGR_RE, "")) columns += WIDE_CHAR_RE.test(ch) ? 2 : 1;
+	return columns;
+}
+/** 从既有 task 原文提炼短标（优先冒号/括号前的短主题，如「登录联调：…」→「登录联调」），不拿任务 ID 冒充。 */
+function progressTaskLabel(task) {
+	const firstLine = task.split("\n").map((line) => line.trim()).find((line) => line !== "");
+	if (firstLine === void 0) return void 0;
+	const head = (firstLine.split(/[：:—（(]/, 1)[0] ?? "").trim();
+	const source = (head.length >= 2 ? head : firstLine).replaceAll(/\s+/g, " ").trim();
+	const chars = Array.from(source).slice(0, 14).join("").trim();
+	return chars.length > 0 ? chars : void 0;
+}
+/** 从队首取一行（不超过 cap 列，且至少取 1 个字符；cap ≥ 2 时含宽字符也不超 cap）。 */
+function takeRow(chars, cap) {
+	let width = 0;
+	let taken = 0;
+	for (const item of chars) {
+		const w = WIDE_CHAR_RE.test(item.ch) ? 2 : 1;
+		if (taken > 0 && width + w > cap) break;
+		width += w;
+		taken += 1;
+		if (width >= cap) break;
+	}
+	return [chars.slice(0, taken), chars.slice(taken)];
+}
+/** 按显示列宽折行：capacity ≥ 2 时任何一行都不超 capacity。 */
+function wrapChars(chars, capacity) {
+	if (chars.length === 0) return [[]];
+	const lines = [];
+	let rest = chars;
+	while (rest.length > 0) {
+		const [row, next] = takeRow(rest, capacity);
+		lines.push(row);
+		rest = next;
+	}
+	return lines;
+}
+function renderStyledChars(chars, theme) {
+	let out = "";
+	let index = 0;
+	while (index < chars.length) {
+		const muted = chars[index].muted;
+		let end = index + 1;
+		while (end < chars.length && chars[end].muted === muted) end += 1;
+		const run = chars.slice(index, end).map((c) => c.ch).join("");
+		out += muted ? theme.fg("muted", run) : theme.fg("text", run);
+		index = end;
+	}
+	return out;
+}
+/**
+* 进展卡文案：首行精确以 ASCII 冒号的 `进展:` 开头（`进展:title · label`），title 正文色，label 与正文 muted。
+* 正文全显不硬截、按真实显示列宽折行且续行悬挂缩进 2 列。纯函数，便于测宽屏/窄屏/超窄屏。
+*/
+function renderProgressLines(data, theme, width = 120) {
+	const maxWidth = Math.max(8, Math.floor(width) || 120);
+	const label = data.label?.trim();
+	const suffix = label ? ` · ${label}` : "";
+	const headerChars = [...Array.from(data.title, (ch) => ({
+		ch,
+		muted: false
+	})), ...Array.from(suffix, (ch) => ({
+		ch,
+		muted: true
+	}))];
+	const prefixWidth = progressDisplayColumns(PROGRESS_PREFIX);
+	const prefix = theme.fg("text", PROGRESS_PREFIX);
+	const continuationPrefix = " ".repeat(prefixWidth);
+	const headerLines = wrapChars(headerChars, maxWidth - prefixWidth).map((row, index) => (index === 0 ? prefix : continuationPrefix) + renderStyledChars(row, theme));
+	const bodyLines = [];
+	for (const paragraph of data.body.replaceAll("	", "  ").split("\n")) {
+		let rest = Array.from(paragraph, (ch) => ({
+			ch,
+			muted: true
+		}));
+		let first = true;
+		while (rest.length > 0) {
+			const indent = first ? "" : "  ";
+			const [row, next] = takeRow(rest, first ? maxWidth : maxWidth - 2);
+			bodyLines.push(indent + theme.fg("muted", row.map((c) => c.ch).join("")));
+			rest = next;
+			first = false;
+		}
+	}
+	return [...headerLines, ...bodyLines];
+}
+function progressCardDataOf(value) {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return void 0;
+	const v = value;
+	if (typeof v.taskId !== "string" || typeof v.title !== "string" || typeof v.body !== "string" || typeof v.at !== "number") return;
+	const label = typeof v.label === "string" && v.label.trim() !== "" ? v.label : void 0;
+	return {
+		taskId: v.taskId,
+		title: v.title,
+		body: v.body,
+		at: v.at,
+		...label ? { label } : {}
+	};
+}
+/**
+* 本次进程刚 appendEntry 的实时 data 引用集合：实时只进固定 widget、不进聊天；
+* 重开/resume 从磁盘 JSON.parse 出来的是新对象引用 ⇒ WeakSet 不命中 ⇒ 历史卡照常回放。
+* 用 WeakSet 而非时间戳集合，避免同进程 /resume 旧会话时把历史回放也误抑制。
+*/
+const liveOnlyProgressData = /* @__PURE__ */ new WeakSet();
+function markLiveOnlyProgress(data) {
+	liveOnlyProgressData.add(data);
+}
+/**
+* 工厂层注册一次的 entry renderer：实时 entry_appended 被 WeakSet 拦在聊天之外，重开回放共用本渲染器。
+* 用零内边距自绘组件而非 pi-tui Text：Text 默认 paddingX=1/paddingY=1 在窄屏吃掉两列，
+* 且包未顶层链接；这里每次 render(width) 都按宿主给的当前宽度实时折行，不加背景高亮。
+*/
+const renderProgressEntry = (entry, _options, theme) => {
+	if (entry.data !== null && typeof entry.data === "object" && liveOnlyProgressData.has(entry.data)) return;
+	const data = progressCardDataOf(entry.data);
+	if (!data) return void 0;
+	return {
+		render: (width) => renderProgressLines(data, theme, width),
+		invalidate() {}
+	};
+};
 /** 任务行里描述的上限：CJK 全宽会折行，给终端窄窗口留余量。 */
 const SNIPPET_MAX_CHARS = 36;
 /**
@@ -8148,17 +8465,17 @@ async function runSteerCommand(deps) {
 	if (!deps.hasUI) return;
 	const targets = runningSteerTargets(deps.records, deps.owner);
 	if (targets.length === 0) {
-		deps.ui.notify("没有在飞任务（排队中的先 dispatch_stop 再重派）", "warning");
+		deps.ui.notify("没有正在运行的任务（排队中的先 dispatch_stop 再重派）", "warning");
 		return;
 	}
 	let target = targets[0];
 	if (targets.length > 1) {
 		const options = renderSteerOptions(targets);
-		const choice = await deps.ui.select("转向哪个在飞任务？", options);
+		const choice = await deps.ui.select("转向哪个正在运行的任务？", options);
 		if (choice === void 0) return;
 		const index = options.indexOf(choice);
 		if (index < 0) {
-			deps.ui.notify("选择器返回了未知选项，没发", "error");
+			deps.ui.notify("选择器返回了未知选项，未发送", "error");
 			return;
 		}
 		target = targets[index];
@@ -8170,7 +8487,7 @@ async function runSteerCommand(deps) {
 		text = answer.trim();
 	}
 	if (text === "") {
-		deps.ui.notify("空转向，没发", "warning");
+		deps.ui.notify("转向内容为空，未发送", "warning");
 		return;
 	}
 	try {
@@ -8183,23 +8500,55 @@ async function runSteerCommand(deps) {
 		deps.ui.notify(`转向失败：${error instanceof Error ? error.message : String(error)}`, "error");
 	}
 }
+function isInFlight(records, taskId) {
+	return records.some((record) => record.id === taskId && (record.status === "running" || record.status === "stopping"));
+}
 /**
 * 订阅 registry 驱动 widget + footer；返回清面句柄（会话重配/关机时调）。
+* 进展固定区放在 placement=aboveEditor（输入框上方），且每次先 set progress widget 再 set
+* `pi-dispatch` 状态 widget——pi 公开 setExtensionWidget 对同 key 先删后插（Map 尾插），所以
+* 先 progress 后 status 让 Map 顺序恒为 [progress, 状态]，即进展在状态区上方，两键独立互不合并。
 * UI 调用 best-effort：宿主面挂了不拖垮派发。
 */
 function attachTuiSurface(opts) {
 	const owner = opts.owner ?? currentOwner();
+	let progressShown = false;
 	const update = () => {
 		try {
 			const records = opts.registry.list();
+			let card;
+			const current = opts.progress?.current;
+			if (current !== void 0) {
+				if (isInFlight(records, current.taskId)) card = current.data;
+				else opts.progress.current = void 0;
+			}
+			if (card !== void 0) {
+				opts.ui.setWidget(PROGRESS_WIDGET_KEY, (_tui, theme) => ({
+					render: (width) => renderProgressLines(card, theme, width),
+					invalidate() {}
+				}), { placement: "aboveEditor" });
+				progressShown = true;
+			} else if (progressShown) {
+				opts.ui.setWidget(PROGRESS_WIDGET_KEY, void 0, { placement: "aboveEditor" });
+				progressShown = false;
+			}
 			opts.ui.setWidget(TUI_WIDGET_KEY, renderWidgetLines(records, owner));
 			opts.ui.setStatus(TUI_STATUS_KEY, renderStatusText(records, owner));
 		} catch {}
 	};
+	if (opts.progress) opts.progress.refresh = update;
 	update();
 	opts.registry.subscribe(() => update());
 	return () => {
+		if (opts.progress) {
+			opts.progress.current = void 0;
+			opts.progress.refresh = void 0;
+		}
 		try {
+			if (progressShown) {
+				opts.ui.setWidget(PROGRESS_WIDGET_KEY, void 0, { placement: "aboveEditor" });
+				progressShown = false;
+			}
 			opts.ui.setWidget(TUI_WIDGET_KEY, void 0);
 			opts.ui.setStatus(TUI_STATUS_KEY, void 0);
 		} catch {}
@@ -8625,6 +8974,7 @@ function piDispatchEntry(pi) {
 	};
 	if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) registerSteerCommand(pi, current);
 	pi.registerMarkdownTransformer(changelogTransformer, { messageTypes: ["changelog"] });
+	pi.registerEntryRenderer(PROGRESS_ENTRY_TYPE, renderProgressEntry);
 	const depth = parseDepth(process.env.PI_DISPATCH_DEPTH);
 	try {
 		if (depth > 0) pi.on("cache_warming_decision", () => cacheWarmingDecision(depth));
@@ -8638,6 +8988,7 @@ function piDispatchEntry(pi) {
 		cleanup = void 0;
 		if (parseDepth(process.env.PI_DISPATCH_DEPTH) > 0) {
 			registerChildReportTool(pi);
+			registerChildProgressTool(pi);
 			registerBlackboardTools(pi);
 			registerAstEditTool(pi);
 			offSteerInbox?.();
@@ -8673,6 +9024,8 @@ function flushTurnReceipt(pi, state, cwd) {
 	state.endFacts = [];
 	state.dispatches = [];
 }
+/** 每次 startSession 递增：旧会话捕获的迟到进展回调据此判代次失效。 */
+let sessionGeneration = 0;
 /** 一个会话的装配：引擎 + 通知投递 + 退订句柄。 */
 function startSession(pi, ctx) {
 	const notifications = new NotificationCenter();
@@ -8716,6 +9069,30 @@ function startSession(pi, ctx) {
 		thinkingCatalog: () => thinkingCatalogOf(ctx)
 	});
 	let closed = false;
+	const sessionEngine = engine;
+	const generation = ++sessionGeneration;
+	const progressWidgetState = {};
+	const offProgress = ctx.mode === "tui" && engineConfig.progressUpdates !== false ? engine.onProgress((progress) => {
+		if (closed || generation !== sessionGeneration || engine !== sessionEngine) return;
+		const task = engine.registry.get(progress.taskId)?.task;
+		const label = task !== void 0 ? progressTaskLabel(task) : void 0;
+		const entryData = {
+			taskId: progress.taskId,
+			title: progress.title,
+			body: progress.body,
+			at: progress.at,
+			...label !== void 0 ? { label } : {}
+		};
+		markLiveOnlyProgress(entryData);
+		try {
+			pi.appendEntry(PROGRESS_ENTRY_TYPE, entryData);
+		} catch {}
+		progressWidgetState.current = {
+			taskId: progress.taskId,
+			data: entryData
+		};
+		progressWidgetState.refresh?.();
+	}) : void 0;
 	let flushTimer;
 	const scheduleFlush = () => {
 		if (closed || flushTimer !== void 0) return;
@@ -8740,7 +9117,8 @@ function startSession(pi, ctx) {
 	notifications.attach(engine.registry, scheduleFlush);
 	const detachTui = ctx.mode === "tui" ? attachTuiSurface({
 		registry: engine.registry,
-		ui: ctx.ui
+		ui: ctx.ui,
+		progress: progressWidgetState
 	}) : void 0;
 	const turnState = {
 		startArgs: /* @__PURE__ */ new Map(),
@@ -8781,6 +9159,7 @@ function startSession(pi, ctx) {
 			offToolStart();
 			offToolEnd();
 			offShutdown();
+			offProgress?.();
 			detachTui?.();
 			turnStates.delete(engine);
 			sessionAuditAuthByEngine.delete(engine);
@@ -8981,7 +9360,7 @@ function deliverSteerFeedback(pi, mode, env, uiNotify, message, level) {
 /** 人类在 TUI/RPC 里直接转向；只做交互，校验全交给 engine.steer / planSteer。 */
 function registerSteerCommand(pi, current) {
 	pi.registerCommand("steer", {
-		description: "给在飞子代理插一句话（只承诺 sent）",
+		description: "给运行中的子代理补充指令（回执只确认到 sent）",
 		handler: async (args, ctx) => {
 			if (!ctx.hasUI) return;
 			const uiNotify = ctx.ui.notify.bind(ctx.ui);
@@ -9027,7 +9406,8 @@ const CONFIG_CODE_DEFAULTS = {
 	"astEdit.maxFiles": AST_EDIT_DEFAULT_MAX_FILES,
 	"astEdit.maxCharsPerFile": AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE,
 	"writeGate.enabled": true,
-	"acceptance.maxRounds": 1
+	"acceptance.maxRounds": 1,
+	progressUpdates: true
 };
 /**
 * 读配置：全局 <存储根>/config.json + 项目桶 <存储根>/<桶>/config.json。
@@ -9412,6 +9792,22 @@ function registerChildReportTool(pi) {
 			}],
 			structuredContent: args,
 			details: { report: args }
+		})
+	});
+}
+/** 孩子的进展工具：纯 ack（不写盘、无闭包状态）；进展由父方从子 JSONL 流配对收取。 */
+function registerChildProgressTool(pi) {
+	pi.registerTool({
+		name: CHILD_PROGRESS_TOOL_NAME,
+		label: "报进展",
+		description: "在里程碑完成、遇到卡点或计划改变时用 1–2 句简述进展；不要为常规读文件或每条命令调用。进展不替代最终交付 child_report。",
+		parameters: CHILD_PROGRESS_SCHEMA,
+		execute: (_id, args) => Promise.resolve({
+			content: [{
+				type: "text",
+				text: "progress received"
+			}],
+			details: { progress: args }
 		})
 	});
 }

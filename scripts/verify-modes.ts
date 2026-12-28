@@ -11,6 +11,8 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { sessionEntryToContextMessages, type SessionEntry } from "@earendil-works/pi-coding-agent";
+
 import { TaskEngine } from "../src/core/engine.ts";
 import type { DispatchOutcome, DispatchResult, TaskRecord } from "../src/core/record-types.ts";
 import { TaskRegistry } from "../src/core/registry.ts";
@@ -1001,6 +1003,445 @@ async function caseTuiDispatch(): Promise<void> {
   });
 }
 
+/** 进展 TUI 腿驱动：持久会话实时上屏（保留 pyte 单元格原 ANSI 颜色与原始字节流）+ 不唤醒快照 + 重开回放。 */
+const TUI_PROGRESS_DRIVER = String.raw`import fcntl, glob, json, os, pty, select, struct, subprocess, sys, termios, time
+
+import pyte
+
+ext, cwd, session_dir, model, title, body, label, artifact_dir, cols_arg, rows_arg, prompt = sys.argv[1:12]
+COLS, ROWS = int(cols_arg), int(rows_arg)
+os.makedirs(artifact_dir, exist_ok=True)
+
+def spawn_pi(extra):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+    proc = subprocess.Popen(
+        ["pi", "--session-dir", session_dir] + extra + ["-ne", "-e", ext, "--model", model],
+        cwd=cwd, stdin=slave, stdout=slave, stderr=slave, close_fds=True,
+    )
+    os.close(slave)
+    return proc, master
+
+def assistant_count():
+    total = 0
+    for path in glob.glob(os.path.join(session_dir, "**", "*.jsonl"), recursive=True):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        row = json.loads(line)
+                    except Exception:
+                        continue
+                    if row.get("type") == "message" and row.get("message", {}).get("role") == "assistant":
+                        total += 1
+        except Exception:
+            pass
+    return total
+
+def progress_in_jsonl():
+    for path in glob.glob(os.path.join(session_dir, "**", "*.jsonl"), recursive=True):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        row = json.loads(line)
+                    except Exception:
+                        continue
+                    if row.get("type") == "custom" and row.get("customType") == "dispatch:progress":
+                        data = row.get("data", {})
+                        if data.get("title") == title and data.get("body") == body:
+                            return True
+        except Exception:
+            pass
+    return False
+
+def pump(master, stream, duration, raw):
+    end = time.time() + duration
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.2)
+        if r:
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                return
+            if not data:
+                return
+            raw.extend(data)
+            stream.feed(data.decode("utf-8", "ignore"))
+
+def dump_grid(screen, path):
+    grid = []
+    for y in range(ROWS):
+        row = []
+        for x in range(COLS):
+            c = screen.buffer[y][x]
+            row.append({"d": c.data, "fg": c.fg, "bg": c.bg, "bold": bool(c.bold), "rev": bool(c.reverse)})
+        grid.append(row)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"rows": ROWS, "cols": COLS, "grid": grid}, fh, ensure_ascii=False)
+
+def stop_pi(proc, master):
+    try:
+        os.write(master, b"\x03")
+    except Exception:
+        pass
+    time.sleep(0.4)
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        os.close(master)
+    except Exception:
+        pass
+
+proc, master = spawn_pi([])
+screen = pyte.Screen(COLS, ROWS)
+stream = pyte.Stream(screen)
+raw_live = bytearray()
+saw_widget = False
+saw_progress = False
+saw_progress_in_flight = False
+first_progress_elapsed = None
+assist_at_progress = None
+assist_at_progress_late = None
+assist_after_2s = None
+live_screen_path = os.path.join(artifact_dir, "progress-live-screen.txt")
+live_cells_path = os.path.join(artifact_dir, "live-cells.json")
+sent_prompt = sent_cr = False
+start = time.time()
+while time.time() - start < 150:
+    pump(master, stream, 0.5, raw_live)
+    elapsed = time.time() - start
+    if not sent_prompt and elapsed >= 3:
+        os.write(master, prompt.encode("utf-8"))
+        sent_prompt = True
+    if not sent_cr and elapsed >= 5.5:
+        os.write(master, b"\r")
+        sent_cr = True
+    text = "\n".join(screen.display)
+    if "派单" in text and "在飞" in text:
+        saw_widget = True
+    # prompt 里不含字面「进展:」，只有进展 widget 或历史回放卡 renderer 会画它
+    lines_now = text.split("\n")
+    count_now = text.count("进展:")
+    card_rows = [i for i, l in enumerate(lines_now) if l.lstrip().startswith("进展:")]
+    panel_rows = [i for i, l in enumerate(lines_now) if "派单｜在飞" in l]
+    if "进展:" in text and progress_in_jsonl():
+        if not saw_progress:
+            saw_progress = True
+            first_progress_elapsed = elapsed
+            progress_count = count_now
+            card_row = card_rows[0] if card_rows else -1
+            panel_row = panel_rows[0] if panel_rows else -1
+            card_above_status = bool(card_rows and panel_rows and card_row < panel_row)
+            with open(live_screen_path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            dump_grid(screen, live_cells_path)
+        if "派单" in text and "在飞" in text:
+            saw_progress_in_flight = True
+    if saw_progress and first_progress_elapsed is not None:
+        # 父方 dispatch 回合自身的收尾 assistant 消息常在进展后 0~2s 才 flush；
+        # 在 +4s / +6.5s（孩子仍在 sleep 20 中、父方早已空闲）对比，既避开自家回合 flush 又能抓“进展唤醒”。
+        if elapsed - first_progress_elapsed >= 4.0 and assist_at_progress_late is None:
+            assist_at_progress_late = assistant_count()
+        if elapsed - first_progress_elapsed >= 6.5 and assist_after_2s is None:
+            assist_after_2s = assistant_count()
+        # sleep 20 结束、任务进终态后固定区清除；实时卡未进聊天 ⇒ 整屏「进展:」计数归 0
+        if elapsed - first_progress_elapsed >= 10 and count_now == 0:
+            saw_fixed_cleared = True
+            after_clear_progress_count = count_now
+            with open(os.path.join(artifact_dir, "progress-cleared-screen.txt"), "w", encoding="utf-8") as fh:
+                fh.write(text)
+            break
+
+stop_pi(proc, master)
+with open(os.path.join(artifact_dir, "live-stream.ansi"), "wb") as fh:
+    fh.write(raw_live)
+
+files = sorted(
+    glob.glob(os.path.join(session_dir, "**", "*.jsonl"), recursive=True),
+    key=lambda p: os.path.getmtime(p),
+    reverse=True,
+)
+session_file = files[0] if files else ""
+
+resumed = False
+resume_progress_count = 0
+resume_screen_path = os.path.join(artifact_dir, "progress-resume-screen.txt")
+resume_cells_path = os.path.join(artifact_dir, "resume-cells.json")
+raw_resume = bytearray()
+if session_file:
+    proc2, master2 = spawn_pi(["--session", session_file])
+    screen2 = pyte.Screen(COLS, ROWS)
+    stream2 = pyte.Stream(screen2)
+    start2 = time.time()
+    while time.time() - start2 < 40:
+        pump(master2, stream2, 0.5, raw_resume)
+        text2 = "\n".join(screen2.display)
+        if "进展:" in text2:
+            resumed = True
+            resume_progress_count = text2.count("进展:")
+            with open(resume_screen_path, "w", encoding="utf-8") as fh:
+                fh.write(text2)
+            dump_grid(screen2, resume_cells_path)
+            break
+    stop_pi(proc2, master2)
+    with open(os.path.join(artifact_dir, "resume-stream.ansi"), "wb") as fh:
+        fh.write(raw_resume)
+
+print(json.dumps({
+    "cols": COLS,
+    "rows": ROWS,
+    "sawWidget": saw_widget,
+    "sawProgress": saw_progress,
+    "sawProgressInFlight": saw_progress_in_flight,
+    "assistAtProgress": assist_at_progress_late if assist_at_progress_late is not None else assist_at_progress,
+    "assistAfter2s": assist_after_2s,
+    "sessionFile": session_file,
+    "progressCount": progress_count,
+    "cardAboveStatusPanel": card_above_status,
+    "cardRow": card_row,
+    "panelRow": panel_row,
+    "sawFixedCleared": saw_fixed_cleared,
+    "afterClearProgressCount": after_clear_progress_count,
+    "resumeProgressCount": resume_progress_count,
+    "resumed": resumed,
+    "liveScreenPath": live_screen_path,
+    "resumeScreenPath": resume_screen_path,
+    "liveCellsPath": live_cells_path,
+    "resumeCellsPath": resume_cells_path,
+}))
+`;
+
+interface TuiProgressRunResult {
+  cols: number;
+  rows: number;
+  sawWidget: boolean;
+  sawProgress: boolean;
+  sawProgressInFlight: boolean;
+  assistAtProgress: number | null;
+  assistAfter2s: number | null;
+  sessionFile: string;
+  progressCount: number;
+  cardAboveStatusPanel: boolean;
+  cardRow: number;
+  panelRow: number;
+  sawFixedCleared: boolean;
+  afterClearProgressCount: number;
+  resumeProgressCount: number;
+  resumed: boolean;
+  liveScreenPath: string;
+  resumeScreenPath: string;
+  liveCellsPath: string;
+  resumeCellsPath: string;
+}
+
+const PROGRESS_TEST_TITLE = "接口联调通了";
+const PROGRESS_TEST_LABEL = "登录联调";
+const PROGRESS_TEST_BODY =
+  "账号密码与扫码登录均已通过验证，异常态自动重试、Token 刷新和登录态回调也已逐项确认正常。";
+
+function runTuiProgressDriver(
+  cwd: string,
+  sessionDir: string,
+  artifactDir: string,
+  cols: number,
+  rows: number,
+): Promise<TuiProgressRunResult> {
+  const prompt = `Use the dispatch_task tool once with taskDescription "登录联调：First call child_progress once with title "${PROGRESS_TEST_TITLE}" and body "${PROGRESS_TEST_BODY}" and wait for its result. Then run bash sleep 20 and reply DONE." and model "${TEST_MODEL}". Do not execute these steps yourself.`;
+  return new Promise((resolve) => {
+    const child = spawn(
+      "python3",
+      [
+        "-c",
+        TUI_PROGRESS_DRIVER,
+        EXT,
+        cwd,
+        sessionDir,
+        TEST_MODEL,
+        PROGRESS_TEST_TITLE,
+        PROGRESS_TEST_BODY,
+        PROGRESS_TEST_LABEL,
+        artifactDir,
+        String(cols),
+        String(rows),
+        prompt,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c) => (stdout += String(c)));
+    child.stderr.on("data", (c) => (stderr += String(c)));
+    const fallback = (note: string): TuiProgressRunResult => ({
+      cols,
+      rows,
+      sawWidget: false,
+      sawProgress: false,
+      sawProgressInFlight: false,
+      assistAtProgress: null,
+      assistAfter2s: null,
+      sessionFile: "",
+      progressCount: 0,
+      cardAboveStatusPanel: false,
+      cardRow: -1,
+      panelRow: -1,
+      sawFixedCleared: false,
+      afterClearProgressCount: -1,
+      resumeProgressCount: 0,
+      resumed: false,
+      liveScreenPath: join(artifactDir, "progress-live-screen.txt"),
+      resumeScreenPath: join(artifactDir, "progress-resume-screen.txt"),
+      liveCellsPath: `${join(artifactDir, "live-cells.json")} (${note})`,
+      resumeCellsPath: "",
+    });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      resolve(fallback(`driver 超时 ${stderr.slice(-300)}`));
+    }, 360_000);
+    child.on("close", () => {
+      clearTimeout(timer);
+      const line = stdout.trim().split("\n").at(-1) ?? "";
+      try {
+        resolve(JSON.parse(line) as TuiProgressRunResult);
+      } catch {
+        resolve(fallback(`${stdout.slice(-300)}${stderr.slice(-300)}`));
+      }
+    });
+  });
+}
+
+function readSessionRows(sessionFile: string): Array<Record<string, unknown>> {
+  if (!sessionFile || !existsSync(sessionFile)) return [];
+  return readFileSync(sessionFile, "utf8")
+    .split("\n")
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line) as Record<string, unknown>];
+      } catch {
+        return [];
+      }
+    });
+}
+
+/** TUI 进展真机腿：宽屏（120 列）与窄屏（36 列）各跑一次真实会话，校验实时/回放/落盘/不唤醒并留原色帧。 */
+async function caseTuiProgress(): Promise<void> {
+  await withTempProject(async (dir) => {
+    try {
+      execFileSync("python3", ["-c", "import pyte"], { stdio: "ignore" });
+    } catch {
+      report("tui-progress", "TUI 进展真机腿", true, "跳过：python3 缺 pyte", true);
+      return;
+    }
+    const rootArtifact =
+      process.env.PI_DISPATCH_PROGRESS_ARTIFACT_DIR ?? mkdtempSync(join(tmpdir(), "progress-tui-"));
+    mkdirSync(rootArtifact, { recursive: true });
+
+    const runs: Array<{ tag: string; cols: number; result: TuiProgressRunResult }> = [];
+    for (const spec of [
+      { tag: "wide", cols: 120, rows: 42 },
+      { tag: "narrow", cols: 36, rows: 40 },
+    ]) {
+      const artifactDir = join(rootArtifact, spec.tag);
+      const sessionDir = join(dir, `pi-sessions-${spec.tag}`);
+      mkdirSync(artifactDir, { recursive: true });
+      const result = await runTuiProgressDriver(dir, sessionDir, artifactDir, spec.cols, spec.rows);
+      writeFileSync(join(artifactDir, "summary.json"), JSON.stringify(result, null, 2));
+      runs.push({ tag: spec.tag, cols: spec.cols, result });
+    }
+
+    for (const { tag, cols, result } of runs) {
+      const mode = tag === "wide" ? "tui-progress" : "tui-progress-36col";
+      const artifactDir = join(rootArtifact, tag);
+      const screenHint = `证据目录 ${artifactDir}；尺寸 ${result.cols}x${result.rows}`;
+      report(
+        mode,
+        "在飞进展在输入框上方/派单状态区上方且首行进展:开头、同帧无重复",
+        result.sawProgress &&
+          result.sawProgressInFlight &&
+          result.sawWidget &&
+          result.cardAboveStatusPanel &&
+          result.progressCount === 1,
+        `${screenHint}；cardRow=${result.cardRow} panelRow=${result.panelRow} 进展Count=${result.progressCount}`,
+      );
+      report(
+        mode,
+        "任务完结后固定进展区及时清除且屏幕无实时卡残留",
+        result.sawFixedCleared && result.afterClearProgressCount === 0,
+        `sawFixedCleared=${result.sawFixedCleared} afterClearCount=${result.afterClearProgressCount}`,
+      );
+      const rows = readSessionRows(result.sessionFile);
+      const progressEntries = rows.filter(
+        (row) => row.type === "custom" && row.customType === "dispatch:progress",
+      );
+      const matching = progressEntries.filter((row) => {
+        const data = row.data as { title?: string; body?: string; label?: string } | undefined;
+        return (
+          data?.title === PROGRESS_TEST_TITLE &&
+          data.body === PROGRESS_TEST_BODY &&
+          data.label === PROGRESS_TEST_LABEL
+        );
+      });
+      const customMessageLeaks = rows.filter(
+        (row) => row.type === "custom_message" && row.customType === "dispatch:progress",
+      );
+      const contextLeaks = progressEntries.reduce(
+        (n, row) => n + sessionEntryToContextMessages(row as unknown as SessionEntry).length,
+        0,
+      );
+      report(
+        mode,
+        "落盘 custom 含可选 label、不进上下文",
+        matching.length >= 1 && customMessageLeaks.length === 0 && contextLeaks === 0,
+        `${screenHint}；matching=${matching.length} custom_message=${customMessageLeaks.length} context=${contextLeaks}`,
+      );
+      const noWake =
+        result.assistAtProgress !== null &&
+        result.assistAfter2s !== null &&
+        result.assistAtProgress >= 1 &&
+        result.assistAtProgress === result.assistAfter2s;
+      report(
+        mode,
+        "进展落盘前后 assistant 消息数不增（不唤醒）",
+        noWake,
+        `assistAt+4s=${result.assistAtProgress} assistAt+6.5s=${result.assistAfter2s}`,
+      );
+      if (tag === "wide") {
+        const assistantModels = rows
+          .filter((row) => row.type === "message")
+          .map((row) => row.message as { role?: string; provider?: string; model?: string })
+          .filter((m) => m?.role === "assistant");
+        const slash = TEST_MODEL.indexOf("/");
+        const expectedProvider = slash > 0 ? TEST_MODEL.slice(0, slash) : "";
+        const rawExpectedModel = slash > 0 ? TEST_MODEL.slice(slash + 1) : TEST_MODEL;
+        const expectedModel = rawExpectedModel.split(":")[0] ?? rawExpectedModel;
+        const allOnTestModel =
+          expectedProvider !== "" &&
+          assistantModels.length > 0 &&
+          assistantModels.every(
+            (m) => m.provider === expectedProvider && m.model === expectedModel,
+          );
+        const childOnTestModel = readRecords(dir).some(
+          (record) =>
+            record.model === TEST_MODEL || record.model === `${expectedProvider}/${expectedModel}`,
+        );
+        report(
+          mode,
+          "父子模型锁定 --model 指定模型（free 路由组）",
+          allOnTestModel && childOnTestModel,
+          `父 assistant=${assistantModels.map((m) => `${m.provider}/${m.model}`).join(",")}`,
+        );
+      }
+      report(mode, `${cols} 列下重开同一会话回放进展卡片`, result.resumed, screenHint);
+    }
+  });
+}
+
 async function main(): Promise<void> {
   // 从派发子代理里启动时，继承深度会把所有父 pi 误装成孩子，全部只留下“无记录”。
   const env = scrubbedEnv();
@@ -1020,6 +1461,18 @@ async function main(): Promise<void> {
   } catch {
     console.error("pi 不在 PATH 上");
     process.exit(2);
+  }
+
+  if (process.argv.includes("--tui-only")) {
+    await caseTuiDispatch();
+    await caseTuiProgress();
+    const failed = RESULTS.filter((r) => !r.ok);
+    const skipped = RESULTS.filter((r) => r.skipped);
+    console.log(
+      `\nTUI 腿汇总：${RESULTS.length - failed.length - skipped.length}/${RESULTS.length - skipped.length} 通过，${skipped.length} 跳过`,
+    );
+    if (failed.length > 0 || skipped.length > 0) process.exit(3);
+    return;
   }
 
   if (process.argv.includes("--tui-steer-only")) {

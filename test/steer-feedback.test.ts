@@ -110,7 +110,7 @@ test("registerSteerCommand：Orca 下空任务走卡片反馈", async () => {
         sends: [
           {
             customType: "dispatch-feedback",
-            content: "没有在飞任务（排队中的先 dispatch_stop 再重派）",
+            content: "没有正在运行的任务（排队中的先 dispatch_stop 再重派）",
             display: true,
             triggerTurn: false,
           },
