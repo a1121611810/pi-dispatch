@@ -30,11 +30,15 @@ import { piChildHost } from "../src/host/pi-host.ts";
 import { buildPiArgv, CHILD_PROGRESS_SCHEMA, createStreamParser } from "../src/host/pi-protocol.ts";
 import entry, { startSession } from "../src/index.ts";
 import {
+  attachTuiSurface,
   PROGRESS_ENTRY_TYPE,
+  PROGRESS_PREFIX,
+  PROGRESS_WIDGET_KEY,
   progressDisplayColumns,
   progressTaskLabel,
   renderProgressEntry,
   renderProgressLines,
+  TUI_WIDGET_KEY,
 } from "../src/tui.ts";
 import { fakeChildHost } from "./helpers/child-host.ts";
 
@@ -823,14 +827,25 @@ test("进展卡片接线：tui 实时写 dispatch:progress 且 sendMessage=0，�
         ]);
         assert.equal(fake.sent.length, 0, "进展落卡绝不走 sendMessage");
         const renderer = fake.renderers.get(PROGRESS_ENTRY_TYPE)!;
-        const component = renderer(
+        const theme = { fg: (_c: string, text: string) => text };
+        const liveComponent = renderer(
           {
             type: "custom",
             customType: PROGRESS_ENTRY_TYPE,
             data: fake.appended[0]!.data,
           } as never,
           { expanded: false } as never,
-          { fg: (_c: string, text: string) => text } as never,
+          theme as never,
+        );
+        assert.ok(liveComponent === undefined, "同一条实时进展已进固定区，不再同时渲染进聊天");
+        const component = renderer(
+          {
+            type: "custom",
+            customType: PROGRESS_ENTRY_TYPE,
+            data: structuredClone(fake.appended[0]!.data),
+          } as never,
+          { expanded: false } as never,
+          theme as never,
         ) as { render(width: number): string[] };
         const rendered = component.render(120).join("\n");
         assert.ok(rendered.includes("里程碑甲") && rendered.includes("协议验证正文已通过"));
@@ -839,7 +854,7 @@ test("进展卡片接线：tui 实时写 dispatch:progress 且 sendMessage=0，�
           { taskId: "t-1", title: "T", body: "B", at: 1 },
           { fg: (_c, text) => text },
         );
-        assert.deepEqual(plainLines, ["▏T", "B"]);
+        assert.deepEqual(plainLines, ["进展:T", "B"]);
         // appendEntry 抛错时静默吞掉，不影响派发
         const failing = makeProgressFakePi(true);
         const s2 = startSession(
@@ -958,7 +973,7 @@ const taggedTheme = {
   fg: (color: "accent" | "text" | "muted", text: string): string => `<${color}>${text}</${color}>`,
 };
 
-test("进展卡片新版式：▏title · label、accent 仅细线、title 正文色、label/正文 muted、不显示裸 ID，旧记录兼容", () => {
+test("进展卡片文案：首行字面进展:开头（ASCII冒号）、title 正文色、label/正文 muted、不显示裸 ID，旧记录兼容", () => {
   const calls: Array<{ color: string; text: string }> = [];
   const theme = {
     fg(color: "accent" | "text" | "muted", text: string): string {
@@ -977,10 +992,13 @@ test("进展卡片新版式：▏title · label、accent 仅细线、title 正�
     theme,
     120,
   );
-  assert.equal(stripTags(lines[0]!), "▏接口联调通了 · 登录联调");
-  assert.equal(lines[0], "<accent>▏</accent><text>接口联调通了</text><muted> · 登录联调</muted>");
+  assert.equal(stripTags(lines[0]!), "进展:接口联调通了 · 登录联调");
+  assert.equal(lines[0], "<text>进展:</text><text>接口联调通了</text><muted> · 登录联调</muted>");
   assert.equal(lines[1], "<muted>正文第一行</muted>");
-  assert.ok(calls.filter((c) => c.color === "accent").every((c) => c.text === "▏"));
+  assert.ok(
+    calls.every((c) => c.color !== "accent"),
+    "新文案不再画 accent 细线",
+  );
   assert.ok(!lines.join("\n").includes("task-xyz"), "卡片不裸露任务 ID");
   assert.equal(progressTaskLabel("登录联调：跑完整链路并汇报"), "登录联调");
   assert.equal(progressTaskLabel("支付回调重试"), "支付回调重试");
@@ -992,7 +1010,7 @@ test("进展卡片新版式：▏title · label、accent 仅细线、title 正�
     taggedTheme,
     120,
   );
-  assert.equal(stripTags(legacy[0]!), "▏旧卡片标题");
+  assert.equal(stripTags(legacy[0]!), "进展:旧卡片标题");
   assert.ok(!legacy.join("\n").includes("legacy-id"));
 });
 
@@ -1027,12 +1045,12 @@ test("进展卡片 label 接线：appendEntry 带 registry 提炼的可选 label
         assert.equal(data.taskId, "task-abcdef123", "任务身份仍保留在条目数据里，不凭空删掉");
         const renderer = fake.renderers.get(PROGRESS_ENTRY_TYPE)!;
         const component = renderer(
-          { type: "custom", customType: PROGRESS_ENTRY_TYPE, data } as never,
+          { type: "custom", customType: PROGRESS_ENTRY_TYPE, data: structuredClone(data) } as never,
           { expanded: false } as never,
           { fg: (_c: string, text: string) => text } as never,
         ) as { render(width: number): string[] };
         const text = component.render(80).join("\n");
-        assert.ok(text.includes("▏接口联调通了 · 登录联调"));
+        assert.ok(text.includes("进展:接口联调通了 · 登录联调"));
         assert.ok(!text.includes("task-abcdef123") && !text.includes("task-abc"));
       } finally {
         session.engine.registry.get = originalGet;
@@ -1065,18 +1083,24 @@ test("进展卡片折行：120/36/14/8 列均不溢出，长标题不越界、�
       theme,
       width,
     );
-    const rebuiltTitle = titleOnly.map((line) => stripTags(line).slice(1)).join("");
+    const rebuiltTitle = titleOnly
+      .map((line, i) =>
+        stripTags(line).slice(
+          i === 0 ? PROGRESS_PREFIX.length : progressDisplayColumns(PROGRESS_PREFIX),
+        ),
+      )
+      .join("");
     assert.equal(rebuiltTitle, longTitle, `标题在 ${width} 列折行后内容完整`);
   }
 
   // 短标题单行时专测正文悬挂缩进：首行不额外缩进，续行统一 2 列，拼回后与原段落完全相等
   for (const width of [36, 14, 8]) {
     const lines = renderProgressLines(
-      { taskId: "t-id-123456789", title: "T", label: "标", body, at: 1 },
+      { taskId: "t-id-123456789", title: "T", body, at: 1 },
       theme,
       width,
     );
-    assert.equal(stripTags(lines[0]!), "▏T · 标");
+    assert.equal(stripTags(lines[0]!), "进展:T");
     const bodyLines = lines.slice(1).map(stripTags);
     assert.ok(bodyLines.length > 1, `正文在 ${width} 列下应折成多行`);
     assert.ok(bodyLines[1]!.startsWith("  "), "续行悬挂缩进两列");
@@ -1099,4 +1123,96 @@ test("进展卡片折行：120/36/14/8 列均不溢出，长标题不越界、�
   assert.ok(narrow.every((line) => progressDisplayColumns(line) <= 36));
   assert.ok(wide.every((line) => progressDisplayColumns(line) <= 80));
   assert.ok(narrow.length > wide.length, "组件 render(width) 应按传入宽度实时折行");
+});
+
+test("进展固定区：aboveEditor 且先于派单状态键写入、任务完结与 cleanup 即清、不动状态计数面板", () => {
+  let records = [
+    {
+      id: "task-fix-1",
+      status: "running",
+      task: "登录联调：验证",
+      ownerPid: process.pid,
+      ownerStartMs: 1,
+    },
+  ] as never as import("../src/core/record-types.ts").TaskRecord[];
+  const listeners = new Set<() => void>();
+  const registry = {
+    list: () => records,
+    subscribe: (fn: () => void) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+  };
+  const widgetCalls: Array<{ key: string; content: unknown; options: unknown }> = [];
+  const ui = {
+    setWidget(key: string, content: unknown, options?: unknown) {
+      widgetCalls.push({ key, content, options });
+    },
+    setStatus() {},
+  };
+  const owner = { pid: process.pid, startMs: 1 };
+  const state: import("../src/tui.ts").ProgressWidgetState = {};
+  const detach = attachTuiSurface({
+    registry: registry as never,
+    ui: ui as never,
+    owner,
+    progress: state,
+  });
+  try {
+    assert.ok(!widgetCalls.some((c) => c.key === PROGRESS_WIDGET_KEY), "无进展时不碰进展 widget");
+    state.current = {
+      taskId: "task-fix-1",
+      data: { taskId: "task-fix-1", title: "接口联调通了", label: "登录联调", body: "正文", at: 1 },
+    };
+    state.refresh?.();
+    const lastWidgets = widgetCalls.slice(-2);
+    assert.deepEqual(
+      lastWidgets.map((c) => c.key),
+      [PROGRESS_WIDGET_KEY, TUI_WIDGET_KEY],
+      "先写进展再写状态 widget ⇒ pi 的 Map 尾插顺序让进展在派单状态区上方",
+    );
+    assert.deepEqual(lastWidgets[0]!.options, { placement: "aboveEditor" });
+    assert.ok(
+      Array.isArray(lastWidgets[1]!.content),
+      "派单状态区仍是原有 string[] 面板，未被合并改动",
+    );
+    const factory = lastWidgets[0]!.content as (
+      tui: unknown,
+      theme: { fg(c: "text" | "muted", s: string): string },
+    ) => { render(w: number): string[] };
+    const lines = factory({}, { fg: (_c, s) => s }).render(36);
+    assert.ok(lines[0]!.startsWith("进展:"));
+    assert.equal(lines[0], "进展:接口联调通了 · 登录联调");
+
+    // 任务完结：registry 通知后固定区立刻清掉（状态 widget 自身逻辑照常）
+    records = [{ ...records[0]!, status: "succeeded" }] as never;
+    listeners.forEach((fn) => fn());
+    assert.equal(state.current, undefined, "完结后 progressState 已清");
+    assert.deepEqual(widgetCalls.at(-2), {
+      key: PROGRESS_WIDGET_KEY,
+      content: undefined,
+      options: { placement: "aboveEditor" },
+    });
+
+    // 再次有进展后切会话 cleanup：固定区也立即清掉
+    records = [{ ...records[0]!, status: "running" }] as never;
+    state.current = {
+      taskId: "task-fix-1",
+      data: { taskId: "task-fix-1", title: "新进展", body: "内容", at: 2 },
+    };
+    state.refresh?.();
+    assert.ok(
+      widgetCalls.some((c) => c.key === PROGRESS_WIDGET_KEY && typeof c.content === "function"),
+    );
+    widgetCalls.length = 0;
+    detach();
+    assert.deepEqual(widgetCalls[0], {
+      key: PROGRESS_WIDGET_KEY,
+      content: undefined,
+      options: { placement: "aboveEditor" },
+    });
+    assert.equal(state.refresh, undefined);
+  } finally {
+    detach();
+  }
 });

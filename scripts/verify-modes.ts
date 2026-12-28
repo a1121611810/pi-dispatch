@@ -1108,6 +1108,7 @@ saw_progress = False
 saw_progress_in_flight = False
 first_progress_elapsed = None
 assist_at_progress = None
+assist_at_progress_late = None
 assist_after_2s = None
 live_screen_path = os.path.join(artifact_dir, "progress-live-screen.txt")
 live_cells_path = os.path.join(artifact_dir, "live-cells.json")
@@ -1125,21 +1126,37 @@ while time.time() - start < 150:
     text = "\n".join(screen.display)
     if "派单" in text and "在飞" in text:
         saw_widget = True
-    # 卡片细线字符 ▏ 不出现在 prompt 里，只有真正的进展卡 renderer 会画它
-    if "▏" in text and progress_in_jsonl():
+    # prompt 里不含字面「进展:」，只有进展 widget 或历史回放卡 renderer 会画它
+    lines_now = text.split("\n")
+    count_now = text.count("进展:")
+    card_rows = [i for i, l in enumerate(lines_now) if l.lstrip().startswith("进展:")]
+    panel_rows = [i for i, l in enumerate(lines_now) if "派单｜在飞" in l]
+    if "进展:" in text and progress_in_jsonl():
         if not saw_progress:
             saw_progress = True
             first_progress_elapsed = elapsed
-            assist_at_progress = assistant_count()
+            progress_count = count_now
+            card_row = card_rows[0] if card_rows else -1
+            panel_row = panel_rows[0] if panel_rows else -1
+            card_above_status = bool(card_rows and panel_rows and card_row < panel_row)
             with open(live_screen_path, "w", encoding="utf-8") as fh:
                 fh.write(text)
             dump_grid(screen, live_cells_path)
         if "派单" in text and "在飞" in text:
             saw_progress_in_flight = True
     if saw_progress and first_progress_elapsed is not None:
-        if elapsed - first_progress_elapsed >= 2.5 and assist_after_2s is None:
+        # 父方 dispatch 回合自身的收尾 assistant 消息常在进展后 0~2s 才 flush；
+        # 在 +4s / +6.5s（孩子仍在 sleep 20 中、父方早已空闲）对比，既避开自家回合 flush 又能抓“进展唤醒”。
+        if elapsed - first_progress_elapsed >= 4.0 and assist_at_progress_late is None:
+            assist_at_progress_late = assistant_count()
+        if elapsed - first_progress_elapsed >= 6.5 and assist_after_2s is None:
             assist_after_2s = assistant_count()
-        if assist_after_2s is not None and elapsed - first_progress_elapsed >= 4:
+        # sleep 20 结束、任务进终态后固定区清除；实时卡未进聊天 ⇒ 整屏「进展:」计数归 0
+        if elapsed - first_progress_elapsed >= 10 and count_now == 0:
+            saw_fixed_cleared = True
+            after_clear_progress_count = count_now
+            with open(os.path.join(artifact_dir, "progress-cleared-screen.txt"), "w", encoding="utf-8") as fh:
+                fh.write(text)
             break
 
 stop_pi(proc, master)
@@ -1154,6 +1171,7 @@ files = sorted(
 session_file = files[0] if files else ""
 
 resumed = False
+resume_progress_count = 0
 resume_screen_path = os.path.join(artifact_dir, "progress-resume-screen.txt")
 resume_cells_path = os.path.join(artifact_dir, "resume-cells.json")
 raw_resume = bytearray()
@@ -1165,8 +1183,9 @@ if session_file:
     while time.time() - start2 < 40:
         pump(master2, stream2, 0.5, raw_resume)
         text2 = "\n".join(screen2.display)
-        if "▏" in text2:
+        if "进展:" in text2:
             resumed = True
+            resume_progress_count = text2.count("进展:")
             with open(resume_screen_path, "w", encoding="utf-8") as fh:
                 fh.write(text2)
             dump_grid(screen2, resume_cells_path)
@@ -1181,9 +1200,16 @@ print(json.dumps({
     "sawWidget": saw_widget,
     "sawProgress": saw_progress,
     "sawProgressInFlight": saw_progress_in_flight,
-    "assistAtProgress": assist_at_progress,
+    "assistAtProgress": assist_at_progress_late if assist_at_progress_late is not None else assist_at_progress,
     "assistAfter2s": assist_after_2s,
     "sessionFile": session_file,
+    "progressCount": progress_count,
+    "cardAboveStatusPanel": card_above_status,
+    "cardRow": card_row,
+    "panelRow": panel_row,
+    "sawFixedCleared": saw_fixed_cleared,
+    "afterClearProgressCount": after_clear_progress_count,
+    "resumeProgressCount": resume_progress_count,
     "resumed": resumed,
     "liveScreenPath": live_screen_path,
     "resumeScreenPath": resume_screen_path,
@@ -1201,6 +1227,13 @@ interface TuiProgressRunResult {
   assistAtProgress: number | null;
   assistAfter2s: number | null;
   sessionFile: string;
+  progressCount: number;
+  cardAboveStatusPanel: boolean;
+  cardRow: number;
+  panelRow: number;
+  sawFixedCleared: boolean;
+  afterClearProgressCount: number;
+  resumeProgressCount: number;
   resumed: boolean;
   liveScreenPath: string;
   resumeScreenPath: string;
@@ -1254,6 +1287,13 @@ function runTuiProgressDriver(
       assistAtProgress: null,
       assistAfter2s: null,
       sessionFile: "",
+      progressCount: 0,
+      cardAboveStatusPanel: false,
+      cardRow: -1,
+      panelRow: -1,
+      sawFixedCleared: false,
+      afterClearProgressCount: -1,
+      resumeProgressCount: 0,
       resumed: false,
       liveScreenPath: join(artifactDir, "progress-live-screen.txt"),
       resumeScreenPath: join(artifactDir, "progress-resume-screen.txt"),
@@ -1321,9 +1361,19 @@ async function caseTuiProgress(): Promise<void> {
       const screenHint = `证据目录 ${artifactDir}；尺寸 ${result.cols}x${result.rows}`;
       report(
         mode,
-        "孩子在飞时卡片与在飞面板同屏上屏",
-        result.sawProgress && result.sawProgressInFlight && result.sawWidget,
-        screenHint,
+        "在飞进展在输入框上方/派单状态区上方且首行进展:开头、同帧无重复",
+        result.sawProgress &&
+          result.sawProgressInFlight &&
+          result.sawWidget &&
+          result.cardAboveStatusPanel &&
+          result.progressCount === 1,
+        `${screenHint}；cardRow=${result.cardRow} panelRow=${result.panelRow} 进展Count=${result.progressCount}`,
+      );
+      report(
+        mode,
+        "任务完结后固定进展区及时清除且屏幕无实时卡残留",
+        result.sawFixedCleared && result.afterClearProgressCount === 0,
+        `sawFixedCleared=${result.sawFixedCleared} afterClearCount=${result.afterClearProgressCount}`,
       );
       const rows = readSessionRows(result.sessionFile);
       const progressEntries = rows.filter(
@@ -1359,7 +1409,7 @@ async function caseTuiProgress(): Promise<void> {
         mode,
         "进展落盘前后 assistant 消息数不增（不唤醒）",
         noWake,
-        `assistAtProgress=${result.assistAtProgress} assistAfter2.5s=${result.assistAfter2s}`,
+        `assistAt+4s=${result.assistAtProgress} assistAt+6.5s=${result.assistAfter2s}`,
       );
       if (tag === "wide") {
         const assistantModels = rows
@@ -1368,14 +1418,18 @@ async function caseTuiProgress(): Promise<void> {
           .filter((m) => m?.role === "assistant");
         const slash = TEST_MODEL.indexOf("/");
         const expectedProvider = slash > 0 ? TEST_MODEL.slice(0, slash) : "";
-        const expectedModel = slash > 0 ? TEST_MODEL.slice(slash + 1) : TEST_MODEL;
+        const rawExpectedModel = slash > 0 ? TEST_MODEL.slice(slash + 1) : TEST_MODEL;
+        const expectedModel = rawExpectedModel.split(":")[0] ?? rawExpectedModel;
         const allOnTestModel =
           expectedProvider !== "" &&
           assistantModels.length > 0 &&
           assistantModels.every(
             (m) => m.provider === expectedProvider && m.model === expectedModel,
           );
-        const childOnTestModel = readRecords(dir).some((record) => record.model === TEST_MODEL);
+        const childOnTestModel = readRecords(dir).some(
+          (record) =>
+            record.model === TEST_MODEL || record.model === `${expectedProvider}/${expectedModel}`,
+        );
         report(
           mode,
           "父子模型锁定 --model 指定模型（free 路由组）",

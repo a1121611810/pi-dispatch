@@ -47,10 +47,10 @@ function rec(partial: Partial<TaskRecord> & { id: string; status: TaskStatus; ta
 
 /** 假 ui：记录调用序列（op 区分 widget/status——生产里两个槽同 key），可选全抛。 */
 function fakeUi(throwing = false) {
-  const calls: Array<{ op: string; key: string; value: string[] | string | undefined }> = [];
+  const calls: Array<{ op: string; key: string; value: unknown }> = [];
   const make =
     (op: string) =>
-    (key: string, value: string[] | string | undefined): void => {
+    (key: string, value: unknown): void => {
       if (throwing) throw new Error("ui gone");
       calls.push({ op, key, value });
     };

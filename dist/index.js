@@ -8241,9 +8241,16 @@ const TUI_WIDGET_KEY = "pi-dispatch";
 const TUI_STATUS_KEY = "pi-dispatch";
 /** 父会话 JSONL 里的 customType：普通 custom 条目，只显示、不进模型上下文。 */
 const PROGRESS_ENTRY_TYPE = "dispatch:progress";
-const PROGRESS_BAR = "▏";
-new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, "g");
+const PROGRESS_WIDGET_KEY = "pi-dispatch-progress";
+const PROGRESS_PREFIX = "进展:";
+const ANSI_SGR_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, "g");
 const WIDE_CHAR_RE = /[\u1100-\u115f\u2329\u232a\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1faff}\u{20000}-\u{3fffd}]/u;
+/** 去掉 ANSI 后的真实终端显示列宽（中文 2 列、英文 1 列）。 */
+function progressDisplayColumns(text) {
+	let columns = 0;
+	for (const ch of text.replaceAll(ANSI_SGR_RE, "")) columns += WIDE_CHAR_RE.test(ch) ? 2 : 1;
+	return columns;
+}
 /** 从既有 task 原文提炼短标（优先冒号/括号前的短主题，如「登录联调：…」→「登录联调」），不拿任务 ID 冒充。 */
 function progressTaskLabel(task) {
 	const firstLine = task.split("\n").map((line) => line.trim()).find((line) => line !== "");
@@ -8292,22 +8299,24 @@ function renderStyledChars(chars, theme) {
 	return out;
 }
 /**
-* 新版紧凑进展卡（标题前置）：首行 `▏title · label`（accent 只给细线；title 正文色；label 与正文 muted），
+* 进展卡文案：首行精确以 ASCII 冒号的 `进展:` 开头（`进展:title · label`），title 正文色，label 与正文 muted。
 * 正文全显不硬截、按真实显示列宽折行且续行悬挂缩进 2 列。纯函数，便于测宽屏/窄屏/超窄屏。
 */
 function renderProgressLines(data, theme, width = 120) {
-	const maxWidth = Math.max(6, Math.floor(width) || 120);
+	const maxWidth = Math.max(8, Math.floor(width) || 120);
 	const label = data.label?.trim();
 	const suffix = label ? ` · ${label}` : "";
-	const headerRows = wrapChars([...Array.from(data.title, (ch) => ({
+	const headerChars = [...Array.from(data.title, (ch) => ({
 		ch,
 		muted: false
 	})), ...Array.from(suffix, (ch) => ({
 		ch,
 		muted: true
-	}))], maxWidth - 1);
-	const bar = theme.fg("accent", PROGRESS_BAR);
-	const headerLines = headerRows.map((row, index) => (index === 0 ? bar : " ") + renderStyledChars(row, theme));
+	}))];
+	const prefixWidth = progressDisplayColumns(PROGRESS_PREFIX);
+	const prefix = theme.fg("text", PROGRESS_PREFIX);
+	const continuationPrefix = " ".repeat(prefixWidth);
+	const headerLines = wrapChars(headerChars, maxWidth - prefixWidth).map((row, index) => (index === 0 ? prefix : continuationPrefix) + renderStyledChars(row, theme));
 	const bodyLines = [];
 	for (const paragraph of data.body.replaceAll("	", "  ").split("\n")) {
 		let rest = Array.from(paragraph, (ch) => ({
@@ -8339,11 +8348,21 @@ function progressCardDataOf(value) {
 	};
 }
 /**
-* 工厂层注册一次的 entry renderer：实时 entry_appended 与重开回放共用。
+* 本次进程刚 appendEntry 的实时 data 引用集合：实时只进固定 widget、不进聊天；
+* 重开/resume 从磁盘 JSON.parse 出来的是新对象引用 ⇒ WeakSet 不命中 ⇒ 历史卡照常回放。
+* 用 WeakSet 而非时间戳集合，避免同进程 /resume 旧会话时把历史回放也误抑制。
+*/
+const liveOnlyProgressData = /* @__PURE__ */ new WeakSet();
+function markLiveOnlyProgress(data) {
+	liveOnlyProgressData.add(data);
+}
+/**
+* 工厂层注册一次的 entry renderer：实时 entry_appended 被 WeakSet 拦在聊天之外，重开回放共用本渲染器。
 * 用零内边距自绘组件而非 pi-tui Text：Text 默认 paddingX=1/paddingY=1 在窄屏吃掉两列，
 * 且包未顶层链接；这里每次 render(width) 都按宿主给的当前宽度实时折行，不加背景高亮。
 */
 const renderProgressEntry = (entry, _options, theme) => {
+	if (entry.data !== null && typeof entry.data === "object" && liveOnlyProgressData.has(entry.data)) return;
 	const data = progressCardDataOf(entry.data);
 	if (!data) return void 0;
 	return {
@@ -8481,23 +8500,55 @@ async function runSteerCommand(deps) {
 		deps.ui.notify(`转向失败：${error instanceof Error ? error.message : String(error)}`, "error");
 	}
 }
+function isInFlight(records, taskId) {
+	return records.some((record) => record.id === taskId && (record.status === "running" || record.status === "stopping"));
+}
 /**
 * 订阅 registry 驱动 widget + footer；返回清面句柄（会话重配/关机时调）。
+* 进展固定区放在 placement=aboveEditor（输入框上方），且每次先 set progress widget 再 set
+* `pi-dispatch` 状态 widget——pi 公开 setExtensionWidget 对同 key 先删后插（Map 尾插），所以
+* 先 progress 后 status 让 Map 顺序恒为 [progress, 状态]，即进展在状态区上方，两键独立互不合并。
 * UI 调用 best-effort：宿主面挂了不拖垮派发。
 */
 function attachTuiSurface(opts) {
 	const owner = opts.owner ?? currentOwner();
+	let progressShown = false;
 	const update = () => {
 		try {
 			const records = opts.registry.list();
+			let card;
+			const current = opts.progress?.current;
+			if (current !== void 0) {
+				if (isInFlight(records, current.taskId)) card = current.data;
+				else opts.progress.current = void 0;
+			}
+			if (card !== void 0) {
+				opts.ui.setWidget(PROGRESS_WIDGET_KEY, (_tui, theme) => ({
+					render: (width) => renderProgressLines(card, theme, width),
+					invalidate() {}
+				}), { placement: "aboveEditor" });
+				progressShown = true;
+			} else if (progressShown) {
+				opts.ui.setWidget(PROGRESS_WIDGET_KEY, void 0, { placement: "aboveEditor" });
+				progressShown = false;
+			}
 			opts.ui.setWidget(TUI_WIDGET_KEY, renderWidgetLines(records, owner));
 			opts.ui.setStatus(TUI_STATUS_KEY, renderStatusText(records, owner));
 		} catch {}
 	};
+	if (opts.progress) opts.progress.refresh = update;
 	update();
 	opts.registry.subscribe(() => update());
 	return () => {
+		if (opts.progress) {
+			opts.progress.current = void 0;
+			opts.progress.refresh = void 0;
+		}
 		try {
+			if (progressShown) {
+				opts.ui.setWidget(PROGRESS_WIDGET_KEY, void 0, { placement: "aboveEditor" });
+				progressShown = false;
+			}
 			opts.ui.setWidget(TUI_WIDGET_KEY, void 0);
 			opts.ui.setStatus(TUI_STATUS_KEY, void 0);
 		} catch {}
@@ -9020,19 +9071,27 @@ function startSession(pi, ctx) {
 	let closed = false;
 	const sessionEngine = engine;
 	const generation = ++sessionGeneration;
+	const progressWidgetState = {};
 	const offProgress = ctx.mode === "tui" && engineConfig.progressUpdates !== false ? engine.onProgress((progress) => {
 		if (closed || generation !== sessionGeneration || engine !== sessionEngine) return;
+		const task = engine.registry.get(progress.taskId)?.task;
+		const label = task !== void 0 ? progressTaskLabel(task) : void 0;
+		const entryData = {
+			taskId: progress.taskId,
+			title: progress.title,
+			body: progress.body,
+			at: progress.at,
+			...label !== void 0 ? { label } : {}
+		};
+		markLiveOnlyProgress(entryData);
 		try {
-			const task = engine.registry.get(progress.taskId)?.task;
-			const label = task !== void 0 ? progressTaskLabel(task) : void 0;
-			pi.appendEntry(PROGRESS_ENTRY_TYPE, {
-				taskId: progress.taskId,
-				title: progress.title,
-				body: progress.body,
-				at: progress.at,
-				...label !== void 0 ? { label } : {}
-			});
+			pi.appendEntry(PROGRESS_ENTRY_TYPE, entryData);
 		} catch {}
+		progressWidgetState.current = {
+			taskId: progress.taskId,
+			data: entryData
+		};
+		progressWidgetState.refresh?.();
 	}) : void 0;
 	let flushTimer;
 	const scheduleFlush = () => {
@@ -9058,7 +9117,8 @@ function startSession(pi, ctx) {
 	notifications.attach(engine.registry, scheduleFlush);
 	const detachTui = ctx.mode === "tui" ? attachTuiSurface({
 		registry: engine.registry,
-		ui: ctx.ui
+		ui: ctx.ui,
+		progress: progressWidgetState
 	}) : void 0;
 	const turnState = {
 		startArgs: /* @__PURE__ */ new Map(),

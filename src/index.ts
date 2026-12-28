@@ -81,7 +81,9 @@ import {
 import {
   attachTuiSurface,
   currentOwner,
+  markLiveOnlyProgress,
   PROGRESS_ENTRY_TYPE,
+  type ProgressWidgetState,
   progressTaskLabel,
   renderProgressEntry,
   runSteerCommand,
@@ -533,24 +535,30 @@ export function startSession(
   let closed = false;
   const sessionEngine = engine;
   const generation = ++sessionGeneration;
-  // 进展只在父 TUI 且 progressUpdates !== false 时落 custom 条目；绝不 sendMessage 唤醒模型。
+  const progressWidgetState: ProgressWidgetState = {};
+  // 进展只在父 TUI 且 progressUpdates !== false 时处理：custom 落盘持久化（不唤醒模型），
+  // 实时上屏走输入框上方的固定 widget（标记 WeakSet 让本次 append 不进聊天；重开磁盘回放新引用照常进聊天）。
   const offProgress =
     ctx.mode === "tui" && engineConfig.progressUpdates !== false
       ? engine.onProgress((progress) => {
           if (closed || generation !== sessionGeneration || engine !== sessionEngine) return;
+          const task = engine.registry.get(progress.taskId)?.task;
+          const label = task !== undefined ? progressTaskLabel(task) : undefined;
+          const entryData = {
+            taskId: progress.taskId,
+            title: progress.title,
+            body: progress.body,
+            at: progress.at,
+            ...(label !== undefined ? { label } : {}),
+          };
+          markLiveOnlyProgress(entryData);
           try {
-            const task = engine.registry.get(progress.taskId)?.task;
-            const label = task !== undefined ? progressTaskLabel(task) : undefined;
-            pi.appendEntry(PROGRESS_ENTRY_TYPE, {
-              taskId: progress.taskId,
-              title: progress.title,
-              body: progress.body,
-              at: progress.at,
-              ...(label !== undefined ? { label } : {}),
-            });
+            pi.appendEntry(PROGRESS_ENTRY_TYPE, entryData);
           } catch {
-            // best-effort：落卡失败不影响派发
+            // best-effort：持久化落卡失败不影响固定区实时显示与派发
           }
+          progressWidgetState.current = { taskId: progress.taskId, data: entryData };
+          progressWidgetState.refresh?.();
         })
       : undefined;
   let flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -579,7 +587,9 @@ export function startSession(
 
   // TUI 常驻面：在飞/排队给人看（模型面终态通知走 deliver 主动唤醒）
   const detachTui =
-    ctx.mode === "tui" ? attachTuiSurface({ registry: engine.registry, ui: ctx.ui }) : undefined;
+    ctx.mode === "tui"
+      ? attachTuiSurface({ registry: engine.registry, ui: ctx.ui, progress: progressWidgetState })
+      : undefined;
 
   // 一回合的审计态：end 事件不带 args，按 toolCallId 配 start.args；本回合派发读数另存一份。
   // 按 engine 存 WeakMap：registerTools 每次读 current() 拿当前会话的引擎，

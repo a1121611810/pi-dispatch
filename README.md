@@ -489,7 +489,7 @@ broken config fails closed instead of silently falling back to the defaults. The
   parent-run verification fails. `0` verifies without reworking.
 - `progressUpdates` (top-level, default true) controls parent TUI progress cards. Children can always call
   `child_progress`; with `false` (or outside TUI mode) the parent does not append `dispatch:progress` custom
-  entries. These entries render live and on resume as a compact `▏title · label` card (accent bar only; label/body muted; width-aware wrap with hanging body indent and no bare task ID), never trigger a model turn, and stay out of model context.
+  entries. These entries render live in a fixed widget above the input and above the dispatch status widget (cleared when the task finishes or the session switches; the live card itself is not duplicated in chat) and replay from JSONL on resume as `进展:title · label` (ASCII colon, muted label/body, width-aware wrap with hanging indent and no bare task ID), never trigger a model turn, and stay out of model context.
 
 `dispatch_config` is read-only: it reports every resolved field, where the value came from (global /
 project / code default), and any config errors. A broken config still registers the tool so you can

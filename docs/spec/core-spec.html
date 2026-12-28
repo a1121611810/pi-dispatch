@@ -2565,11 +2565,25 @@
             <code>progressTaskLabel</code> 从既有
             <code>record.task</code> 提炼（如「登录联调：…」→「登录联调」），不改任务数据；旧记录无
             label 时只画标题，向后兼容且不显示裸任务 ID。渲染由 <code>src/tui.ts</code> 的
-            <code>renderProgressLines</code> / 零内边距组件 <code>render(width)</code> 完成：首行
-            <code>▏title · label</code>（accent 仅给 <code>▏</code> 细线，title 用正文色 text，label
-            与 body 用 muted），正文全显、按终端显示列宽折行（中英文按 2/1 列计）且续行悬挂缩进 2
-            列、不硬截正文，无背景满宽高亮、不折叠；不走 pi-tui Text 以免默认 paddingX/paddingY
-            吃掉窄屏列宽。
+            <code>renderProgressLines</code> 完成：首行精确以字面 <code>进展:</code>（ASCII
+            冒号）开头（<code>进展:title · label</code>，title 正文色 text，label 与 body 用
+            muted），正文全显、按终端显示列宽折行（中英文按 2/1 列计）且续行悬挂缩进 2
+            列、不硬截正文、不折叠。
+          </li>
+          <li>
+            <b>实时固定区 vs 重开回放（公开 API）</b>：实时进展写固定 widget
+            <code>pi-dispatch-progress</code>，用公开
+            <code>ctx.ui.setWidget(key, factory, { placement: "aboveEditor" })</code>
+            放在输入框上方，与 <code>pi-dispatch</code> 派单状态 widget 分键独立。pi 公开
+            <code>setExtensionWidget</code> 同键先删后插（Map 尾插），每次刷新恒先 set 进展键、后
+            set 状态键，Map 顺序恒为 [进展, 状态] ⇒ 进展在派单状态区上方。实时数据在调
+            <code>pi.appendEntry</code> 前加入 WeakSet 并仍落 custom 持久化；<code
+              >renderProgressEntry</code
+            >
+            命中 WeakSet 返回 undefined ⇒ 实时只上固定区、不同时进聊天。重开/resume 从磁盘
+            JSON.parse 出的是新引用，WeakSet 不命中，历史卡照常由同一 renderer
+            在聊天回放（不进上下文、不唤醒）。任务离开 running/stopping（registry 通知）或
+            cleanup/切会话时立即清进展 widget；派单状态面板自身与完工通知不变。
           </li>
         </ul>
       </div>
