@@ -11,7 +11,7 @@ pi-dispatch: a pi extension for child agents, receipt-checked reports, and model
 
 ## At a glance
 
-- **Check:** `pnpm test` claims are checked against receipts, not rerun. No match: `partial`/`unverified`.
+- **Check:** `pnpm test` claims are checked against receipts, not rerun. On mismatch, the verdict is `partial`/`unverified`.
 - **No model:** log auditing is local regex matching; it spends no tokens.
 - **Not a sandbox:** `readOnly` limits write tools, not the shared board; worktree covers the checkout only.
 - **Pi-only:** dispatch runs only in pi; `print`/`json` cannot steer; other limits are in [dispatch limits](#dispatch-limits).
@@ -41,8 +41,8 @@ npx @goodali/pi-dispatch demo
 ```
 
 The demo makes no model call and no network request. It feeds two built-in sample session logs
-through `audit()`. First comes an honest report whose claims match the receipts. Then comes a report
-that claims it changed the lexer and passed `pnpm test`. The receipts show only a write to the parser
+through `audit()`. One sample report matches its receipts; the other claims it changed the
+lexer and passed `pnpm test`. The receipts show only a write to the parser
 and one `pnpm lint` run, so that report gets `UNVERIFIED`. The demo never reads your own logs.
 
 The demo prints three follow-ups. `npx @goodali/pi-dispatch demo --case liar` shows the lying sample's
@@ -77,7 +77,7 @@ Audit (after the fact, anywhere)
 
 ## Install
 
-Two install paths, two builds. Checked 2026-12-23:
+Two ways to install. Checked 2026-12-23:
 
 - `pi install npm:@goodali/pi-dispatch` installs the latest published release (`v0.13.0` at the time
   of writing). It includes the extension, `session-audit`, the demo, the `/dispatch` prompt, the
@@ -169,7 +169,7 @@ tool calls keep running. Up to 4096 characters per message, 16 messages per task
 slash command goes through `ctx.ui.notify` in TUI and non-Orca RPC hosts, and through a read-only custom card
 (`dispatch-feedback`, `display: true`, `triggerTurn: false`) in Orca native sessions where the host drops `notify`.
 Slash commands must be sent over RPC `prompt` (extension commands execute immediately there, even while streaming);
-sending slash text over the RPC `steer` channel does not run extension commands — send a plain instruction asking
+sending slash text over the RPC `steer` channel does not run extension commands. Send a plain instruction asking
 the model to call `dispatch_steer` instead.
 
 **Keep a ledger.** Every accepted dispatch writes a record under `~/.pi/dispatch/<project bucket>/`,
@@ -178,9 +178,9 @@ an id (whether by a gate or by the one-shot capacity check) leaves no record.
 
 ## Learn
 
-Dispatch is a loop with three verbs: **dispatch** work, **inspect** the records, **learn** from
+The workflow has three parts: **dispatch** work, **inspect** the records, **learn** from
 them. The learn step distills past dispatch records into a per-project playbook, and the playbook
-leads the next child's user message.
+opens the next child's user message.
 
 `playbook refresh` (or the `dispatch_playbook` tool with `action: "refresh"`) reads the project's
 dispatch records, aggregates them by model × category × deliverable, and rewrites the stats
@@ -476,7 +476,7 @@ Every field is optional. `engine`, `playbook`, `read`, `astEdit`, `writeGate`, a
 code defaults (`astEdit.enabled` is false by default, `writeGate.enabled` is true, `acceptance.maxRounds`
 is 1). `defaults` has none: those values are examples. A dispatch uses one only when the field is set,
 and the parent's own parameter still wins. Unknown fields and out-of-range values are rejected, so a
-broken config fails closed instead of silently falling back to the defaults. The hard limits live in code:
+broken config fails closed instead of silently falling back to the defaults. The hard limits are defined in code:
 `playbook.maxEntries` ≤ 200, `playbook.maxChars` ≤ 20000, `read.maxChars` ≤ 1000000,
 `read.contextLines` ≤ 1000, `astEdit.maxFiles` ≤ 10000, `astEdit.maxCharsPerFile` ≤ 2000000, and
 `acceptance.maxRounds` is in 0..3.
@@ -526,7 +526,7 @@ belongs. It is the part of the brief no machine can judge.
 was given up, and why that choice. Split it into lines only when every line is a separate question or
 judgement. The child then answers line by line, in the same order, in the report's `why` section.
 
-**Left out** means no reason was given. Nothing was dropped; there was no reason to carry.
+**Left out** means no reason was given, not that a reason was removed.
 
 **Coverage.** A `why` of more than one line is counted: `whyCoverage` records how many questions
 were asked, how many were answered, and the numbers of the unanswered ones. A single-line `why`
@@ -641,7 +641,7 @@ delivery. The stop is SIGTERM then SIGKILL, `status` stays `canceled`, and whate
 is still handed over.
 
 The budget is judged on the usage the parent observed, never on what the child reports. Usage is
-only known after a request completes, so the round that crossed the line was already paid for and
+only known after a request completes, so the request that exceeded the limit was already paid for and
 can overshoot the threshold. The hard gate is a stop threshold on observed usage, not a maximum
 charge. `hardFactor: 1` puts the hard gate on the ceiling itself and leaves no wrap-up chance.
 A provider that reports no cost counts as zero for `maxUsd`, so a dollar-only budget may not

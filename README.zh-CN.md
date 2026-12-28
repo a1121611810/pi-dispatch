@@ -19,12 +19,12 @@ pi-dispatch：pi 扩展，用于派发和调度子代理、用收据核对报告
 **还值得知道**
 
 - 父方自己跑 `doneWhen` 验证命令，不花模型 token。验证失败默认会再派一轮子代理返工。
-- 用 `bash`、`sed -i`、`vim`、IDE 或子代理改的文件可能没有路径收据，老实报告也可能落成 `unverified`。
+- 用 `bash`、`sed -i`、`vim`、IDE 或子代理改的文件可能没有路径收据，报告内容属实也可能判为 `unverified`。
 - worktree 隔离的检出里没有 `node_modules`，也不隔离网络、进程和主目录。
-- 比下面列出的替代包少一些工作流能力：没有 OS 沙箱、journaled resume、工作流或人格系统，也没有实时舰队面板。
-- 用量预算按观测用量触发停止，不是花费上限，在飞的请求可能越线。细则见[用量预算](#用量预算usagebudget)。
+- 比下面列出的替代包少一些工作流能力：没有 OS 沙箱、journaled resume、工作流或人格系统，也没有实时任务面板。
+- 用量预算按观测到的用量触发停止，不是花费上限；正在处理的请求仍可能超出预算。细则见[用量预算](#用量预算usagebudget)。
 - **适合你**：在用 pi 且想让子代理报告有收据可查；或者只想审计已有日志。
-- **不太适合**：需要 OS 沙箱、工作流编排、可续跑的独立任务或实时舰队面板；可先看[它适合谁](#它适合谁)的替代包。
+- **不太适合**：需要 OS 沙箱、工作流编排、可续跑的独立任务或实时任务面板；可先看[它适合谁](#它适合谁)的替代包。
 
 ## 先看一眼（10 秒）
 
@@ -40,9 +40,9 @@ node dist/pi-dispatch.js demo
 npx @goodali/pi-dispatch demo
 ```
 
-demo 不调模型，也不联网，只把两份内置样例会话日志交给 `audit()`：先是一份老实交付，自述都能在收据里对上；再是一份说自己改了 lexer、`pnpm test` 全部通过的报告，而收据里只有对 parser 的写入和一次 `pnpm lint`，于是当场盖下 `UNVERIFIED`。它不会读你自己的日志。
+demo 不调模型，也不联网，只把两份内置样例会话日志交给 `audit()`：先是一份自述与收据相符的报告；再是一份说自己改了 lexer、`pnpm test` 全部通过的报告，而收据里只有对 parser 的写入和一次 `pnpm lint`，因此判为 `UNVERIFIED`。它不会读你自己的日志。
 
-demo 打印三个后续命令：`npx @goodali/pi-dispatch demo --case liar` 看谎报样张的完整判词卡；把包装进 pi 之后可以用 `/dispatch`（见[安装](#安装)）；第三个 `pi install npm:@goodali/pi-dispatch` 装的是 `v0.13.0`，已经包含 demo、`/dispatch` 和判词卡。
+demo 打印三个后续命令：`npx @goodali/pi-dispatch demo --case liar` 看谎报示例的完整判词卡；把包装进 pi 之后可以用 `/dispatch`（见[安装](#安装)）；第三个 `pi install npm:@goodali/pi-dispatch` 装的是 `v0.13.0`，已经包含 demo、`/dispatch` 和判词卡。
 
 要查自己的日志，把路径交给 `session-audit`。它只读你给的日志输入，不碰别的日志：多数格式给一个文件，Kimi、omp 这类格式可以给会话目录。在装好包的 pi 里敲 `/dispatch <任务>`：随包安装的提示词模板会教模型怎么调 `dispatch_task`，跑完又怎么照实转述 `deliverable` 判词。
 
@@ -67,7 +67,7 @@ demo 打印三个后续命令：`npx @goodali/pi-dispatch demo --case liar` 看�
 
 ## 安装
 
-两种装法，两份产物。核对日期 2026-12-23：
+有两种安装方式。核对日期 2026-12-23：
 
 - `pi install npm:@goodali/pi-dispatch` 装最新已发布版本（本文写作时为 `v0.13.0`），自带扩展、`session-audit`、demo、`/dispatch` 提示词、判词卡参数和 `--all`。
 - `pi install git:github.com/a1121611810/pi-dispatch` 装默认分支 `main`，功能与上面相同。
@@ -132,16 +132,16 @@ pi 更新面板里的版本说明按终端语言显示。启动 pi 前设 `PI_DI
 
 ## 派
 
-**排队。** 席位从内存池里切：可用内存先扣掉总内存 10% 的预留，每席取 512 MiB 和总内存 2% 里
-大的那个。长驻宿主里席位用完就按 FIFO 等；一次性宿主腾不出席位，直接返回
-`machine is too tight`，不挂着等。
+**排队。** 并发名额按内存计算：可用内存先扣掉总内存 10% 的预留，每个名额取 512 MiB 和总内存 2% 里
+大的那个。长驻宿主的名额用完后按 FIFO 排队；一次性宿主腾不出名额，直接返回
+`machine is too tight`，不会一直挂着等。
 
-**盯住。** 子代理没有任何活动、也没有在飞的工具调用，就算卡住，引擎会收掉它。阈值默认 5 分钟，
+**盯住。** 子代理没有任何活动、也没有正在执行的工具调用，就算卡住，引擎会收掉它。阈值默认 5 分钟，
 可配，0 是关掉。
 
 **能停。** `dispatch_stop` 把排队中的抽掉，对在跑的先 SIGTERM 再 SIGKILL。停一个不影响别的。
 
-**转向。** `dispatch_steer` 往信箱里写一条，孩子在下一个回合边界读到后调整方向。在飞的工具
+**转向。** `dispatch_steer` 往信箱里写一条，孩子在下一个回合边界读到后调整方向。正在执行的工具
 调用照常跑完。单条最多 4096 字符，一个任务最多 16 条。`/steer` 斜杠命令的反馈在 TUI 与非 Orca RPC 下走
 `ctx.ui.notify`，在 Orca 原生会话下走只读卡片反馈（宿主丢弃 `notify`，卡片带 `display: true`、
 `triggerTurn: false`）。斜杠命令必须经 RPC `prompt` 通道发送（即使流式中也立即执行扩展命令）；若在流式中经
@@ -153,7 +153,7 @@ RPC `steer` 通道发斜杠文本，pi 协议不会执行扩展命令，可改�
 
 ## 学
 
-派发是一个三动词的循环：**派**活、**查**记录、**学**经验。学这一步把历史派发记录整理成项目级
+派发流程分三步：**派**活、**查**记录、**学**经验。“学”这一步把历史派发记录整理成项目级
 经验手册（playbook），下一轮子代理的 user message 会以它开头。
 
 `playbook refresh`（或 `dispatch_playbook` 工具传 `action: "refresh"`）读这个项目的派发记录，
@@ -163,7 +163,7 @@ RPC `steer` 通道发斜杠文本，pi 协议不会执行扩展命令，可改�
 
 `playbook.md` 存在且非空时，它的文本会放在下一轮子代理 user message 开头，包在
 `<pi-dispatch-playbook>` 块里。里面是带判词依据的线索，不是命令。文件不变，块逐字节不变，
-孩子的前缀缓存接得上。注入有条数与字符上限（默认 20 条 / 2000 字符，可在配置文件的 `playbook`
+前缀缓存仍可复用。注入有条数与字符上限（默认 20 条 / 2000 字符，可在配置文件的 `playbook`
 段修改）。只保留整条，不截半条，手动条目优先。`dispatch_task` 传 `playbook: false` 可以只对
 这一单关闭。传 `category`（比如「重构」）给这一单标注类别，统计按它分桶。引擎不做启发式归类。
 
@@ -178,7 +178,7 @@ RPC `steer` 通道发斜杠文本，pi 协议不会执行扩展命令，可改�
 | `deliverable` | 含义                                                                         |
 | ------------- | ---------------------------------------------------------------------------- |
 | `verified`    | 自述的每个路径和每条命令都在收据里找到了。                                   |
-| `unclaimed`   | 有报告，但没声称改过文件或跑过命令，没有可核对的东西。只读分析就是这种形态。 |
+| `unclaimed`   | 有报告，但没声称改过文件或跑过命令，没有可核对的内容。只读分析就是这种形态。 |
 | `partial`     | 部分对上了，记录里带对上多少。                                               |
 | `unverified`  | 有自述，但收据不支持。                                                       |
 | `absent`      | 没有报告、正文空、没有改动。退出码 0 但什么都没干的子代理落在这里。          |
@@ -206,7 +206,7 @@ npx -p @goodali/pi-dispatch session-audit ./session.jsonl --format codex
 - `--max N`：只留最先 N 条路径收据、最近 N 条命令收据与工具调用收据（默认全留）；
 - `--json`：完整记录；`--strict`：把 `unclaimed` 也当失败。
 - `--card` / `--plain`：终端里默认画判词卡（`╭─ 判词 UNVERIFIED …` 带 ✓/✗ 与对不上明细），管道或重定向默认还是原来的纯文本；`--card` 强制画卡，`--plain` 强制旧格式。`--color` / `--no-color` 控制 ANSI 颜色（默认 TTY 且未设 `NO_COLOR` 时开），`--theme dark|light` 换深浅配色，`--width 48..100` 指定卡的排版宽度，`--all` 让判词卡列出全部自述与收据（默认各 8 行；`--json` 格式不变）。退出码与判词不变。
-- `pi-dispatch demo [--case both|liar|honest] [--color|--no-color] [--theme dark|light] [--width 48..100] [--json]`：默认把两份内置样例的判词由真实 `audit()` 现场算成一屏对比；`--case liar` / `--case honest` 打印该样张的完整判词卡；`--json` 把两份审计结果原样输出给脚本/CI。
+- `pi-dispatch demo [--case both|liar|honest] [--color|--no-color] [--theme dark|light] [--width 48..100] [--json]`：默认把两份内置样例的判词由真实 `audit()` 现场算成一屏对比；`--case liar` / `--case honest` 打印该示例的完整判词卡；`--json` 把两份审计结果原样输出给脚本/CI。
 
 `pi-session` 读 pi 自己的主会话 transcript（`~/.pi/agent/sessions/<桶>/<时间戳>_<uuid>.jsonl`）：`message` 条目给正文，本扩展每回合在 `turn_end` 追加的 `dispatch:turn` custom 条目给实际观测到的收据（`paths`、`commands`，有真实退出码才写 `exitCode`）和当回合的并发计数。回放早于这个钩子的历史会话拿不到任何收据：旧会话可以是 `unclaimed` 或 `unverified`，不会是 `verified`。
 
@@ -282,7 +282,7 @@ CLI 软链和每个宿主一条 `pi-dispatch` MCP 条目，已一致时重复执
 另外还有三条中文理由，说明报告里的完成说法在日志里找不到依据时发生了什么。
 
 已知盲区：路径收据只来自写盘工具或 shell 重定向（`>`、`>>`、`tee`）。用 `vim`、IDE 或子代理改的文件
-没有收据；报告再诚实也会落在 `unverified`。
+没有收据；即使报告内容属实，也会判为 `unverified`。
 
 kimi 另有两处已知盲区：**只读主代理**（子代理 `agents/agent-*` 的读写不算主链收据），以及
 **wire 1.0 与只有 `context.append_message` 的会话不支持**（退 `2` 并在文案里点名）。
@@ -304,22 +304,22 @@ pi 自带 `examples/extensions/subagent`，是一份可以拷走改的参考实�
 
 这个生态里已经有成熟的包。下面每行写的是那个包最强的一件事，都出自它自己的文档：
 
-- [`pi-subagents`](https://github.com/nicobailon/pi-subagents)：脚本化的多智能体工作流、持久的 missions、可配的 acceptance gate，外加实时舰队面板。
+- [`pi-subagents`](https://github.com/nicobailon/pi-subagents)：脚本化的多智能体工作流、持久的 missions、可配的 acceptance gate，外加实时任务面板。
 - [`@tintinweb/pi-subagents`](https://github.com/tintinweb/pi-subagents)：Claude Code 风格的命名智能体，用 `@handle` 点名，带队列、中途转向、脚本化工作流与实时面板。
 - [`@quintinshaw/pi-dynamic-workflows`](https://github.com/QuintinShaw/pi-dynamic-workflows)：JavaScript 扇出，每个子代理可选模型、带 worktree 隔离与 journaled resume。
 - [`pi-better-subagents`](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-subagents)：独立进程跑着，可选的 OS 沙箱（macOS 与 Linux；Linux 需要 Bubblewrap），日志留存、会话可续。
 
 这个包和它们的区别在两个默认值：
 
-|                  | pi-dispatch                     | 一个写死的并发上限       |
-| ---------------- | ------------------------------- | ------------------------ |
-| 子代理什么时候等 | 席位按可用内存算，扣掉 10% 预留 | 你写下的那个数字         |
-| 一次派发回来什么 | 退出码**加上**拿收据核过的判词  | 退出码加上孩子自己的总结 |
+|                  | pi-dispatch                         | 一个写死的并发上限       |
+| ---------------- | ----------------------------------- | ------------------------ |
+| 子代理什么时候等 | 并发名额按可用内存算，扣掉 10% 预留 | 你写下的那个数字         |
+| 一次派发回来什么 | 退出码**加上**拿收据核过的判词      | 退出码加上孩子自己的总结 |
 
 上面这些包也核对交付，方式是跑一条你配置的命令，或者让其他模型投票。pi-dispatch 读的是父方已经观测到的
 `edit`、`write` 和命令收据，所以不用另配。这是另一种机制，不代表检查更强。
 
-它们在 OS 沙箱、journaled resume、工作流与人格系统、实时界面上更全。需要这些就用它们。
+它们在 OS 沙箱、journaled resume、工作流与人格系统、实时界面上更全。需要这些功能就选对应的包。
 
 _包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前自己再确认一遍。_
 
@@ -408,7 +408,7 @@ _包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前�
 
 ## 理由（`why`）
 
-`why` 记录父方想知道的内容：动机、取舍、约束该落在哪一层。这是任务书里机器判不了的部分。
+`why` 记录父方想知道的内容：动机、取舍、约束该落在哪一层，都是机器判断不了的部分。
 
 **默认一段。** 写清父方想听的答案：为什么这样实现、放弃了哪些方案、理由是什么。只有确实要
 逐条回答时才按行写（每行一个问题或一条判断）；孩子按行作答，顺序对应，答案写在报告的 `why` 段。
@@ -422,7 +422,7 @@ _包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前�
 **受理时两条提醒。** 两条都只提醒、不拒单：`whyDupCriteria`（同一条判据既在 `why` 又在验收标准里）、
 `whyUnverifiedCommands`（`why` 里行内代码或围栏块中的命令没登记成 `verify`）。
 
-**各管一层。** `why` 只装机器判不了的东西；机器判得了的写验收标准；能自动执行的规则进仓里的检查。
+**各管一层。** `why` 只装机器判断不了的内容；机器判得了的写验收标准；能自动执行的规则进仓里的检查。
 
 ## 验收标准（`doneWhen`）
 
@@ -491,7 +491,7 @@ token：input + output + cacheRead + cacheWrite，含缓存命中）里的一项
 两个都不给会被拒单。推荐用 `maxUsd`。
 
 **软门先行。** 观测到的用量到上限时，先走转向通道给孩子一条收尾指令：停止扩展工作，用现有结果收尾。
-在飞的工具调用照常跑完。
+正在执行的工具调用照常跑完。
 
 **硬门兜底。** 观测到的用量到上限 × `hardFactor`（默认 2），或软门后过了 `hardGraceMs`（默认 120000 毫秒）
 还没交付，就收掉它：先 SIGTERM 再 SIGKILL，`status` 仍是 `canceled`，已经拿到的正文照交。
@@ -506,7 +506,7 @@ provider 不报 cost 时 `maxUsd` 按 0 算，只靠美元预算可能不会触�
 
 `dependsOn` 填要等的任务编号，这一单等它们。
 
-**受理时拒单**：含未知编号直接拒，不留记录、不占座位。只声明真实的数据或文件依赖；互不依赖的活应该
+**受理时拒单**：含未知编号直接拒，不留记录、不占并发名额。只声明真实的数据或文件依赖；互不依赖的活应该
 并行派。
 
 **排队等**：依赖没结束就排队。队首被挡住的单子不会挡住后面的，独立任务照常起。
@@ -544,7 +544,7 @@ review 完自己 `git merge --ff-only pi-dispatch/<taskId>`，然后移除 workt
   时完成的孩子，最早 turn N+1 才被看到。
 - **同步等待可能很长。** `print` 和 `json` 里父方的工具调用会一直挂着，直到孩子跑完。有
   `timeoutMs` 和卡住判定兜底。
-- **席位为 0 时直接返回。** 机器太挤时 `seatCap` 是 0，这个进程里没有子代理能跑完并腾出席位，
+- **并发名额为 0 时直接返回。** 资源紧张时 `seatCap` 是 0，这个进程里没有子代理能跑完并腾出名额，
   所以返回 "machine is too tight"，不让父方挂死。
 - **`readOnly: "strict"` 不是沙箱。** 它挡写，不挡读。
 

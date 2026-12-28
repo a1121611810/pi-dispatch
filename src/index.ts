@@ -891,7 +891,7 @@ export function deliverSteerFeedback(
 /** 人类在 TUI/RPC 里直接转向；只做交互，校验全交给 engine.steer / planSteer。 */
 export function registerSteerCommand(pi: ExtensionAPI, current: () => TaskEngine): void {
   pi.registerCommand("steer", {
-    description: "给在飞子代理插一句话（只承诺 sent）",
+    description: "给运行中的子代理补充指令（回执只确认到 sent）",
     handler: async (args, ctx) => {
       if (!ctx.hasUI) return;
       const uiNotify = ctx.ui.notify.bind(ctx.ui);

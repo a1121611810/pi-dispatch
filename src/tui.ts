@@ -344,17 +344,17 @@ export async function runSteerCommand(deps: SteerDeps): Promise<void> {
   if (!deps.hasUI) return;
   const targets = runningSteerTargets(deps.records, deps.owner);
   if (targets.length === 0) {
-    deps.ui.notify("没有在飞任务（排队中的先 dispatch_stop 再重派）", "warning");
+    deps.ui.notify("没有正在运行的任务（排队中的先 dispatch_stop 再重派）", "warning");
     return;
   }
   let target = targets[0]!;
   if (targets.length > 1) {
     const options = renderSteerOptions(targets);
-    const choice = await deps.ui.select("转向哪个在飞任务？", options);
+    const choice = await deps.ui.select("转向哪个正在运行的任务？", options);
     if (choice === undefined) return;
     const index = options.indexOf(choice);
     if (index < 0) {
-      deps.ui.notify("选择器返回了未知选项，没发", "error");
+      deps.ui.notify("选择器返回了未知选项，未发送", "error");
       return;
     }
     target = targets[index]!;
@@ -366,7 +366,7 @@ export async function runSteerCommand(deps: SteerDeps): Promise<void> {
     text = answer.trim();
   }
   if (text === "") {
-    deps.ui.notify("空转向，没发", "warning");
+    deps.ui.notify("转向内容为空，未发送", "warning");
     return;
   }
   try {

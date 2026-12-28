@@ -8465,17 +8465,17 @@ async function runSteerCommand(deps) {
 	if (!deps.hasUI) return;
 	const targets = runningSteerTargets(deps.records, deps.owner);
 	if (targets.length === 0) {
-		deps.ui.notify("没有在飞任务（排队中的先 dispatch_stop 再重派）", "warning");
+		deps.ui.notify("没有正在运行的任务（排队中的先 dispatch_stop 再重派）", "warning");
 		return;
 	}
 	let target = targets[0];
 	if (targets.length > 1) {
 		const options = renderSteerOptions(targets);
-		const choice = await deps.ui.select("转向哪个在飞任务？", options);
+		const choice = await deps.ui.select("转向哪个正在运行的任务？", options);
 		if (choice === void 0) return;
 		const index = options.indexOf(choice);
 		if (index < 0) {
-			deps.ui.notify("选择器返回了未知选项，没发", "error");
+			deps.ui.notify("选择器返回了未知选项，未发送", "error");
 			return;
 		}
 		target = targets[index];
@@ -8487,7 +8487,7 @@ async function runSteerCommand(deps) {
 		text = answer.trim();
 	}
 	if (text === "") {
-		deps.ui.notify("空转向，没发", "warning");
+		deps.ui.notify("转向内容为空，未发送", "warning");
 		return;
 	}
 	try {
@@ -9360,7 +9360,7 @@ function deliverSteerFeedback(pi, mode, env, uiNotify, message, level) {
 /** 人类在 TUI/RPC 里直接转向；只做交互，校验全交给 engine.steer / planSteer。 */
 function registerSteerCommand(pi, current) {
 	pi.registerCommand("steer", {
-		description: "给在飞子代理插一句话（只承诺 sent）",
+		description: "给运行中的子代理补充指令（回执只确认到 sent）",
 		handler: async (args, ctx) => {
 			if (!ctx.hasUI) return;
 			const uiNotify = ctx.ui.notify.bind(ctx.ui);
