@@ -2481,7 +2481,7 @@
             <td><code>--tools 名单</code>（可选）</td>
             <td>
               只给这几个工具。<b>名单里必须包含写程序那个能力和回执工具</b>，否则会被砍掉。strict
-              档白名单：<code>read,grep,find,ls,child_report,ast_edit</code>，再按开关追加
+              档白名单：<code>read,grep,find,ls,child_report,child_progress,ast_edit</code>，再按开关追加
               <code>codemode</code> 与黑板两个工具
             </td>
           </tr>
@@ -2494,6 +2494,58 @@
           </tr>
         </tbody>
       </table>
+
+      <div class="card">
+        <h3>子代理进展（child_progress，卡 1：契约 / 配对 / 节流 / 引擎通路）</h3>
+        <ul>
+          <li>
+            常量与类型在 <code>src/core/child-contract.ts</code>：<code
+              >CHILD_PROGRESS_TOOL_NAME = "child_progress"</code
+            >、 <code>ChildProgress { title, body }</code>；工具入参 schema（title 1–80 / body
+            1–600）是 <code>src/host/pi-protocol.ts</code> 的 <code>CHILD_PROGRESS_SCHEMA</code>。v1
+            不改 <code>CONTRACT_BLOCK</code>。strict 档 <code>--tools</code> 白名单含
+            <code>child_progress</code>；
+            非 strict 不收窄工具表。
+          </li>
+          <li>
+            <b>配对在 host</b>（<code>createStreamParser(limits, onProgress)</code>，
+            <code>piChildHost().parser({ onProgress })</code>）：<code>tool_execution_start</code>
+            按非空 <code>toolCallId</code> 暂存（工具名须为 <code>child_progress</code> 且
+            title/body 均为字符串，防御性限长）， <code>tool_execution_end</code> 取出即删，<b
+              >仅当 <code>toolOutcomeOf</code> 判出 <code>ok</code></b
+            >
+            才回调干净的 <code>ChildProgress</code>（失败 / unknown / 缺 end / 无编号一律不发，跨
+            chunk 由增量解析器缓冲）。
+            <code>child_progress</code>
+            不进路径/命令/工具收据，也不改判词与审计，只自然计入工具调用次数。
+          </li>
+          <li>
+            <b>节流在 core</b>（<code>src/core/progress.ts</code> 的 <code>ProgressGate</code>）：剥
+            ANSI 与 C0/C1/DEL 控制符（留 <code>\n</code> <code>\t</code>），截到 title ≤ 80 / body ≤
+            600 字，清洗后任一空则丢；
+            与该 child 上一条<b>已放行</b>卡文本相同计 <code>duplicate</code>；距上一条放行不足
+            <code>15_000ms</code> 计
+            <code>rate_limited</code>（首条立即放行，被拒卡不刷新限频时钟）；每 child 最多
+            <code>12</code> 条
+            （<code>child_quota</code>），每会话合计最多
+            <code>200</code> 条（<code>session_quota</code>）。
+            超限只丢弃并计数，绝不抛错或杀孩子。
+          </li>
+          <li>
+            <b>引擎订阅口</b>：<code>engine.onProgress(listener) =&gt; unsubscribe</code
+            >（返回幂等退订函数）。
+            监听器收到的是 <code>TaskProgress { taskId, title, body, at }</code>（已清洗、已过
+            gate）。
+            子进程 <code>close</code> 后先
+            <code>parser.finish()</code> 冲刷尾行（尾行里完整的进展仍发），随即置
+            <code>settled</code>，此后宿主迟到回调一律丢弃；<code>shutdown()</code>、任务
+            <code>stopping</code>/ 终态同样丢弃；订阅者抛错被逐个吞掉，不影响派发。父 TUI
+            落卡、<code>child_progress</code> 工具注册、
+            卡片渲染与 <code>progressUpdates</code> 配置开关由卡 2 在 <code>src/index.ts</code> /
+            <code>src/tui.ts</code> 接线。
+          </li>
+        </ul>
+      </div>
 
       <div class="card">
         <h3>前缀稳定化：系统提示词恒定，变化的内容进 user message</h3>

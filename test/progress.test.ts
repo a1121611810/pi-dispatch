@@ -1,0 +1,671 @@
+// child_progress 卡 1：常量/契约、strict 白名单、host start/end 配对、core gate、引擎通路。
+//
+// 等价变异说明：本文件刻意让 minIntervalMs / maxPerSession 覆盖值用到 0，
+// 使数值默认值上的 `=== undefined` 分支与 `??` 变体在 0 上产生分歧，不留假等价。
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { CHILD_PROGRESS_TOOL_NAME } from "../src/core/child-contract.ts";
+import type { ChildProgress } from "../src/core/child-contract.ts";
+import type { ChildHandle, ChildHost } from "../src/core/child.ts";
+import { TaskEngine } from "../src/core/engine.ts";
+import type { EngineDeps } from "../src/core/engine.ts";
+import type { MachineReader, MachineSpec } from "../src/core/pool.ts";
+import {
+  PROGRESS_BODY_MAX_CHARS,
+  PROGRESS_MAX_PER_CHILD,
+  PROGRESS_MAX_PER_SESSION,
+  PROGRESS_MIN_INTERVAL_MS,
+  PROGRESS_TITLE_MAX_CHARS,
+  ProgressGate,
+} from "../src/core/progress.ts";
+import { TaskRegistry } from "../src/core/registry.ts";
+import { piChildHost } from "../src/host/pi-host.ts";
+import { buildPiArgv, CHILD_PROGRESS_SCHEMA, createStreamParser } from "../src/host/pi-protocol.ts";
+import { fakeChildHost } from "./helpers/child-host.ts";
+
+function toolEvent(type: string, fields: Record<string, unknown>): string {
+  return JSON.stringify({ type, ...fields });
+}
+
+function startLine(
+  callId: unknown,
+  title: unknown,
+  body: unknown,
+  toolName = "child_progress",
+): string {
+  return toolEvent("tool_execution_start", { toolCallId: callId, toolName, args: { title, body } });
+}
+
+function endLine(callId: unknown, extra: Record<string, unknown> = { isError: false }): string {
+  return toolEvent("tool_execution_end", {
+    toolCallId: callId,
+    toolName: "child_progress",
+    ...extra,
+  });
+}
+
+// ── 契约与常量 ─────────────────────────────────────────────────────────────
+
+test("进展契约：常量与 CHILD_PROGRESS_SCHEMA 长度/必填一致", () => {
+  assert.equal(CHILD_PROGRESS_TOOL_NAME, "child_progress");
+  assert.equal(PROGRESS_TITLE_MAX_CHARS, 80);
+  assert.equal(PROGRESS_BODY_MAX_CHARS, 600);
+  assert.equal(PROGRESS_MIN_INTERVAL_MS, 15_000);
+  assert.equal(PROGRESS_MAX_PER_CHILD, 12);
+  assert.equal(PROGRESS_MAX_PER_SESSION, 200);
+  assert.equal(CHILD_PROGRESS_SCHEMA.type, "object");
+  assert.deepEqual(CHILD_PROGRESS_SCHEMA.required, ["title", "body"]);
+  assert.deepEqual(CHILD_PROGRESS_SCHEMA.properties.title, {
+    type: "string",
+    minLength: 1,
+    maxLength: PROGRESS_TITLE_MAX_CHARS,
+  });
+  assert.deepEqual(CHILD_PROGRESS_SCHEMA.properties.body, {
+    type: "string",
+    minLength: 1,
+    maxLength: PROGRESS_BODY_MAX_CHARS,
+  });
+});
+
+// ── strict 白名单 ───────────────────────────────────────────────────────────
+
+test("进展白名单：strict 档 --tools 含 child_progress 且不含写工具；非 strict 不带 --tools", () => {
+  const strictArgv = buildPiArgv({ task: "t", readOnly: "strict" });
+  const idx = strictArgv.indexOf("--tools");
+  assert.notEqual(idx, -1, "strict 档必须发 --tools");
+  const tools = (strictArgv[idx + 1] ?? "").split(",");
+  assert.ok(tools.includes(CHILD_PROGRESS_TOOL_NAME), "--tools 里要有 child_progress");
+  assert.ok(tools.includes("child_report"), "原回执工具不能丢");
+  assert.ok(tools.includes("ast_edit"), "ast_edit 白名单项不能丢");
+  for (const writeTool of ["edit", "write", "bash"]) {
+    assert.ok(!tools.includes(writeTool), `strict 白名单不该含 ${writeTool}`);
+  }
+  const lenientArgv = buildPiArgv({ task: "t", readOnly: "lenient" });
+  assert.equal(lenientArgv.includes("--tools"), false, "非 strict 不发 --tools");
+});
+
+// ── host start/end 配对 ─────────────────────────────────────────────────────
+
+test("进展配对：有效 start + 成功 end 恰回调 1 次（干净 ChildProgress），自然计入 tools 但不产路径/命令/工具收据", () => {
+  const got: ChildProgress[] = [];
+  const parser = createStreamParser(undefined, (p) => got.push(p));
+  parser.push(
+    [
+      toolEvent("tool_execution_start", {
+        toolCallId: "c1",
+        toolName: "child_progress",
+        args: { title: "里程碑 1", body: "完成解析", path: "/tmp/forged", command: "false" },
+      }),
+      toolEvent("tool_execution_end", {
+        toolCallId: "c1",
+        toolName: "child_progress",
+        isError: false,
+        result: { structuredContent: { exit_code: 0 } },
+      }),
+    ].join("\n") + "\n",
+  );
+  assert.deepEqual(got, [{ title: "里程碑 1", body: "完成解析" }]);
+  assert.equal(parser.openTools(), 0);
+  const parsed = parser.finish();
+  assert.equal(parsed.delivery.tools[CHILD_PROGRESS_TOOL_NAME], 1, "只自然计入工具计数");
+  assert.deepEqual(parsed.delivery.paths, [], "child_progress 多带 path 也不伪造路径收据");
+  assert.deepEqual(parsed.delivery.commands, [], "child_progress 多带 command 也不伪造命令收据");
+  assert.deepEqual(parsed.delivery.toolCalls ?? [], [], "child_progress 不进工具收据维度");
+});
+
+test("进展配对：isError=true、非零 exit_code 或结局 unknown 的 end 均不回调", () => {
+  const got: ChildProgress[] = [];
+  const parser = createStreamParser(undefined, (p) => got.push(p));
+  const lines = [
+    startLine("fail1", "t", "b"),
+    endLine("fail1", { isError: true }),
+    startLine("fail2", "t", "b"),
+    endLine("fail2", { isError: true, result: { structuredContent: { exit_code: 0 } } }),
+    startLine("fail3", "t", "b"),
+    endLine("fail3", { result: { structuredContent: { exit_code: 2 } } }),
+    startLine("unk1", "t", "b"),
+    endLine("unk1", {}),
+    startLine("unk2", "t", "b"),
+    endLine("unk2", { result: {} }),
+  ];
+  parser.push(lines.join("\n") + "\n");
+  assert.deepEqual(got, []);
+
+  // 正对照：顶层缺 isError 但 result.isError === false（且无退出码冲突）算 ok
+  parser.push(
+    [
+      startLine("ok1", "真成了", "ok"),
+      endLine("ok1", { result: { isError: false } }),
+      startLine("ok2", "exit0", "ok"),
+      endLine("ok2", { result: { isError: false, structuredContent: { exit_code: 0 } } }),
+    ].join("\n") + "\n",
+  );
+  assert.deepEqual(got, [
+    { title: "真成了", body: "ok" },
+    { title: "exit0", body: "ok" },
+  ]);
+});
+
+test("进展配对：别的工具名即使 start+end 成功也不回调 onProgress", () => {
+  const got: ChildProgress[] = [];
+  const parser = createStreamParser(undefined, (p) => got.push(p));
+  parser.push(
+    [
+      startLine("r1", "读", "文件", "read"),
+      endLine("r1", { isError: false }),
+      startLine("cr1", "报", "告", "child_report"),
+      endLine("cr1", { isError: false }),
+    ].join("\n") + "\n",
+  );
+  assert.deepEqual(got, []);
+});
+
+test("进展配对：args 缺字段/类型错或无 toolCallId 时不暂存", () => {
+  const got: ChildProgress[] = [];
+  const parser = createStreamParser(undefined, (p) => got.push(p));
+  const raw = [
+    toolEvent("tool_execution_start", { toolCallId: "noargs", toolName: "child_progress" }),
+    toolEvent("tool_execution_start", {
+      toolCallId: "onlytitle",
+      toolName: "child_progress",
+      args: { title: "只有标题" },
+    }),
+    toolEvent("tool_execution_start", {
+      toolCallId: "onlybody",
+      toolName: "child_progress",
+      args: { body: "只有正文" },
+    }),
+    toolEvent("tool_execution_start", {
+      toolCallId: "numtitle",
+      toolName: "child_progress",
+      args: { title: 123, body: "x" },
+    }),
+    toolEvent("tool_execution_start", {
+      toolCallId: "nullbody",
+      toolName: "child_progress",
+      args: { title: "x", body: null },
+    }),
+    startLine(undefined, "无 id", "x"),
+    startLine("", "空 id", "x"),
+    startLine(42, "数字 id", "x"),
+    toolEvent("tool_execution_start", {
+      toolCallId: 42,
+      toolName: "child_progress",
+      args: { title: "数字 id", body: "x" },
+    }),
+    // 每个非法 start 都配一条「成功 end」：证明它在暂存阶段就被拒，而不是没收到 end
+    endLine("noargs", { isError: false }),
+    endLine("onlytitle", { isError: false }),
+    endLine("onlybody", { isError: false }),
+    endLine("numtitle", { isError: false }),
+    endLine("nullbody", { isError: false }),
+    startLine("good", "好的", "成对"),
+    toolEvent("tool_execution_end", { toolName: "child_progress", isError: false }),
+    endLine(42, { isError: false }),
+    endLine("", { isError: false }),
+    endLine("good", { isError: false }),
+  ].join("\n");
+  parser.push(raw + "\n");
+  assert.deepEqual(got, [{ title: "好的", body: "成对" }]);
+});
+
+test("进展配对：缺 end、end 无对应 start 均不发；end 后删除配对，重复 end 只发一次", () => {
+  const got: ChildProgress[] = [];
+  const parser = createStreamParser(undefined, (p) => got.push(p));
+  parser.push(
+    [
+      startLine("open1", "没 end", "x"),
+      endLine("ghost", { isError: false }),
+      startLine("dup", "只一次", "x"),
+      endLine("dup", { isError: false }),
+      endLine("dup", { isError: false }),
+    ].join("\n") + "\n",
+  );
+  assert.deepEqual(got, [{ title: "只一次", body: "x" }]);
+  assert.deepEqual(parser.finish().delivery.toolCalls ?? [], []);
+});
+
+test("进展配对：跨 chunk 任意断行（含末行无换行由 finish 冲刷）仍恰 1 次，不传 onProgress 也不崩", () => {
+  const line = `${startLine("cross-1", "跨块标题", "跨块正文")}\n${endLine("cross-1", { isError: false })}`;
+  for (const size of [1, 2, 3, 7, 17, 64, 512]) {
+    const got: ChildProgress[] = [];
+    const parser = createStreamParser(undefined, (p) => got.push(p));
+    for (let i = 0; i < line.length; i += size) {
+      parser.push(line.slice(i, i + size));
+    }
+    assert.deepEqual(got, [], `块大小 ${size}：finish 前末行未换行不该提前吐`);
+    parser.finish();
+    assert.deepEqual(got, [{ title: "跨块标题", body: "跨块正文" }], `块大小 ${size}`);
+  }
+
+  const plain = createStreamParser();
+  plain.push(line + "\n");
+  const parsed = plain.finish();
+  assert.equal(parsed.delivery.tools[CHILD_PROGRESS_TOOL_NAME], 1);
+  assert.equal(plain.openTools(), 0);
+});
+
+test("进展 host 工厂：piChildHost 的 parser(opts) 透传 onProgress，parser 对 start 入参防御性限长", () => {
+  const host = piChildHost();
+  const got: ChildProgress[] = [];
+  const parser = host.parser({ onProgress: (p) => got.push(p) });
+  const longTitle = "t".repeat(PROGRESS_TITLE_MAX_CHARS + 50);
+  const longBody = "b".repeat(PROGRESS_BODY_MAX_CHARS + 50);
+  parser.push(
+    [startLine("long", longTitle, longBody), endLine("long", { isError: false })].join("\n") + "\n",
+  );
+  assert.equal(got.length, 1);
+  assert.equal(got[0]?.title.length, PROGRESS_TITLE_MAX_CHARS);
+  assert.equal(got[0]?.body.length, PROGRESS_BODY_MAX_CHARS);
+
+  const noCb = host.parser();
+  assert.doesNotThrow(() => {
+    noCb.push(startLine("x", "a", "b") + "\n" + endLine("x") + "\n");
+    noCb.finish();
+  });
+});
+
+// ── ProgressGate 纯模块 ─────────────────────────────────────────────────────
+
+test("进展 gate 清洗与截断：剥 ANSI/C1 CSI/OSC 与 C0/DEL/C1 控制符、留换行与制表，title≤80/body≤600", () => {
+  const gate = new ProgressGate();
+  const res = gate.accept("t1", {
+    title: `\u001b[31m红标题\u001b[0m\u001b]0;evil\u0007\u001b]0;evil2\u001b\\x\u009b32m`,
+    body: ` 第一行\n\t第二行\u0000\u0007\u0008\u000b\u000c\u000e\u001b\r\x7f\u0085 尾 \u001b[2J\u001b]0;osc\u0007`,
+  });
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+  assert.equal(res.value.title, "红标题x");
+  assert.equal(res.value.body, "第一行\n\t第二行 尾");
+  assert.equal(res.value.at > 0, true);
+
+  const long = gate.accept("t2", {
+    title: "题".repeat(100),
+    body: "文".repeat(700),
+  });
+  assert.equal(long.ok, true);
+  if (!long.ok) return;
+  assert.equal(long.value.title.length, PROGRESS_TITLE_MAX_CHARS);
+  assert.equal(long.value.body.length, PROGRESS_BODY_MAX_CHARS);
+
+  // 边界：恰好 80 / 600 字不截
+  const exact = new ProgressGate().accept("t3", {
+    title: "a".repeat(80),
+    body: "b".repeat(600),
+  });
+  assert.equal(exact.ok, true);
+  if (exact.ok) {
+    assert.equal(exact.value.title.length, 80);
+    assert.equal(exact.value.body.length, 600);
+  }
+});
+
+test("进展 gate 空卡丢弃：清洗后 title 或 body 为空则丢并计 empty，不抛错", () => {
+  const gate = new ProgressGate();
+  assert.deepEqual(gate.accept("t", { title: "\u001b[31m\u0000", body: "有正文" }), {
+    ok: false,
+    reason: "empty",
+  });
+  assert.deepEqual(gate.accept("t", { title: "有标题", body: "  \n\t \u001b[0m " }), {
+    ok: false,
+    reason: "empty",
+  });
+  assert.equal(gate.dropped.empty, 2);
+  assert.equal(gate.dropped.rate_limited, 0);
+});
+
+test("进展 gate 限频：首条立即放行，14_999ms 丢弃计 rate_limited，恰好 15_000ms 放行", () => {
+  let now = 50_000;
+  const gate = new ProgressGate({ now: () => now });
+  const first = gate.accept("c1", { title: "第一条", body: "b1" });
+  assert.equal(first.ok, true);
+  if (first.ok) assert.equal(first.value.at, 50_000);
+
+  now = 64_999; // 距首条放行 14_999ms
+  const early = gate.accept("c1", { title: "第二条", body: "b2" });
+  assert.equal(early.ok, false);
+  if (!early.ok) assert.equal(early.reason, "rate_limited");
+  assert.equal(gate.dropped.rate_limited, 1);
+
+  // 被拒的那条不许刷新限频时钟：115_000 距首条恰好 15_000ms ⇒ 放行
+  now = 65_000;
+  const onTime = gate.accept("c1", { title: "第三条", body: "b3" });
+  assert.equal(onTime.ok, true);
+
+  // 别的 child 有自己的首条豁免，互不挤限频
+  const other = gate.accept("c2", { title: "别家首条", body: "b" });
+  assert.equal(other.ok, true);
+
+  // 自定义 minIntervalMs: 0 关掉限频（同时钉住默认值不走 || 分支）
+  const zeroGate = new ProgressGate({ minIntervalMs: 0, now: () => now });
+  assert.equal(zeroGate.accept("c1", { title: "a", body: "b" }).ok, true);
+  assert.equal(zeroGate.accept("c1", { title: "b", body: "c" }).ok, true);
+});
+
+test("进展 gate 去重：与上一条已放行卡相同（含清洗后相同）计 duplicate 丢弃；被拒卡不更新上一条与限频时钟", () => {
+  let now = 1_000;
+  const gate = new ProgressGate({ now: () => now });
+  assert.equal(gate.accept("c1", { title: "进度 A", body: "正文 A" }).ok, true);
+
+  // 清洗后与上一条相同（多出来的 ANSI/首尾空白被剥掉）⇒ 仍是重复
+  now = 30_000;
+  const dup = gate.accept("c1", { title: "  \u001b[32m进度 A\u001b[0m ", body: "正文 A\n" });
+  assert.equal(dup.ok, false);
+  if (!dup.ok) assert.equal(dup.reason, "duplicate");
+  assert.equal(gate.dropped.duplicate, 1);
+
+  // 别家 child 发同文本不受 c1 去重影响
+  assert.equal(gate.accept("c2", { title: "进度 A", body: "正文 A" }).ok, true);
+
+  // 被拒的 B（超限频，now=10_000 距 1_000 不足 15s）不能覆盖「上一条已放行」
+  now = 10_000;
+  assert.equal(gate.accept("c1", { title: "进度 B", body: "正文 B" }).ok, false);
+  now = 60_000;
+  const againA = gate.accept("c1", { title: "进度 A", body: "正文 A" });
+  assert.equal(againA.ok, false);
+  if (!againA.ok) assert.equal(againA.reason, "duplicate");
+
+  // 真正不同的卡过了 15s 照常放行（去重不误伤新内容）
+  const cardB = gate.accept("c1", { title: "进度 B2", body: "正文 B" });
+  assert.equal(cardB.ok, true);
+
+  // 默认无 now 注入也能跑（Date.now 兜底路径）
+  assert.equal(new ProgressGate().accept("c", { title: "t", body: "b" }).ok, true);
+});
+
+test("进展 gate 每孩配额：默认每孩 12 条，第 13 条计 child_quota 丢弃且隔时再久也不补；别的孩不受影响", () => {
+  let now = 0;
+  const gate = new ProgressGate({ now: () => now });
+  for (let i = 1; i <= 12; i++) {
+    const r = gate.accept("c1", { title: `第 ${i} 条`, body: `body ${i}` });
+    assert.equal(r.ok, true, `第 ${i} 条应放行`);
+    now += PROGRESS_MIN_INTERVAL_MS;
+  }
+  const thirteenth = gate.accept("c1", { title: "第 13 条", body: "超了" });
+  assert.equal(thirteenth.ok, false);
+  if (!thirteenth.ok) assert.equal(thirteenth.reason, "child_quota");
+  assert.equal(gate.dropped.child_quota, 1);
+
+  // 时间再久也不重置配额；同一张重复卡在配额满后先撞配额（都拒，计数在 child_quota）
+  now += 10 * PROGRESS_MIN_INTERVAL_MS;
+  assert.equal(gate.accept("c1", { title: "第 14 条", body: "还超" }).ok, false);
+
+  assert.equal(gate.accept("c2", { title: "c2 首条", body: "b" }).ok, true);
+
+  // maxPerChild 显式给 0 ⇒ 一张都不放（钉住 === undefined 与 || 的区别）
+  const zero = new ProgressGate({ maxPerChild: 0, minIntervalMs: 0, now: () => now });
+  const z = zero.accept("c", { title: "t", body: "b" });
+  assert.equal(z.ok, false);
+  if (!z.ok) assert.equal(z.reason, "child_quota");
+
+  // maxPerChild: 1 ⇒ 首条必须放行、第二条拒绝（钉住新孩 prevCount 的 0 不被当成 1）
+  const one = new ProgressGate({ maxPerChild: 1, minIntervalMs: 0, now: () => now });
+  assert.equal(one.accept("fresh", { title: "首条", body: "b" }).ok, true);
+  assert.equal(one.accept("fresh", { title: "第二条", body: "b" }).ok, false);
+});
+
+test("进展 gate 会话配额：默认跨孩合计 200 条封顶（第 201 条计 session_quota），minIntervalMs/maxPerSession 可覆盖为 0", () => {
+  let now = 1_000;
+  const gate = new ProgressGate({ minIntervalMs: 0, now: () => now });
+  // 20 个孩子 × 10 条 = 200（每孩不到 12，专门只撞会话配额）
+  for (let c = 0; c < 20; c++) {
+    for (let i = 0; i < 10; i++) {
+      const r = gate.accept(`child-${c}`, { title: `卡 ${i}`, body: "正文" });
+      assert.equal(r.ok, true, `child ${c} 第 ${i} 条应放行`);
+      now += 1;
+    }
+  }
+  const over = gate.accept("brand-new-child", { title: "第 201 条", body: "超会话" });
+  assert.equal(over.ok, false);
+  if (!over.ok) assert.equal(over.reason, "session_quota");
+  assert.equal(gate.dropped.session_quota, 1);
+  // 超会话配额后老孩子同样被拒，不抛错
+  assert.equal(gate.accept("child-0", { title: "再来一张", body: "b" }).ok, false);
+
+  const zero = new ProgressGate({ maxPerSession: 0, minIntervalMs: 0, now: () => now });
+  const z = zero.accept("c", { title: "t", body: "b" });
+  assert.equal(z.ok, false);
+  if (!z.ok) assert.equal(z.reason, "session_quota");
+});
+
+// ── 引擎通路（假 spawn + 可控时钟，不跑真 pi）────────────────────────────────
+
+const SPEC: MachineSpec = { totalBytes: 24 * 1024 ** 3, cpus: 10 };
+const machineReader: MachineReader = {
+  readSpec: () => SPEC,
+  readAvailable: () => 5 * 1024 ** 3,
+};
+
+interface ChildRig {
+  handle: ChildHandle;
+  push(text: string): void;
+  exit(code?: number): void;
+  killedWith: string[];
+}
+
+async function flushMicrotasks(rounds = 8): Promise<void> {
+  for (let i = 0; i < rounds; i++) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+function setupEngine(progressGate?: EngineDeps["progressGate"]) {
+  let now = 1_000_000;
+  const rigs: ChildRig[] = [];
+  const lateParserCallbacks: Array<(p: ChildProgress) => void> = [];
+
+  const spawn = (): ChildHandle => {
+    let outCb: ((chunk: string) => void) | undefined;
+    let exitCb: ((code: number, stderr: string) => void) | undefined;
+    const killedWith: string[] = [];
+    const rig: ChildRig = {
+      handle: {
+        pid: 10_000 + rigs.length,
+        onOutput: (cb) => {
+          outCb = cb;
+        },
+        onExit: (cb) => {
+          exitCb = cb;
+        },
+        kill: (sig) => {
+          killedWith.push(sig);
+        },
+      },
+      push: (text) => outCb?.(text),
+      exit: (code = 0) => exitCb?.(code, ""),
+      killedWith,
+    };
+    rigs.push(rig);
+    return rig.handle;
+  };
+
+  const host: ChildHost = {
+    ...fakeChildHost(spawn),
+    parser: (opts) => {
+      if (opts?.onProgress) lateParserCallbacks.push(opts.onProgress);
+      return createStreamParser(undefined, opts?.onProgress);
+    },
+  };
+
+  const registry = new TaskRegistry();
+  const engine = new TaskEngine({
+    registry,
+    machineReader,
+    host,
+    hostMode: "long-lived",
+    now: () => now,
+    ...(progressGate === undefined ? {} : { progressGate }),
+  });
+
+  return {
+    engine,
+    registry,
+    rigs,
+    lateParserCallbacks,
+    advance: (ms: number) => {
+      now += ms;
+    },
+    now: () => now,
+  };
+}
+
+async function startRunningChild(env: ReturnType<typeof setupEngine>, task = "报进展") {
+  const outcome = await env.engine.dispatch({ task });
+  assert.ok("taskId" in outcome, `派发应被受理：${JSON.stringify(outcome)}`);
+  const taskId = outcome.taskId;
+  for (let i = 0; i < 40 && env.lateParserCallbacks.length === 0; i++) {
+    await flushMicrotasks(1);
+  }
+  assert.equal(env.rigs.length, 1);
+  assert.equal(env.lateParserCallbacks.length, 1);
+  assert.equal(env.registry.get(taskId)?.status, "running");
+  return { taskId, rig: env.rigs[0]! };
+}
+
+test("引擎进展通路：运行中按 taskId 发出已过 gate 的进展（带 at 与清洗后文本），子进程退出后迟到回调丢弃", async () => {
+  const env = setupEngine();
+  const got: Array<{ taskId: string; title: string; body: string; at: number }> = [];
+  const off = env.engine.onProgress((p) => got.push(p));
+  try {
+    const { taskId, rig } = await startRunningChild(env);
+    const atFirst = env.now();
+    rig.push(`${startLine("k1", "\u001b[31m里程碑 A\u001b[0m", "完成一半")}\n${endLine("k1")}\n`);
+    assert.deepEqual(got, [{ taskId, title: "里程碑 A", body: "完成一半", at: atFirst }]);
+
+    // 子进程 close：parser.finish() 冲刷出末尾无换行的进展仍要发出，此后才 settled
+    const tailAt = env.now();
+    env.advance(16_000);
+    const tail = `${startLine("k2", "收尾前最后一条", "尾行")}\n${endLine("k2")}`;
+    rig.push(tail); // 不带换行：留在 parser buffer 里等 finish()
+    rig.exit(0);
+    await flushMicrotasks(20);
+    assert.deepEqual(got, [
+      { taskId, title: "里程碑 A", body: "完成一半", at: atFirst },
+      { taskId, title: "收尾前最后一条", body: "尾行", at: tailAt + 16_000 },
+    ]);
+
+    // 退出后：迟到的 stdout 与宿主直接回调的迟到事件都丢
+    rig.push(`${startLine("late1", "迟到流", "x")}\n${endLine("late1")}\n`);
+    for (const cb of env.lateParserCallbacks) cb({ title: "迟到回调", body: "x" });
+    await flushMicrotasks();
+    assert.equal(got.length, 2);
+  } finally {
+    off();
+    await env.engine.shutdown();
+  }
+});
+
+test("引擎进展通路：宿主 parser 透传真实 JSONL 时失败 end 不报、gate 节流在引擎内生效", async () => {
+  const env = setupEngine();
+  const got: string[] = [];
+  const off = env.engine.onProgress((p) => got.push(`${p.taskId}:${p.title}:${p.body}`));
+  try {
+    const { taskId, rig } = await startRunningChild(env);
+    rig.push(
+      [
+        startLine("bad", "失败的调用", "不该出现"),
+        endLine("bad", { isError: true }),
+        startLine("g1", "第一条", "正文一"),
+        endLine("g1"),
+        startLine("g2", "15s 内第二条", "被节流"),
+        endLine("g2"),
+      ].join("\n") + "\n",
+    );
+    assert.deepEqual(got, [`${taskId}:第一条:正文一`]);
+
+    // 时钟满 15s 后不同内容放行；gate 在引擎里接线不是摆设
+    env.advance(15_000);
+    for (const cb of env.lateParserCallbacks) cb({ title: "满 15s", body: "正文二" });
+    assert.deepEqual(got, [`${taskId}:第一条:正文一`, `${taskId}:满 15s:正文二`]);
+  } finally {
+    off();
+    await env.engine.shutdown();
+  }
+});
+
+test("引擎进展通路：退出后 finish 与 status 都未变的微任务窗口内，迟到回调被 settled 单独拦住", async () => {
+  // 关掉 gate 限频（minIntervalMs: 0），保证下面只由 settled 这一位决定放行与否。
+  const env = setupEngine({ minIntervalMs: 0 });
+  const got: string[] = [];
+  const off = env.engine.onProgress((p) => got.push(p.title));
+  try {
+    await startRunningChild(env);
+    env.lateParserCallbacks.forEach((cb) => cb({ title: "在飞", body: "a" }));
+    assert.deepEqual(got, ["在飞"]);
+
+    // close 把引擎唤醒排进微任务 C；M 排在 C 之后。C 同步跑完 parser.finish()、置 settled=true，
+    // 然后在 `await this.#steerTail` 处让出 ⇒ M 执行时 registry 仍是 running、settled 已为 true。
+    const taskId = env.registry.list()[0]!.id;
+    const cb = env.lateParserCallbacks[0]!;
+    env.rigs[0]!.exit(0);
+    queueMicrotask(() => cb({ title: "settled 后微任务", body: "b" }));
+    assert.equal(env.registry.get(taskId)?.status, "running");
+    await flushMicrotasks(20);
+    assert.deepEqual(got, ["在飞"], "settled 之后（即使记录状态尚未落终态）不再发进展");
+  } finally {
+    off();
+    await env.engine.shutdown();
+  }
+});
+
+test("引擎进展通路：shutdown 与任务叫停（stopping）后迟到进展丢弃，不影响孩子成败记录", async () => {
+  // 1) stopping（已发 SIGTERM 但进程还没 close）时不再发进展（minIntervalMs:0 关掉限频干扰）
+  const env1 = setupEngine({ minIntervalMs: 0 });
+  const got1: unknown[] = [];
+  env1.engine.onProgress((p) => got1.push(p));
+  try {
+    const { taskId } = await startRunningChild(env1);
+    env1.lateParserCallbacks.forEach((cb) => cb({ title: "在跑", body: "1" }));
+    assert.equal(got1.length, 1);
+    await env1.engine.stop(taskId, "测试叫停");
+    assert.equal(env1.registry.get(taskId)?.status, "stopping");
+    env1.lateParserCallbacks.forEach((cb) => cb({ title: "叫停后", body: "2" }));
+    assert.equal(got1.length, 1);
+  } finally {
+    await env1.engine.shutdown();
+  }
+
+  // 2) shutdown() 后即使孩子还没退出，迟到的解析回调也一律丢
+  const env2 = setupEngine({ minIntervalMs: 0 });
+  const got2: unknown[] = [];
+  env2.engine.onProgress((p) => got2.push(p));
+  const { rig } = await startRunningChild(env2);
+  env2.lateParserCallbacks.forEach((cb) => cb({ title: "关机前", body: "1" }));
+  assert.equal(got2.length, 1);
+  await env2.engine.shutdown();
+  env2.lateParserCallbacks.forEach((cb) => cb({ title: "关机后", body: "2" }));
+  assert.equal(got2.length, 1);
+  rig.exit(0);
+  await flushMicrotasks();
+});
+
+test("引擎进展通路：退订后不再收到、退订幂等；某订阅者抛错不影响其他订阅者", async () => {
+  const env = setupEngine();
+  const gotA: unknown[] = [];
+  const gotB: unknown[] = [];
+  try {
+    const offA = env.engine.onProgress(() => {
+      throw new Error("UI 炸了");
+    });
+    const offB = env.engine.onProgress((p) => gotA.push(p));
+    const offC = env.engine.onProgress((p) => gotB.push(p));
+    offB();
+    offB(); // 幂等
+
+    await startRunningChild(env);
+    env.lateParserCallbacks.forEach((cb) => cb({ title: "只给 C", body: "x" }));
+    assert.equal(gotA.length, 0);
+    assert.equal(gotB.length, 1);
+    offC();
+    env.advance(20_000);
+    env.lateParserCallbacks.forEach((cb) => cb({ title: "都没了", body: "x" }));
+    assert.equal(gotA.length, 0);
+    assert.equal(gotB.length, 1);
+    offA();
+    assert.doesNotThrow(() => offA());
+  } finally {
+    await env.engine.shutdown();
+  }
+});

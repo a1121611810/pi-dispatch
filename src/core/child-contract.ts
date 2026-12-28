@@ -23,6 +23,15 @@ function escapeXmlText(text: string): string {
 /** 回执工具名——契约块与解析器共用，别写两处。 */
 export const CHILD_REPORT_TOOL_NAME = "child_report";
 
+/** 进展工具名——孩子主动报里程碑/卡点用；v1 只进 strict 白名单，不改契约块。 */
+export const CHILD_PROGRESS_TOOL_NAME = "child_progress";
+
+/** 一次进展调用的入参（host 配对 start/end 时交出的去壳形状，不含线上字段）。 */
+export interface ChildProgress {
+  title: string;
+  body: string;
+}
+
 /**
  * 报告契约。刻意零 import——这里是契约的唯一持有者。
  * 报告是摘要，**交付物是正文**——不能把正文藏进 JSON 块。

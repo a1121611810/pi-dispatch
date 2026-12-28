@@ -7,7 +7,7 @@
 import { spawn } from "node:child_process";
 import { constants as osConstants } from "node:os";
 
-import type { StreamParser } from "./child-stream-types.ts";
+import type { ChildParserOptions, StreamParser } from "./child-stream-types.ts";
 import type { DoneWhenCheck, Isolation } from "./task-types.ts";
 
 // 匹配原语（scanCommand / segmentsMatch / pathMatches / redirectTargets）已下沉到
@@ -140,8 +140,8 @@ export interface ChildLaunchRequest {
 export interface ChildHost extends ChildLauncher {
   /** 把派发意图变成命令行（argv[0] 是可执行文件）。 */
   buildArgv(request: ChildLaunchRequest): string[];
-  /** 造一个读这个孩子 stdout 的解析器。 */
-  parser(): StreamParser;
+  /** 造一个读这个孩子 stdout 的解析器（可选接进展回调）。 */
+  parser(opts?: ChildParserOptions): StreamParser;
 }
 
 /** 缺省的起法：按 spec 起进程（协议无关——命令行是宿主拼好的）。 */

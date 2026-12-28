@@ -61,6 +61,7 @@ import {
   type MachineSpec,
   type PoolOptions,
 } from "./pool.ts";
+import { ProgressGate, type ProgressGateOptions, type TaskProgress } from "./progress.ts";
 import type { DispatchOutcome, DispatchResult, TaskRecord } from "./record-types.ts";
 import type { TaskRegistry } from "./registry.ts";
 import { isReportStale, parseSteerLines, planSteer, reconcileSteerReceipts } from "./steer.ts";
@@ -158,6 +159,8 @@ export interface EngineDeps {
   acceptanceMaxRounds?: number;
   /** 父方验收的 verify 执行器（测试注入假 runner；缺省 /bin/sh 真跑）。 */
   verifyRunner?: VerifyRunner;
+  /** 进展节流参数覆盖（只调阈值；时钟与引擎共用 this.#now）。 */
+  progressGate?: Omit<ProgressGateOptions, "now">;
 }
 
 const DEFAULT_STOP_GRACE_MS = 5_000;
@@ -463,6 +466,10 @@ export class TaskEngine {
   readonly #astEdit?: { enabled: boolean; maxFiles: number; maxCharsPerFile: number };
   /** 孩子侧写后语法校验门开关。 */
   readonly #writeGate: boolean;
+  /** 子代理进展节流器（每引擎一个 ⇒ 会话配额跨孩子共享）。 */
+  readonly #progressGate: ProgressGate;
+  /** 已订阅进展的监听者；回调抛错逐个吞掉，不影响解析与孩子。 */
+  readonly #progressListeners = new Set<(progress: TaskProgress) => void>();
   /** 父方验收返工最大轮数。 */
   readonly #acceptanceMaxRounds: number;
   /** 父方验收的 verify 执行器。 */
@@ -524,6 +531,12 @@ export class TaskEngine {
     this.#sessionModel = deps.sessionModel;
     this.#childHasExtension = deps.childHasExtension === true;
     this.#now = cfg.now;
+    this.#progressGate = new ProgressGate({
+      minIntervalMs: deps.progressGate?.minIntervalMs,
+      maxPerChild: deps.progressGate?.maxPerChild,
+      maxPerSession: deps.progressGate?.maxPerSession,
+      now: this.#now,
+    });
     this.#poolOptions = deps.poolOptions ?? DEFAULT_POOL_OPTIONS;
     this.#git = deps.git ?? execFileGit;
     this.#repoRoot = deps.repoRoot;
@@ -585,6 +598,14 @@ export class TaskEngine {
     };
     this.#wakeTimer = setTimeout(tick, WAKE_INTERVAL_MS);
     this.#wakeTimer.unref();
+  }
+
+  /** 订阅经节流放行的子代理进展（带 taskId/at）。返回退订函数（退订幂等）。 */
+  onProgress(listener: (progress: TaskProgress) => void): () => void {
+    this.#progressListeners.add(listener);
+    return () => {
+      this.#progressListeners.delete(listener);
+    };
   }
 
   /** 已交给 #runToTerminal、子进程还没起来的任务。它们也算占座，否则会超发。 */
@@ -1393,7 +1414,25 @@ export class TaskEngine {
 
     // 停滞护栏：静默 + 无在飞工具，超过阈值收尸
     // 解析器先建：停滞护栏要问它「有几个工具调用在飞」（工具事件是宿主形态）。
-    const parser = this.#host.parser();
+    // exited 在 close 时立起（此后不再喂新 chunk）；settled 在 parser.finish() 冲刷完尾行后立起
+    // （冲刷出的尾行进展照样要发，之后宿主的迟到回调一律丢）。shutdown / 终态记录也在闸里丢。
+    let exited = false;
+    let settled = false;
+    const parser = this.#host.parser({
+      onProgress: (progress) => {
+        if (settled || this.#teardown) return;
+        if (this.#registry.get(taskId)?.status !== "running") return;
+        const decision = this.#progressGate.accept(taskId, progress);
+        if (!decision.ok) return;
+        for (const listener of this.#progressListeners) {
+          try {
+            listener(decision.value);
+          } catch {
+            // 订阅者（TUI 落盘等）异常不许打断解析与派发
+          }
+        }
+      },
+    });
     const activity = new ChildActivityTracker(this.#now, () => parser.openTools());
     const stallMs = this.#stallMs > 0 ? this.#stallMs : undefined;
     const stallGuard = stallMs
@@ -1414,6 +1453,7 @@ export class TaskEngine {
     // 退出后不必再拿截断尾巴重解析一次（那会把早先的用量/报告/收据丢掉）。
     let lastTurns = -1;
     child.onOutput((chunk) => {
+      if (exited || settled) return;
       activity.push(chunk);
       parser.push(chunk);
       text += chunk;
@@ -1432,6 +1472,7 @@ export class TaskEngine {
     let stderrTail = "";
     const exitCode = await new Promise<number>((resolveExit) => {
       child.onExit((code, stderr) => {
+        exited = true;
         stderrTail = stderr;
         resolveExit(code);
       });
@@ -1444,6 +1485,7 @@ export class TaskEngine {
     // 冲刷末尾的半行，让运行中用量与退出后的记账同数；
     // 这一次拿到的是完整流的解析结果（报告/用量/收据都在里面）。
     const parsed = parser.finish();
+    settled = true;
     const finalUsage = parsed.observedUsageTotal;
     if (stallGuard) clearInterval(stallGuard);
     this.#steerClosed.add(taskId);

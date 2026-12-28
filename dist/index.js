@@ -2123,6 +2123,8 @@ function escapeXmlText(text) {
 }
 /** 回执工具名——契约块与解析器共用，别写两处。 */
 const CHILD_REPORT_TOOL_NAME = "child_report";
+/** 进展工具名——孩子主动报里程碑/卡点用；v1 只进 strict 白名单，不改契约块。 */
+const CHILD_PROGRESS_TOOL_NAME = "child_progress";
 /**
 * 报告契约。刻意零 import——这里是契约的唯一持有者。
 * 报告是摘要，**交付物是正文**——不能把正文藏进 JSON 块。
@@ -3774,6 +3776,103 @@ function nonEmpty(value) {
 function effectiveModel(options) {
 	return nonEmpty(options.model) ?? nonEmpty(options.sessionModel);
 }
+/** 节流与配额默认值：同一 child 最小间隔 15s（首条立即放行），每孩 12 条，每会话 200 条。 */
+const PROGRESS_MIN_INTERVAL_MS = 15e3;
+const ANSI_RE = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|\u001b\[[0-?]*[ -/]*[@-~]|\u009b[0-?]*[ -/]*[@-~]|\u001b[ -/]*[@-~]/g;
+const CONTROL_RE = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g;
+/** 剥 ANSI 转义序列与 C0/C1/DEL 控制字符（保留 \n \t），去首尾空白后精确截断。 */
+function cleanProgressText(text, maxChars) {
+	return text.replaceAll(ANSI_RE, "").replaceAll(CONTROL_RE, "").trim().slice(0, maxChars);
+}
+/**
+* 每引擎（= 每会话）一个实例：跨孩子共享会话配额，按 taskId 分孩子记限频/去重/配额。
+* 只记「已放行」的上一条：被拒掉的重复/超速卡既不占配额，也不刷新限频时钟。
+*/
+var ProgressGate = class {
+	#minIntervalMs;
+	#maxPerChild;
+	#maxPerSession;
+	#now;
+	#children = /* @__PURE__ */ new Map();
+	#sessionCount = 0;
+	#dropped = {
+		session_quota: 0,
+		empty: 0,
+		child_quota: 0,
+		duplicate: 0,
+		rate_limited: 0
+	};
+	constructor(options = {}) {
+		this.#minIntervalMs = options.minIntervalMs === void 0 ? PROGRESS_MIN_INTERVAL_MS : options.minIntervalMs;
+		this.#maxPerChild = options.maxPerChild === void 0 ? 12 : options.maxPerChild;
+		this.#maxPerSession = options.maxPerSession === void 0 ? 200 : options.maxPerSession;
+		this.#now = options.now === void 0 ? Date.now : options.now;
+	}
+	/** 按丢弃原因累计的次数（快照副本）。 */
+	get dropped() {
+		return { ...this.#dropped };
+	}
+	/** 判定一张卡：会话配额 → 清洗/空卡 → 每孩配额 → 去重 → 限频 → 放行。 */
+	accept(taskId, card) {
+		const now = this.#now();
+		if (this.#sessionCount >= this.#maxPerSession) {
+			this.#dropped.session_quota += 1;
+			return {
+				ok: false,
+				reason: "session_quota"
+			};
+		}
+		const title = cleanProgressText(card.title, 80);
+		const body = cleanProgressText(card.body, 600);
+		if (title === "" || body === "") {
+			this.#dropped.empty += 1;
+			return {
+				ok: false,
+				reason: "empty"
+			};
+		}
+		const prev = this.#children.get(taskId);
+		const prevCount = prev === void 0 ? 0 : prev.count;
+		if (prevCount >= this.#maxPerChild) {
+			this.#dropped.child_quota += 1;
+			return {
+				ok: false,
+				reason: "child_quota"
+			};
+		}
+		const textKey = `${title}\n${body}`;
+		if (prev !== void 0 && prev.lastText === textKey) {
+			this.#dropped.duplicate += 1;
+			return {
+				ok: false,
+				reason: "duplicate"
+			};
+		}
+		if (prev !== void 0 && now - prev.lastAt < this.#minIntervalMs) {
+			this.#dropped.rate_limited += 1;
+			return {
+				ok: false,
+				reason: "rate_limited"
+			};
+		}
+		const count = prevCount + 1;
+		this.#children.set(taskId, {
+			lastAt: now,
+			count,
+			lastText: textKey
+		});
+		this.#sessionCount += 1;
+		return {
+			ok: true,
+			value: {
+				taskId,
+				title,
+				body,
+				at: now
+			}
+		};
+	}
+};
 // src/core/steer.ts
 /** 从逐条收据算通知/汇总用的计数。写盘 ≠ 孩子看到：只有 delivered/seen 才算送达。 */
 function tallySteers(records) {
@@ -5362,6 +5461,10 @@ var TaskEngine = class {
 	#astEdit;
 	/** 孩子侧写后语法校验门开关。 */
 	#writeGate;
+	/** 子代理进展节流器（每引擎一个 ⇒ 会话配额跨孩子共享）。 */
+	#progressGate;
+	/** 已订阅进展的监听者；回调抛错逐个吞掉，不影响解析与孩子。 */
+	#progressListeners = /* @__PURE__ */ new Set();
 	/** 父方验收返工最大轮数。 */
 	#acceptanceMaxRounds;
 	/** 父方验收的 verify 执行器。 */
@@ -5425,6 +5528,12 @@ var TaskEngine = class {
 		this.#sessionModel = deps.sessionModel;
 		this.#childHasExtension = deps.childHasExtension === true;
 		this.#now = cfg.now;
+		this.#progressGate = new ProgressGate({
+			minIntervalMs: deps.progressGate?.minIntervalMs,
+			maxPerChild: deps.progressGate?.maxPerChild,
+			maxPerSession: deps.progressGate?.maxPerSession,
+			now: this.#now
+		});
 		this.#poolOptions = deps.poolOptions ?? DEFAULT_POOL_OPTIONS;
 		this.#git = deps.git ?? execFileGit;
 		this.#repoRoot = deps.repoRoot;
@@ -5474,6 +5583,13 @@ var TaskEngine = class {
 		};
 		this.#wakeTimer = setTimeout(tick, WAKE_INTERVAL_MS);
 		this.#wakeTimer.unref();
+	}
+	/** 订阅经节流放行的子代理进展（带 taskId/at）。返回退订函数（退订幂等）。 */
+	onProgress(listener) {
+		this.#progressListeners.add(listener);
+		return () => {
+			this.#progressListeners.delete(listener);
+		};
 	}
 	/** 已交给 #runToTerminal、子进程还没起来的任务。它们也算占座，否则会超发。 */
 	#claimed = /* @__PURE__ */ new Set();
@@ -6133,7 +6249,17 @@ var TaskEngine = class {
 			this.stop(taskId, `timeout after ${timeoutMs}ms`).catch(() => {});
 		}, timeoutMs) : void 0;
 		timer?.unref();
-		const parser = this.#host.parser();
+		let exited = false;
+		let settled = false;
+		const parser = this.#host.parser({ onProgress: (progress) => {
+			if (settled || this.#teardown) return;
+			if (this.#registry.get(taskId)?.status !== "running") return;
+			const decision = this.#progressGate.accept(taskId, progress);
+			if (!decision.ok) return;
+			for (const listener of this.#progressListeners) try {
+				listener(decision.value);
+			} catch {}
+		} });
 		const activity = new ChildActivityTracker(this.#now, () => parser.openTools());
 		const stallMs = this.#stallMs > 0 ? this.#stallMs : void 0;
 		const stallGuard = stallMs ? setInterval(() => {
@@ -6144,6 +6270,7 @@ var TaskEngine = class {
 		let outputTruncated = false;
 		let lastTurns = -1;
 		child.onOutput((chunk) => {
+			if (exited || settled) return;
 			activity.push(chunk);
 			parser.push(chunk);
 			text += chunk;
@@ -6160,6 +6287,7 @@ var TaskEngine = class {
 		let stderrTail = "";
 		const exitCode = await new Promise((resolveExit) => {
 			child.onExit((code, stderr) => {
+				exited = true;
 				stderrTail = stderr;
 				resolveExit(code);
 			});
@@ -6169,6 +6297,7 @@ var TaskEngine = class {
 		if (budgetTimer) clearTimeout(budgetTimer);
 		this.#budgetTimers.delete(taskId);
 		const parsed = parser.finish();
+		settled = true;
 		const finalUsage = parsed.observedUsageTotal;
 		if (stallGuard) clearInterval(stallGuard);
 		this.#steerClosed.add(taskId);
@@ -7208,6 +7337,7 @@ function strictToolsArgv(options) {
 	return ["--tools", [
 		...READ_ONLY_TOOLS,
 		CHILD_REPORT_TOOL_NAME,
+		CHILD_PROGRESS_TOOL_NAME,
 		"ast_edit",
 		...options.allowScripts ? ["codemode"] : [],
 		...options.blackboard ? [BLACKBOARD_READ, BLACKBOARD_WRITE] : []
@@ -7236,7 +7366,8 @@ function emptyStreamAcc(limits) {
 		seenSteers: [],
 		pendingSeen: [],
 		pendingWrites: /* @__PURE__ */ new Map(),
-		pendingTools: /* @__PURE__ */ new Map()
+		pendingTools: /* @__PURE__ */ new Map(),
+		pendingProgress: /* @__PURE__ */ new Map()
 	};
 }
 function evidenceOf(acc) {
@@ -7396,6 +7527,32 @@ function takeToolEvent(event, acc) {
 			}
 			if (outcome.outcome === "unknown") acc.lostCommand = true;
 		}
+	}
+}
+/**
+* child_progress 的 start/end 配对：start 只认本工具 + 非空 toolCallId + 字符串入参才暂存；
+* end 按 callId 取出即删，仅当 toolOutcomeOf 判出 ok 才回调（isError=true / unknown 都不报）。
+*/
+function takeProgressEvent(event, acc, onProgress) {
+	if (!onProgress) return;
+	const callId = typeof event.toolCallId === "string" && event.toolCallId !== "" ? event.toolCallId : void 0;
+	if (callId === void 0) return;
+	if (event.type === "tool_execution_start") {
+		if (event.toolName !== "child_progress") return;
+		const args = event.args;
+		if (typeof args?.title !== "string" || typeof args?.body !== "string") return;
+		acc.pendingProgress.set(callId, {
+			title: args.title.slice(0, 80),
+			body: args.body.slice(0, 600)
+		});
+		return;
+	}
+	if (event.type === "tool_execution_end") {
+		const pending = acc.pendingProgress.get(callId);
+		if (pending === void 0) return;
+		acc.pendingProgress.delete(callId);
+		if (toolOutcomeOf(event).outcome !== "ok") return;
+		onProgress(pending);
 	}
 }
 /** 用量：自报的 cacheRead/cacheWrite/cost 缺省就不出键。逐字段 finite——NaN 会污染账。 */
@@ -7609,7 +7766,7 @@ function finishAcc(acc) {
 		steerEvidence: evidenceOf(acc)
 	};
 }
-function createStreamParser(limits = ONLINE_LIMITS) {
+function createStreamParser(limits = ONLINE_LIMITS, onProgress) {
 	const acc = emptyStreamAcc(limits);
 	let buffer = "";
 	let lineNo = 0;
@@ -7621,6 +7778,7 @@ function createStreamParser(limits = ONLINE_LIMITS) {
 			return;
 		}
 		consumeEvent(event, acc, lineNo);
+		takeProgressEvent(event, acc, onProgress);
 	};
 	const drain = (final) => {
 		let index = buffer.indexOf("\n");
@@ -7716,7 +7874,7 @@ function piChildHost(options = {}) {
 			childExtensionPath: options.childExtensionPath
 		}),
 		launch: (spec) => spawnChild(spec.argv, spec.env, spec.cwd === void 0 ? void 0 : { cwd: spec.cwd }),
-		parser: () => createStreamParser()
+		parser: (opts) => createStreamParser(void 0, opts?.onProgress)
 	};
 }
 // src/playbook/format.ts

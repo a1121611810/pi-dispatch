@@ -3077,7 +3077,8 @@ function emptyStreamAcc(limits) {
 		seenSteers: [],
 		pendingSeen: [],
 		pendingWrites: /* @__PURE__ */ new Map(),
-		pendingTools: /* @__PURE__ */ new Map()
+		pendingTools: /* @__PURE__ */ new Map(),
+		pendingProgress: /* @__PURE__ */ new Map()
 	};
 }
 function evidenceOf(acc) {
@@ -3237,6 +3238,32 @@ function takeToolEvent(event, acc) {
 			}
 			if (outcome.outcome === "unknown") acc.lostCommand = true;
 		}
+	}
+}
+/**
+* child_progress 的 start/end 配对：start 只认本工具 + 非空 toolCallId + 字符串入参才暂存；
+* end 按 callId 取出即删，仅当 toolOutcomeOf 判出 ok 才回调（isError=true / unknown 都不报）。
+*/
+function takeProgressEvent(event, acc, onProgress) {
+	if (!onProgress) return;
+	const callId = typeof event.toolCallId === "string" && event.toolCallId !== "" ? event.toolCallId : void 0;
+	if (callId === void 0) return;
+	if (event.type === "tool_execution_start") {
+		if (event.toolName !== "child_progress") return;
+		const args = event.args;
+		if (typeof args?.title !== "string" || typeof args?.body !== "string") return;
+		acc.pendingProgress.set(callId, {
+			title: args.title.slice(0, 80),
+			body: args.body.slice(0, 600)
+		});
+		return;
+	}
+	if (event.type === "tool_execution_end") {
+		const pending = acc.pendingProgress.get(callId);
+		if (pending === void 0) return;
+		acc.pendingProgress.delete(callId);
+		if (toolOutcomeOf(event).outcome !== "ok") return;
+		onProgress(pending);
 	}
 }
 /** 用量：自报的 cacheRead/cacheWrite/cost 缺省就不出键。逐字段 finite——NaN 会污染账。 */
@@ -3450,7 +3477,7 @@ function finishAcc(acc) {
 		steerEvidence: evidenceOf(acc)
 	};
 }
-function createStreamParser(limits = ONLINE_LIMITS) {
+function createStreamParser(limits = ONLINE_LIMITS, onProgress) {
 	const acc = emptyStreamAcc(limits);
 	let buffer = "";
 	let lineNo = 0;
@@ -3462,6 +3489,7 @@ function createStreamParser(limits = ONLINE_LIMITS) {
 			return;
 		}
 		consumeEvent(event, acc, lineNo);
+		takeProgressEvent(event, acc, onProgress);
 	};
 	const drain = (final) => {
 		let index = buffer.indexOf("\n");
