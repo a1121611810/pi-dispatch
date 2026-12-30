@@ -76,7 +76,8 @@
     "test:audit-cross": "node scripts/verify-audit-cross.ts",
     "baseline:verdict": "node scripts/verdict-baseline.ts",
     "mutate:audit": "mutator --no-coverage --mutate-all src/audit --test-command \"node scripts/test.ts test/session-audit.test.ts test/session-audit-normalize.test.ts test/session-audit-fuzz.test.ts test/session-audit-normalize-fuzz.test.ts test/session-audit-omp-malformed.test.ts test/session-audit-opencode.test.ts\"",
-    "check:mutations": "node scripts/check-mutations.ts"
+    "check:mutations": "node scripts/check-mutations.ts",
+    "test:freehand": "node scripts/verify-freehand-switch.ts"
   },
   "dependencies": {
     "@ast-grep/napi": "0.51.4"

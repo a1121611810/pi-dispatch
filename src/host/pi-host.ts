@@ -68,7 +68,10 @@ export function piChildHost(options: PiHostOptions = {}): ChildHost {
         childExtensionPath: options.childExtensionPath,
       }),
     launch: (spec) =>
-      spawnChild(spec.argv, spec.env, spec.cwd === undefined ? undefined : { cwd: spec.cwd }),
+      spawnChild(spec.argv, spec.env, {
+        ...(spec.cwd !== undefined ? { cwd: spec.cwd } : {}),
+        ...(spec.stdinText !== undefined ? { stdinText: spec.stdinText } : {}),
+      }),
     parser: (opts) => createStreamParser(undefined, opts?.onProgress),
   };
 }

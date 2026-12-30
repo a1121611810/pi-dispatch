@@ -87,6 +87,8 @@ export interface DispatchInput {
   blackboard?: boolean;
   /** 用量预算。不给 = 不设限（受理时钉死，排队期间改不动）。 */
   usageBudget?: UsageBudget;
+  /** 工具层审计卡开关：Freehand 跳过，不落 TaskRecord。 */
+  auditOnComplete?: boolean;
   /** 调用方标注的类别标签：进记录，playbook 统计按它分桶。引擎不做启发式归类。 */
   category?: string;
   /** 给 false = 这一单不注入 playbook。不给 = 默认注入（文件存在且非空时）。 */

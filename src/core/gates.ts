@@ -268,3 +268,34 @@ export const messageBytesGate: Gate = (input) => {
     return rejection(`user message 超过 ${MAX_TEXT_BYTES} 字节上限（argv 装不下）`);
   return null;
 };
+
+/** stdin 后端的任务文本闸：放开 -/@ 前缀（不进 argv），仍守非空、控制字符与 UTF-8 字节上限。 */
+export function taskTextGateFor(
+  input: DispatchInput,
+  promptViaStdin: boolean,
+): TaskRejection | null {
+  if (!promptViaStdin) return taskTextGate(input);
+  return typeof input.task !== "string" || input.task.trim() === ""
+    ? rejection("task 必须是非空字符串")
+    : hasC0(input.task)
+      ? rejection("task 不能含控制字符（\\n \\t \\r 之外的一律拒）")
+      : Buffer.byteLength(input.task, "utf8") > MAX_TEXT_BYTES
+        ? rejection(`task 超过 ${MAX_TEXT_BYTES} 字节上限`)
+        : null;
+}
+
+/** stdin 后端的 message 字节闸：放开 @ 首字，守合并 user message ≤64KiB。 */
+export function messageBytesGateFor(
+  input: DispatchInput,
+  promptViaStdin: boolean,
+): TaskRejection | null {
+  if (!promptViaStdin) return messageBytesGate(input);
+  const message = buildUserMessage({
+    task: input.task,
+    why: input.why,
+    isolation: input.isolation,
+  });
+  return Buffer.byteLength(message, "utf8") > MAX_TEXT_BYTES
+    ? rejection(`user message 超过 ${MAX_TEXT_BYTES} 字节上限`)
+    : null;
+}

@@ -120,6 +120,57 @@ const AST_EDIT_FIELDS = [
 ];
 const WRITE_GATE_FIELDS = ["enabled"];
 const ACCEPTANCE_FIELDS = ["maxRounds"];
+const FREEHAND_FIELDS = [
+	"enabled",
+	"executable",
+	"maxConcurrent",
+	"trustCostUsd",
+	"requireTrustedProject",
+	"envAllow"
+];
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+function normalizeScope(scope) {
+	if (typeof scope === "boolean") return scope ? "project" : "global";
+	return scope;
+}
+function validateFreehandSection(raw, errors, path, scope) {
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+		errors.push({
+			field: "freehand",
+			message: `invalid config freehand: non-object; expected object; file ${describePath(path)}`
+		});
+		return;
+	}
+	const value = raw;
+	validateObject(value, "freehand", scope === "project" ? ["enabled"] : FREEHAND_FIELDS, errors, path);
+	for (const key of [
+		"enabled",
+		"trustCostUsd",
+		"requireTrustedProject"
+	]) if (value[key] !== void 0) {
+		const error = checkBoolean(value[key], `freehand.${key}`, path);
+		if (error !== void 0) errors.push({
+			field: `freehand.${key}`,
+			message: error
+		});
+	}
+	if (value.executable !== void 0 && (typeof value.executable !== "string" || value.executable.trim() === "" || /[\0\r\n]/.test(value.executable))) errors.push({
+		field: "freehand.executable",
+		message: `invalid config freehand.executable: ${String(value.executable)}; expected non-empty string; file ${describePath(path)}`
+	});
+	if (value.maxConcurrent !== void 0) {
+		if (typeof value.maxConcurrent !== "number" || !Number.isInteger(value.maxConcurrent) || value.maxConcurrent < 1 || value.maxConcurrent > 32) errors.push({
+			field: "freehand.maxConcurrent",
+			message: `invalid config freehand.maxConcurrent: ${String(value.maxConcurrent)}; expected integer 1..32; file ${describePath(path)}`
+		});
+	}
+	if (value.envAllow !== void 0) {
+		if (!Array.isArray(value.envAllow) || value.envAllow.some((name) => typeof name !== "string" || !ENV_NAME_RE.test(name))) errors.push({
+			field: "freehand.envAllow",
+			message: `invalid config freehand.envAllow: expected array of env variable names; file ${describePath(path)}`
+		});
+	}
+}
 function describePath(path) {
 	return path.file;
 }
@@ -250,7 +301,7 @@ function validateUsageBudget(raw, path) {
 	});
 	return errors;
 }
-function validate(raw, path) {
+function validate(raw, path, scope) {
 	const errors = [];
 	validateObject(raw, "", [
 		"version",
@@ -261,7 +312,8 @@ function validate(raw, path) {
 		"astEdit",
 		"writeGate",
 		"acceptance",
-		"progressUpdates"
+		"progressUpdates",
+		"freehand"
 	], errors, path);
 	if (raw.progressUpdates !== void 0) {
 		const error = checkBoolean(raw.progressUpdates, "progressUpdates", path);
@@ -376,6 +428,7 @@ function validate(raw, path) {
 	if (raw.astEdit !== void 0) validateAstEditSection(raw.astEdit, errors, path);
 	if (raw.writeGate !== void 0) validateWriteGateSection(raw.writeGate, errors, path);
 	if (raw.acceptance !== void 0) validateBoundedSection(raw.acceptance, "acceptance", ACCEPTANCE_FIELDS, errors, path);
+	if (raw.freehand !== void 0) validateFreehandSection(raw.freehand, errors, path, scope);
 	return errors;
 }
 function mergeConfigs(globalConfig, projectConfig) {
@@ -416,6 +469,10 @@ function mergeConfigs(globalConfig, projectConfig) {
 		...projectConfig.acceptance
 	} : void 0;
 	const progressUpdates = projectConfig.progressUpdates ?? globalConfig.progressUpdates;
+	const freehand = globalConfig.freehand !== void 0 || projectConfig.freehand !== void 0 ? {
+		...globalConfig.freehand,
+		...projectConfig.freehand?.enabled !== void 0 ? { enabled: projectConfig.freehand.enabled } : {}
+	} : void 0;
 	return {
 		version: 1,
 		...engine !== void 0 ? { engine } : {},
@@ -425,7 +482,8 @@ function mergeConfigs(globalConfig, projectConfig) {
 		...astEdit !== void 0 ? { astEdit } : {},
 		...writeGate !== void 0 ? { writeGate } : {},
 		...acceptance !== void 0 ? { acceptance } : {},
-		...progressUpdates !== void 0 ? { progressUpdates } : {}
+		...progressUpdates !== void 0 ? { progressUpdates } : {},
+		...freehand !== void 0 ? { freehand } : {}
 	};
 }
 function resolveConfig(config) {
@@ -453,10 +511,16 @@ function resolveConfig(config) {
 		...config.astEdit?.maxCharsPerFile !== void 0 ? { astEditMaxCharsPerFile: config.astEdit.maxCharsPerFile } : {},
 		...config.writeGate?.enabled !== void 0 ? { writeGateEnabled: config.writeGate.enabled } : {},
 		...config.acceptance?.maxRounds !== void 0 ? { acceptanceMaxRounds: config.acceptance.maxRounds } : {},
-		...config.progressUpdates !== void 0 ? { progressUpdates: config.progressUpdates } : {}
+		...config.progressUpdates !== void 0 ? { progressUpdates: config.progressUpdates } : {},
+		...config.freehand?.enabled !== void 0 ? { freehandEnabled: config.freehand.enabled } : {},
+		...config.freehand?.executable !== void 0 ? { freehandExecutable: config.freehand.executable } : {},
+		...config.freehand?.maxConcurrent !== void 0 ? { freehandMaxConcurrent: config.freehand.maxConcurrent } : {},
+		...config.freehand?.trustCostUsd !== void 0 ? { freehandTrustCostUsd: config.freehand.trustCostUsd } : {},
+		...config.freehand?.requireTrustedProject !== void 0 ? { freehandRequireTrustedProject: config.freehand.requireTrustedProject } : {},
+		...config.freehand?.envAllow !== void 0 ? { freehandEnvAllow: [...config.freehand.envAllow] } : {}
 	};
 }
-function parseConfig(text, fileName) {
+function parseConfig(text, fileName, scopeInput) {
 	let raw;
 	try {
 		raw = JSON.parse(text);
@@ -476,7 +540,7 @@ function parseConfig(text, fileName) {
 			message: `invalid config JSON: not an object; file ${fileName}`
 		}]
 	};
-	const errors = validate(raw, { file: fileName });
+	const errors = validate(raw, { file: fileName }, normalizeScope(scopeInput));
 	return errors.length > 0 ? {
 		ok: false,
 		errors
@@ -485,7 +549,7 @@ function parseConfig(text, fileName) {
 		value: raw
 	};
 }
-function loadConfig(path) {
+function loadConfig(path, scopeInput) {
 	if (!existsSync(path)) return void 0;
 	const info = lstatSync(path);
 	if (!info.isFile()) return {
@@ -502,12 +566,12 @@ function loadConfig(path) {
 			message: `invalid config JSON: exceeds ${MAX_CONFIG_BYTES} bytes; file ${path}`
 		}]
 	};
-	return parseConfig(readFileSync(path, "utf8"), path);
+	return parseConfig(readFileSync(path, "utf8"), path, normalizeScope(scopeInput));
 }
 function loadDispatchConfig(globalPath, projectPath) {
-	const global = globalPath === void 0 ? void 0 : loadConfig(globalPath);
+	const global = globalPath === void 0 ? void 0 : loadConfig(globalPath, "global");
 	if (global && !global.ok) return global;
-	const project = projectPath === void 0 ? void 0 : loadConfig(projectPath);
+	const project = projectPath === void 0 ? void 0 : loadConfig(projectPath, "project");
 	if (project && !project.ok) return project;
 	const globalConfig = global?.ok ? global.value : void 0;
 	const projectConfig = project?.ok ? project.value : void 0;
@@ -586,6 +650,26 @@ function isRestorableRecord(value) {
 	if (record.notes !== void 0) {
 		if (!Array.isArray(record.notes)) return false;
 		if (!record.notes.every((note) => typeof note === "string")) return false;
+	}
+	if (record.backend !== void 0 && record.backend !== "pi" && record.backend !== "freehand") return false;
+	if (record.requestedBackend !== void 0 && record.requestedBackend !== "pi" && record.requestedBackend !== "freehand") return false;
+	for (const field of [
+		"fallbackReason",
+		"workCwd",
+		"freehandEffort",
+		"tracePath"
+	]) if (record[field] !== void 0 && typeof record[field] !== "string") return false;
+	for (const field of ["skippedParams", "diagnosticNotes"]) if (record[field] !== void 0) {
+		if (!Array.isArray(record[field]) || !record[field].every((s) => typeof s === "string")) return false;
+	}
+	if (record.traceTruncated !== void 0 && typeof record.traceTruncated !== "boolean") return false;
+	if (record.projectInstructionsApplied !== void 0 && typeof record.projectInstructionsApplied !== "boolean") return false;
+	if (record.externalRef !== void 0) {
+		if (!record.externalRef || typeof record.externalRef.externalId !== "string" || record.externalRef.externalId === "") return false;
+	}
+	if (record.ownedProcess !== void 0) {
+		const owned = record.ownedProcess;
+		if (!owned || typeof owned !== "object" || !Number.isInteger(owned.pid) || owned.pid <= 0 || !Number.isFinite(owned.processStartMs) || owned.processStartMs <= 0 || typeof owned.commandSignature !== "string" || owned.commandSignature === "") return false;
 	}
 	return true;
 }

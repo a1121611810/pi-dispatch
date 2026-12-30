@@ -71,6 +71,15 @@ export interface DispatchConfig {
   };
   /** 父 TUI 进展卡片：默认开，false 时父方不写 dispatch:progress（孩子工具照常可用）。 */
   readonly progressUpdates?: boolean;
+  /** Freehand（beta）派发开关：enabled 可全局/项目；执行定义只允许全局配置。 */
+  readonly freehand?: {
+    readonly enabled?: boolean;
+    readonly executable?: string;
+    readonly maxConcurrent?: number;
+    readonly trustCostUsd?: boolean;
+    readonly requireTrustedProject?: boolean;
+    readonly envAllow?: string[];
+  };
 }
 
 export interface ResolvedConfig {
@@ -94,6 +103,12 @@ export interface ResolvedConfig {
   readonly writeGateEnabled?: boolean;
   readonly acceptanceMaxRounds?: number;
   readonly progressUpdates?: boolean;
+  readonly freehandEnabled?: boolean;
+  readonly freehandExecutable?: string;
+  readonly freehandMaxConcurrent?: number;
+  readonly freehandTrustCostUsd?: boolean;
+  readonly freehandRequireTrustedProject?: boolean;
+  readonly freehandEnvAllow?: string[];
 }
 
 export type ConfigError = {
@@ -143,6 +158,81 @@ const READ_FIELDS = ["maxChars", "contextLines"] as const;
 const AST_EDIT_FIELDS = ["enabled", "maxFiles", "maxCharsPerFile"] as const;
 const WRITE_GATE_FIELDS = ["enabled"] as const;
 const ACCEPTANCE_FIELDS = ["maxRounds"] as const;
+const FREEHAND_FIELDS = [
+  "enabled",
+  "executable",
+  "maxConcurrent",
+  "trustCostUsd",
+  "requireTrustedProject",
+  "envAllow",
+] as const;
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+type ConfigScope = "global" | "project";
+
+function normalizeScope(scope: ConfigScope | boolean | undefined): ConfigScope | undefined {
+  if (typeof scope === "boolean") return scope ? "project" : "global";
+  return scope;
+}
+
+function validateFreehandSection(
+  raw: unknown,
+  errors: ConfigError[],
+  path: ConfigPath,
+  scope?: ConfigScope,
+): void {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    errors.push({
+      field: "freehand",
+      message: `invalid config freehand: non-object; expected object; file ${describePath(path)}`,
+    });
+    return;
+  }
+  const value = raw as Record<string, unknown>;
+  const allowed = scope === "project" ? ["enabled"] : FREEHAND_FIELDS;
+  validateObject(value, "freehand", allowed, errors, path);
+  for (const key of ["enabled", "trustCostUsd", "requireTrustedProject"] as const) {
+    if (value[key] !== undefined) {
+      const error = checkBoolean(value[key], `freehand.${key}`, path);
+      if (error !== undefined) errors.push({ field: `freehand.${key}`, message: error });
+    }
+  }
+  if (
+    value.executable !== undefined &&
+    (typeof value.executable !== "string" ||
+      value.executable.trim() === "" ||
+      /[\0\r\n]/.test(value.executable))
+  ) {
+    errors.push({
+      field: "freehand.executable",
+      message: `invalid config freehand.executable: ${String(value.executable)}; expected non-empty string; file ${describePath(path)}`,
+    });
+  }
+  if (value.maxConcurrent !== undefined) {
+    if (
+      typeof value.maxConcurrent !== "number" ||
+      !Number.isInteger(value.maxConcurrent) ||
+      value.maxConcurrent < 1 ||
+      value.maxConcurrent > 32
+    ) {
+      errors.push({
+        field: "freehand.maxConcurrent",
+        message: `invalid config freehand.maxConcurrent: ${String(value.maxConcurrent)}; expected integer 1..32; file ${describePath(path)}`,
+      });
+    }
+  }
+  if (value.envAllow !== undefined) {
+    if (
+      !Array.isArray(value.envAllow) ||
+      value.envAllow.some((name) => typeof name !== "string" || !ENV_NAME_RE.test(name))
+    ) {
+      errors.push({
+        field: "freehand.envAllow",
+        message: `invalid config freehand.envAllow: expected array of env variable names; file ${describePath(path)}`,
+      });
+    }
+  }
+}
 
 function describePath(path: ConfigPath): string {
   return path.file;
@@ -319,7 +409,11 @@ function validateUsageBudget(raw: unknown, path: ConfigPath): ConfigError[] {
   return errors;
 }
 
-function validate(raw: Record<string, unknown>, path: ConfigPath): ConfigError[] {
+function validate(
+  raw: Record<string, unknown>,
+  path: ConfigPath,
+  scope?: ConfigScope,
+): ConfigError[] {
   const errors: ConfigError[] = [];
   validateObject(
     raw,
@@ -334,6 +428,7 @@ function validate(raw: Record<string, unknown>, path: ConfigPath): ConfigError[]
       "writeGate",
       "acceptance",
       "progressUpdates",
+      "freehand",
     ],
     errors,
     path,
@@ -481,6 +576,9 @@ function validate(raw: Record<string, unknown>, path: ConfigPath): ConfigError[]
   if (raw.acceptance !== undefined) {
     validateBoundedSection(raw.acceptance, "acceptance", ACCEPTANCE_FIELDS, errors, path);
   }
+  if (raw.freehand !== undefined) {
+    validateFreehandSection(raw.freehand, errors, path, scope);
+  }
   return errors;
 }
 
@@ -527,6 +625,15 @@ export function mergeConfigs(
       ? { ...globalConfig.acceptance, ...projectConfig.acceptance }
       : undefined;
   const progressUpdates = projectConfig.progressUpdates ?? globalConfig.progressUpdates;
+  const freehand =
+    globalConfig.freehand !== undefined || projectConfig.freehand !== undefined
+      ? {
+          ...globalConfig.freehand,
+          ...(projectConfig.freehand?.enabled !== undefined
+            ? { enabled: projectConfig.freehand.enabled }
+            : {}),
+        }
+      : undefined;
   return {
     version: 1,
     ...(engine !== undefined ? { engine } : {}),
@@ -537,6 +644,7 @@ export function mergeConfigs(
     ...(writeGate !== undefined ? { writeGate } : {}),
     ...(acceptance !== undefined ? { acceptance } : {}),
     ...(progressUpdates !== undefined ? { progressUpdates } : {}),
+    ...(freehand !== undefined ? { freehand } : {}),
   };
 }
 
@@ -587,6 +695,22 @@ export function resolveConfig(config: DispatchConfig | undefined): ResolvedConfi
       ? { acceptanceMaxRounds: config.acceptance.maxRounds }
       : {}),
     ...(config.progressUpdates !== undefined ? { progressUpdates: config.progressUpdates } : {}),
+    ...(config.freehand?.enabled !== undefined ? { freehandEnabled: config.freehand.enabled } : {}),
+    ...(config.freehand?.executable !== undefined
+      ? { freehandExecutable: config.freehand.executable }
+      : {}),
+    ...(config.freehand?.maxConcurrent !== undefined
+      ? { freehandMaxConcurrent: config.freehand.maxConcurrent }
+      : {}),
+    ...(config.freehand?.trustCostUsd !== undefined
+      ? { freehandTrustCostUsd: config.freehand.trustCostUsd }
+      : {}),
+    ...(config.freehand?.requireTrustedProject !== undefined
+      ? { freehandRequireTrustedProject: config.freehand.requireTrustedProject }
+      : {}),
+    ...(config.freehand?.envAllow !== undefined
+      ? { freehandEnvAllow: [...config.freehand.envAllow] }
+      : {}),
   };
 }
 
@@ -653,7 +777,11 @@ export function describeConfig(
   return report;
 }
 
-export function parseConfig(text: string, fileName: string): LoadResult {
+export function parseConfig(
+  text: string,
+  fileName: string,
+  scopeInput?: ConfigScope | boolean,
+): LoadResult {
   let raw: unknown;
   try {
     raw = JSON.parse(text);
@@ -674,11 +802,18 @@ export function parseConfig(text: string, fileName: string): LoadResult {
       errors: [{ field: "", message: `invalid config JSON: not an object; file ${fileName}` }],
     };
   }
-  const errors = validate(raw as Record<string, unknown>, { file: fileName });
+  const errors = validate(
+    raw as Record<string, unknown>,
+    { file: fileName },
+    normalizeScope(scopeInput),
+  );
   return errors.length > 0 ? { ok: false, errors } : { ok: true, value: raw as DispatchConfig };
 }
 
-export function loadConfig(path: string): LoadResult | undefined {
+export function loadConfig(
+  path: string,
+  scopeInput?: ConfigScope | boolean,
+): LoadResult | undefined {
   if (!existsSync(path)) return undefined;
   const info = lstatSync(path);
   if (!info.isFile()) {
@@ -698,16 +833,16 @@ export function loadConfig(path: string): LoadResult | undefined {
       ],
     };
   }
-  return parseConfig(readFileSync(path, "utf8"), path);
+  return parseConfig(readFileSync(path, "utf8"), path, normalizeScope(scopeInput));
 }
 
 export function loadDispatchConfig(
   globalPath: string | undefined,
   projectPath: string | undefined,
 ): DispatchConfigLoad {
-  const global = globalPath === undefined ? undefined : loadConfig(globalPath);
+  const global = globalPath === undefined ? undefined : loadConfig(globalPath, "global");
   if (global && !global.ok) return global;
-  const project = projectPath === undefined ? undefined : loadConfig(projectPath);
+  const project = projectPath === undefined ? undefined : loadConfig(projectPath, "project");
   if (project && !project.ok) return project;
   const globalConfig = global?.ok ? global.value : undefined;
   const projectConfig = project?.ok ? project.value : undefined;
@@ -756,8 +891,12 @@ export function setConfigField(
 }
 
 /** 校验一个原始对象——复用 core 的 validate，CLI 不另开白名单。 */
-export function validateConfigObject(raw: unknown, fileName: string): ConfigError[] {
-  return validate(raw as Record<string, unknown>, { file: fileName });
+export function validateConfigObject(
+  raw: unknown,
+  fileName: string,
+  scopeInput?: ConfigScope | boolean,
+): ConfigError[] {
+  return validate(raw as Record<string, unknown>, { file: fileName }, normalizeScope(scopeInput));
 }
 
 /** 同目录 .tmp + rename 原子写（绝不原地覆盖目标）。 */
@@ -830,7 +969,7 @@ export function writeConfigField(
   if (dotted === "version" || dotted.startsWith("version.")) {
     return { ok: false, errors: [{ field: "version", message: "config: version 字段不能改" }] };
   }
-  const existing = loadConfig(targetPath);
+  const existing = loadConfig(targetPath, isProject ? "project" : "global");
   if (existing && !existing.ok) return { ok: false, errors: existing.errors };
   const other = otherPath === undefined ? undefined : loadConfig(otherPath);
   if (other && !other.ok) return { ok: false, errors: other.errors };
@@ -842,8 +981,8 @@ export function writeConfigField(
   const merged = mergeConfigs(global, project);
   // 目标文件本身 + 合并结果都要过校验：单文件拦未知字段，合并拦跨层冲突。
   const errors = [
-    ...validateConfigObject(written, targetPath),
-    ...validateConfigObject((merged ?? {}) as Record<string, unknown>, targetPath),
+    ...validateConfigObject(written, targetPath, isProject ? "project" : "global"),
+    ...validateConfigObject((merged ?? {}) as Record<string, unknown>, targetPath, "global"),
   ].filter(
     // global scope 下 written 与 merged 是同一对象：不按 field+message 去重会打印两遍。
     (error, index, all) => isFirstOccurrence(all, error, index),
@@ -854,7 +993,7 @@ export function writeConfigField(
 
   atomicWriteJson(targetPath, written);
 
-  const reread = loadConfig(targetPath);
+  const reread = loadConfig(targetPath, isProject ? "project" : "global");
   const checkErrors = verifyWrittenValue(reread, dotted, value, targetPath);
   if (checkErrors.length > 0) return { ok: false, errors: checkErrors };
   return { ok: true, path: targetPath, written };

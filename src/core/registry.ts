@@ -68,6 +68,7 @@ export type TaskCommand =
       id: string;
       report: TaskRecord["report"];
       channel: TaskRecord["reportChannel"];
+      model?: string;
       delivery?: TaskRecord["delivery"];
       /** 引擎观测到的真实用量（与报告独立：孩子没交报告，账也要有） */
       usage?: TaskRecord["usage"];
@@ -107,6 +108,17 @@ export type TaskCommand =
       rounds: number;
     }
   | { kind: "attach-output"; id: string; outputPath: string; truncated?: boolean }
+  | {
+      kind: "attach-runtime";
+      id: string;
+      ownedProcess?: TaskRecord["ownedProcess"];
+      externalRef?: TaskRecord["externalRef"];
+      model?: string;
+      projectInstructionsApplied?: boolean;
+      diagnosticNotes?: string[];
+      tracePath?: string;
+      traceTruncated?: boolean;
+    }
   | {
       kind: "attach-budget";
       id: string;
@@ -304,8 +316,15 @@ export class TaskRegistry {
     this.#listeners = listener ? [listener] : [];
   }
 
-  subscribe(listener: (next: TaskRecord, prev: TaskRecord | null) => void): void {
+  subscribe(listener: (next: TaskRecord, prev: TaskRecord | null) => void): () => void {
     this.#listeners.push(listener);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      const index = this.#listeners.indexOf(listener);
+      if (index >= 0) this.#listeners.splice(index, 1);
+    };
   }
 
   #emit(next: TaskRecord, prev: TaskRecord | null): void {
@@ -397,7 +416,12 @@ export class TaskRegistry {
           reportChannel: command.channel,
           delivery: command.delivery ?? current.delivery,
           usage: command.usage ?? current.usage,
-          cache: command.cache ?? current.cache,
+          ...(command.cache !== undefined
+            ? { cache: command.cache }
+            : current.cache !== undefined
+              ? { cache: current.cache }
+              : {}),
+          ...(command.model !== undefined ? { model: command.model } : {}),
           ...(command.unverified ? { deliveryUnverified: true } : {}),
           ...(command.verifyUnverified ? { verifyUnverified: true } : {}),
           ...(command.receiptTruncated ? { receiptTruncated: true } : {}),
@@ -406,6 +430,28 @@ export class TaskRegistry {
           ...(command.verifyPartial ? { verifyPartial: command.verifyPartial } : {}),
           ...(command.doneWhenChecks ? { doneWhenChecks: command.doneWhenChecks } : {}),
           ...(command.whyCoverage ? { whyCoverage: command.whyCoverage } : {}),
+        };
+        this.#records.set(command.id, next);
+        this.#emit(next, current);
+        return { record: next, fromStatus: current.status, changed: true };
+      }
+      case "attach-runtime": {
+        const current = this.#require(command.id);
+        const next: TaskRecord = {
+          ...current,
+          ...(command.ownedProcess !== undefined ? { ownedProcess: command.ownedProcess } : {}),
+          ...(command.externalRef !== undefined ? { externalRef: command.externalRef } : {}),
+          ...(command.model !== undefined ? { model: command.model } : {}),
+          ...(command.projectInstructionsApplied !== undefined
+            ? { projectInstructionsApplied: command.projectInstructionsApplied }
+            : {}),
+          ...(command.diagnosticNotes !== undefined
+            ? { diagnosticNotes: [...command.diagnosticNotes] }
+            : {}),
+          ...(command.tracePath !== undefined ? { tracePath: command.tracePath } : {}),
+          ...(command.traceTruncated !== undefined
+            ? { traceTruncated: command.traceTruncated }
+            : {}),
         };
         this.#records.set(command.id, next);
         this.#emit(next, current);

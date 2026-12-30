@@ -1945,8 +1945,12 @@ test("steer 命令：工厂层只注册一次 /steer", async () => {
     const start = [...(handlers.get("session_start") ?? [])][0]!;
     await start(undefined, fakeCtx(home));
     await start(undefined, fakeCtx(home)); // /new / resume 再触发
-    assert.deepEqual([...commands.keys()], ["steer"]);
-    assert.deepEqual(commandRegistrations, ["steer"], "注册调用只能 1 次；Map 覆盖会骗过 size");
+    assert.deepEqual([...commands.keys()], ["steer", "freehand"]);
+    assert.deepEqual(
+      commandRegistrations,
+      ["steer", "freehand"],
+      "注册调用只能各 1 次；Map 覆盖会骗过 size",
+    );
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;

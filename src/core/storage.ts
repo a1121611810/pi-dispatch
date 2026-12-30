@@ -268,6 +268,21 @@ export class Storage {
   }
 
   /** 子代理的产出。写一次整份。 */
+  traceFilePath(taskId: string): string {
+    if (!isSafeTaskId(taskId)) throw new Error(`invalid task id: ${taskId}`);
+    return join(this.#paths.tasksDir, taskId, "trace.jsonl");
+  }
+
+  /** Freehand 原始 trace（已脱敏、≤16MiB）落盘。 */
+  persistTrace(taskId: string, text: string): string {
+    if (!isSafeTaskId(taskId)) throw new Error(`invalid task id: ${taskId}`);
+    this.#ensureDirs();
+    mkdirSync(join(this.#paths.tasksDir, taskId), { recursive: true });
+    const path = this.traceFilePath(taskId);
+    writeFileSync(path, text, "utf8");
+    return path;
+  }
+
   persistOutput(taskId: string, text: string): string {
     if (!isSafeTaskId(taskId)) throw new Error(`invalid task id: ${taskId}`);
     this.#ensureDirs();
@@ -353,6 +368,10 @@ export class Storage {
     if (!isSafeTaskId(taskId)) return;
     try {
       rmSync(this.recordPath(taskId));
+    } catch {
+      // 记录文件本就不在（如只写了产出/trace）也要继续删任务目录
+    }
+    try {
       rmSync(join(this.#paths.tasksDir, taskId), { recursive: true, force: true });
     } catch {
       // 单条删失败不拖垮整批；残留文件下轮 restore 同机制收
@@ -381,6 +400,13 @@ export class Storage {
         const outputGzTmp = join(this.#paths.archiveDir, `${id}.output.gz.tmp`);
         writeFileSync(outputGzTmp, outputGz);
         renameSync(outputGzTmp, join(this.#paths.archiveDir, `${id}.output.gz`));
+      }
+      const tracePath = join(this.#paths.tasksDir, id, "trace.jsonl");
+      const trace = readRegularFile(tracePath, MAX_OUTPUT_BYTES);
+      if (trace) {
+        const traceGzTmp = join(this.#paths.archiveDir, `${id}.trace.gz.tmp`);
+        writeFileSync(traceGzTmp, gzipSync(trace));
+        renameSync(traceGzTmp, join(this.#paths.archiveDir, `${id}.trace.gz`));
       }
       this.removeTrace(id);
     } catch {

@@ -54,6 +54,30 @@ export interface TaskNotification {
    * 被队列上限挤掉的更早通知条数（丢通知 = 父方永远不知道某个任务终态，不能静默丢）。
    */
   droppedNotifications?: number;
+  /** 非默认后端信息（Freehand 或降级 pi 时出现；普通 pi 省略键）。 */
+  backend?: "pi" | "freehand";
+  requestedBackend?: "pi" | "freehand";
+  skippedParams?: string[];
+  fallbackReason?: string;
+  projectInstructionsApplied?: boolean;
+  diagnosticNotes?: string[];
+}
+
+/** 诊断说明入列表前的体积闸：最多前 3 条、每条单行 ≤120 字。 */
+export function compactDiagnosticNotes(
+  notes: readonly string[],
+  maxItems = 3,
+  maxChars = 120,
+): string[] {
+  const out: string[] = [];
+  for (const note of notes.slice(0, maxItems)) {
+    const oneLine = note.replaceAll(/\s+/g, " ").trim();
+    if (oneLine === "") continue;
+    out.push(
+      oneLine.length > maxChars ? `${oneLine.slice(0, Math.max(1, maxChars - 1))}…` : oneLine,
+    );
+  }
+  return out;
 }
 
 /** dispatch_task 的 auditOnComplete 附加到既有完成通知上的私有载荷标识（只进 details，不进正文/LLM 直接字段）。 */
@@ -130,6 +154,18 @@ export class NotificationCenter {
         ...(next.thinking ? { thinking: next.thinking } : {}),
         ...(next.doneWhenChecks ? { doneWhenChecks: next.doneWhenChecks } : {}),
         ...(next.acceptance ? { acceptance: next.acceptance } : {}),
+        ...(next.backend !== undefined ? { backend: next.backend } : {}),
+        ...(next.requestedBackend !== undefined ? { requestedBackend: next.requestedBackend } : {}),
+        ...(next.skippedParams && next.skippedParams.length > 0
+          ? { skippedParams: [...next.skippedParams] }
+          : {}),
+        ...(next.fallbackReason !== undefined ? { fallbackReason: next.fallbackReason } : {}),
+        ...(next.projectInstructionsApplied === false
+          ? { projectInstructionsApplied: false as const }
+          : {}),
+        ...(next.diagnosticNotes && next.diagnosticNotes.length > 0
+          ? { diagnosticNotes: compactDiagnosticNotes(next.diagnosticNotes) }
+          : {}),
         ...(next.whyCoverage ? { whyCoverage: next.whyCoverage } : {}),
         ...(next.whyDupCriteria && next.whyDupCriteria.length > 0
           ? { dupCriteria: next.whyDupCriteria }

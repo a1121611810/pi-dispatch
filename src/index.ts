@@ -38,9 +38,20 @@ import {
 } from "./core/config.ts";
 import type { DoneWhenOutcome, DoneWhenReport, WhyCoverage } from "./core/delivery-types.ts";
 import { DEFAULT_ENGINE_VALUES, TaskEngine } from "./core/engine.ts";
+import { createFreehandPreflighter } from "./core/freehand-preflight.ts";
+import { formatBackendToolLine } from "./core/freehand-skip.ts";
+import {
+  countDecisionIntoCounters,
+  createFreehandSessionCounters,
+  createFreehandSwitchState,
+  effectiveSwitchOn,
+  resolveFreehandRuntimeOptions,
+  runFreehandSwitchCommand,
+} from "./core/freehand-switch.ts";
 import { parseDepth } from "./core/gates.ts";
 import {
   AUDIT_COMPLETION_DETAILS_KIND,
+  compactDiagnosticNotes,
   NotificationCenter,
   type AuditCompletionDetails,
 } from "./core/notifications.ts";
@@ -64,6 +75,7 @@ import {
   seatHint,
   type TurnDispatchFact,
 } from "./dispatch-guidance.ts";
+import { buildFreehandHost } from "./host/freehand-protocol.ts";
 import { piChildHost } from "./host/pi-host.ts";
 import {
   CHILD_PROGRESS_SCHEMA,
@@ -87,6 +99,7 @@ import {
   type ProgressWidgetState,
   progressTaskLabel,
   renderProgressEntry,
+  createFreehandWarningCoalescer,
   runSteerCommand,
 } from "./tui.ts";
 import {
@@ -384,6 +397,7 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
 
   // 命令在工厂层注册一次；放 session_start 会随 /new/resume 重复注册。
   if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) registerSteerCommand(pi, current);
+  if (parseDepth(process.env.PI_DISPATCH_DEPTH) === 0) registerFreehandSwitchCommand(pi);
 
   // 更新面板按语言显示。只读 changelog 面；旧 pi 忽略 options ⇒ ctx 守卫让它原样返回。
   // 中文文件读不到时 transformer 内部静默降级留英文，不抛 ⇒ 照常注册。
@@ -501,7 +515,59 @@ export function startSession(
   const configState = loadConfigState(storage, defaultRootDir());
   // 坏配置 ⇒ 引擎不吃 config（fail-closed，不回退默认）；工具照常注册，dispatch_config 会报出错误。
   const engineConfig = configState.ok ? configState.resolved : {};
+  const freehandOptions = configState.ok
+    ? resolveFreehandRuntimeOptions(configState.resolved)
+    : resolveFreehandRuntimeOptions({});
+  const switchState = createFreehandSwitchState(freehandOptions.enabled);
+  const freehandCounters = createFreehandSessionCounters();
+  let stickyFallback = false;
+  const switchListeners = new Set<() => void>();
+  const notifySwitchChange = (): void => {
+    for (const cb of switchListeners) cb();
+  };
+  const preflighter = createFreehandPreflighter({
+    executable: freehandOptions.executable,
+    envAllow: freehandOptions.envAllow,
+    sessionCwd: ctx.cwd,
+  });
+  const safeNotifyUi = {
+    notify: (message: string, level: "info" | "warning" | "error"): void => {
+      try {
+        ctx.ui?.notify?.(message, level);
+      } catch {
+        // UI 提示 best-effort
+      }
+    },
+  };
+  const warningCoalescer = createFreehandWarningCoalescer({ ui: safeNotifyUi });
   const engine = new TaskEngine({
+    freehandHost: buildFreehandHost({
+      executable: freehandOptions.executable,
+      trustCostUsd: freehandOptions.trustCostUsd,
+    }),
+    freehandEnabled: () => effectiveSwitchOn(switchState),
+    freehandPreflight: (explicitModel) => preflighter.preflight(explicitModel),
+    freehandMaxConcurrent: freehandOptions.maxConcurrent,
+    freehandEnvAllow: freehandOptions.envAllow,
+    sessionCwd: ctx.cwd,
+    onBackendDecision: (decision) => {
+      countDecisionIntoCounters(freehandCounters, decision);
+      if (decision.fallbackReason !== undefined) stickyFallback = true;
+      if (decision.yellowText) {
+        warningCoalescer.push(
+          decision.fallbackReason !== undefined
+            ? {
+                key: `fallback:${decision.fallbackReason}`,
+                fallbackReason: decision.fallbackReason,
+              }
+            : {
+                key: `skip:${decision.skippedParams.join(",")}`,
+                skipped: decision.skippedParams,
+              },
+        );
+      }
+      notifySwitchChange();
+    },
     ...(engineConfig.stallMs !== undefined ? { stallMs: engineConfig.stallMs } : {}),
     ...(engineConfig.maxDepth !== undefined ? { maxDepth: engineConfig.maxDepth } : {}),
     ...(engineConfig.terminalKeep !== undefined ? { terminalKeep: engineConfig.terminalKeep } : {}),
@@ -593,9 +659,45 @@ export function startSession(
   notifications.attach(engine.registry, scheduleFlush);
 
   // TUI 常驻面：在飞/排队给人看（模型面终态通知走 deliver 主动唤醒）
+  const switchView = {
+    snapshot: () => ({ enabled: effectiveSwitchOn(switchState), stickyFallback }),
+    subscribe: (cb: () => void): (() => void) => {
+      switchListeners.add(cb);
+      return () => switchListeners.delete(cb);
+    },
+    paintWarning: (text: string): string => {
+      try {
+        return ctx.ui.theme.fg("warning", text);
+      } catch {
+        return text;
+      }
+    },
+  };
+  const freehandController: FreehandSessionController = {
+    async runCommand(args, notify) {
+      await runFreehandSwitchCommand(args, switchState, {
+        preflight: () => preflighter.preflight(),
+        refreshFooter: () => notifySwitchChange(),
+        clearStickyFallback: () => {
+          stickyFallback = false;
+        },
+        notify,
+        executable: freehandOptions.executable,
+        counters: freehandCounters,
+        lastPreflight: () => preflighter.lastResult(),
+      });
+    },
+  };
+  freehandControllerByEngine.set(engine, freehandController);
+  freehandControllerByPi.set(pi, freehandController);
   const detachTui =
     ctx.mode === "tui"
-      ? attachTuiSurface({ registry: engine.registry, ui: ctx.ui, progress: progressWidgetState })
+      ? attachTuiSurface({
+          registry: engine.registry,
+          ui: ctx.ui,
+          progress: progressWidgetState,
+          switchView,
+        })
       : undefined;
 
   // 一回合的审计态：end 事件不带 args，按 toolCallId 配 start.args；本回合派发读数另存一份。
@@ -642,6 +744,14 @@ export function startSession(
       offShutdown();
       offProgress?.();
       detachTui?.();
+      warningCoalescer.dispose();
+      switchListeners.clear();
+      if (freehandControllerByEngine.get(engine) === freehandController) {
+        freehandControllerByEngine.delete(engine);
+      }
+      if (freehandControllerByPi.get(pi) === freehandController) {
+        freehandControllerByPi.delete(pi);
+      }
       turnStates.delete(engine);
       sessionAuditAuthByEngine.delete(engine);
       auditAuth.opted.clear();
@@ -765,6 +875,12 @@ export function deliver(
           n.whyUnverifiedCommands && n.whyUnverifiedCommands.length > 0
             ? whyUnverifiedHint(n.whyUnverifiedCommands)
             : "",
+          n.projectInstructionsApplied === false ? "｜项目 AGENTS.md/技能未加载（目录未信任）" : "",
+          n.backend === "freehand"
+            ? `｜后端 freehand（beta）${n.skippedParams && n.skippedParams.length > 0 ? `（已跳过 ${n.skippedParams.join("、")}）` : ""}`
+            : n.requestedBackend === "freehand"
+              ? "｜Freehand 本体异常已降级 pi（原参数保留）"
+              : "",
           n.thinking?.adjusted && n.thinking.requested && n.thinking.effective
             ? `｜思考档位 ${n.thinking.requested}→${n.thinking.effective}`
             : "",
@@ -895,6 +1011,44 @@ export function deliverSteerFeedback(
   uiNotify(message, level);
 }
 
+export interface FreehandSessionController {
+  runCommand(
+    args: string,
+    notify: (message: string, level: "info" | "warning" | "error") => void,
+  ): Promise<void>;
+}
+
+const freehandControllerByEngine = new WeakMap<TaskEngine, FreehandSessionController>();
+const freehandControllerByPi = new WeakMap<object, FreehandSessionController>();
+
+export function freehandControllerForEngine(
+  engine: TaskEngine,
+): FreehandSessionController | undefined {
+  return freehandControllerByEngine.get(engine);
+}
+
+/** 人的斜杠命令 /freehand [on|off|status]：只在 depth=0 工厂层注册一次，模型工具改不到。 */
+export function registerFreehandSwitchCommand(pi: ExtensionAPI): void {
+  pi.registerCommand("freehand", {
+    description: "开关 Freehand（beta）派发（仅本会话）：/freehand on|off|status",
+    handler: async (args, ctx) => {
+      const controller = freehandControllerByPi.get(pi);
+      const notify = (message: string, level: "info" | "warning" | "error"): void => {
+        try {
+          ctx.ui.notify(message, level);
+        } catch {
+          // best-effort
+        }
+      };
+      if (!controller) {
+        notify("派单引擎未就绪，Freehand 开关未变", "warning");
+        return;
+      }
+      await controller.runCommand(args, notify);
+    },
+  });
+}
+
 /** 人类在 TUI/RPC 里直接转向；只做交互，校验全交给 engine.steer / planSteer。 */
 export function registerSteerCommand(pi: ExtensionAPI, current: () => TaskEngine): void {
   pi.registerCommand("steer", {
@@ -964,6 +1118,11 @@ const CONFIG_CODE_DEFAULTS: Readonly<Record<string, unknown>> = {
   "writeGate.enabled": DEFAULT_WRITE_GATE_ENABLED,
   "acceptance.maxRounds": DEFAULT_ACCEPTANCE_MAX_ROUNDS,
   progressUpdates: true,
+  "freehand.enabled": false,
+  "freehand.executable": "freehand",
+  "freehand.maxConcurrent": 2,
+  "freehand.trustCostUsd": false,
+  "freehand.requireTrustedProject": false,
 };
 
 /**
@@ -1051,6 +1210,7 @@ function registerTools(
         playbook: a.playbook,
         dependsOn: a.dependsOn,
         usageBudget: a.usageBudget ?? cfg.usageBudget,
+        auditOnComplete: a.auditOnComplete,
       };
       const engine = current();
       // 记本回合派发读数（计数用）：派发「之前」的在飞数先取，座位在派发后取。
@@ -1059,13 +1219,15 @@ function registerTools(
         .list()
         .filter((record) => record.status === "running" || record.status === "queued").length;
       const outcome = await engine.dispatch(input);
+      const outcomeTaskId =
+        outcome.status !== "rejected" && "taskId" in outcome ? outcome.taskId : undefined;
+      const outcomeRecord = outcomeTaskId ? engine.registry.get(outcomeTaskId) : undefined;
       if (
         a.auditOnComplete === true &&
-        outcome.status !== "rejected" &&
-        "taskId" in outcome &&
-        typeof outcome.taskId === "string"
+        outcomeTaskId !== undefined &&
+        outcomeRecord?.backend !== "freehand"
       ) {
-        sessionAuditAuthByEngine.get(engine)?.opted.add(outcome.taskId);
+        sessionAuditAuthByEngine.get(engine)?.opted.add(outcomeTaskId);
       }
       // 座位读数：一次性宿主（print/json）结构上不可能并行 ⇒ 没有读数（undefined，不是 0）。
       const seatsFree = hostMode === "one-shot" ? undefined : engine.seatsFree();
@@ -1080,8 +1242,23 @@ function registerTools(
       }
       const hint = seatsFree === undefined ? undefined : seatHint(seatsFree);
       // 一次性宿主（有 text）同步等完才返回，空座提示是噪音；长驻宿主才需要提醒并行。
-      if ("text" in outcome) return textResult(excerptDeliverable(outcome));
-      return textResult(hint === undefined ? outcome : { ...outcome, ...hint });
+      const backendLine = outcomeRecord
+        ? formatBackendToolLine({
+            backend: outcomeRecord.backend ?? "pi",
+            requestedBackend: outcomeRecord.requestedBackend,
+            skippedParams: outcomeRecord.skippedParams,
+            fallbackReason: outcomeRecord.fallbackReason,
+          })
+        : undefined;
+      const baseResult =
+        "text" in outcome
+          ? textResult(excerptDeliverable(outcome))
+          : textResult(hint === undefined ? outcome : { ...outcome, ...hint });
+      if (!backendLine) return baseResult;
+      return {
+        ...baseResult,
+        content: [{ type: "text", text: `${baseResult.content[0]!.text}\n${backendLine}` }],
+      };
     },
   });
 
@@ -1133,6 +1310,19 @@ function registerTools(
             ? { whyUnverifiedCommands: r.whyUnverifiedCommands }
             : {}),
           ...(r.reportStale ? { reportStale: r.reportStale } : {}),
+          ...(r.backend !== undefined ? { backend: r.backend } : {}),
+          ...(r.requestedBackend !== undefined ? { requestedBackend: r.requestedBackend } : {}),
+          ...(r.skippedParams && r.skippedParams.length > 0
+            ? { skippedParams: [...r.skippedParams] }
+            : {}),
+          ...(r.fallbackReason !== undefined ? { fallbackReason: r.fallbackReason } : {}),
+          ...(r.freehandEffort !== undefined ? { freehandEffort: r.freehandEffort } : {}),
+          ...(r.projectInstructionsApplied !== undefined
+            ? { projectInstructionsApplied: r.projectInstructionsApplied }
+            : {}),
+          ...(r.diagnosticNotes && r.diagnosticNotes.length > 0
+            ? { diagnosticNotes: compactDiagnosticNotes(r.diagnosticNotes) }
+            : {}),
         }));
       // 坏记录被跳过时明说条数：父方要知道账上少了几笔
       const skipped = current().skippedRecords;
@@ -1269,11 +1459,15 @@ function registerTools(
       if (!config.ok) {
         return textResult({ taskId: a.taskId, error: config.errors.join("\n") });
       }
-      const raw = await current().readOutput(a.taskId);
+      const engine = current();
+      const raw = await engine.readOutput(a.taskId);
       if (raw === undefined)
         return textResult({ taskId: a.taskId, error: "还没落盘：任务未结束或编号不存在" });
-      // 盘上的是原始 JSONL 事件流——模型直接读会拿到一堆 JSON 行；先散文化再锚定
-      const prose = parseChildStream(raw).text || raw;
+      // pi 的 output.log 是 JSONL 需散文化；Freehand 的 output.log 已是交付正文直读。
+      const prose =
+        engine.registry.get(a.taskId)?.backend === "freehand"
+          ? raw
+          : parseChildStream(raw).text || raw;
       // 默认值来自 config（没配就是代码默认）；显式参数仍然覆盖。
       const maxChars =
         typeof a.maxChars === "number"

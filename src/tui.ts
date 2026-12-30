@@ -3,13 +3,21 @@
 
 import type { EntryRenderer } from "@earendil-works/pi-coding-agent";
 
+import { formatFallbackYellowText, formatSkippedYellowText } from "./core/freehand-skip.ts";
 import type { TaskRecord } from "./core/record-types.ts";
-import type { TaskRegistry } from "./core/registry.ts";
 import { processStartMs } from "./core/storage/probe.ts";
 import type { SteerOutcome, TaskStatus } from "./core/task-types.ts";
+import {
+  TUI_FREEHAND_STATUS_KEY,
+  backendTaskTag,
+  composeBudgetedWidgetLines,
+  renderFreehandBannerLine,
+  renderFreehandFooterStatus,
+} from "./core/tui-backend-lines.ts";
 
 export const TUI_WIDGET_KEY = "pi-dispatch";
 export const TUI_STATUS_KEY = "pi-dispatch";
+export { TUI_FREEHAND_STATUS_KEY };
 
 /** 父会话 JSONL 里的 customType：普通 custom 条目，只显示、不进模型上下文。 */
 export const PROGRESS_ENTRY_TYPE = "dispatch:progress";
@@ -188,7 +196,7 @@ export const renderProgressEntry: EntryRenderer = (entry, _options, theme) => {
 };
 
 /** 宿主 InteractiveMode.MAX_WIDGET_LINES = 10；超了宿主只给一行截断提示，行数预算自己守。 */
-const WIDGET_MAX_LINES = 10;
+export const WIDGET_MAX_LINES = 10;
 /** 任务行里描述的上限：CJK 全宽会折行，给终端窄窗口留余量。 */
 const SNIPPET_MAX_CHARS = 36;
 
@@ -256,26 +264,19 @@ function summaryLine(records: readonly TaskRecord[]): string {
 export function renderWidgetLines(
   records: readonly TaskRecord[],
   owner: TuiOwner,
+  options?: { paintWarning?: (text: string) => string },
 ): string[] | undefined {
   const mine = records.filter((r) => isSessionRecord(r, owner));
   const active = mine.filter((r) => r.status === "running" || r.status === "stopping");
   const queued = mine.filter((r) => r.status === "queued");
   if (active.length + queued.length === 0) return undefined;
   const byAge = (a: TaskRecord, b: TaskRecord): number => (a.startedAt ?? 0) - (b.startedAt ?? 0);
-  const lines = [...active.sort(byAge), ...queued].map(
-    (r) =>
-      `#${r.id.slice(0, 8)} ${ACTIVE_TEXT[r.status] ?? r.status} ${snippet(r.task)}${costHint(r)}`,
-  );
-  const budget = WIDGET_MAX_LINES - 1; // 汇总行占 1
-  if (lines.length > budget) {
-    const hidden = lines.length - (budget - 1);
-    return [
-      summaryLine(mine),
-      ...lines.slice(0, budget - 1),
-      `… 还有 ${hidden} 个（dispatch_list 看全）`,
-    ];
-  }
-  return [summaryLine(mine), ...lines];
+  const lines = [...active.sort(byAge), ...queued].map((r) => {
+    const tag = backendTaskTag(r);
+    return `#${r.id.slice(0, 8)} ${tag ? `${tag} ` : ""}${ACTIVE_TEXT[r.status] ?? r.status} ${snippet(r.task)}${costHint(r)}`;
+  });
+  const banner = renderFreehandBannerLine([...active, ...queued], options?.paintWarning);
+  return composeBudgetedWidgetLines(summaryLine(mine), lines, banner, WIDGET_MAX_LINES);
 }
 
 /** footer 一行：无在飞/排队时 undefined。 */
@@ -302,6 +303,7 @@ export function currentOwner(): TuiOwner {
 export function runningSteerTargets(records: readonly TaskRecord[], owner: TuiOwner): TaskRecord[] {
   return records
     .filter((record) => isSessionRecord(record, owner) && record.status === "running")
+    .filter((record) => record.backend !== "freehand")
     .sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || a.id.localeCompare(b.id));
 }
 
@@ -417,17 +419,32 @@ function isInFlight(records: readonly TaskRecord[], taskId: string): boolean {
  * 先 progress 后 status 让 Map 顺序恒为 [progress, 状态]，即进展在状态区上方，两键独立互不合并。
  * UI 调用 best-effort：宿主面挂了不拖垮派发。
  */
+export interface SwitchTuiSnapshot {
+  enabled: boolean;
+  stickyFallback?: boolean;
+}
+
 export function attachTuiSurface(opts: {
-  registry: Pick<TaskRegistry, "subscribe" | "list">;
+  registry: {
+    list(): TaskRecord[];
+    subscribe(cb: () => void): (() => void) | void;
+  };
   ui: TuiUi;
   /** 测试注入；缺省用本进程戳。 */
   owner?: TuiOwner;
   progress?: ProgressWidgetState;
+  switchView?: {
+    snapshot(): SwitchTuiSnapshot;
+    subscribe(cb: () => void): () => void;
+    paintWarning?(text: string): string;
+  };
 }): () => void {
   // shortcut: ps 读不到本进程启动时刻时面板静默空白；engine 判活同依赖 ps，残宿主下不是面板独有的问题
   const owner = opts.owner ?? currentOwner();
   let progressShown = false;
+  let closed = false;
   const update = (): void => {
+    if (closed) return;
     try {
       const records = opts.registry.list();
       let card: ProgressCardData | undefined;
@@ -451,29 +468,135 @@ export function attachTuiSurface(opts: {
         progressShown = false;
       }
       // 状态 widget 总在 progress 之后 set：Map 尾插顺序保证派单状态区在进展下方
-      opts.ui.setWidget(TUI_WIDGET_KEY, renderWidgetLines(records, owner));
+      const widget = opts.switchView
+        ? renderWidgetLines(records, owner, { paintWarning: opts.switchView.paintWarning })
+        : renderWidgetLines(records, owner);
+      opts.ui.setWidget(TUI_WIDGET_KEY, widget);
       opts.ui.setStatus(TUI_STATUS_KEY, renderStatusText(records, owner));
+      if (opts.switchView) {
+        opts.ui.setStatus(
+          TUI_FREEHAND_STATUS_KEY,
+          renderFreehandFooterStatus(opts.switchView.snapshot()),
+        );
+      }
     } catch {
       // best-effort：面板挂了不影响派发
     }
   };
   if (opts.progress) opts.progress.refresh = update;
   update();
-  opts.registry.subscribe(() => update());
+  const unsubscribeRegistry = opts.registry.subscribe(update);
+  const unsubscribeSwitch = opts.switchView?.subscribe(update);
   return () => {
+    closed = true;
     if (opts.progress) {
       opts.progress.current = undefined;
       opts.progress.refresh = undefined;
     }
     try {
+      unsubscribeRegistry?.();
+      unsubscribeSwitch?.();
       if (progressShown) {
         opts.ui.setWidget(PROGRESS_WIDGET_KEY, undefined, { placement: "aboveEditor" });
         progressShown = false;
       }
       opts.ui.setWidget(TUI_WIDGET_KEY, undefined);
       opts.ui.setStatus(TUI_STATUS_KEY, undefined);
+      if (opts.switchView) opts.ui.setStatus(TUI_FREEHAND_STATUS_KEY, undefined);
     } catch {
       // best-effort 同上
     }
+  };
+}
+
+/** 宿主原生黄色提示主落点（pi 的 warning 走 theme.fg("warning", ...) 持久渲染在聊天区）。 */
+export function notifyFreehandWarning(opts: {
+  ui: { notify(message: string, level: "info" | "warning" | "error"): void };
+  yellowText: string;
+}): void {
+  const yellowText = opts.yellowText;
+  if (!yellowText) return;
+  opts.ui.notify(yellowText, "warning");
+}
+
+/** 同一 kind+签名 5s 窗口合并：首条立即发 warning，窗口内其余合并成一句「共 N 单」再发一次。 */
+export function createFreehandWarningCoalescer(opts: {
+  ui: { notify(message: string, level: "info" | "warning" | "error"): void };
+  now?: () => number;
+  windowMs?: number;
+}): {
+  push(entry: { key: string; skipped?: readonly string[]; fallbackReason?: string }): void;
+  flush(): void;
+  dispose(): void;
+} {
+  const now = opts.now ?? Date.now;
+  const windowMs = opts.windowMs ?? 5000;
+  let current:
+    | {
+        key: string;
+        startedAt: number;
+        count: number;
+        skipped: string[];
+        fallbackReason?: string;
+      }
+    | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const emitBatch = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    const batch = current;
+    current = undefined;
+    if (!batch || batch.count <= 1) return;
+    let text: string;
+    if (batch.skipped.length > 0) {
+      text = formatSkippedYellowText(batch.skipped, { batchCount: batch.count });
+    } else {
+      const base = formatFallbackYellowText(batch.fallbackReason ?? "预检异常");
+      const suffix = `（本批共 ${batch.count} 单）`;
+      text =
+        base.length + suffix.length <= 160
+          ? base + suffix
+          : base.slice(0, 160 - suffix.length) + suffix;
+    }
+    notifyFreehandWarning({ ui: opts.ui, yellowText: text });
+  };
+
+  return {
+    push(entry): void {
+      if (now() - (current?.startedAt ?? 0) > windowMs) emitBatch();
+      if (!current || current.key !== entry.key) {
+        emitBatch();
+        current = {
+          key: entry.key,
+          startedAt: now(),
+          count: 1,
+          skipped: [...(entry.skipped ?? [])],
+          ...(entry.fallbackReason !== undefined ? { fallbackReason: entry.fallbackReason } : {}),
+        };
+        const firstText =
+          current.skipped.length > 0
+            ? formatSkippedYellowText(current.skipped)
+            : formatFallbackYellowText(current.fallbackReason ?? "预检异常");
+        notifyFreehandWarning({ ui: opts.ui, yellowText: firstText });
+        timer = setTimeout(() => emitBatch(), windowMs);
+        timer.unref?.();
+      } else {
+        current.count += 1;
+        if (entry.skipped) {
+          current.skipped = [...new Set([...current.skipped, ...entry.skipped])];
+        }
+      }
+    },
+    flush(): void {
+      emitBatch();
+    },
+    dispose(): void {
+      if (timer !== undefined) clearTimeout(timer);
+      timer = undefined;
+      current = undefined;
+    },
   };
 }

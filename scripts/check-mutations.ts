@@ -6,7 +6,7 @@
 //        killed + survived + uncovered === sites 且与 scan 位点总数一致、timeout 为 0；
 //   闸 4 幸存白名单闸：所有幸存必须能在 EQUIVALENT_MUTANTS 里找到（未登记幸存 > 0 即退 1）。
 //
-// 用法：node scripts/check-mutations.ts [--group a|b]
+// 用法：node scripts/check-mutations.ts [--group a|b|c]
 
 import { spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 import { isDirectInvocation, passedCount } from "./test.ts";
 
 export interface MutationGroup {
-  id: "a" | "b";
+  id: "a" | "b" | "c";
   files: string[];
   testCommand: string;
   minPass: number;
@@ -50,7 +50,30 @@ export const GROUP_B: MutationGroup = {
   },
 };
 
-export const MUTATION_GROUPS: readonly MutationGroup[] = [GROUP_A, GROUP_B];
+export const GROUP_C: MutationGroup = {
+  id: "c",
+  files: [
+    "src/core/freehand-switch.ts",
+    "src/core/freehand-skip.ts",
+    "src/core/freehand-preflight.ts",
+    "src/host/freehand-protocol.ts",
+    "src/core/process-tree.ts",
+    "src/core/tui-backend-lines.ts",
+  ],
+  testCommand:
+    "node scripts/test.ts test/freehand-switch.test.ts test/freehand-skip.test.ts test/freehand-preflight.test.ts test/freehand-protocol.test.ts test/process-tree.test.ts test/tui-freehand.test.ts",
+  minPass: 87,
+  minSites: {
+    "src/core/freehand-switch.ts": 51,
+    "src/core/freehand-skip.ts": 63,
+    "src/core/freehand-preflight.ts": 120,
+    "src/host/freehand-protocol.ts": 168,
+    "src/core/process-tree.ts": 62,
+    "src/core/tui-backend-lines.ts": 33,
+  },
+};
+
+export const MUTATION_GROUPS: readonly MutationGroup[] = [GROUP_A, GROUP_B, GROUP_C];
 
 /** 真等价幸存白名单：match 用稳定的 old -> new 片段（不含行号），证明文字写在 docs/audit-mutation.md 同编号下。 */
 export const EQUIVALENT_MUTANTS: Array<{ id: string; file: string; match: string }> = [
@@ -247,15 +270,15 @@ export function runCheckMutations(argv: string[], deps: CheckMutationsDeps = {})
       }
     });
 
-  let onlyGroup: "a" | "b" | undefined;
+  let onlyGroup: "a" | "b" | "c" | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const next = argv[i + 1];
-    if (arg === "--group" && (next === "a" || next === "b")) {
+    if (arg === "--group" && (next === "a" || next === "b" || next === "c")) {
       onlyGroup = next;
       i++;
     } else {
-      err(`check-mutations: 不认识的参数：${arg}（只支持 --group a 或 --group b）`);
+      err(`check-mutations: 不认识的参数：${arg}（只支持 --group a、b 或 c）`);
       return 2;
     }
   }

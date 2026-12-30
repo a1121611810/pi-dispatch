@@ -1,5 +1,7 @@
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { basename } from "node:path";
 
 import {
   deliveryCoverage,
@@ -47,7 +49,22 @@ import {
   type ChildSpec,
 } from "./child.ts";
 import { parseDoneWhen } from "./done-when.ts";
-import { defaultGates, parseDepth, type Gate, rejection } from "./gates.ts";
+import {
+  collectSkippedParams,
+  formatFallbackYellowText,
+  formatSkippedYellowText,
+  type SkipPlan,
+} from "./freehand-skip.ts";
+import {
+  defaultGates,
+  messageBytesGate,
+  messageBytesGateFor,
+  parseDepth,
+  taskTextGate,
+  taskTextGateFor,
+  type Gate,
+  rejection,
+} from "./gates.ts";
 import { effectiveModel } from "./model.ts";
 import {
   DEFAULT_POOL_OPTIONS,
@@ -61,8 +78,10 @@ import {
   type MachineSpec,
   type PoolOptions,
 } from "./pool.ts";
+import { captureProcessTreeTargets, terminateExternalTree } from "./process-tree.ts";
 import { ProgressGate, type ProgressGateOptions, type TaskProgress } from "./progress.ts";
 import type { DispatchOutcome, DispatchResult, TaskRecord } from "./record-types.ts";
+import { redactTraceText, MAX_TRACE_BYTES } from "./redact.ts";
 import type { TaskRegistry } from "./registry.ts";
 import { isReportStale, parseSteerLines, planSteer, reconcileSteerReceipts } from "./steer.ts";
 import { Storage } from "./storage.ts";
@@ -93,6 +112,23 @@ import {
 // 实现上「带提拔的还座位」由 #startQueued 承担：它按记录顺序找最早在等的排队者并起它，
 // 不另设计数器（记录本身就是队列）。
 
+export const FREEHAND_UNTRUSTED_STDERR_MARK =
+  "This folder is not trusted, so its AGENTS.md and project skills are left out.";
+
+export interface EngineBackendDecision {
+  taskId: string;
+  backend: "pi" | "freehand";
+  requestedBackend?: "pi" | "freehand";
+  skippedParams: string[];
+  fallbackReason?: string;
+  yellowText: string;
+}
+
+export interface DispatchOptions {
+  /** 仅内部盲测锁臂：锁定后端，不做 Freehand 异常降级。 */
+  forceBackend?: "pi" | "freehand";
+}
+
 export interface EngineDeps {
   registry: TaskRegistry;
   /**
@@ -106,6 +142,32 @@ export interface EngineDeps {
    * 派发会被显式拒绝）。生产由 src/index.ts 注入 pi 的那一份。
    */
   host?: ChildHost;
+  /** Freehand 宿主适配器；未注入时 resolveHost 回落 this.#host（测试假 host 兼容）。 */
+  freehandHost?: ChildHost;
+  /** 人的 Freehand 开关有效值读取器（受理时读一次快照）。 */
+  freehandEnabled?: () => boolean;
+  /** Freehand 本体 P1–P4 预检（只查本体异常，绝不按参数判降级）。 */
+  freehandPreflight?: (
+    explicitModel?: string,
+  ) => Promise<{ ok: boolean; reason?: string; executablePath?: string }>;
+  /** Freehand SIGINT 后的宽限毫秒（默认 5000，测试可注入短宽限）。 */
+  freehandStopGraceMs?: number;
+  /** 在发 SIGINT 前抓取的后代固定目标名单读取器（测试可注入）。 */
+  captureTreeTargets?: (pid: number) => Promise<readonly number[]>;
+  /** Freehand 原始 stdout 内存尾巴上限（默认 STDOUT_KEEP_CHARS，测试可注入小阈值）。 */
+  stdoutKeepChars?: number;
+  /** Freehand 独立并发槽上限（默认 2；与内存座位共存）。 */
+  freehandMaxConcurrent?: number;
+  /** Freehand 子进程 envAllow 白名单。 */
+  freehandEnvAllow?: readonly string[];
+  /** 会话 cwd（非隔离 Freehand 的 workCwd 与 verify cwd）。 */
+  sessionCwd?: string;
+  /** 受理快照完成后回调（TUI 黄字/计数用），回调异常不影响派发。 */
+  onBackendDecision?: (decision: EngineBackendDecision) => void;
+  /** 外部进程树清理（第二参为 stop/宽限前固定的目标名单）。 */
+  terminateTree?: (pid: number, fixedTargets?: readonly number[]) => Promise<void>;
+  /** 读取进程命令行（恢复孤儿核验用，测试可注入）。 */
+  processCommandLine?: (pid: number) => string | undefined;
   /** 读机器（测试注入假读数） */
   machineReader?: MachineReader;
   /** 判活探测（测试注入假实现；生产缺省 ps / kill） */
@@ -448,10 +510,114 @@ type AttemptOutcome = {
   readonly detail: string | undefined;
 };
 
+export function cloneDispatchInput(input: DispatchInput): DispatchInput {
+  return {
+    ...input,
+    ...(input.usageBudget ? { usageBudget: { ...input.usageBudget } } : {}),
+    ...(input.doneWhen ? { doneWhen: input.doneWhen.map((c) => ({ ...c })) } : {}),
+    ...(input.dependsOn ? { dependsOn: [...input.dependsOn] } : {}),
+  };
+}
+
+export interface DispatchBackendSelection {
+  useFreehand: boolean;
+  switchRequested: boolean;
+  skippedParams: string[];
+  freehandInput?: SkipPlan["freehandInput"];
+  freehandEffort?: string;
+  freehandExecutablePath?: string;
+  fallbackReason?: string;
+}
+
+/**
+ * 开关 ON 时：先参数跳过（纯函数），再 Freehand 本体预检。
+ * 预检通过 ⇒ 派 Freehand（参数不合适也绝不降级）；预检异常 ⇒ 降级 pi 且原参数一个不跳。
+ */
+export async function selectDispatchBackend(
+  rawInput: DispatchInput,
+  switchOn: boolean,
+  preflightFn: (
+    explicitModel?: string,
+  ) => Promise<{ ok: boolean; reason?: string; executablePath?: string }>,
+  forceBackend?: "pi" | "freehand",
+): Promise<DispatchBackendSelection> {
+  const switchRequested = forceBackend === "freehand" || (forceBackend !== "pi" && switchOn);
+  if (!switchRequested) return { useFreehand: false, switchRequested: false, skippedParams: [] };
+  const plan = collectSkippedParams(rawInput);
+  if (forceBackend === "freehand") {
+    return {
+      useFreehand: true,
+      switchRequested: true,
+      skippedParams: plan.skipped,
+      freehandInput: plan.freehandInput,
+      ...(plan.freehandEffort !== undefined ? { freehandEffort: plan.freehandEffort } : {}),
+    };
+  }
+  const preflight = await preflightFn(plan.freehandInput.model);
+  const useFreehand = preflight.ok;
+  if (useFreehand) {
+    return {
+      useFreehand,
+      switchRequested: true,
+      skippedParams: plan.skipped,
+      freehandInput: plan.freehandInput,
+      ...(plan.freehandEffort !== undefined ? { freehandEffort: plan.freehandEffort } : {}),
+      ...(preflight.executablePath ? { freehandExecutablePath: preflight.executablePath } : {}),
+    };
+  }
+  return {
+    useFreehand,
+    switchRequested: true,
+    skippedParams: [],
+    fallbackReason: preflight.reason ?? "Freehand 预检异常",
+  };
+}
+
+export function commandSignatureOfArgv(argv: readonly string[]): string {
+  const exe = basename(argv[0] ?? "freehand");
+  const flags = ["-p", "--json"].filter((f) => argv.includes(f));
+  return [exe, ...flags].join(" ");
+}
+
+export function commandLineMatchesSignature(commandLine: string, signature: string): boolean {
+  return signature
+    .split(/\s+/)
+    .filter(Boolean)
+    .every((token) => commandLine.includes(token));
+}
+
+function defaultProcessCommandLine(pid: number): string | undefined {
+  try {
+    const out = execFileSync("ps", ["-o", "command=", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out === "" ? undefined : out;
+  } catch {
+    return undefined;
+  }
+}
+
 export class TaskEngine {
   readonly #registry: TaskRegistry;
   readonly #gates: Gate[];
   readonly #host: ChildHost;
+  readonly #freehandHost?: ChildHost;
+  readonly #freehandEnabled?: () => boolean;
+  readonly #freehandPreflight?: (
+    explicitModel?: string,
+  ) => Promise<{ ok: boolean; reason?: string; executablePath?: string }>;
+  readonly #freehandStopGraceMs: number;
+  readonly #freehandExecutablePaths = new Map<string, string>();
+  readonly #freehandMaxConcurrent: number;
+  readonly #freehandEnvAllow: readonly string[];
+  readonly #sessionCwd?: string;
+  readonly #onBackendDecision?: (decision: EngineBackendDecision) => void;
+  readonly #terminateTree: (pid: number, fixedTargets?: readonly number[]) => Promise<void>;
+  readonly #captureTreeTargets: (pid: number) => Promise<readonly number[]>;
+  readonly #stdoutKeepChars: number;
+  readonly #processCommandLine: (pid: number) => string | undefined;
+  readonly #spawnSignatures = new Map<string, string>();
   readonly #machine: MachineReader;
   readonly #storage?: Storage;
   readonly #terminalKeep: number;
@@ -523,6 +689,20 @@ export class TaskEngine {
     this.#registry = deps.registry;
     const cfg = { ...DEFAULT_ENGINE, ...definedOnly(deps) };
     this.#host = cfg.host;
+    this.#freehandHost = deps.freehandHost;
+    this.#freehandEnabled = deps.freehandEnabled;
+    this.#freehandPreflight = deps.freehandPreflight;
+    this.#freehandStopGraceMs = deps.freehandStopGraceMs ?? DEFAULT_STOP_GRACE_MS;
+    this.#stdoutKeepChars = deps.stdoutKeepChars ?? STDOUT_KEEP_CHARS;
+    this.#captureTreeTargets = deps.captureTreeTargets ?? ((pid) => captureProcessTreeTargets(pid));
+    this.#freehandMaxConcurrent = deps.freehandMaxConcurrent ?? 2;
+    this.#freehandEnvAllow = deps.freehandEnvAllow ?? [];
+    this.#sessionCwd = deps.sessionCwd;
+    this.#onBackendDecision = deps.onBackendDecision;
+    this.#terminateTree =
+      deps.terminateTree ??
+      ((pid, fixedTargets) => terminateExternalTree(pid, fixedTargets ? { fixedTargets } : {}));
+    this.#processCommandLine = deps.processCommandLine ?? defaultProcessCommandLine;
     this.#machine = cfg.machineReader;
     this.#ownerProbes = deps.ownerProbes ?? DEFAULT_OWNER_PROBES;
     this.#storage = deps.storage;
@@ -625,10 +805,17 @@ export class TaskEngine {
   readonly #canceling = new Set<string>();
 
   /** 此刻还能不能再开一个（座位够 + 池子不紧） */
-  #canStart(): boolean {
+  #canStart(record?: TaskRecord): boolean {
     // #claimed 就是「已占用」：先进 claimed，起了之后同时也在 children 里，结束时一起删。
     // 把两个相加会把每个在跑的任务数两次——错峰时座位空着也不放行。
     if (this.#claimed.size >= this.#seatCap) return false;
+    if (record?.backend === "freehand") {
+      let activeFreehand = 0;
+      for (const id of this.#claimed) {
+        if (this.#registry.get(id)?.backend === "freehand") activeFreehand += 1;
+      }
+      if (activeFreehand >= this.#freehandMaxConcurrent) return false;
+    }
     const available = this.#machine.readAvailable();
     return canOpenAnother(available, this.#claimed.size, this.#spec, this.#poolOptions);
   }
@@ -683,6 +870,7 @@ export class TaskEngine {
       if (!input) continue;
       if (dependencyGate(record.dependsOn, (id) => this.#registry.get(id)).kind !== "start")
         continue;
+      if (!this.#canStart(record)) continue; // Freehand 槽满只跳过 Freehand 排队项，不堵 pi
       return { record, input };
     }
     return undefined;
@@ -717,8 +905,8 @@ export class TaskEngine {
     }
   }
 
-  dispatch(input: DispatchInput): Promise<DispatchOutcome> {
-    return this.#ready.then(() => this.#dispatchReady(input));
+  dispatch(input: DispatchInput, options?: DispatchOptions): Promise<DispatchOutcome> {
+    return this.#ready.then(() => this.#dispatchReady(input, options));
   }
 
   /**
@@ -738,6 +926,12 @@ export class TaskEngine {
     await this.#ready;
     const record = this.#registry.get(taskId);
     if (!record) return { ok: false, taskId, error: "unknown task id" };
+    if (record.backend === "freehand")
+      return {
+        ok: false,
+        taskId,
+        error: "Freehand（beta）任务不支持运行中转向；可 dispatch_stop 后重派",
+      };
     // 进入退出对账后不再收：避免终态 reconcile 之后再来一笔 sent 永久挂着。
     // 不用 #children.has：spawn 前 status 已是 running，那个窗口里转向是合法的。
     if (this.#steerClosed.has(taskId))
@@ -783,9 +977,20 @@ export class TaskEngine {
     return { ok: true, taskId, seq, state: "sent", path };
   }
 
-  async #dispatchReady(rawInput: DispatchInput): Promise<DispatchOutcome> {
+  async #dispatchReady(
+    rawInputArg: DispatchInput,
+    options?: DispatchOptions,
+  ): Promise<DispatchOutcome> {
     if (this.#teardown) return rejection("session is ending：拆卸中不再收新的派发");
+    // 受理起点深快照（task/usageBudget/doneWhen/dependsOn），await preflight 期间调用方改原对象不影响本单。
+    const rawInput = cloneDispatchInput(rawInputArg);
+    // 开关状态在受理起点读一次快照：排队期间或预检期间拨开关不改本单后端。
+    const switchAtAccept = this.#freehandEnabled?.() ?? false;
+    const preSwitchOn =
+      options?.forceBackend === "freehand" || (options?.forceBackend !== "pi" && switchAtAccept);
     for (const gate of this.#gates) {
+      // 开关 ON 时 argv 专属的 -/@ 文本闸延到后端选定后按最终后端分流；OFF 顺序一字不差。
+      if (preSwitchOn && (gate === taskTextGate || gate === messageBytesGate)) continue;
       const rejected = gate(rawInput);
       if (rejected) return rejected; // 闸在铸 id 前：不留记录不占座位
     }
@@ -815,16 +1020,33 @@ export class TaskEngine {
     // doneWhen：形状在受理时查一次（工具参数不可信）。错形状拒单——不留记录不占座位。
     const parsedDoneWhen = parseDoneWhen(rawInput.doneWhen);
     if ("error" in parsedDoneWhen) return rejection(parsedDoneWhen.error);
+    // 顺序：通用结构/安全闸已过 → 参数跳过 → Freehand 本体预检 → 定后端与文本闸。
+    const selection = await selectDispatchBackend(
+      rawInput,
+      switchAtAccept,
+      (explicitModel) =>
+        this.#freehandPreflight
+          ? this.#freehandPreflight(explicitModel)
+          : Promise.resolve({ ok: true }),
+      options?.forceBackend,
+    );
+    const backendTextGate = selection.useFreehand
+      ? (taskTextGateFor(rawInput, true) ?? messageBytesGateFor(rawInput, true))
+      : preSwitchOn
+        ? (taskTextGate(rawInput) ?? messageBytesGate(rawInput))
+        : null;
+    if (backendTextGate) return backendTextGate;
+    const baseInput = selection.useFreehand ? (selection.freehandInput ?? rawInput) : rawInput;
     const input: DispatchInput = {
-      ...rawInput,
-      why: whyEnabled ? rawInput.why : undefined,
+      ...baseInput,
+      why: whyEnabled ? baseInput.why : undefined,
       // 验收标准在受理时钉死（克隆一份）：排队期间调用方改数组不影响这一单。
       doneWhen: parsedDoneWhen.checks.length > 0 ? parsedDoneWhen.checks : undefined,
-      allowScripts,
-      // 预算在受理时钉死：克隆一份，排队期间调用方改参数不影响这一单。
-      ...(rawInput.usageBudget ? { usageBudget: { ...rawInput.usageBudget } } : {}),
+      allowScripts: selection.useFreehand ? (baseInput.allowScripts ?? false) : allowScripts,
+      // 预算对象已在 cloneDispatchInput 与 baseInput 各克隆钉死，这里直接引用已快照对象。
+      ...(baseInput.usageBudget ? { usageBudget: baseInput.usageBudget } : {}),
       // 依赖也在受理时钉死（去重 + 克隆）：排队期间调用方改数组不影响这一单。
-      ...(rawInput.dependsOn ? { dependsOn: [...new Set(rawInput.dependsOn)] } : {}),
+      ...(baseInput.dependsOn ? { dependsOn: [...new Set(baseInput.dependsOn)] } : {}),
     };
     // 闸后、铸 id 前：钉死 base（受理时的 HEAD）——排队期间父仓 HEAD 前进也不漂移。
     // 钉不住就退回：闸在铸 id 前，不留记录不占座位。
@@ -847,18 +1069,27 @@ export class TaskEngine {
       board = opened.board;
     }
     const taskId = randomUUID();
-    // 模型也在受理时钉死：排队期间父会话换模型，不许让 argv 用新模型配旧档位。
-    const acceptedModel = effectiveModel({
-      model: input.model,
-      sessionModel: this.#sessionModel?.(),
-    });
+    const worktreeDir = probe ? this.#worktreePath(taskId) : undefined;
+    // Freehand 模型：只信显式 model（不回落 sessionModel）；pi 照旧回落 sessionModel。
+    const acceptedModel = selection.useFreehand
+      ? input.model && input.model.trim() !== ""
+        ? input.model
+        : undefined
+      : effectiveModel({
+          model: input.model,
+          sessionModel: this.#sessionModel?.(),
+        });
     if (acceptedModel !== undefined) input.model = acceptedModel;
-    // playbook：默认注入（文件存在且非空），input.playbook === false 按单关闭。
-    // 文本在受理时读一次钉死——排队期间 playbook.md 被刷新，不影响这一单的 argv 与回执。
-    const playbook = this.#readPlaybook(input);
+    // playbook：Freehand 默认不注入（显式 true 才注入）；pi 默认注入原逻辑不变。
+    const playbook = selection.useFreehand
+      ? input.playbook === true
+        ? this.#readPlaybook(input)
+        : undefined
+      : this.#readPlaybook(input);
     if (playbook) this.#playbookTexts.set(taskId, playbook.text);
-    // 思考档位：受理时解析并钉死（跟预算一样是受理时的入参，排队期间改不动）。
-    const thinking = this.#resolveThinking(input);
+    // 思考档位：pi 走原 ThinkingReceipt；Freehand 用精确 effort 映射并写 freehandEffort。
+    const thinking = selection.useFreehand ? undefined : this.#resolveThinking(input);
+    const freehandEffort = selection.useFreehand ? selection.freehandEffort : undefined;
     if (thinking) this.#thinkingSuffixes.set(taskId, thinking.suffix);
     // 预算回执的初始形态：上限钉死，已花为 0。
     const budget = input.usageBudget
@@ -902,6 +1133,27 @@ export class TaskEngine {
       ...(thinking ? { thinking: thinking.receipt } : {}),
       // 模型 / 类别 / playbook 回执：只在有值时出现（默认关时 Object.keys 不变）
       ...(acceptedModel !== undefined ? { model: acceptedModel } : {}),
+      // Freehand / 降级 pi 的受理时后端快照（开关 OFF 普通 pi 一个键都不加）。
+      ...(selection.useFreehand
+        ? {
+            backend: "freehand" as const,
+            ...(worktreeDir !== undefined
+              ? { workCwd: worktreeDir }
+              : { workCwd: this.#sessionCwd ?? process.cwd() }),
+            ...(selection.skippedParams.length > 0
+              ? { skippedParams: [...selection.skippedParams] }
+              : {}),
+            ...(freehandEffort !== undefined ? { freehandEffort } : {}),
+          }
+        : selection.switchRequested
+          ? {
+              backend: "pi" as const,
+              requestedBackend: "freehand" as const,
+              ...(selection.fallbackReason !== undefined
+                ? { fallbackReason: selection.fallbackReason }
+                : {}),
+            }
+          : {}),
       ...(input.category !== undefined ? { category: input.category } : {}),
       ...(playbook ? { playbook: playbook.receipt } : {}),
       // 验收标准进记录（父方事后能查回自己给了什么判据）
@@ -911,8 +1163,31 @@ export class TaskEngine {
       // why 里的命令没登记 verify：只提醒，不拒单。
       ...(unverifiedCommands.length > 0 ? { whyUnverifiedCommands: unverifiedCommands } : {}),
     };
+    if (selection.useFreehand && selection.freehandExecutablePath) {
+      this.#freehandExecutablePaths.set(taskId, selection.freehandExecutablePath);
+    }
     await this.#registry.submit({ kind: "spawn", record });
     this.#inputs.set(taskId, input);
+    if (selection.switchRequested && this.#onBackendDecision) {
+      try {
+        this.#onBackendDecision({
+          taskId,
+          backend: selection.useFreehand ? "freehand" : "pi",
+          ...(selection.useFreehand ? {} : { requestedBackend: "freehand" as const }),
+          skippedParams: selection.useFreehand ? [...selection.skippedParams] : [],
+          ...(selection.fallbackReason !== undefined
+            ? { fallbackReason: selection.fallbackReason }
+            : {}),
+          yellowText: selection.useFreehand
+            ? selection.skippedParams.length > 0
+              ? formatSkippedYellowText(selection.skippedParams)
+              : ""
+            : formatFallbackYellowText(selection.fallbackReason ?? "预检异常"),
+        });
+      } catch {
+        // TUI 提示失败不阻断派发
+      }
+    }
     this.#startQueued(); // 座位够就起，不够就排队等
 
     if (this.#hostMode === "one-shot") {
@@ -970,6 +1245,8 @@ export class TaskEngine {
     this.#playbookTexts.delete(taskId);
     this.#budgetSteerFailed.delete(taskId);
     this.#observedExits.delete(taskId);
+    this.#spawnSignatures.delete(taskId);
+    this.#freehandExecutablePaths.delete(taskId);
   }
 
   async #executeRun(taskId: string, input: DispatchInput): Promise<void> {
@@ -1070,6 +1347,21 @@ export class TaskEngine {
         return;
       }
       this.#children.set(taskId, child);
+      if (beforeSpawn?.backend === "freehand" && child.pid > 0) {
+        const startMs = processStartMs(child.pid);
+        const signature = this.#spawnSignatures.get(taskId);
+        if (startMs !== undefined && signature !== undefined) {
+          await this.#registry.submit({
+            kind: "attach-runtime",
+            id: taskId,
+            ownedProcess: {
+              pid: child.pid,
+              processStartMs: Math.round(startMs),
+              commandSignature: signature,
+            },
+          });
+        }
+      }
     } finally {
       this.#releaseLaunchSlot(); // 起了（或抛错）就交还名额，别占整个运行期
     }
@@ -1115,33 +1407,53 @@ export class TaskEngine {
    * 起孩子：隔离时把 cwd 指到 worktree；默认关时 spec 里连 cwd 键都不出现。
    * 命令行由宿主拼（core 只给意图），环境与工作目录是 core 自己的事。
    */
+  #resolveHost(record?: TaskRecord): ChildHost {
+    if (record?.backend === "freehand" && this.#freehandHost) return this.#freehandHost;
+    return this.#host;
+  }
+
   #spawnChild(
     input: DispatchInput,
     taskId: string,
     worktree: { path: string } | undefined,
     acceptanceFeedbackText?: string,
   ): ChildHandle {
+    const record = this.#registry.get(taskId);
+    const host = this.#resolveHost(record);
+    const request = this.#launchRequest(input, taskId, acceptanceFeedbackText);
     const argv = this.#buildArgv(input, taskId, acceptanceFeedbackText);
-    const env = this.#childEnv(taskId, input);
+    const env = this.#childEnv(taskId, input, record);
     const spec: ChildSpec = { argv, env };
-    // 隔离时把 cwd 指到 worktree；默认关时 spec 里连 cwd 键都不出现。
+    // 隔离时把 cwd 指到 worktree；pi 默认关时 spec 里连 cwd 键都不出现；
+    // 非隔离 Freehand 的 workCwd = sessionCwd，同时供 spawn 与 verify。
     if (worktree) spec.cwd = worktree.path;
-    return this.#host.launch(spec);
+    else if (record?.backend === "freehand")
+      spec.cwd = record.workCwd ?? this.#sessionCwd ?? process.cwd();
+    if (host.buildPrompt) spec.stdinText = host.buildPrompt(request);
+    if (record?.backend === "freehand") {
+      this.#spawnSignatures.set(taskId, commandSignatureOfArgv(argv));
+    }
+    return host.launch(spec);
   }
 
-  /** 派发意图（core 的语义）→ 宿主拼命令行。 */
+  /** 派发意图（core 的语义）→ 宿主拼命令行（按 record 快照后端选同一个 host）。 */
   #buildArgv(input: DispatchInput, taskId: string, acceptanceFeedbackText?: string): string[] {
-    // 受理时解析好的档位（已按模型目录校验/降级）；没解析过就用调用给的原值。
-    const resolved = this.#thinkingSuffixes.get(taskId);
-    const thinkingLevel = this.#thinkingSuffixes.has(taskId)
-      ? resolved
-      : (input.thinkingLevel ?? undefined);
+    const host = this.#resolveHost(this.#registry.get(taskId));
+    return host.buildArgv(this.#launchRequest(input, taskId, acceptanceFeedbackText));
+  }
+
+  #launchRequest(
+    input: DispatchInput,
+    taskId: string,
+    acceptanceFeedbackText?: string,
+  ): ChildLaunchRequest {
+    const isFreehand = this.#registry.get(taskId)?.backend === "freehand";
     const request: ChildLaunchRequest = {
       task: input.task,
       why: input.why,
       playbook: this.#playbookTexts.get(taskId),
       model: input.model,
-      thinkingLevel,
+      thinkingLevel: isFreehand ? input.thinkingLevel : this.#piThinkingLevel(taskId, input),
       readOnly: input.readOnly,
       projectContext: input.projectContext,
       allowScripts: input.allowScripts,
@@ -1152,7 +1464,19 @@ export class TaskEngine {
       // 返工反馈只在返工轮带键（首轮不出现）。
       ...(acceptanceFeedbackText ? { acceptanceFeedback: acceptanceFeedbackText } : {}),
     };
-    return this.#host.buildArgv(request);
+    const freehandExec = this.#freehandExecutablePaths.get(taskId);
+    if (isFreehand && freehandExec !== undefined) {
+      request.executable = freehandExec;
+    }
+    return request;
+  }
+
+  #piThinkingLevel(taskId: string, input: DispatchInput): string | undefined {
+    const resolved = this.#thinkingSuffixes.get(taskId);
+    const thinkingLevel = this.#thinkingSuffixes.has(taskId)
+      ? resolved
+      : (input.thinkingLevel ?? undefined);
+    return thinkingLevel;
   }
 
   /**
@@ -1297,8 +1621,34 @@ export class TaskEngine {
   }
 
   /** 深度 + 编号：孩子知道自己 depth 与父任务 id。 */
-  #childEnv(taskId: string, input: DispatchInput): NodeJS.ProcessEnv {
-    const board = this.#registry.get(taskId)?.blackboard;
+  #childEnv(taskId: string, input: DispatchInput, record?: TaskRecord): NodeJS.ProcessEnv {
+    if (record?.backend === "freehand") {
+      const base = childEnvFor(process.env, taskId);
+      const allowed = new Set([
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "FREEHAND_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        ...this.#freehandEnvAllow,
+        "PI_DISPATCH_DEPTH",
+        "PI_DISPATCH_TASK_ID",
+      ]);
+      const env: NodeJS.ProcessEnv = {};
+      for (const [key, value] of Object.entries(base)) {
+        if (allowed.has(key) && value !== undefined) env[key] = value;
+      }
+      env.PI_DISPATCH_DEPTH = base.PI_DISPATCH_DEPTH;
+      env.PI_DISPATCH_TASK_ID = taskId;
+      return env;
+    }
+    const board = record?.blackboard ?? this.#registry.get(taskId)?.blackboard;
     return childEnvFor(
       process.env,
       taskId,
@@ -1332,7 +1682,9 @@ export class TaskEngine {
       const results = await this.#runVerifyChecks(record, checks);
       acceptance = acceptanceReportOf(results, rounds);
       if (acceptance.passed) break;
-      if (rounds >= this.#acceptanceMaxRounds) break;
+      const maxRounds =
+        this.#registry.get(taskId)?.backend === "freehand" ? 0 : this.#acceptanceMaxRounds;
+      if (rounds >= maxRounds) break;
       const next = await this.#spawnReworkChild(taskId, input, acceptanceFeedback(results));
       if (!next) break;
       rounds += 1;
@@ -1366,7 +1718,9 @@ export class TaskEngine {
     const cwd =
       record.isolation === "worktree" && record.worktree !== undefined
         ? record.worktree.path
-        : (this.#repoRoot ?? process.cwd());
+        : record.backend === "freehand"
+          ? (record.workCwd ?? this.#sessionCwd ?? process.cwd())
+          : (this.#repoRoot ?? process.cwd());
     const results: AcceptanceCheck[] = [];
     for (const check of checks) {
       const command = check.verify ?? "";
@@ -1426,12 +1780,19 @@ export class TaskEngine {
     timer?.unref();
 
     // 停滞护栏：静默 + 无在飞工具，超过阈值收尸
-    // 解析器先建：停滞护栏要问它「有几个工具调用在飞」（工具事件是宿主形态）。
-    // exited 在 close 时立起（此后不再喂新 chunk）；settled 在 parser.finish() 冲刷完尾行后立起
-    // （冲刷出的尾行进展照样要发，之后宿主的迟到回调一律丢）。shutdown / 终态记录也在闸里丢。
+    // exited 在 close 时立起（此后不再喂新 chunk）；settled 在 parser.finish() 冲刷完尾行后立起。
     let exited = false;
     let settled = false;
-    const parser = this.#host.parser({
+    // 解析器与 buildArgv/spawnChild 取同一个 record.backend 选定的 host。
+    const attemptRecord = this.#registry.get(taskId);
+    const attemptHost = this.#resolveHost(attemptRecord);
+    const isFreehand = attemptRecord?.backend === "freehand";
+    const attemptWorkCwd =
+      attemptRecord?.isolation === "worktree" && attemptRecord.worktree !== undefined
+        ? attemptRecord.worktree.path
+        : (attemptRecord?.workCwd ?? this.#sessionCwd ?? process.cwd());
+    const parser = attemptHost.parser({
+      ...(isFreehand ? { workCwd: attemptWorkCwd } : {}),
       onProgress: (progress) => {
         if (settled || this.#teardown) return;
         if (this.#registry.get(taskId)?.status !== "running") return;
@@ -1462,17 +1823,29 @@ export class TaskEngine {
 
     let text = "";
     let outputTruncated = false;
+    let rawStreamClipped = false;
     // 边喂 stdout 边解析：吃的是**完整流**，不受 16MB 尾巴截断影响。
     // 退出后不必再拿截断尾巴重解析一次（那会把早先的用量/报告/收据丢掉）。
     let lastTurns = -1;
+    let externalRefSent = false;
     child.onOutput((chunk) => {
       if (exited || settled) return;
       activity.push(chunk);
       parser.push(chunk);
+      if (isFreehand && !externalRefSent) {
+        const externalId = parser.runtimeInfo?.().externalId;
+        if (externalId) {
+          externalRefSent = true;
+          void this.#registry
+            .submit({ kind: "attach-runtime", id: taskId, externalRef: { externalId } })
+            .catch(() => undefined);
+        }
+      }
       text += chunk;
-      if (text.length > STDOUT_KEEP_CHARS) {
-        text = text.slice(-STDOUT_KEEP_CHARS); // 砍头留尾：报告/usage 在最末尾
+      if (text.length > this.#stdoutKeepChars) {
+        text = text.slice(-this.#stdoutKeepChars); // 砍头留尾：报告/usage 在最末尾
         outputTruncated = true;
+        rawStreamClipped = true;
       }
       // 只在真的有新用量时判预算（同一个回合里的多个 chunk 不重复判）
       const snap = parser.snapshot();
@@ -1508,15 +1881,36 @@ export class TaskEngine {
     // 先把已受理的转向落账，再做唯一一次终态对账：否则刚过线的 steer 会被静默丢掉。
     await this.#steerTail;
 
-    const outputPath = this.#storage ? this.#storage.persistOutput(taskId, text) : "";
-    const finalText = parsed.text || text;
-    // 缓存复用观测：逐轮明细来自 parseChildStream（与记账同一口径），
-    // 形状取 pi 实际给孩子声明的工具清单（观测，不是预测）+ 隔离档位 + 仓库根。
+    const outputText = isFreehand ? parsed.text : text;
+    const outputPath = this.#storage ? this.#storage.persistOutput(taskId, outputText) : "";
+    const finalText = isFreehand ? parsed.text : parsed.text || text;
+    // 缓存复用观测：Freehand 只有终态汇总用量（observedTurns 空）⇒ 省略 cache，不贴假 verdict。
     const cacheObservation = observeCache(parsed.observedTurns, {
       tools: parsed.declaredTools,
       isolated: input.isolation === "worktree",
       ...(this.#repoRoot ? { repoRoot: this.#repoRoot } : {}),
     });
+    if (isFreehand) {
+      let tracePath: string | undefined;
+      let traceTruncated = false;
+      if (this.#storage) {
+        const trace = redactTraceText(text, MAX_TRACE_BYTES);
+        tracePath = this.#storage.persistTrace(taskId, trace.text);
+        traceTruncated = trace.truncated || rawStreamClipped;
+      }
+      const untrusted = stderrTail.includes(FREEHAND_UNTRUSTED_STDERR_MARK);
+      await this.#registry.submit({
+        kind: "attach-runtime",
+        id: taskId,
+        ...(parsed.externalRef ? { externalRef: parsed.externalRef } : {}),
+        ...(parsed.observedModel ? { model: parsed.observedModel } : {}),
+        ...(untrusted ? { projectInstructionsApplied: false } : {}),
+        ...(parsed.diagnosticNotes && parsed.diagnosticNotes.length > 0
+          ? { diagnosticNotes: parsed.diagnosticNotes }
+          : {}),
+        ...(tracePath !== undefined ? { tracePath, traceTruncated } : {}),
+      });
+    }
     // 转向证据：与收据同源（同一份解析结果），不再单独解一遍 stdout。
     const steerEvidence = parsed.steerEvidence;
     // 预算回执的终值：已花的钱与 token 以观测为准（孩子自报的不算数）
@@ -1591,7 +1985,7 @@ export class TaskEngine {
       channel,
       delivery: parsed.delivery,
       usage: parsed.observedUsageTotal ?? undefined,
-      cache: cacheObservation,
+      ...(!isFreehand || parsed.observedTurns.length > 0 ? { cache: cacheObservation } : {}),
       unverified,
       verifyUnverified: verifyFailed,
       receiptTruncated,
@@ -1727,6 +2121,12 @@ export class TaskEngine {
     if (alreadyExited) return;
     const child = this.#children.get(taskId);
     if (!child) return;
+    if (this.#registry.get(taskId)?.backend === "freehand") {
+      const ownedPid = child.pid;
+      this.#scheduleFreehandTreeCleanup(taskId, ownedPid);
+      child.kill("SIGINT");
+      return;
+    }
     child.kill("SIGTERM");
     setTimeout(() => {
       if (this.#children.has(taskId)) child.kill("SIGKILL");
@@ -1792,7 +2192,22 @@ export class TaskEngine {
     for (const record of this.#registry.list()) {
       if (isTerminal(record.status)) continue;
       if (isForeign(record)) continue;
-      // owner 已死、无主或缺身份戳：上次会话没来得及收，标 lost
+      if (record.backend === "freehand" && record.ownedProcess) {
+        const owned = record.ownedProcess;
+        const alive = this.#ownerProbes.alive(owned.pid);
+        const startMs = alive ? this.#ownerProbes.startMs(owned.pid) : undefined;
+        const commandLine = alive ? this.#processCommandLine(owned.pid) : undefined;
+        if (
+          alive &&
+          startMs !== undefined &&
+          Math.abs(startMs - owned.processStartMs) <= 1000 &&
+          commandLine !== undefined &&
+          commandLineMatchesSignature(commandLine, owned.commandSignature)
+        ) {
+          await this.#terminateTree(owned.pid).catch(() => undefined);
+        }
+      }
+      // owner 已死、无主或缺身份戳：上次会话没来得及收，标 lost（reconcile-lost 落盘）
       await this.#registry
         .submit({ kind: "reconcile-lost", id: record.id, reason: "lost_on_session_restart" })
         .catch(() => undefined);
@@ -1869,6 +2284,27 @@ export class TaskEngine {
     }
   }
 
+  /**
+   * 在发 SIGINT 前抓固定后代名单，宽限到期无条件做一次整树兜底（不依赖根还活着或仍在 #children）。
+   * onAfterTree 用于 shutdown 把仍停在 stopping 的记录收尾成取消终态。
+   */
+  #scheduleFreehandTreeCleanup(
+    taskId: string,
+    ownedPid: number,
+    onAfterTree?: () => Promise<void>,
+  ): void {
+    const fixedPromise = this.#captureTreeTargets(ownedPid).catch(() => [ownedPid] as const);
+    const timer = setTimeout(() => {
+      void fixedPromise
+        .then(async (fixedTargets) => {
+          await this.#terminateTree(ownedPid, fixedTargets).catch(() => undefined);
+          await onAfterTree?.();
+        })
+        .catch(() => undefined);
+    }, this.#freehandStopGraceMs);
+    timer.unref();
+  }
+
   /** 会话结束：拒新、取消排队、SIGTERM 在跑的孩子。 */
   async shutdown(): Promise<void> {
     this.#ending = true;
@@ -1886,11 +2322,33 @@ export class TaskEngine {
       this.#notifyTerminal(canceled.record);
     }
     for (const [taskId, child] of this.#children) {
-      if (this.#registry.get(taskId)?.status !== "running") continue;
+      const beforeStop = this.#registry.get(taskId);
+      if (beforeStop?.status !== "running") continue;
+      const isFreehand = beforeStop.backend === "freehand";
       await this.#registry
         .submit({ kind: "stop", id: taskId, reason: "session ended" })
         .catch(() => undefined);
-      child.kill("SIGTERM");
+      if (isFreehand) {
+        this.#scheduleFreehandTreeCleanup(taskId, child.pid, async () => {
+          const current = this.#registry.get(taskId);
+          if (!current || isTerminal(current.status)) return;
+          if (current.status === "running") {
+            await this.#registry
+              .submit({ kind: "stop", id: taskId, reason: "session ended" })
+              .catch(() => undefined);
+          }
+          const r = await this.#registry
+            .submit({
+              kind: "resolve-exit",
+              id: taskId,
+              exitCode: -1,
+              detail: "shutdown 宽限到期强制收尾",
+            })
+            .catch(() => undefined);
+          if (r) this.#notifyTerminal(r.record);
+        });
+      }
+      child.kill(isFreehand ? "SIGINT" : "SIGTERM");
     }
     // 收尾：给当前板补 closedAt（原子写）——不删任何笔记，证据留着
     this.#closeBoard();

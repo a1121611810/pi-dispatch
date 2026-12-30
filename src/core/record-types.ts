@@ -126,6 +126,30 @@ export interface TaskRecord {
   whyDupCriteria?: string[];
   /** 受理时记下的「why 里的命令没登记 verify」：那些命令原文（不拒单，只提醒） */
   whyUnverifiedCommands?: string[];
+  /** 实际执行后端（默认 pi 省略键，保持旧 pi 初始键集合不变）。 */
+  backend?: "pi" | "freehand";
+  /** 用户请求的后端（Freehand 本体异常降级 pi 时为 "freehand"）。 */
+  requestedBackend?: "pi" | "freehand";
+  /** 预检异常降级原因（与 skippedParams 互斥）。 */
+  fallbackReason?: string;
+  /** 受理时快照的 Freehand 参数跳过清单（仅 Freehand 接单时写入）。 */
+  skippedParams?: string[];
+  /** 非隔离 Freehand 的工作目录（受理时钉死，同时供 spawn 与非隔离 verify 用）。 */
+  workCwd?: string;
+  /** spawn 出 pid 立即落盘的拥有进程凭证。 */
+  ownedProcess?: OwnedProcessInfo;
+  /** 外部会话引用（Freehand session id，不含目录路径）。 */
+  externalRef?: { externalId: string };
+  /** Freehand 实际生效的 --effort（映射成功时写入）。 */
+  freehandEffort?: string;
+  /** 项目 AGENTS/skills 是否加载（Freehand 目录未信任告警时为 false）。 */
+  projectInstructionsApplied?: boolean;
+  /** 非判词诊断说明（bash 拦截等），绝不混入判词 notes。 */
+  diagnosticNotes?: string[];
+  /** 脱敏原始 trace 路径（Freehand 的 trace.jsonl）。 */
+  tracePath?: string;
+  /** trace 落盘超过 16MiB 被截断（不污染 delivery 截断位）。 */
+  traceTruncated?: boolean;
 }
 
 /** 跑完之后的完整结果。 */
@@ -194,3 +218,9 @@ export interface DispatchResult {
 }
 
 export type DispatchOutcome = DispatchHandle | TaskRejection | DispatchResult;
+
+export interface OwnedProcessInfo {
+  pid: number;
+  processStartMs: number;
+  commandSignature: string;
+}

@@ -20,6 +20,7 @@ import {
   EQUIVALENT_MUTANTS,
   GROUP_A,
   GROUP_B,
+  GROUP_C,
   MUTATION_GROUPS,
   checkScanMinimums,
   evaluateMutationRun,
@@ -287,7 +288,8 @@ test("check-mutations 固定分组与卫生契约：A/B 文件与测试命令精
     GROUP_B.testCommand,
     "node scripts/test.ts test/init-cli.test.ts test/mcp-server.test.ts test/check-mutations.test.ts",
   );
-  assert.equal(MUTATION_GROUPS.length, 2);
+  assert.equal(MUTATION_GROUPS.length, 3);
+  assert.equal(GROUP_C.id, "c");
   for (const g of MUTATION_GROUPS) {
     assert.ok(g.minPass > 1);
     for (const t of g.testCommand.split(/\s+/).filter((x) => x.endsWith(".test.ts"))) {
@@ -326,7 +328,7 @@ function buildRunText(total: number, killed: number, survivorLines: string[] = [
 }
 
 interface FakeScenario {
-  failGateForGroup?: "a" | "b";
+  failGateForGroup?: "a" | "b" | "c";
   baselineStatus?: number;
   baselinePass?: number | "missing";
   scanStatus?: number;
@@ -353,8 +355,14 @@ function makeFakeHarness(scenario: FakeScenario = {}) {
     });
     if (cmd === process.execPath && argv[0] === "scripts/test.ts") {
       const g = scenario.failGateForGroup ?? "all";
-      const isA = argv.some((a) => a.includes("audit-runner.test.ts"));
-      const group: "a" | "b" = isA ? "a" : "b";
+      const matched = MUTATION_GROUPS.find((group) =>
+        group.testCommand
+          .split(/\s+/)
+          .filter((t) => t.endsWith(".test.ts"))
+          .some((t) => argv.includes(t)),
+      );
+      const group =
+        matched?.id ?? (argv.some((a) => a.includes("audit-runner.test.ts")) ? "a" : "b");
       const fail = g === group;
       const status = scenario.baselineStatus !== undefined && fail ? scenario.baselineStatus : 0;
       const passVal =
@@ -364,7 +372,7 @@ function makeFakeHarness(scenario: FakeScenario = {}) {
       return respond(status, passVal, "baseline-diag-stderr");
     }
     if (argv.includes("--scan")) {
-      const group = argv.some((a) => a.includes("audit-runner.ts")) ? GROUP_A : GROUP_B;
+      const group = MUTATION_GROUPS.find((g) => g.files.some((f) => argv.includes(f))) ?? GROUP_A;
       const chunks: string[] = [];
       for (const f of group.files) {
         const n = scenario.zeroSiteFile === f ? 0 : group.minSites[f]! + 2;
@@ -375,7 +383,7 @@ function makeFakeHarness(scenario: FakeScenario = {}) {
       return respond(st, chunks.join("\n") + "\n", st !== 0 ? "scan boom" : "");
     }
     if (argv.includes("--mutate-all")) {
-      const group = argv.some((a) => a.includes("audit-runner.ts")) ? GROUP_A : GROUP_B;
+      const group = MUTATION_GROUPS.find((g) => g.files.some((f) => argv.includes(f))) ?? GROUP_A;
       const total = group.files.reduce(
         (sum, f) => sum + (scenario.zeroSiteFile === f ? 0 : group.minSites[f]! + 2),
         0,
@@ -423,11 +431,12 @@ function makeFakeHarness(scenario: FakeScenario = {}) {
   };
 }
 
-test("runCheckMutations 全绿路径与 --group a/b 过滤：fake spawn 驱动退出 0 且组选择精确", () => {
+test("runCheckMutations 全绿路径与 --group a/b/c 过滤：fake spawn 驱动退出 0 且组选择精确", () => {
   for (const [args, expectedCalls] of [
-    [[], 6],
+    [[], 9],
     [["--group", "a"], 3],
     [["--group", "b"], 3],
+    [["--group", "c"], 3],
   ] as const) {
     const h = makeFakeHarness();
     try {
@@ -441,8 +450,12 @@ test("runCheckMutations 全绿路径与 --group a/b 过滤：fake spawn 驱动�
         );
       } else if (args[1] === "b") {
         assert.ok(baselineCalls.every((c) => c.args.some((a) => a.includes("init-cli.test.ts"))));
+      } else if (args[1] === "c") {
+        assert.ok(
+          baselineCalls.every((c) => c.args.some((a) => a.includes("freehand-skip.test.ts"))),
+        );
       } else {
-        assert.equal(baselineCalls.length, 2);
+        assert.equal(baselineCalls.length, 3);
       }
       // mutator 参数契约：必须带 --mutate-all、--no-coverage、--timeout-factor 5、--max-workers 6 与单字符串 --test-command
       const runCalls = h.calls.filter((c) => c.args.includes("--mutate-all"));
@@ -457,9 +470,10 @@ test("runCheckMutations 全绿路径与 --group a/b 过滤：fake spawn 驱动�
         assert.ok(rc.cmd.endsWith("mutator"));
       }
       // 日志文件确实落盘（含完整 stdout/stderr）
-      assert.ok(existsSync(join(h.logDir, "group-a-run.log")) || args[1] === "b");
+      const logGroup = (args as readonly string[])[1] ?? "a";
+      assert.ok(existsSync(join(h.logDir, `group-${logGroup}-run.log`)));
       assert.ok(h.outs.join("\n").includes("实测账"));
-      const gA = args[1] === "b" ? "b" : "a";
+      const gA = (args as readonly string[])[1] ?? "a";
       assert.ok(
         readFileSync(join(h.logDir, `group-${gA}-baseline.log`), "utf8").includes(
           "baseline-diag-stderr",
@@ -489,7 +503,7 @@ test("runCheckMutations 全绿路径与 --group a/b 过滤：fake spawn 驱动�
 });
 
 test("runCheckMutations 参数错与 mutator 缺失：退 2 / 退 1 且不误放行", () => {
-  for (const bad of [["--bogus"], ["--group"], ["--group", "c"]]) {
+  for (const bad of [["--bogus"], ["--group"], ["--group", "d"]]) {
     const h = makeFakeHarness();
     try {
       assert.equal(runCheckMutations(bad, h.deps), 2);
@@ -515,7 +529,7 @@ test("runCheckMutations 闸 1 反假绿：缺测试文件、基线非 0、缺 pa
     assert.equal(runCheckMutations([], miss.deps), 1);
     assert.ok(miss.errs.join("\n").includes("测试文件不存在"));
     const runs = miss.calls.filter((c) => c.args.includes("--mutate-all"));
-    assert.equal(runs.length, 1, "缺文件的组不进入正式 mutator，另一组仍跑完");
+    assert.equal(runs.length, 2, "缺文件的组不进入正式 mutator，其余两组仍跑完");
   } finally {
     miss.cleanup();
   }
@@ -643,7 +657,7 @@ test("runCheckMutations 闸 2/3/4 反假绿：scan 非 0、位点 0、mutator �
   try {
     assert.equal(runCheckMutations([], partial.deps), 1);
     assert.ok(partial.errs.some((l) => l.includes("未登记幸存 src/bin/init.ts:99")));
-    assert.equal(partial.calls.filter((c) => c.args.includes("--mutate-all")).length, 2);
+    assert.equal(partial.calls.filter((c) => c.args.includes("--mutate-all")).length, 3);
   } finally {
     partial.cleanup();
   }

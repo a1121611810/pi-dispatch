@@ -34,11 +34,18 @@ export interface ParsedChildStream {
   runError?: string;
   /** 运行中转向的投递证据（queue_update → user 回显 → assistant） */
   steerEvidence: SteerEvidence;
+  /** 宿主外部会话引用（Freehand session id，不含目录路径）；pi 流不产此键。 */
+  externalRef?: { externalId: string };
+  /** 项目 AGENTS/skills 是否实际加载（Freehand stderr 目录未信任告警 ⇒ false）。 */
+  projectInstructionsApplied?: boolean;
+  /** 非判词诊断说明（拦截命令等），不混入判词 notes。 */
+  diagnosticNotes?: string[];
 }
 
-/** 造解析器时的可选回调：host 配对成功且跑通的进展调用（core 不碰线上字段）。 */
+/** 造解析器时的可选参数：onProgress（进展回调）与 workCwd（Freehand 相对路径归因基准目录）。 */
 export interface ChildParserOptions {
   onProgress?: (progress: ChildProgress) => void;
+  workCwd?: string;
 }
 
 /**
@@ -59,4 +66,6 @@ export interface StreamParser {
   turns: TurnUsage[];
   /** 在飞的工具调用数——停滞护栏要它（工具事件的形状是宿主形态，core 不认识）。 */
   openTools(): number;
+  /** 运行中已观测到的外部引用（可选实现；engine 据此尽早落 externalRef）。 */
+  runtimeInfo?(): { externalId?: string };
 }

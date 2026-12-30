@@ -44,22 +44,27 @@ export interface ChildHandle {
 export function spawnChild(
   argv: string[],
   env: NodeJS.ProcessEnv = process.env,
-  options?: { cwd?: string },
+  options?: { cwd?: string; stdinText?: string },
 ): ChildHandle {
+  const useStdinPipe = options?.stdinText !== undefined;
   const child = spawn(argv[0]!, argv.slice(1), {
     env,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [useStdinPipe ? "pipe" : "ignore", "pipe", "pipe"],
     // 不给 cwd 时**连键都不出现**：省掉一个假键，父方「共享目录」这件事就不被伪装成「指定了目录」。
     ...(options?.cwd ? { cwd: options.cwd } : {}),
   });
   let stderr = "";
-  child.stderr.on("data", (chunk) => {
+  child.stderr?.on("data", (chunk) => {
     stderr = (stderr + String(chunk)).slice(-STDERR_KEEP_CHARS);
   });
+  if (useStdinPipe && child.stdin) {
+    child.stdin.on("error", () => {});
+    child.stdin.end(options!.stdinText!, "utf8");
+  }
   // stdout 必须**无条件**排空：管道缓冲满了子进程会卡在写上面，永远不退出。
   // 订阅者只是「旁听」，没订阅时也不能让管道堵死（实测：不消费 stdout ⇒ close 事件不来）。
   const listeners: Array<(chunk: string) => void> = [];
-  child.stdout.on("data", (chunk) => {
+  child.stdout?.on("data", (chunk) => {
     const text = String(chunk);
     for (const listener of listeners) listener(text);
   });
@@ -105,6 +110,8 @@ export interface ChildSpec {
   env: NodeJS.ProcessEnv;
   /** 工作目录（隔离任务才有）。 */
   cwd?: string;
+  /** 非 argv 的 stdin 输入（Freehand -p - 读到 EOF）；缺省保持 stdin ignore。 */
+  stdinText?: string;
 }
 
 /** 怎么跑：起进程、接 stdout、必要时杀掉它。 */
@@ -124,6 +131,8 @@ export interface ChildLaunchRequest {
   doneWhen?: DoneWhenCheck[];
   model?: string;
   thinkingLevel?: string;
+  /** 受理时解析并快照的绝对可执行文件路径（Freehand 预检 P1/P2 与实际 argv[0] 同源）。 */
+  executable?: string;
   readOnly?: "strict" | "lenient";
   projectContext?: "auto" | "none";
   allowScripts?: boolean;
@@ -140,14 +149,21 @@ export interface ChildLaunchRequest {
 export interface ChildHost extends ChildLauncher {
   /** 把派发意图变成命令行（argv[0] 是可执行文件）。 */
   buildArgv(request: ChildLaunchRequest): string[];
-  /** 造一个读这个孩子 stdout 的解析器（可选接进展回调）。 */
+  /** 可选：走 stdin 的宿主提示词构造（pi 不填，正文由 argv 尾参携带）。 */
+  buildPrompt?(request: ChildLaunchRequest): string;
+  /** 停止时优先发给根进程的信号（Freehand = SIGINT；pi 缺省 SIGTERM）。 */
+  stopSignal?: NodeJS.Signals;
+  /** 造一个读这个孩子 stdout 的解析器（可选接进展回调与 workCwd）。 */
   parser(opts?: ChildParserOptions): StreamParser;
 }
 
 /** 缺省的起法：按 spec 起进程（协议无关——命令行是宿主拼好的）。 */
 export const nodeChildLauncher: ChildLauncher = {
   launch: (spec) =>
-    spawnChild(spec.argv, spec.env, spec.cwd === undefined ? undefined : { cwd: spec.cwd }),
+    spawnChild(spec.argv, spec.env, {
+      ...(spec.cwd !== undefined ? { cwd: spec.cwd } : {}),
+      ...(spec.stdinText !== undefined ? { stdinText: spec.stdinText } : {}),
+    }),
 };
 
 /**

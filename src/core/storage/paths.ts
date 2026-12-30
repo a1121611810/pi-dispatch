@@ -81,5 +81,51 @@ export function isRestorableRecord(value: unknown): value is TaskRecord {
     if (!Array.isArray(record.notes)) return false;
     if (!record.notes.every((note) => typeof note === "string")) return false;
   }
+  if (record.backend !== undefined && record.backend !== "pi" && record.backend !== "freehand")
+    return false;
+  if (
+    record.requestedBackend !== undefined &&
+    record.requestedBackend !== "pi" &&
+    record.requestedBackend !== "freehand"
+  )
+    return false;
+  for (const field of ["fallbackReason", "workCwd", "freehandEffort", "tracePath"] as const) {
+    if (record[field] !== undefined && typeof record[field] !== "string") return false;
+  }
+  for (const field of ["skippedParams", "diagnosticNotes"] as const) {
+    if (record[field] !== undefined) {
+      if (!Array.isArray(record[field]) || !record[field]!.every((s) => typeof s === "string"))
+        return false;
+    }
+  }
+  if (record.traceTruncated !== undefined && typeof record.traceTruncated !== "boolean")
+    return false;
+  if (
+    record.projectInstructionsApplied !== undefined &&
+    typeof record.projectInstructionsApplied !== "boolean"
+  )
+    return false;
+  if (record.externalRef !== undefined) {
+    if (
+      !record.externalRef ||
+      typeof record.externalRef.externalId !== "string" ||
+      record.externalRef.externalId === ""
+    )
+      return false;
+  }
+  if (record.ownedProcess !== undefined) {
+    const owned = record.ownedProcess;
+    if (
+      !owned ||
+      typeof owned !== "object" ||
+      !Number.isInteger(owned.pid) ||
+      owned.pid <= 0 ||
+      !Number.isFinite(owned.processStartMs) ||
+      owned.processStartMs <= 0 ||
+      typeof owned.commandSignature !== "string" ||
+      owned.commandSignature === ""
+    )
+      return false;
+  }
   return true;
 }
