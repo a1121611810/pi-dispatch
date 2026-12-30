@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 import { acquire, LockBusyError } from "./check-lock.ts";
-import type { Uncovered } from "./discipline.ts";
+import { testTitlesOf, type Uncovered } from "./discipline.ts";
 import { scrubbedEnv } from "./test-env.ts";
 import { isDirectInvocation } from "./test.ts";
 
@@ -48,82 +48,87 @@ export const UNCOVERABLE: Uncovered[] = [
   {
     feature: "纪律检查不判文档措辞",
     reason: "缺席类：纪律检查里没有「读文档措辞」的代码路径，单行改不出可观测差异。",
-    guard: "test/discipline.test.ts 的「文档措辞不判红」用例",
+    guard:
+      "test/discipline.test.ts 的「纪律检查：AGENTS.md / GLOSSARY.md 里的规范措辞不判红（文档是参考，不是铁律）」",
     files: ["scripts/discipline.ts"],
   },
 
   {
     feature: "听 close 不听 exit",
     reason: "实测 1MB 输出在 exit 事件前已读空；shell 造不出确定性差异。实现仍按规格用 close。",
-    guard: "test/child.test.ts 的收件用例",
+    guard: "test/child.test.ts 的「真起进程：exit 事件与 close 事件的顺序——退出码要等 close」",
     files: ["src/core/child.ts"],
   },
   {
     feature: "座位上限不超发",
     reason: "座位数与池子两道上限互为备份，单行破坏点打不破，行为不变。",
-    guard: "test/pool.test.ts 的座位上限用例",
+    guard: "test/pool.test.ts 的「池子 ③：座位数 = ⌊池子量 ÷ 每座份额⌋，可为 0」",
     files: ["src/core/pool.ts"],
   },
   {
     feature: "定终态先于还座位",
     reason: "缺陷是语句顺序，文本替换表达不了。",
-    guard: "test/engine.test.ts 的终态与座位用例",
+    guard: "test/engine.test.ts 的「引擎：终态落盘，能读回记录」",
     files: ["src/core/engine.ts"],
   },
   {
     feature: "收件四样一起收",
     reason: "顺序无关。",
-    guard: "test/child.test.ts 的收件用例",
+    guard: "test/child.test.ts 的「收件：真机样本里抽出正文、模型、用量」",
     files: ["src/core/child.ts"],
   },
   {
     feature: "不给 cwd 时 spawn options 里连键都不出现",
     reason:
       "缺席类：node 的 spawn 收到 cwd: undefined 与「没有 cwd」同义（都落在父方目录），单行替换打不出差别。",
-    guard: "test/child.test.ts 的 spawn 选项用例",
+    guard: "test/child.test.ts 的「真起进程：不给第三参时子进程在父方 cwd」",
     files: ["src/core/child.ts"],
   },
   {
     feature: "PTC 的通用 marker 不当外层退出码用",
     reason: "缺席类：没有「读它」的代码路径（该 marker 实测总在嵌套任务的 <bash_status> 里）。",
-    guard: "test/session-audit-normalize.test.ts 的 minimax 退出码用例",
+    guard:
+      "test/session-audit-normalize.test.ts 的「minimax：PTC 的通用退出码 marker 不当退出码用（它是嵌套任务的）」",
     files: ["src/audit/normalize-minimax.ts"],
   },
   {
     feature: "黑板笔记永不自动注入任何提示词",
     reason: "结构缺席：没有「读板 → 拼提示词」的代码路径。",
-    guard: "test/child.test.ts 的 append 块逐字节 golden",
+    guard: "test/child.test.ts 的「golden：开黑板时附加块逐字节不变（黑板契约全在工具描述里）」",
     files: ["src/core/blackboard.ts"],
   },
   {
     feature: "观测先于 resolve-exit、失败不回改终态",
     reason: "顺序 + 缺席：顺序写不出单行差别；「失败不回改终态」由 succeeded 断言守。",
-    guard: "test/engine.test.ts 的观测失败 dirty 留空断言",
+    guard: "test/engine.test.ts 的「引擎：观测失败时 dirty 留空（不填 0）」",
     files: ["src/core/engine.ts"],
   },
   {
     feature: "建盘在启动名额内",
     reason: "顺序类：名额跨 await 持有，单行替换打不出可观测差异。",
-    guard: "test/engine.test.ts 的建盘期间被叫停与创建失败用例",
+    guard:
+      "test/engine.test.ts 的「引擎：建盘期间被叫停 ⇒ 不 spawn、started:false、终态 canceled」",
     files: ["src/core/engine.ts"],
   },
   {
     feature: "不自动 merge / 不代提交 / 不建消息队列 / 不按孩子数判黑板 / 无跨会话板",
     reason: "缺席类：没有对应代码路径可改，单行破坏点写不出来。",
-    guard: "test/child.test.ts 与 test/blackboard.test.ts 的契约用例",
+    guard:
+      "test/child.test.ts 的「golden：开黑板时附加块逐字节不变（黑板契约全在工具描述里）」与 test/blackboard.test.ts 的「黑板：工具名固定（孩子的读写 / 父方的 dispatch_blackboard）」",
     files: ["src/core/blackboard.ts", "src/core/engine.ts"],
   },
   {
     feature: "playbook 落盘是原子写（tmp+rename）",
     reason:
       "顺序类：非崩溃路径上直接写与 tmp+rename 的产物相同，单行替换打不出可观测差异（与 persistRecord 同款）。",
-    guard: "test/playbook.test.ts 的 refresh 用例（落盘完整且不留 .tmp）",
+    guard: "test/playbook.test.ts 的「refresh：从记录蒸出手册——统计条目落盘，二次重刷逐字节相同」",
     files: ["src/playbook/refresh.ts"],
   },
   {
     feature: "core 禁止 import src/playbook（依赖方向单向）",
     reason: "缺席类：core 里没有「import playbook」的代码路径，单行改不出可观测差异。",
-    guard: "test/playbook.test.ts 的独立性用例（import 扫描 + 文件集合钉死）",
+    guard:
+      "test/playbook.test.ts 的「独立性：core 里提到 playbook 的文件只有已知那几个（类型拆开后多几个）」",
     files: [
       "src/core/child.ts",
       "src/core/engine.ts",
@@ -138,37 +143,35 @@ export const UNCOVERABLE: Uncovered[] = [
     feature: "没有收据就不给盖章（链上 gate）",
     reason:
       "等价变异：单一源重算后，没收据 ⇒ 零命中旗标（deliveryUnverified/verifyUnverified）同样不盖章，该 gate 不可观测。由谎报/空转破坏点守。",
-    guard: "test/child.test.ts 的「交付判词：没有收据就不给盖章」用例",
+    guard: "test/child.test.ts 的「交付判词：没有收据就不给盖章（导出函数自己兜住）」",
     files: ["src/audit/verdict.ts"],
   },
   {
     feature: "截断的收据不给盖章（链上 gate，truncated+全命中场景）",
     reason:
       "等价变异：截断 + 零命中的场景被零命中旗标与 hits===0 步接住；可观测差异只剩截断+部分命中，由 audit 侧 receiptGap 计算破坏点（截断不能洗白）守。",
-    guard: "test/session-audit.test.ts 的「审计：截断 + 一条对不上 ⇒ unverified」用例",
+    guard: "test/session-audit.test.ts 的「审计：截断 + 一条对不上 ⇒ unverified（截断不能洗白）」",
     files: ["src/audit/verdict.ts"],
   },
   {
     feature: "谎报失去小窗资格（链上 flag 条件）",
     reason:
       "等价变异：整维零命中事实成立 ⇔ 该维 hits===0，重算后链上的零命中条件被 hits===0 步接住，单行替换不可观测。旗标事实本身的计算由 verdict-core 的破坏点（自检对质判定/声称 exitCode:0 要真的跑通）守。",
-    guard: "test/child.test.ts 的「自检对质：声称了但一条都没观测到 ⇒ 标」等零命中用例",
+    guard: "test/child.test.ts 的「自检对质：声称了但一条都没观测到 ⇒ 标」",
     files: ["src/audit/verdict.ts"],
   },
   {
     feature: "写后读回有错就拒绝（单条错误边界）",
     reason:
       "防御分支：写前已整体校验、同目录 tmp+rename 原子写，正常写盘后立刻读回必与写入值一致；checkErrors 只有磁盘故障或并发改写才非空，且没有注入点，单行 `> 0` 改 `> 1` 不可观测。",
-    guard:
-      "test/config-write.test.ts 的「写后读回不一致时报错（读回核对能被验红）」与「写后读回核对，目标字段等于写入值」直接守 verifyWrittenValue，writeConfigField 成功路径守正常读回",
+    guard: "test/config-write.test.ts 的「config set：写后读回不一致时报错（读回核对能被验红）」",
     files: ["src/core/config.ts"],
   },
   {
     feature: "写后读回有错时返回 ok:false",
     reason:
       "防御分支：与上一条同一不可达路径（正常写盘后读回必一致），`ok: false` 改 `ok: true` 只在磁盘故障注入下才有差异，没有注入点。",
-    guard:
-      "test/config-write.test.ts 的「写后读回不一致时报错（读回核对能被验红）」守 verifyWrittenValue 的错误返回，写路径成功用例守正常路径",
+    guard: "test/config-write.test.ts 的「config set：写后读回核对，目标字段等于写入值」",
     files: ["src/core/config.ts"],
   },
 ];
@@ -203,7 +206,7 @@ export const UNCOVERABLE: Uncovered[] = [
 // 已过），把 `hard: state.hard` 改成 `hard: false` 杀不出差别 ⇒ 引擎侧是等价变异。
 // 可杀的语义在 budget.ts 的 `if (input.hard)`，由「预算：已经硬收过就一直是硬门」守。
 
-const CASES: Breakpoint[] = [
+export const CASES: Breakpoint[] = [
   // ── 显式 config（P0）──────────────────────────────────────────────────────
   {
     feature: "config：项目桶按字段覆盖全局，嵌套对象按字段合并",
@@ -627,7 +630,7 @@ const CASES: Breakpoint[] = [
     to: '    if ((current === null && typeof current !== "object") || Array.isArray(current)) return undefined;',
     test: "test/config-write.test.ts",
     red: "config set：纯函数不改入参；点路径读遇到非对象返回 undefined",
-    redKeyword: "TypeError",
+    redKeyword: "Cannot read properties of null (reading 'stallMs')",
     why: "null 中间层不挡 ⇒ 读字段抛 TypeError，调用方崩在配置读取上",
   },
   {
@@ -646,7 +649,7 @@ const CASES: Breakpoint[] = [
     to: " || projectEngine.pool !== undefined",
     test: "test/config.test.ts",
     red: "config：mergeConfigs 单层组合表（不凭空多 section）",
-    redKeyword: "TypeError",
+    redKeyword: "Cannot read properties of undefined (reading 'pool')",
     why: "少了可选链 ⇒ global 有 engine 而 project 没 engine 时合并直接抛 TypeError",
   },
   // ── 判词基线（scripts/verdict-baseline.ts） ─────────────────────────────
@@ -1070,8 +1073,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "退出码 0 是成了",
     file: "src/core/registry.ts",
-    from: '      to: failure ? "failed" : command.exitCode === 0 ? "succeeded" : "failed",',
-    to: '      to: failure ? "failed" : command.exitCode === 1 ? "succeeded" : "failed",',
+    from: '  if (record.status !== "stopping") return exitCode === 0 ? "succeeded" : "failed";',
+    to: '  if (record.status !== "stopping") return exitCode === 1 ? "succeeded" : "failed";',
     test: "test/core-logic.test.ts",
     red: "状态机：queued → running → succeeded 走通",
     why: "跑成功却记成失败",
@@ -1079,8 +1082,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "叫停过的收完算取消",
     file: "src/core/registry.ts",
-    from: '    const to: TaskStatus = command.exitCode === 0 ? "succeeded" : "canceled";',
-    to: '    const to: TaskStatus = command.exitCode === 0 ? "succeeded" : "failed";',
+    from: '  if (cancelIntent || exitCode !== 0) return "canceled";',
+    to: '  if (cancelIntent || exitCode !== 0) return "failed";',
     test: "test/core-logic.test.ts",
     red: "状态机：stopping 的子代理收完算 canceled（退出码非 0）",
     why: "用户主动停的显示成失败",
@@ -1295,7 +1298,7 @@ const CASES: Breakpoint[] = [
   {
     feature: "终态是 failed（不是 succeeded）",
     file: "src/core/registry.ts",
-    from: '      to: failure ? "failed" : command.exitCode === 0 ? "succeeded" : "failed",',
+    from: '      to: failure ? "failed" : resolveExitStatus(current, command.exitCode),',
     to: '      to: command.exitCode === 0 ? "succeeded" : "failed",',
     test: "test/child-failure.test.ts",
     red: "在线面：孩子没跑起来 ⇒ 终态 failed + 死因 + note（判词仍是 absent）",
@@ -2537,8 +2540,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "破坏点跑器：显式关键字 kills 也算红",
     file: "scripts/breakpoints.ts",
-    from: "        (bp.redKeyword !== undefined && block.includes(bp." + "redKeyword));",
-    to: "        false;",
+    from: "    const keywordHit = key" + 'wordAllowed && block.includes(bp.redKeyword ?? "");',
+    to: "      const keywordHit = false;",
     test: "test/test-runner.test.ts",
     red: "破坏点跑器：抛错的变异给关键字也算 killed",
     why: "抛错类变异没有断言失败消息，只靠 ERR_ASSERTION 判会全记 wrong-red",
@@ -3593,7 +3596,7 @@ const CASES: Breakpoint[] = [
     to: "  if (false)",
     test: "test/core-logic.test.ts",
     red: "安检 17e：usageBudget=null / 非对象要拒（不能当没设预算）",
-    redKeyword: "TypeError",
+    redKeyword: "Cannot read properties of null (reading 'maxUsd')",
     why: "null 被当成没设预算，任务无上限运行",
   },
   {
@@ -3938,7 +3941,7 @@ const CASES: Breakpoint[] = [
     to: "  const mapped = model.thinkingLevelMap![requested];",
     test: "test/thinking.test.ts",
     red: "思考档位：reasoning=true 但没有 thinkingLevelMap ⇒ xhigh 落到 high（不炸）",
-    redKeyword: "TypeError",
+    redKeyword: "Cannot read properties of undefined (reading 'xhigh')",
     why: "reasoning 模型没给档位图时读 undefined 直接抛 TypeError，派发整个失败",
   },
   {
@@ -4618,12 +4621,12 @@ const CASES: Breakpoint[] = [
   {
     feature: "normalizePath 去尾斜杠必须全局替换（非全局 replaceAll 会抛 TypeError）",
     file: "src/audit/claims.ts",
-    from: '  let p = raw.trim().replaceAll("\\\\", "/").replaceAll(/\\/+$/g, "").replaceAll(/^\\.\\//g, "");',
-    to: '  let p = raw.trim().replaceAll("\\\\", "/").replaceAll(/\\/+$/, "").replaceAll(/^\\.\\//g, "");',
+    from: '  const p = raw\n    .trim()\n    .replaceAll("\\\\", "/")\n    .replaceAll(/[/]+$/g, "")\n    .replaceAll(/^[.][/]/g, "");',
+    to: '  const p = raw\n    .trim()\n    .replaceAll("\\\\", "/")\n    .replaceAll(/[/]+$/, "")\n    .replaceAll(/^[.][/]/g, "");',
     test: "test/session-audit.test.ts",
     red: "归一：多个尾斜杠全部被去除（非全局 replaceAll 会抛 TypeError）",
     why: "去掉 g 后 replaceAll 传入非全局正则会运行期抛 TypeError，normalizePath 直接崩",
-    redKeyword: "TypeError",
+    redKeyword: "String.prototype.replaceAll called with a non-global RegExp argument",
   },
   {
     feature: "完成词绑到「跑过但失败」要记矛盾 note",
@@ -5986,18 +5989,18 @@ const CASES: Breakpoint[] = [
     why: "破坏点没长也不判红 ⇒ 纪律检查自己退化成建议",
   },
   {
-    feature: "纪律检查：测试按新增条目计，不按全量净差",
+    feature: "纪律检查：测试按剥注释净增量计（只改名不算新增）",
     file: "scripts/discipline.ts",
-    from: '      .reduce((sum, f) => sum + countTestCases(addedLines(f.before, f.after).join("\\n")), 0);',
-    to: "      .reduce((sum, f) => sum + (countTestCases(f.after) - countTestCases(f.before)), 0);",
+    from: "      .reduce((sum, f) => sum + (countTestCases(f.after) - countTestCases(f.before)), 0);",
+    to: "      .reduce((sum, f) => sum + countTestCases(f.after), 0);",
     test: "test/discipline.test.ts",
-    red: "纪律检查：移除型改动删了旧测试与旧破坏点但新增了 ⇒ 0 error",
-    why: "改回全量净差 ⇒ 移除功能的提交删多增少，新增的测试被净差抵消而误报「测试没长」",
+    red: "纪律检查：只改测试标题与 feature 名（净增 0）不算新增 ⇒ error",
+    why: "按新增行正则计数会把改标题当成新增 ⇒ 0 新测试也假绿",
   },
   {
     feature: "纪律检查：纯注释差异不算行为变更",
     file: "scripts/discipline.ts",
-    from: '    return { text: stripComments(out).replaceAll(/^[ \\t]*\\n/gm, ""), ok: true };',
+    from: '    return { text: stripCodeComments(out).replaceAll(/^[ \\t]*\\n/gm, ""), ok: true };',
     to: "    return { text: out, ok: true };",
     test: "test/discipline.test.ts",
     red: "纪律检查：只有注释差异 ⇒ 不算行为变更（改注释不该逼人补测试）",
@@ -6193,8 +6196,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "引擎：第二次 stop 撞非法转移不许拖垮宿主",
     file: "src/core/engine.ts",
-    from: 'await this.#registry.submit({ kind: "stop", id: taskId, reason }).catch(() => undefined);',
-    to: 'await this.#registry.submit({ kind: "stop", id: taskId, reason });',
+    from: '    await this.#registry\n      .submit({ kind: "stop", id: taskId, reason, cancelIntent: !alreadyExited })\n      .catch(() => undefined);',
+    to: '    await this.#registry\n      .submit({ kind: "stop", id: taskId, reason, cancelIntent: !alreadyExited });',
     test: "test/engine.test.ts",
     red: "引擎：用户 stop 与超时定时器同时发生 ⇒ 不抛、任务仍到终态",
     why: "第二次 stop 撞 stopping → stopping（非法转移）⇒ registry 会 reject ⇒ 没接住就把宿主带崩",
@@ -7004,8 +7007,8 @@ const CASES: Breakpoint[] = [
   {
     feature: "豁免条目的多行 files 写法也认",
     file: "scripts/discipline.ts",
-    from: "  for (const match of text.matchAll(/files:\\s*\\[([^\\]]*)\\]/g)) {",
-    to: '  for (const match of text.matchAll(/files:\\s*\\["([^"]+)"\\]/g)) {',
+    from: "    const fm = " + "/\\bfiles\\s*:\\s*\\[([\\s\\S]*?)\\]/.exec(obj);",
+    to: "    const fm = " + "/\\bfiles\\s*:\\s*\\[([^\\n\\]]*)\\]/.exec(obj);",
     test: "test/discipline.test.ts",
     red: "纪律检查：豁免条目的 files 写成多行也认（格式化器会折行，按行扫等于没豁免）",
     why: "多行 files: 的豁免不认 ⇒ 格式化器一折行，豁免就悄悄失效（写不出单行破坏点的功能点被冤枉）",
@@ -7170,11 +7173,9 @@ const CASES: Breakpoint[] = [
   {
     feature: "破坏点跑器：TAP 转义的标题（井号开头）也认得出来",
     file: "scripts/breakpoints.ts",
-    // from 的文本在本文件的 CASES 字面量里也有一份 ⇒ 拆成两段拼（否则跑器改的是字面量自己）。
-    // 锚 isRed 那行：isGreen 那行的 to 含「$`」⇒ String.replace 会把它当「匹配前的全文」插进去。
-    from:
-      "  return new RegExp(`^not ok \\\\d+ - ${escapeRe(tapEscaped(" + 'title))}`, "m").test(tap);',
-    to: '  return new RegExp(`^not ok \\\\d+ - ${escapeRe(title)}`, "m").test(tap);',
+    // from 拆成两段拼，避免在 CASES 字面量里自匹配出现 2 次。
+    from: "  return new RegExp(`^not ok \\\\d+ -" + " ${escapeRe(tapEscaped(title))}$`);",
+    to: "  return new RegExp(`^not ok \\\\d+ - ${escapeRe(title)}$`);",
     test: "test/test-runner.test.ts",
     red: "破坏点跑器：# 开头的标题也能验红（TAP 标题要照 node 的口径转义）",
     why: "标题以井号开头时 node 的 TAP 会转义 ⇒ 跑器认不出 ⇒ 破坏点被误判成「原本不是绿的」",
@@ -7358,15 +7359,6 @@ const CASES: Breakpoint[] = [
     test: "test/tool-call-receipts.test.ts",
     red: "收件：ast_edit 跑通 ⇒ args.paths 每个路径进路径收据（在线离线同口径）",
     why: "ast_edit 不在写类工具白名单 ⇒ 成功调用产不出路径收据（孩子改了文件父方核不上）",
-  },
-  {
-    feature: "ast_edit：strict 档 --tools 白名单保留 ast_edit",
-    file: "src/host/pi-protocol.ts",
-    from: '    CHILD_PROGRESS_TOOL_NAME,\n    "ast_edit",\n',
-    to: "    CHILD_PROGRESS_TOOL_NAME,\n",
-    test: "test/child.test.ts",
-    red: "拼命令：strict 白名单含 ast_edit（strict 档不丢）",
-    why: "strict 的 --tools 白名单没有 ast_edit ⇒ pi 把这个扩展工具砍掉",
   },
   {
     feature: "ast_edit：写回后重新 parse 的验红闸（坏语法拒绝）",
@@ -8278,7 +8270,6 @@ const CASES: Breakpoint[] = [
     to: "    if (touched) return 1;",
     test: "test/audit-runner.test.ts",
     red: "审计核心：--strict 把只读 unclaimed 收紧为退出 1（默认只读 unclaimed 退 0）",
-    redKeyword: "ERR_ASSERTION",
     why: "strict 被忽略 ⇒ 显式要求严格核对时，零自述的只读会话仍报退 0 通过",
   },
 
@@ -8440,7 +8431,6 @@ const CASES: Breakpoint[] = [
     to: "      hosts.push(mapped);",
     test: "test/init-cli.test.ts",
     red: "normalizeMcpTargets：pi 与 pi-session 归一去重、逗号与多值合并、all 展开并去重",
-    redKeyword: "pi",
     why: "去重被去掉 ⇒ --mcp pi,pi-session 对同一 pi 宿主重复调两次 mcp add 互相冲突",
   },
 
@@ -8893,7 +8883,7 @@ const CASES: Breakpoint[] = [
     from: "    CHILD_REPORT_TOOL_NAME,\n    CHILD_PROGRESS_TOOL_NAME,\n",
     to: "    CHILD_REPORT_TOOL_NAME,\n",
     test: "test/progress.test.ts",
-    red: "进展白名单：strict 档 --tools 含 child_progress 且不含写工具；非 strict 不带 --tools",
+    red: "进展白名单：strict 档 --tools 含 child_progress 且不含写工具（含 ast_edit）；非 strict 不带 --tools",
     why: "漏了这条，strict 档 --tools 把 child_progress 砍掉，非 strict 测绿而 strict 假活",
   },
   {
@@ -9217,6 +9207,399 @@ const CASES: Breakpoint[] = [
     red: "进展卡片开关：progressUpdates=false 与非 tui 模式都不订阅不写，配置解析合并遵守布尔白名单",
     why: "resolved config 丢 progressUpdates ⇒ 配置 false 不生效",
   },
+
+  // ── fix-20261230 T0：破坏点跑器与纪律守门员自身的假绿排雷（#14 / #31） ──
+  {
+    feature: "fix-20261230-t0-#14 isRed 右边界 $ 精确匹配整行标题",
+    file: "scripts/breakpoints.ts",
+    from: "  return new RegExp(`^not ok \\\\d+ -" + " ${escapeRe(tapEscaped(title))}$`);",
+    to: "  return new RegExp(`^not ok \\\\d+ - ${escapeRe(tapEscaped(title))}`);",
+    test: "test/test-runner.test.ts",
+    red: "破坏点守门：isRed 与 failureBlock 锚定完整标题，同前缀失败不算指名用例",
+    why: "isRed 去掉 $ ⇒ 同前缀的另一条失败被算成指名用例变红 ⇒ 误杀变异",
+  },
+  {
+    feature: "fix-20261230-t0-#14 关键字只在目标用例 error/message 段匹配不搜 stack",
+    file: "scripts/breakpoints.ts",
+    from: "    const block = failu" + "reBlock(after, bp.red);",
+    to: "    const block = after;",
+    test: "test/test-runner.test.ts",
+    red: "破坏点守门：无关 TypeError 的 stack 路径与 name 字段不触发 redKeyword",
+    why: "搜整块 after ⇒ stack 里的 pi-dispatch 路径命中 redKeyword ⇒ 无关 TypeError 假杀",
+  },
+  {
+    feature: "fix-20261230-t0-#14 断言失败只认 YAML code/name 字段",
+    file: "scripts/breakpoints.ts",
+    from: "    const assertionHit = isAs" + "sertionFailure(after, bp.red);",
+    to: '    const assertionHit = block.includes("ERR_ASSERTION");',
+    test: "test/test-runner.test.ts",
+    red: "破坏点守门：非断言异常的 error 文本提到 ERR_ASSERTION 也不算断言失败",
+    why: "退回 block.includes ERR_ASSERTION ⇒ 非断言错误正文提到 ERR_ASSERTION 被误算断言失败",
+  },
+  {
+    feature: "fix-20261230-t0-#14 判定时也执行 redKeyword 黑名单",
+    file: "scripts/breakpoints.ts",
+    from: "    const keywordAllowed = key" + "wordAllowedFor(bp.redKeyword);",
+    to: "    const keywordAllowed = bp.redKeyword !== undefined;",
+    test: "test/test-runner.test.ts",
+    red: "破坏点守门：泛 redKeyword 黑名单在判定时也不放行",
+    why: "判定时不查黑名单 ⇒ 声明了 pi / TypeError 的老条目或手工调用照样假杀",
+  },
+  {
+    feature: "fix-20261230-t0-#14 breakpointSpecProblems 拒泛 redKeyword",
+    file: "scripts/breakpoints.ts",
+    from: "    if (bp.redKeyword !== undefined &" + "& !keywordAllowedFor(bp.redKeyword)) {",
+    to: "    if (false) {",
+    test: "test/test-runner.test.ts",
+    red: "破坏点表守门：breakpointSpecProblems 拒绝黑名单关键字、缺测试文件与漂移标题",
+    why: "表校验不查黑名单 ⇒ CASES 里写 pi / TypeError 也能过自检",
+  },
+  {
+    feature: "fix-20261230-t0-#14 breakpointSpecProblems 拒漂移的 red 标题",
+    file: "scripts/breakpoints.ts",
+    from: "    } else if (!ti" + "tles.has(bp.red)) {",
+    to: "    } else if (false) {",
+    test: "test/test-runner.test.ts",
+    red: "破坏点表守门：breakpointSpecProblems 拒绝黑名单关键字、缺测试文件与漂移标题",
+    why: "不核标题存在性 ⇒ 测试改名后破坏点 0 命中却以为自己还在守",
+  },
+  {
+    feature: "fix-20261230-t0-#14 breakpointSpecProblems 拒缺失的 test 文件",
+    file: "scripts/breakpoints.ts",
+    from: "    if (title" + "s === null) {",
+    to: "    if (titles !== null) {",
+    test: "test/test-runner.test.ts",
+    red: "破坏点表守门：breakpointSpecProblems 拒绝黑名单关键字、缺测试文件与漂移标题",
+    why: "不核 test 文件存在 ⇒ test 路径写错时表校验照样绿",
+  },
+  {
+    feature: "fix-20261230-t0-#31 countTestCases 先剥注释再数 test(",
+    file: "scripts/discipline.ts",
+    from: "  const countText = stripCodeComments(text);",
+    to: "  const countText = text;",
+    test: "test/discipline.test.ts",
+    red: "纪律检查：注释里的 test( 与 feature: 与 files: 都不算新增或豁免 ⇒ error",
+    why: "不剥注释 ⇒ // test( 被当成新增测试用例 ⇒ 0 真测试假绿",
+  },
+
+  {
+    feature: "fix-20261230-t0-#31 新增破坏点数按净增量",
+    file: "scripts/discipline.ts",
+    from: "      ? countBreakpointEntries(bpChange.after) - countBreakpointEntries(bpChange.before)",
+    to: "      ? countBreakpointEntries(bpChange.after)",
+    test: "test/discipline.test.ts",
+    red: "纪律检查：只改测试标题与 feature 名（净增 0）不算新增 ⇒ error",
+    why: "只数 after 总数不减 before ⇒ after 里原有的 1 条 feature 被当成新增破坏点",
+  },
+  {
+    feature: "fix-20261230-t0-#31 豁免只解析 UNCOVERABLE 数组块",
+    file: "scripts/discipline.ts",
+    from: '  const span = arrayLiteralSpan(clean, "UNCOVERABLE");',
+    to: "  const span = { start: 0, end: clean.length };",
+    test: "test/discipline.test.ts",
+    red: "纪律检查：CASES 元素里的 files 字段不算豁免（只有 UNCOVERABLE 有效条目算）⇒ error",
+    why: "扫全文 ⇒ CASES 条目里的 files: [...] 字段冒充豁免 ⇒ 漏补破坏点",
+  },
+  {
+    feature: "fix-20261230-t0-#31 UNCOVERABLE 豁免要求 reason/guard 非空",
+    file: "scripts/discipline.ts",
+    from: '  return entry.reason.trim() !== "" && entry.guard.trim() !== "" && entry.files.length > 0;',
+    to: "  return entry.files.length > 0;",
+    test: "test/discipline.test.ts",
+    red: "纪律检查：UNCOVERABLE 的 reason 或 guard 为空时不算有效豁免 ⇒ error",
+    why: "不核 reason/guard 非空 ⇒ 只写 files 就能随便豁免破坏点",
+  },
+  {
+    feature: "fix-20261230-t0-#31 豁免只对照语义变更的 src 文件",
+    file: "scripts/discipline.ts",
+    from: "    const exempt = covered.length > 0 && changedSrcFiles.every((f) => covered.includes(f.path));",
+    to: "    const exempt = covered.length > 0 && srcFiles.every((f) => covered.includes(f.path));",
+    test: "test/discipline.test.ts",
+    red: "纪律检查：已豁免 src 有行为变更 + 另一 src 只改注释 ⇒ 不误报破坏点没长",
+    why: "用未过滤的 srcFiles ⇒ 另一个只改注释的 src 文件让已有豁免失效（误报）",
+  },
+  {
+    feature: "fix-20261230-t0-#31 guard 校验必须核对测试标题存在",
+    file: "scripts/discipline.ts",
+    from: "      } else if (!titles.has(title)) {",
+    to: "      } else if (false) {",
+    test: "test/discipline.test.ts",
+    red: "纪律检查：guard 校验拒绝假标题、散文 guard、缺 reason/files 与不存在的测试文件",
+    why: "不核标题存在性 ⇒ guard 写个假标题就能过门禁（#31 的 guard 漂移原样复现）",
+  },
+  {
+    feature: "fix-20261230-t0-#14 check 写 to 走函数替换字面量不吃 $ 模式",
+    file: "scripts/breakpoints.ts",
+    from: "      source.replace(bp.f" + "rom, () => bp.to),",
+    to: "      source.replace(bp.from, bp.to),",
+    test: "test/test-runner.test.ts",
+    red: "破坏点跑器：to 里含 $ 替换模式也按字面量写盘（不触发 String.replace 展开）",
+    why: "退回 source.replace(from, to) ⇒ to 里的美元替换模式被展开 ⇒ 变异源文件写坏成语法错",
+  },
+  {
+    feature: "fix-20261230-#7 is_error 分支不可被绕过",
+    file: "src/audit/normalize-claude.ts",
+    from: "  if (isError) {",
+    to: "  if (false) {",
+    test: "test/session-audit-normalize.test.ts",
+    red: "claude #7：is_error:true 否决 Exit code 0 洗白但保留非零失败码",
+    why: "绕过 isError 分支后回到正文 marker 优先，is_error:true + Exit code 0 又产 0 码收据",
+  },
+  {
+    feature: "fix-20261230-#7 is_error 配 Exit code 0 不补 0 码",
+    file: "src/audit/normalize-claude.ts",
+    from: "    return code === 0 ? undefined : code;",
+    to: "    return code;",
+    test: "test/session-audit-normalize.test.ts",
+    red: "claude #7：is_error:true 否决 Exit code 0 洗白但保留非零失败码",
+    why: "isError 时直接返回 marker 数字码，把 Exit code 0 的失败结果洗成成功收据",
+  },
+  {
+    feature: "fix-20261230-#6 路径核对禁止退回后缀匹配",
+    file: "src/core/match.ts",
+    from: "    return posix.resolve(cwd, clean(claim)) === posix.resolve(cwd, clean(path));",
+    to: '    return path.endsWith("/" + claim) || claim.endsWith("/" + path);',
+    test: "test/session-audit.test.ts",
+    red: "审计 #6：异目录同后缀与缺 cwd 后缀都不能冒领路径自述",
+    why: "精确相等退回 endsWith 后缀比对 ⇒ /w/other/src/index.ts 冒领 cwd=/w/app 的 src/index.ts",
+  },
+  {
+    feature: "fix-20261230-#6 pathMatches 不可忽略 cwd 参数",
+    file: "src/core/match.ts",
+    from: '  if (typeof cwd === "string" && posix.isAbsolute(cwd)) {',
+    to: "  if (false) {",
+    test: "test/session-audit.test.ts",
+    red: "审计 #6：异目录同后缀与缺 cwd 后缀都不能冒领路径自述",
+    why: "删掉 cwd 参数判断 ⇒ 调用方传了会话 cwd 也落回旧后缀分支",
+  },
+  {
+    feature: "fix-20261230-#6 路径基准必须采用会话 meta.cwd",
+    file: "src/audit/claims.ts",
+    from: "      return event.cwd;",
+    to: '      return "/";',
+    test: "test/session-audit.test.ts",
+    red: "审计 #6：相对自述按会话 cwd 解析并规范化精确命中",
+    why: "忽略会话 meta.cwd 改回根目录基准 ⇒ 同 cwd 相对自述解析错位而误伤诚实会话",
+  },
+  // ── fix-20261230 #4：strict 只读与 ast_edit 权限边界（包 B）─────────────────────
+  {
+    feature: "fix-20261230-#4 strict 白名单不含 ast_edit",
+    file: "src/host/pi-protocol.ts",
+    from: '    CHILD_PROGRESS_TOOL_NAME,\n    ...(options.allowScripts ? ["codemode"] : []),',
+    to: '    CHILD_PROGRESS_TOOL_NAME,\n    "ast_edit",\n    ...(options.allowScripts ? ["codemode"] : []),',
+    test: "test/strict-ast-edit-guard.test.ts",
+    red: "拼命令 #4：strict 白名单不含 ast_edit（allowScripts 与黑板开关也不放回）",
+    redKeyword: "strict --tools 白名单不得包含 ast_edit",
+    why: "strict --tools 白名单加回 ast_edit ⇒ pi 重新激活该写工具",
+  },
+  {
+    feature: "fix-20261230-#4 codemode 权限交集不含 ast_edit",
+    file: "src/host/pi-protocol.ts",
+    from: '    CHILD_PROGRESS_TOOL_NAME,\n    ...(options.allowScripts ? ["codemode"] : []),',
+    to: '    CHILD_PROGRESS_TOOL_NAME,\n    "ast_edit",\n    ...(options.allowScripts ? ["codemode"] : []),',
+    test: "test/strict-ast-edit-guard.test.ts",
+    red: "codemode #4：strict + allowScripts 的 codemode 可调权限交集不含写工具",
+    redKeyword: "strict codemode 可写工具交集必须为空",
+    why: "strict 白名单漏进 ast_edit ⇒ codemode 可调集与写工具交集非空，脚本可间接写盘",
+  },
+  {
+    feature: "fix-20261230-#4 childEnvFor strict 强制 AST_EDIT env=0",
+    file: "src/core/engine.ts",
+    from: '    env.PI_DISPATCH_AST_EDIT = "0";',
+    to: "    env.PI_DISPATCH_AST_EDIT = astEdit ? JSON.stringify(astEdit) : '0';",
+    test: "test/strict-ast-edit-guard.test.ts",
+    red: "引擎 #4：childEnvFor 在 strict 下强制 PI_DISPATCH_AST_EDIT=0 并注只读标记",
+    redKeyword: "strict 下 PI_DISPATCH_AST_EDIT 必须强制为 0",
+    why: "strict 下又按 astEdit 上限写 JSON 开关 ⇒ 子进程注册 ast_edit 拿到写能力",
+  },
+  {
+    feature: "fix-20261230-#4 引擎 #childEnv 透传 input.readOnly",
+    file: "src/core/engine.ts",
+    from: "      this.#writeGate,\n      input.readOnly,",
+    to: "      this.#writeGate,\n      undefined,",
+    test: "test/strict-ast-edit-guard.test.ts",
+    red: "引擎 #4：TaskEngine 派发 strict 时 config astEdit 开启也只给关开关 env",
+    redKeyword: "引擎 strict 派发不得把 astEdit 开关 JSON 注给孩子",
+    why: "引擎没把 input.readOnly 传给 childEnvFor ⇒ 纯函数正确但引擎实跑 strict 仍拿 JSON 开关",
+  },
+  {
+    feature: "fix-20261230-#4 注册边界 strict 拒注册 ast_edit",
+    file: "src/index.ts",
+    from: '  if (!raw) return;\n  if (raw === "0") return;\n  if (isStrictReadOnlyEnv(process.env)) return;',
+    to: "  if (!raw) return;",
+    test: "test/strict-ast-edit-guard.test.ts",
+    red: "适配层 #4：strict env 下注册边界拒绝注册 ast_edit（非 strict 对照仍注册）",
+    redKeyword: "strict env 下注册边界不得注册 ast_edit",
+    why: "注册边界只看 AST_EDIT env ⇒ 伪造/残留开关 env 时 strict 孩子仍注册 ast_edit",
+  },
+  {
+    feature: "fix-20261230-#4 ast_edit 会话边界 canWrite 拒写",
+    file: "src/ast-edit/tool.ts",
+    from: "      if (runtime.canWrite?.() === false) {",
+    to: "      if (false) {",
+    test: "test/strict-ast-edit-guard.test.ts",
+    red: "ast_edit #4：createAstEditSession 工具边界 canWrite=false 拒绝预览与 resolve 写盘",
+    redKeyword: "strict canWrite=false 时 ast_edit 工具入口必须拒绝预览与写盘",
+    why: "canWrite=false 闸门被旁路 ⇒ 工具会话层不再拒写",
+  },
+  {
+    feature: "fix-20261230-#4 注册后 execute 动态 env 拒写",
+    file: "src/ast-edit/tool.ts",
+    from: "      if (runtime.canWrite?.() === false) {",
+    to: "      if (runtime.canWrite === undefined) {",
+    test: "test/strict-ast-edit-guard.test.ts",
+    red: "ast_edit #4：注册后的工具 execute 在 env 切到 strict 后二次拒写",
+    redKeyword: "工具 execute 边界在 strict 下必须返回 read-only-strict 拒写",
+    why: "把每次调用实时检查 canWrite 改错 ⇒ 已注册工具在 strict env 下二次执行不被拦",
+  },
+  {
+    feature: "fix-20261230-#4 tool_call 钩子挂接拒写",
+    file: "src/index.ts",
+    from: '  pi.on("tool_call", (event) => strictToolCallBlock(event.toolName, process.env));',
+    to: '  pi.on("tool_call", () => undefined);',
+    test: "test/strict-ast-edit-guard.test.ts",
+    red: "适配层 #4：strict 下 tool_call 钩子拒写 ast_edit/edit/write/bash（含 codemode 子调用）",
+    redKeyword: "strict tool_call 边界必须拦截写工具",
+    why: "tool_call 钩子不返回 block ⇒ strict 下写工具（含 codemode 子调用）直达执行",
+  },
+  {
+    feature: "fix-20261230-#4 strictToolCallBlock 只在 strict env 生效且拦截写工具",
+    file: "src/core/read-only.ts",
+    from: "  if (!isStrictReadOnlyEnv(env)) return undefined;",
+    to: "  if (true) return undefined;",
+    test: "test/strict-ast-edit-guard.test.ts",
+    red: "适配层 #4：strict 下 tool_call 钩子拒写 ast_edit/edit/write/bash（含 codemode 子调用）",
+    redKeyword: "strict tool_call 边界必须拦截写工具",
+    why: "strictToolCallBlock 恒放行 ⇒ 纯拒写判定失效",
+  },
+
+  // ── fix-20261230 包 C：#1 退出状态四格与 #29 进展收尾/stopping（交协调方统一合入） ──
+  {
+    feature: "fix-20261230-#1 主动 stop 优雅 exit0 恢复修前映 succeeded（删 cancelIntent）",
+    file: "src/core/registry.ts",
+    from: '  if (cancelIntent || exitCode !== 0) return "canceled";',
+    to: '  if (exitCode !== 0) return "canceled";',
+    test: "test/core-logic.test.ts",
+    red: "状态机：主动 stop 后 SIGTERM 优雅 exit 0 记 canceled 而非 succeeded",
+    why: "删掉 cancelIntent 判断 ⇒ 主动停止后优雅退出 0 又装成 succeeded",
+  },
+  {
+    feature: "fix-20261230-#1 预算硬门 exit0 恢复修前映 succeeded（删 cancelIntent）",
+    file: "src/core/registry.ts",
+    from: '  if (cancelIntent || exitCode !== 0) return "canceled";',
+    to: '  if (exitCode !== 0) return "canceled";',
+    test: "test/core-logic.test.ts",
+    red: "状态机：预算硬门 stop 后 exit 0 记 canceled 且保留预算耗尽回执",
+    why: "删掉 cancelIntent 判断 ⇒ 预算硬门后优雅退出 0 装成 succeeded",
+  },
+  {
+    feature: "fix-20261230-#1 超时 stop exit0 恢复修前映 succeeded（删 cancelIntent）",
+    file: "src/core/registry.ts",
+    from: '  if (cancelIntent || exitCode !== 0) return "canceled";',
+    to: '  if (exitCode !== 0) return "canceled";',
+    test: "test/core-logic.test.ts",
+    red: "状态机：超时 stop 后优雅 exit 0 记 canceled 而非 succeeded",
+    why: "删掉 cancelIntent 判断 ⇒ 超时停止后优雅退出 0 装成 succeeded",
+  },
+  {
+    feature: "fix-20261230-#1 cancelReason 优先级反转（退出 detail 覆盖叫停理由）",
+    file: "src/core/registry.ts",
+    from: "          : command.exitCode !== 0 && command.detail && !current.stopReason",
+    to: "          : command.exitCode !== 0 && command.detail",
+    test: "test/core-logic.test.ts",
+    red: "状态机：stopping 取消意图跨 restore 保留且取消理由优先于退出 detail",
+    why: "去掉 !current.stopReason ⇒ 退出 detail 盖掉用户叫停理由",
+  },
+  {
+    feature: "fix-20261230-#1 缺省 cancelIntent 从 true 翻成 false（老 stopping 记录误记成功）",
+    file: "src/core/registry.ts",
+    from: "  cancelIntent: boolean = record.cancelIntent ?? true,",
+    to: "  cancelIntent: boolean = record.cancelIntent ?? false,",
+    test: "test/core-logic.test.ts",
+    red: "状态机：stopping 取消意图跨 restore 保留且取消理由优先于退出 detail",
+    why: "缺省取消意图改 false ⇒ 老 stopping 记录优雅 exit 0 被误记 succeeded",
+  },
+  {
+    feature: "fix-20261230-#1 状态机层 stop 命令丢 cancelIntent=false（写死 true）",
+    file: "src/core/registry.ts",
+    from: "          cancelIntent: command.cancelIntent ?? true,",
+    to: "          cancelIntent: true,",
+    test: "test/core-logic.test.ts",
+    red: "状态机：stop 前子进程已自然 exit 0（stop 来晚 cancelIntent=false）⇒ succeeded 不留取消理由",
+    why: "写死 cancelIntent=true ⇒ stop 来晚的 exit 0 被改成 canceled",
+  },
+  {
+    feature: "fix-20261230-#1 engine 把来晚 stop 也当主动停止（忽略已观测退出）",
+    file: "src/core/engine.ts",
+    from: "    const alreadyExited = this.#observedExits.has(taskId);",
+    to: "    const alreadyExited = false;",
+    test: "test/core-logic.test.ts",
+    red: "引擎状态四格①：子进程先自然 exit 0、resolve-exit 前 stop 来晚 ⇒ succeeded 且不补发 SIGTERM",
+    why: "抹掉已退出事实 ⇒ 对已经 exit 0 的孩子补发 SIGTERM 并改判 canceled",
+  },
+  {
+    feature: "fix-20261230-#13 实时屏幕判绿回退为裸 token 包含（回显污染假绿）",
+    file: "scripts/verify-modes.ts",
+    from: "  const liveCardOk = hasProgressCardStructure(input.screenText, input.titleToken, input.bodyToken);",
+    to: "  const liveCardOk = input.screenText.includes(input.titleToken) && input.screenText.includes(input.bodyToken);",
+    test: "test/verify-modes-gate.test.ts",
+    red: "verify-modes #13 判绿：屏幕只有 prompt 回显 token 与在飞面板不判通过",
+    why: "判绿退回 screenText.includes(token) ⇒ 卡片不渲染但 prompt 回显了 token 也全过",
+  },
+  {
+    feature: "fix-20261230-#13 重开恢复屏幕卡片结构断言被删掉",
+    file: "scripts/verify-modes.ts",
+    from: '    if (!resumeCardOk) reasons.push("重开恢复屏幕无卡片专属结构");',
+    to: '    if (false) reasons.push("重开恢复屏幕无卡片专属结构");',
+    test: "test/verify-modes-gate.test.ts",
+    red: "verify-modes #13 判绿：重开屏幕只有回显 token 无卡片结构判失败",
+    why: "重开恢复屏幕不查卡片结构 ⇒ 恢复后根本没渲染卡片也能过",
+  },
+  {
+    feature: "fix-20261230-#13 缺 pyte 未显式授权分支被绕过（缺依赖恢复假绿）",
+    file: "scripts/verify-modes.ts",
+    from: "  if (!input.pyteAvailable && input.allowSkip !== true) {",
+    to: "  if (false) {",
+    test: "test/verify-modes-gate.test.ts",
+    red: "verify-modes #13 判绿：pyte 缺失且未显式 allowSkip 判失败不记 skip",
+    why: "未授权缺 pyte 掉进 skip 分支 ⇒ 未跑真屏幕验收却被标成跳过而非失败",
+  },
+  {
+    feature: "fix-20261230-#13 授权 skip 条目的 skipped 标志被清掉",
+    file: "scripts/verify-modes.ts",
+    from: "      const skipped = skipVerdict.skipped === true;",
+    to: "      const skipped = false;",
+    test: "test/verify-modes-gate.test.ts",
+    red: "verify-modes #13 退出码：缺 pyte 显式 --allow-skip 退出 0 且记 SKIP 不计通过",
+    why: "授权 skip 的 skipped 标志丢了 ⇒ ok:false 被当失败导致 --allow-skip 也退出非 0",
+  },
+  {
+    feature: "fix-20261230-#13 main 把 --allow-skip 硬编码为真（缺 pyte 默认假绿）",
+    file: "scripts/verify-modes.ts",
+    from: '  const allowSkip = process.argv.includes("--allow-skip");',
+    to: "  const allowSkip = true;",
+    test: "test/verify-modes-gate.test.ts",
+    red: "verify-modes #13 退出码：缺 pyte 未授权默认退出非 0 且不调驱动",
+    why: "allowSkip 恒真 ⇒ 没传 --allow-skip 的缺 pyte 环境也以退出码 0 冒充通过",
+  },
+  {
+    feature: "fix-20261230-#13 childFinalStatus 非 succeeded 终态闸被拆除",
+    file: "scripts/verify-modes.ts",
+    from: '  if (input.childFinalStatus !== "succeeded") {',
+    to: "  if (false) {",
+    test: "test/verify-modes-gate.test.ts",
+    red: "verify-modes #13 判绿：childFinalStatus 非 succeeded 一律判失败",
+    why: "子任务 failed/canceled/lost 时只看屏幕 ⇒ 屏幕有真卡也判绿",
+  },
+  {
+    feature: "fix-20261230-#15 本地 gate 去掉 pnpm build:check",
+    file: "vite.config.ts",
+    from: '          "pnpm build:check",',
+    to: '          "pnpm build",',
+    test: "test/verify-modes-gate.test.ts",
+    red: "#15 本地 gate 包含 pnpm build:check 与 CI dist 一致性检查对齐",
+    why: "gate 退回只跑 pnpm build 或不跑 build:check ⇒ 陈旧入库 dist 漏过本地门禁",
+  },
 ]; /** 数一个子串在文本里出现几次。 */
 function countOf(haystack: string, needle: string): number {
   return haystack.split(needle).length - 1;
@@ -9236,24 +9619,83 @@ export function isGreen(tap: string, title: string): boolean {
   return new RegExp(`^ok \\d+ - ${escapeRe(tapEscaped(title))}$`, "m").test(tap);
 }
 
-/** TAP 里是否有一条以该标题失败的用例。 */
-function isRed(tap: string, title: string): boolean {
-  return new RegExp(`^not ok \\d+ - ${escapeRe(tapEscaped(title))}`, "m").test(tap);
+/** TAP 里是否有一条以该标题失败的用例（$ 锚到整行末尾，不吃同前缀的另一条标题）。 */
+export function isRed(tap: string, title: string): boolean {
+  return tap.split("\n").some((line) => redLineRegex(title).test(line));
+}
+
+function redLineRegex(title: string): RegExp {
+  return new RegExp(`^not ok \\d+ - ${escapeRe(tapEscaped(title))}$`);
 }
 
 function escapeRe(text: string): string {
   return text.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** TAP 里指名用例的失败块（not ok 段）。找不到就返回空串。 */
-function failureBlock(tap: string, title: string): string {
+/** 指名用例从 `not ok` 行到本用例 YAML `  ...` 结束标记的原始行（不含下一条用例）。 */
+function targetBlockLines(tap: string, title: string): string[] {
   const lines = tap.split("\n");
-  const start = lines.findIndex(
-    (line) => line.startsWith(`not ok `) && line.includes(`- ${tapEscaped(title)}`),
-  );
-  if (start < 0) return "";
+  const start = lines.findIndex((line) => redLineRegex(title).test(line));
+  if (start < 0) return [];
   const end = lines.findIndex((line, index) => index > start && line.trimEnd() === "  ...");
-  return lines.slice(start, end > start ? end : lines.length).join("\n");
+  return lines.slice(start, end > start ? end : lines.length);
+}
+
+function indentOf(line: string): number {
+  return /^ */.exec(line)?.[0].length ?? 0;
+}
+
+function isBlockHeader(value: string): boolean {
+  return /^[|>][+-]?\s*$/.test(value);
+}
+
+/**
+ * TAP 里指名用例的 `error:` / `message:` 诊断段（含块标量续行）。
+ * 刻意不含 `stack:`（里面有仓库绝对路径 `pi-dispatch`）、`location:`、`name:`、
+ * `code:`——失败关键字只在这段里匹配。找不到目标用例就返回空串。
+ */
+export function failureBlock(tap: string, title: string): string {
+  const lines = targetBlockLines(tap, title);
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const m =
+      /^( *)error:(?:[ \t]+(.*))?$/.exec(line) ?? /^( *)message:(?:[ \t]+(.*))?$/.exec(line);
+    if (!m) continue;
+    out.push(line);
+    if (isBlockHeader(m[2] ?? "")) {
+      const ind = m[1]!.length;
+      while (i + 1 < lines.length) {
+        const nextLine = lines[i + 1]!;
+        if (nextLine.trim() !== "" && indentOf(nextLine) <= ind) break;
+        out.push(nextLine);
+        i++;
+      }
+    }
+  }
+  return out.join("\n");
+}
+
+/** 目标用例是不是断言失败（看 bounded YAML 块里的 code/name 字段，不搜 stack）。 */
+function isAssertionFailure(tap: string, title: string): boolean {
+  const lines = targetBlockLines(tap, title);
+  const fields: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const sm = /^( *)stack:/.exec(line);
+    if (sm) {
+      const ind = sm[1]!.length;
+      while (i + 1 < lines.length && (lines[i + 1]!.trim() === "" || indentOf(lines[i + 1]!) > ind))
+        i++;
+      continue;
+    }
+    fields.push(line);
+  }
+  const text = fields.join("\n");
+  return (
+    /^\s*code:\s*['"]?ERR_ASSERTION['"]?\s*$/m.test(text) ||
+    /^\s*name:\s*['"]?AssertionError['"]?\s*$/m.test(text)
+  );
 }
 
 /** 单条指名用例的超时：挂死也要变红，不能把单实例门禁拖死。 */
@@ -9291,6 +9733,89 @@ export type Outcome =
   | "bad-title"
   | "bad-syntax";
 
+/** 泛 redKeyword 黑名单：命中任何一个都不算业务锚点（大小写与首尾空白不敏感）。 */
+export const RED_KEYWORD_BLOCKLIST: readonly string[] = [
+  "pi",
+  "TypeError",
+  "Error",
+  "ERR_ASSERTION",
+  "not ok",
+];
+
+const RED_KEYWORD_BLOCKSET = new Set(RED_KEYWORD_BLOCKLIST.map((w) => w.toLowerCase()));
+
+function keywordAllowedFor(keyword: string | undefined): boolean {
+  return (
+    keyword !== undefined &&
+    keyword.trim() !== "" &&
+    !RED_KEYWORD_BLOCKSET.has(keyword.trim().toLowerCase())
+  );
+}
+
+/** 纯判定：喂 before / after 两段 TAP，给出这条破坏点的 outcome（不碰文件、不起进程）。 */
+export function classifyBreakpointOutcome(input: {
+  before: string;
+  after: string;
+  bp: Breakpoint;
+}): { outcome: Outcome; note: string } {
+  const { before, after, bp } = input;
+  if (!isGreen(before, bp.red)) {
+    const zeroMatch = isGreen(before, bp.test);
+    return { outcome: "bad-title", note: zeroMatch ? "标题 0 命中（写错）" : "原本不是绿的" };
+  }
+  if (isGreen(after, bp.red)) return { outcome: "survived", note: "改了还是绿的" };
+  if (isRed(after, bp.red)) {
+    // 红在指名用例上还不够：得红在断言失败上（code/name 字段），或该 case 声明的
+    // 非泛关键字出现在本用例 TAP error:/message: 段里。无关 TypeError 的堆栈路径
+    // 含 pi-dispatch 或 name: TypeError 都不算数 ⇒ 记 wrong-red。
+    const block = failureBlock(after, bp.red);
+    const assertionHit = isAssertionFailure(after, bp.red);
+    const keywordAllowed = keywordAllowedFor(bp.redKeyword);
+    const keywordHit = keywordAllowed && block.includes(bp.redKeyword ?? "");
+    const killed = assertionHit || keywordHit;
+    if (!killed)
+      return {
+        outcome: "wrong-red",
+        note: bp.redKeyword
+          ? `失败消息既不是断言失败，也不含有效锚点关键字「${bp.redKeyword}」（或关键字过泛）`
+          : "红在无关异常上（不是断言失败）",
+      };
+    return { outcome: "killed", note: "" };
+  }
+  if (isGreen(after, bp.test)) return { outcome: "bad-title", note: "变异后 0 命中" };
+  return { outcome: "wrong-red", note: "红了，但不是指名的那条" };
+}
+
+/**
+ * 破坏点表条目本身的守门校验（纯函数）：
+ * 1. redKeyword 若声明，不能命中泛词黑名单，也不能是空白；
+ * 2. test 文件存在（由注入的 readTestFile 返回非 undefined 判定）；
+ * 3. red 标题是该 test 文件里真实声明的测试标题（防标题漂移 0 命中）。
+ */
+export function breakpointSpecProblems(
+  cases: readonly Breakpoint[],
+  readTestFile: (path: string) => string | undefined,
+): string[] {
+  const problems: string[] = [];
+  const titlesCache = new Map<string, Set<string> | null>();
+  for (const bp of cases) {
+    if (bp.redKeyword !== undefined && !keywordAllowedFor(bp.redKeyword)) {
+      problems.push(`破坏点「${bp.feature}」的 redKeyword 过泛或为空：「${bp.redKeyword}」`);
+    }
+    if (!titlesCache.has(bp.test)) {
+      const src = readTestFile(bp.test);
+      titlesCache.set(bp.test, src === undefined ? null : testTitlesOf(src));
+    }
+    const titles = titlesCache.get(bp.test) ?? null;
+    if (titles === null) {
+      problems.push(`破坏点「${bp.feature}」的 test 文件不存在：${bp.test}`);
+    } else if (!titles.has(bp.red)) {
+      problems.push(`破坏点「${bp.feature}」的 red 标题在 ${bp.test} 中不存在：${bp.red}`);
+    }
+  }
+  return problems;
+}
+
 export function check(bp: Breakpoint): { outcome: Outcome; note: string } {
   const source = readFileSync(bp.file, "utf8");
 
@@ -9306,29 +9831,13 @@ export function check(bp: Breakpoint): { outcome: Outcome; note: string } {
   }
 
   try {
-    writeFileSync(bp.file, source.replace(bp.from, bp.to), "utf8");
+    writeFileSync(
+      bp.file,
+      source.replace(bp.from, () => bp.to),
+      "utf8",
+    );
     const after = runOne(bp.test, bp.red);
-    if (isGreen(after, bp.red)) return { outcome: "survived", note: "改了还是绿的" };
-    if (isRed(after, bp.red)) {
-      // 红在指名用例上还不够：得红在**断言**上（或该 case 声明的关键字上）。
-      // 无关的 TypeError 让用例炸掉，也会输出 "not ok 1 - <标题>"——
-      // 那不是这个功能点坏了，是别的坏了 ⇒ 记 wrong-red。
-      // 块只取本用例那一段：吃到 TAP 末尾会把下一条的断言算成自己的。
-      const block = failureBlock(after, bp.red);
-      const killed =
-        block.includes("ERR_ASSERTION") ||
-        (bp.redKeyword !== undefined && block.includes(bp.redKeyword));
-      if (!killed)
-        return {
-          outcome: "wrong-red",
-          note: bp.redKeyword
-            ? `失败消息既不是断言失败，也不含锚点关键字「${bp.redKeyword}」`
-            : "红在无关异常上（不是断言失败）",
-        };
-      return { outcome: "killed", note: "" };
-    }
-    if (isGreen(after, bp.test)) return { outcome: "bad-title", note: "变异后 0 命中" };
-    return { outcome: "wrong-red", note: "红了，但不是指名的那条" };
+    return classifyBreakpointOutcome({ before, after, bp });
   } catch (error) {
     return { outcome: "bad-syntax", note: (error as Error).message.split("\n")[0] ?? "" };
   } finally {

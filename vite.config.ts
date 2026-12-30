@@ -8,9 +8,16 @@ import { defineConfig } from "vite-plus";
 export default defineConfig({
   run: {
     tasks: {
-      // 一条命令跑完静态检查 + 单测 + 隐私门禁（CI 与本地共用同一入口）。
+      // 一条命令跑完静态检查 + 单测 + 隐私门禁 + dist 产物一致性（CI 与本地共用同一入口）。
       gate: {
-        command: ["pnpm fmt:check", "pnpm lint", "pnpm check", "pnpm test", "pnpm check:privacy"],
+        command: [
+          "pnpm fmt:check",
+          "pnpm lint",
+          "pnpm check",
+          "pnpm test",
+          "pnpm check:privacy",
+          "pnpm build:check",
+        ],
         cache: false,
       },
       // 破坏点：改源码 → 指名用例必须红 → 复原。一次只能跑一个。

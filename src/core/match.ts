@@ -7,15 +7,21 @@
 // 自述侧命令被报告上限截断时带 … 尾巴（见 normalizeReport 的 VERIFIED_COMMAND_MAX_CHARS）：
 // 截断自述按前缀认观测，但要防 `verified:[{command:"…"}]` 命中任意观测的洗白。
 
+import { posix } from "node:path";
+
 /** 自述命令的报告上限：超过这个长度会被截断并打 … 尾巴。 */
 export const VERIFIED_COMMAND_MAX_CHARS = 200;
 
 /**
  * 交付核对：自述的路径和收据里的路径是不是同一个文件。
- * 两边写法常不同（相对 vs 绝对），所以比结尾；但按分隔符对齐，
- * 否则 a.ts 会命中 xa.ts。
+ * 给了绝对 cwd 时两边都按 cwd resolve 后精确相等（离线审计恒走此分支）；
+ * 未给 cwd 的两参旧调用保留分隔符对齐后缀口径，供在线兼容调用方使用。
  */
-export function pathMatches(claim: string, path: string): boolean {
+export function pathMatches(claim: string, path: string, cwd?: string): boolean {
+  if (typeof cwd === "string" && posix.isAbsolute(cwd)) {
+    const clean = (value: string): string => value.trim().replaceAll("\\", "/");
+    return posix.resolve(cwd, clean(claim)) === posix.resolve(cwd, clean(path));
+  }
   return claim === path || path.endsWith(`/${claim}`) || claim.endsWith(`/${path}`);
 }
 

@@ -5,7 +5,15 @@
 // 真模型调用，慢且花钱——不进 node --test 快腿。
 // tui 腿另需 python3 + pyte（缺了跳过不判失败），用真 pty 重建屏幕帧断言常驻面板。
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  existsSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -21,6 +29,7 @@ import { isTerminal } from "../src/core/task-types.ts";
 import { piChildHost } from "../src/host/pi-host.ts";
 import { createStreamParser } from "../src/host/pi-protocol.ts";
 import { scrubbedEnv } from "./test-env.ts";
+import { isDirectInvocation } from "./test.ts";
 import {
   judgeAllowScripts,
   judgeBlackboardExchange,
@@ -975,6 +984,526 @@ async function caseTuiSteer(): Promise<void> {
   });
 }
 
+/**
+ * TUI 进展腿驱动（真 pty + pyte）：
+ * 1) 有会话（不 --no-session）起父 TUI，派一个先 child_progress 再 sleep 25 的子代理；
+ * 2) 断言卡片在屏幕出现时子代理仍在飞（widget 在飞），且会话 JSONL 落了 type=custom 进展条目；
+ * 3) 在父模型已 settle（末条 message 是无 toolCall 的 assistant）且进展已落盘后取基线，
+ *    再过 8s（子代理仍在 sleep、widget 仍在飞）采样 assistant 条数不变 ⇒ 进展不唤醒模型；
+ * 4) 重启 pi --session <file> 恢复同一文件（不喂任何 prompt），屏幕仍渲染出该卡片且不新增 assistant。
+ */
+const TUI_PROGRESS_GATE_DRIVER = String.raw`import fcntl, glob, json, os, pty, select, signal, struct, subprocess, sys, termios, time
+
+import pyte
+
+ext, cwd, session_dir, title_token, body_token, prompt = sys.argv[1:7]
+model = sys.argv[7] if len(sys.argv) > 7 else None
+ROWS, COLS = 50, 140
+
+def open_pty_session(extra_args):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+    args = ["pi"] + extra_args + ["-ne", "-e", ext] + (["--model", model] if model else [])
+    proc = subprocess.Popen(
+        args, cwd=cwd, stdin=slave, stdout=slave, stderr=slave,
+        close_fds=True, start_new_session=True,
+    )
+    os.close(slave)
+    screen = pyte.Screen(COLS, ROWS)
+    stream = pyte.Stream(screen)
+    return proc, master, screen, stream
+
+def pump(master, stream, data_timeout=0.2):
+    r, _, _ = select.select([master], [], [], data_timeout)
+    if r:
+        try:
+            data = os.read(master, 65536)
+        except OSError:
+            return False
+        if not data:
+            return False
+        stream.feed(data.decode("utf-8", "ignore"))
+    return True
+
+def session_files():
+    return sorted(glob.glob(os.path.join(session_dir, "**", "*.jsonl"), recursive=True), key=os.path.getmtime)
+
+def read_facts():
+    files = session_files()
+    facts = {
+        "sessionFile": files[-1] if files else "",
+        "assistantCount": 0,
+        "parentSettled": False,
+        "progressCount": 0,
+        "progressType": "",
+        "progressTitle": "",
+        "customMessageProgress": 0,
+    }
+    if not files:
+        return facts
+    try:
+        raw_lines = open(files[-1], encoding="utf-8").read().splitlines()
+    except OSError:
+        return facts
+    entries = []
+    for line in raw_lines:
+        try:
+            entries.append(json.loads(line))
+        except Exception:
+            pass
+    messages = [e for e in entries if e.get("type") == "message"]
+    assistants = [e for e in messages if (e.get("message") or {}).get("role") == "assistant"]
+    facts["assistantCount"] = len(assistants)
+    if messages:
+        last = messages[-1].get("message") or {}
+        content = last.get("content") or []
+        has_tool_call = any(isinstance(c, dict) and c.get("type") == "toolCall" for c in content)
+        facts["parentSettled"] = last.get("role") == "assistant" and not has_tool_call and len(assistants) >= 2
+    for e in entries:
+        ct = e.get("customType")
+        data = e.get("data") or {}
+        if e.get("type") == "custom" and ct == "dispatch:progress":
+            facts["progressCount"] += 1
+            facts["progressType"] = e.get("type")
+            if isinstance(data, dict):
+                facts["progressTitle"] = str(data.get("title", ""))
+        if e.get("type") == "custom_message" and (ct == "dispatch:progress" or title_token in json.dumps(e.get("content"), ensure_ascii=False)):
+            facts["customMessageProgress"] += 1
+    return facts
+
+def close_proc(proc, master):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+    try:
+        os.close(master)
+    except Exception:
+        pass
+
+out = {
+    "sawCardFlying": False,
+    "sawBodyFlying": False,
+    "progressType": "",
+    "progressTitle": "",
+    "progressCustomCount": 0,
+    "customMessageProgress": 0,
+    "assistantAtBaseline": -1,
+    "assistantAfterIdle": -1,
+    "sampledIdleWhileFlying": False,
+    "sessionFile": "",
+    "sawTitleResume": False,
+    "sawBodyResume": False,
+    "assistantBeforeResume": -1,
+    "assistantAfterResume": -1,
+    "progressBeforeResume": -1,
+    "progressAfterResume": -1,
+    "childFinalStatus": "",
+    "tail": "",
+    "liveScreen": "",
+}
+
+proc1, master1, screen1, stream1 = open_pty_session(["--session-dir", session_dir])
+sent_prompt = sent_cr = False
+base_time = None
+settle_since = None
+settled_count = -1
+assistant_at_base = -1
+start = time.time()
+tail = b""
+while time.time() - start < 180:
+    try:
+        if not pump(master1, stream1, 0.2):
+            break
+    except Exception:
+        pass
+    # 非阻塞排干剩余输出，让 pyte 屏幕尽量新
+    while True:
+        r, _, _ = select.select([master1], [], [], 0)
+        if not r:
+            break
+        try:
+            data = os.read(master1, 65536)
+            if not data:
+                break
+            tail = (tail + data)[-32768:]
+            stream1.feed(data.decode("utf-8", "ignore"))
+        except Exception:
+            break
+    elapsed = time.time() - start
+    if not sent_prompt and elapsed >= 3:
+        os.write(master1, prompt.encode("utf-8"))
+        sent_prompt = True
+    if not sent_cr and elapsed >= 5:
+        os.write(master1, b"\r")
+        sent_cr = True
+
+    screen_text = "\n".join(screen1.display)
+    out["liveScreen"] = screen_text
+    if title_token in screen_text and "在飞" in screen_text:
+        out["sawCardFlying"] = True
+        if body_token in screen_text:
+            out["sawBodyFlying"] = True
+
+    facts = read_facts()
+    if facts["progressCount"] > 0 and out["progressType"] == "":
+        out["progressType"] = facts["progressType"]
+        out["progressTitle"] = facts["progressTitle"]
+        out["progressCustomCount"] = facts["progressCount"]
+        out["customMessageProgress"] = facts["customMessageProgress"]
+        out["sessionFile"] = facts["sessionFile"]
+    if facts["customMessageProgress"] > 0:
+        out["customMessageProgress"] = facts["customMessageProgress"]
+    if facts["sessionFile"]:
+        out["sessionFile"] = facts["sessionFile"]
+
+    if base_time is None and facts["progressCount"] > 0 and facts["parentSettled"]:
+        base_time = time.time()
+        assistant_at_base = facts["assistantCount"]
+        out["assistantAtBaseline"] = assistant_at_base
+    if base_time is not None and out["assistantAfterIdle"] == -1 and time.time() - base_time >= 6:
+        f2 = read_facts()
+        out["assistantAfterIdle"] = f2["assistantCount"]
+        out["sampledIdleWhileFlying"] = "在飞" in screen_text
+        out["progressCustomCount"] = f2["progressCount"]
+        out["customMessageProgress"] = f2["customMessageProgress"]
+    # idle 采样完且卡片已上屏后，等子代理自然跑完并等完工通知回合 settle（避免恢复时 lost 恢复唤醒模型）
+    if base_time is not None and out["assistantAfterIdle"] != -1 and out["sawCardFlying"] and out["sawBodyFlying"]:
+        statuses = []
+        for rf in glob.glob(os.path.join(os.path.expanduser("~"), ".pi", "dispatch", "*", "records", "*.json")):
+            try:
+                r = json.loads(open(rf, encoding="utf-8").read())
+            except Exception:
+                continue
+            if title_token in str(r.get("task", "")):
+                statuses.append(r.get("status"))
+        out["childFinalStatus"] = statuses[0] if statuses else ""
+        if statuses and all(x in ("succeeded", "failed", "lost", "canceled") for x in statuses):
+            if settle_since is None:
+                settle_since = time.time()
+                settled_count = read_facts()["assistantCount"]
+            elif read_facts()["assistantCount"] != settled_count:
+                settle_since = time.time()
+                settled_count = read_facts()["assistantCount"]
+            elif time.time() - settle_since >= 5:
+                break
+try:
+    pass
+finally:
+    close_proc(proc1, master1)
+
+out["tail"] = tail.decode("utf-8", "ignore")[-1500:]
+
+if out["sessionFile"] and os.path.exists(out["sessionFile"]):
+    before = read_facts()
+    out["assistantBeforeResume"] = before["assistantCount"]
+    out["progressBeforeResume"] = before["progressCount"]
+    proc2, master2, screen2, stream2 = open_pty_session(["--session", out["sessionFile"]])
+    start2 = time.time()
+    while time.time() - start2 < 30:
+        pump(master2, stream2, 0.2)
+        st = "\n".join(screen2.display)
+        if title_token in st:
+            out["sawTitleResume"] = True
+        if body_token in st:
+            out["sawBodyResume"] = True
+        if out["sawTitleResume"] and out["sawBodyResume"] and time.time() - start2 >= 8:
+            break
+    out["resumeScreen"] = "\n".join(screen2.display)
+    close_proc(proc2, master2)
+    after = read_facts()
+    out["assistantAfterResume"] = after["assistantCount"]
+    out["progressAfterResume"] = after["progressCount"]
+
+print(json.dumps(out))
+`;
+
+interface TuiProgressGateResult {
+  sawCardFlying: boolean;
+  sawBodyFlying: boolean;
+  progressType: string;
+  progressTitle: string;
+  progressCustomCount: number;
+  customMessageProgress: number;
+  assistantAtBaseline: number;
+  assistantAfterIdle: number;
+  sampledIdleWhileFlying: boolean;
+  sessionFile: string;
+  sawTitleResume: boolean;
+  sawBodyResume: boolean;
+  assistantBeforeResume: number;
+  assistantAfterResume: number;
+  progressBeforeResume: number;
+  progressAfterResume: number;
+  tail: string;
+  childFinalStatus: string;
+  liveScreen: string;
+  resumeScreen?: string;
+}
+
+function runTuiProgressGateDriver(
+  cwd: string,
+  titleToken: string,
+  bodyToken: string,
+  prompt: string,
+): Promise<TuiProgressGateResult> {
+  return new Promise((resolve) => {
+    const sessionDir = join(cwd, "tui-sessions");
+    mkdirSync(sessionDir, { recursive: true });
+    const child = spawn(
+      "python3",
+      [
+        "-c",
+        TUI_PROGRESS_GATE_DRIVER,
+        EXT,
+        cwd,
+        sessionDir,
+        titleToken,
+        bodyToken,
+        prompt,
+        TEST_MODEL,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c) => (stdout += String(c)));
+    child.stderr.on("data", (c) => (stderr += String(c)));
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+    }, 240_000);
+    child.on("close", () => {
+      clearTimeout(timer);
+      const line = stdout.trim().split("\n").at(-1) ?? "";
+      try {
+        const parsed = JSON.parse(line) as TuiProgressGateResult;
+        resolve({ ...parsed, tail: `${parsed.tail}${stderr.slice(-400)}` });
+      } catch {
+        resolve({
+          sawCardFlying: false,
+          sawBodyFlying: false,
+          progressType: "",
+          progressTitle: "",
+          progressCustomCount: 0,
+          customMessageProgress: 0,
+          assistantAtBaseline: -1,
+          assistantAfterIdle: -1,
+          sampledIdleWhileFlying: false,
+          sessionFile: "",
+          sawTitleResume: false,
+          sawBodyResume: false,
+          assistantBeforeResume: -1,
+          assistantAfterResume: -1,
+          progressBeforeResume: -1,
+          progressAfterResume: -1,
+          tail: `${stdout.slice(-800)}${stderr.slice(-800)}`,
+          childFinalStatus: "",
+          liveScreen: "",
+        });
+      }
+    });
+  });
+}
+
+export interface ProgressScreenInput {
+  pyteAvailable: boolean;
+  allowSkip?: boolean;
+  screenText: string;
+  resumeScreenText?: string;
+  titleToken: string;
+  bodyToken: string;
+  progressType?: string;
+  progressTitle?: string;
+  progressCustomCount?: number;
+  customMessageProgress?: number;
+  childFinalStatus: string;
+}
+
+export interface ProgressScreenVerdict {
+  ok: boolean;
+  reasons: string[];
+  skipped?: boolean;
+}
+
+const PROGRESS_CARD_HEADER_RE = /^\s*\[子代理 #[0-9a-f]{8}\]\s+(.*\S)\s*$/;
+/* oxlint-disable-next-line no-control-regex -- 剥屏幕帧里的 ANSI CSI 颜色转义 */
+const ANSI_CSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
+
+/**
+ * 卡片专属结构：首行 `[子代理 #xxxxxxxx] 标题`（标题 token 在该行），
+ * 其后 1..3 行内有独立成行的正文 token（整行 trim 相等，排除 prompt/命令参数行内嵌 token）。
+ */
+export function hasProgressCardStructure(
+  screenText: string,
+  titleToken: string,
+  bodyToken: string,
+): boolean {
+  if (titleToken === "" || bodyToken === "") return false;
+  const lines = screenText.replaceAll(ANSI_CSI_RE, "").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const m = PROGRESS_CARD_HEADER_RE.exec(lines[i] ?? "");
+    if (!m || !(m[1] ?? "").includes(titleToken)) continue;
+    for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
+      if ((lines[j] ?? "").trim() === bodyToken) return true;
+    }
+  }
+  return false;
+}
+
+/** 进展腿屏幕 / 依赖 / 终态判绿纯函数：真卡结构 + 显式 pyte 跳过授权 + 子终态 succeeded。 */
+export function evaluateProgressScreen(input: ProgressScreenInput): ProgressScreenVerdict {
+  if (!input.pyteAvailable && input.allowSkip !== true) {
+    return { ok: false, reasons: ["缺 pyte 且未显式授权跳过（需 --allow-skip）：未执行屏幕验收"] };
+  }
+  if (!input.pyteAvailable) {
+    return {
+      ok: false,
+      skipped: true,
+      reasons: ["SKIP: python3 缺 pyte，按 --allow-skip 显式授权跳过（未执行屏幕验收，不计通过）"],
+    };
+  }
+  const reasons: string[] = [];
+  const liveCardOk = hasProgressCardStructure(input.screenText, input.titleToken, input.bodyToken);
+  if (!liveCardOk) reasons.push("实时屏幕无卡片专属结构（短标标题行+独立正文行），疑似回显污染");
+  if (input.resumeScreenText !== undefined) {
+    const resumeCardOk = hasProgressCardStructure(
+      input.resumeScreenText,
+      input.titleToken,
+      input.bodyToken,
+    );
+    if (!resumeCardOk) reasons.push("重开恢复屏幕无卡片专属结构");
+  }
+  if (input.progressType !== undefined && input.progressType !== "custom") {
+    reasons.push(`progressType=${input.progressType} 非 custom`);
+  }
+  if (input.progressCustomCount !== undefined && input.progressCustomCount < 1) {
+    reasons.push(`progressCustomCount=${input.progressCustomCount} 小于 1`);
+  }
+  if (input.customMessageProgress !== undefined && input.customMessageProgress > 0) {
+    reasons.push(`customMessageProgress=${input.customMessageProgress} 非 0`);
+  }
+  if (input.childFinalStatus !== "succeeded") {
+    reasons.push(`childFinalStatus=${input.childFinalStatus || "<empty>"} 非 succeeded`);
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
+async function caseTuiProgressGate(allowSkip: boolean): Promise<ProgressScreenVerdict> {
+  // 目录前缀避开 scripts/test.ts 临时桶清扫清单（dispatch-verify-* 会被别的并发 pnpm test 当遗留删掉）。
+  const dir = mkdtempSync(join(tmpdir(), "pd-tui-progress-proj-"));
+  mkdirSync(join(dir, ".git"), { recursive: true });
+  try {
+    let pyteAvailable = true;
+    try {
+      execFileSync("python3", ["-c", "import pyte"], { stdio: "ignore" });
+    } catch {
+      pyteAvailable = false;
+    }
+    if (!pyteAvailable) {
+      const skipVerdict = evaluateProgressScreen({
+        pyteAvailable: false,
+        allowSkip,
+        screenText: "",
+        titleToken: "<unavailable>",
+        bodyToken: "<unavailable>",
+        childFinalStatus: "",
+      });
+      const detail = skipVerdict.reasons.join("；");
+      const skipped = skipVerdict.skipped === true;
+      report("tui-progress", "子进展卡在 settle 前实时上屏", skipVerdict.ok, detail, skipped);
+      report(
+        "tui-progress",
+        "会话落 custom 条目且不混 custom_message",
+        skipVerdict.ok,
+        detail,
+        skipped,
+      );
+      report("tui-progress", "进展不唤醒父模型", skipVerdict.ok, detail, skipped);
+      report("tui-progress", "重开会话回放进展卡且不新增模型回合", skipVerdict.ok, detail, skipped);
+      return skipVerdict;
+    }
+    const titleToken = `K7Q2_MILESTONE_${Date.now().toString(36).toUpperCase()}`;
+    const bodyToken = "B3N8_BODY_VERIFIED";
+    const childTask =
+      `First, call the child_progress tool once with title "${titleToken}" and body "${bodyToken}". ` +
+      `Then use bash to run exactly: sleep 25. After sleep finishes, call child_report with a brief summary.`;
+    const prompt =
+      `Use the dispatch_task tool once with taskDescription ${JSON.stringify(childTask)} and projectContext "none". ` +
+      `Do not run those steps yourself. After dispatch_task returns, reply briefly and stop.`;
+    const r = await runTuiProgressGateDriver(dir, titleToken, bodyToken, prompt);
+
+    const screenVerdict = evaluateProgressScreen({
+      pyteAvailable: true,
+      allowSkip,
+      screenText: r.liveScreen,
+      ...(r.resumeScreen !== undefined ? { resumeScreenText: r.resumeScreen } : {}),
+      titleToken,
+      bodyToken,
+      progressType: r.progressType,
+      progressCustomCount: r.progressCustomCount,
+      customMessageProgress: r.customMessageProgress,
+      childFinalStatus: r.childFinalStatus,
+    });
+
+    const liveOk =
+      hasProgressCardStructure(r.liveScreen, titleToken, bodyToken) &&
+      r.progressType === "custom" &&
+      r.progressTitle === titleToken &&
+      r.progressCustomCount >= 1 &&
+      r.childFinalStatus === "succeeded";
+    report(
+      "tui-progress",
+      "子进展卡在 settle 前实时上屏",
+      liveOk,
+      liveOk
+        ? `session=${r.sessionFile} title=${r.progressTitle}`
+        : `reasons=${screenVerdict.reasons.join("|")} flags=${JSON.stringify({ type: r.progressType, ptitle: r.progressTitle, pcount: r.progressCustomCount, status: r.childFinalStatus })} 尾流=${r.tail.slice(-300)}`,
+    );
+
+    const customOk = r.progressType === "custom" && r.customMessageProgress === 0;
+    report(
+      "tui-progress",
+      "会话落 custom 条目且不混 custom_message",
+      customOk,
+      `progressType=${r.progressType} progressCount=${r.progressCustomCount} customMessageProgress=${r.customMessageProgress}`,
+    );
+
+    const noWakeOk =
+      r.sampledIdleWhileFlying &&
+      r.assistantAtBaseline >= 2 &&
+      r.assistantAtBaseline === r.assistantAfterIdle;
+    report(
+      "tui-progress",
+      "进展落盘后 idle 窗口不唤醒父模型（assistant 条数不变）",
+      noWakeOk,
+      `atBaseline=${r.assistantAtBaseline} after6sIdle=${r.assistantAfterIdle} stillFlying=${r.sampledIdleWhileFlying}`,
+    );
+
+    const resumeOk =
+      hasProgressCardStructure(r.resumeScreen ?? "", titleToken, bodyToken) &&
+      r.assistantBeforeResume >= 2 &&
+      r.assistantAfterResume === r.assistantBeforeResume &&
+      r.progressAfterResume === r.progressBeforeResume &&
+      r.childFinalStatus === "succeeded";
+    report(
+      "tui-progress",
+      "重开会话回放进展卡且不新增模型回合",
+      resumeOk,
+      resumeOk
+        ? `title/body 重放均上屏；assistant ${r.assistantBeforeResume}→${r.assistantAfterResume}；progress 条目 ${r.progressBeforeResume}→${r.progressAfterResume}`
+        : `reasons=${screenVerdict.reasons.join("|")} resume帧=${(r.resumeScreen ?? "").slice(-1200)} tail=${r.tail.slice(-300)}`,
+    );
+    return screenVerdict;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** TUI 模式：真 pty 起 pi TUI，pyte 重建屏幕帧，断言常驻面板「出现过、跑完清掉」。 */
 async function caseTuiDispatch(): Promise<void> {
   await withTempProject(async (dir) => {
@@ -1449,6 +1978,7 @@ async function main(): Promise<void> {
     if (!(key in env)) delete process.env[key];
   }
   Object.assign(process.env, env);
+  const allowSkip = process.argv.includes("--allow-skip");
   console.log("pi-dispatch 真机验收（print/json/rpc/tui + 隔离/黑板/非 git 拒绝）\n");
   // 确认扩展已构建
   if (!existsSync(EXT)) {
@@ -1461,6 +1991,13 @@ async function main(): Promise<void> {
   } catch {
     console.error("pi 不在 PATH 上");
     process.exit(2);
+  }
+
+  if (process.argv.includes("--tui-progress-only")) {
+    const verdict = await caseTuiProgressGate(allowSkip);
+    const failed = RESULTS.filter((r) => !r.ok && !r.skipped);
+    if ((!verdict.ok && !verdict.skipped) || failed.length > 0) process.exitCode = 3;
+    return;
   }
 
   if (process.argv.includes("--tui-only")) {
@@ -1556,7 +2093,7 @@ async function main(): Promise<void> {
   await caseTuiSteer();
   console.log();
 
-  const failed = RESULTS.filter((r) => !r.ok);
+  const failed = RESULTS.filter((r) => !r.ok && !r.skipped);
   const skipped = RESULTS.filter((r) => r.skipped);
   console.log(
     `\n${RESULTS.length - failed.length - skipped.length}/${RESULTS.length - skipped.length} 通过` +
@@ -1565,8 +2102,8 @@ async function main(): Promise<void> {
   if (failed.length > 0) {
     console.log("失败：");
     for (const f of failed) console.log(`  ❌ [${f.mode}] ${f.case} — ${f.detail}`);
-    process.exit(3);
+    process.exitCode = 3;
   }
 }
 
-await main();
+if (isDirectInvocation(process.argv[1], fileURLToPath(import.meta.url))) await main();

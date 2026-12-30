@@ -220,8 +220,7 @@ export function buildPiArgv(options: BuildArgvOptions): string[] {
  * 只读档位的工具名单；非 strict 不收窄——收窄会把 bash/edit/write 全砍掉。
  * allowScripts 时读集里必须含 codemode，否则「能力进来了也调不到」
  * （实测：--tools 白名单会砍掉没列进去的扩展工具）。
- * ast_edit 也列在白名单里：strict 档的 --tools 会把它砍掉（没开 astEdit 时孩子没注册
- * 这个工具，列个不存在的名字不激活任何东西）。
+ * ast_edit 不写进 strict 白名单：strict 只读契约不允许 AST 重写写盘（也避免被 codemode 间接调起）。
  * 黑板是唯一的例外：strict 档也放行黑板那两个工具——只读子代理要能跟兄弟交换信息。
  */
 function strictToolsArgv(options: BuildArgvOptions): string[] {
@@ -230,7 +229,6 @@ function strictToolsArgv(options: BuildArgvOptions): string[] {
     ...READ_ONLY_TOOLS,
     CHILD_REPORT_TOOL_NAME,
     CHILD_PROGRESS_TOOL_NAME,
-    "ast_edit",
     ...(options.allowScripts ? ["codemode"] : []),
     ...(options.blackboard ? [BLACKBOARD_READ, BLACKBOARD_WRITE] : []),
   ];

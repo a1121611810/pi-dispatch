@@ -17,6 +17,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { hasC0 } from "../src/core/c0.ts";
+import type { ChildHandle } from "../src/core/child.ts";
+import { TaskEngine } from "../src/core/engine.ts";
 import {
   allowScriptsGate,
   blackboardGate,
@@ -37,7 +39,8 @@ import {
   playbookGate,
   MAX_TIMEOUT_MS,
 } from "../src/core/gates.ts";
-import type { TaskRecord } from "../src/core/record-types.ts";
+import type { MachineReader, MachineSpec } from "../src/core/pool.ts";
+import type { DispatchResult, TaskRecord } from "../src/core/record-types.ts";
 import {
   applyAttachSteer,
   applyAttachWorktree,
@@ -45,6 +48,7 @@ import {
   compareTerminal,
   TaskRegistry,
 } from "../src/core/registry.ts";
+import { fakeChildHost } from "./helpers/child-host.ts";
 
 // ── 安检 ──────────────────────────────────────────────────────────────────
 
@@ -453,14 +457,277 @@ test("状态机：stopping 的子代理收完算 canceled（退出码非 0）", 
   assert.equal(done.record.stopReason, "用户叫停", "用户的叫停理由不被死因覆盖");
 });
 
-test("状态机：stop 后 resolve-exit(0) 仍是 succeeded（stop 来晚了）", async () => {
+test("状态机：stop 前子进程已自然 exit 0（stop 来晚 cancelIntent=false）⇒ succeeded 不留取消理由", async () => {
   const reg = new TaskRegistry();
   await reg.submit({ kind: "spawn", record: record("late") });
   await reg.submit({ kind: "transition", id: "late", to: "running" });
-  await reg.submit({ kind: "stop", id: "late", reason: "用户叫停" });
+  const stopping = await reg.submit({
+    kind: "stop",
+    id: "late",
+    reason: "用户叫停",
+    cancelIntent: false,
+  });
+  assert.equal(stopping.record.status, "stopping");
   const done = await reg.submit({ kind: "resolve-exit", id: "late", exitCode: 0 });
-  assert.equal(done.record.status, "succeeded", "孩子已经成功退出 ⇒ 不是 canceled");
-  assert.equal(done.record.exitCode, 0, "退出码 0 也进账");
+  assert.equal(done.record.status, "succeeded", "stop 前已自然 exit 0 ⇒ stop 来晚不改写成功");
+  assert.equal(done.record.exitCode, 0, "退出码 0 进账");
+  assert.equal(done.record.stopReason, undefined, "自然成功不留取消理由");
+});
+
+test("状态机：主动 stop 后 SIGTERM 优雅 exit 0 记 canceled 而非 succeeded", async () => {
+  const reg = new TaskRegistry();
+  await reg.submit({ kind: "spawn", record: record("active-stop") });
+  await reg.submit({ kind: "transition", id: "active-stop", to: "running" });
+  // 不传 cancelIntent 也必须按主动停止处理（缺省即取消意图）
+  await reg.submit({ kind: "stop", id: "active-stop", reason: "用户叫停" });
+  const done = await reg.submit({ kind: "resolve-exit", id: "active-stop", exitCode: 0 });
+  assert.equal(done.record.status, "canceled", "主动停止后优雅退出 0 必须记取消");
+  assert.equal(done.record.exitCode, 0, "优雅退出真实退出码 0 进账");
+  assert.equal(done.record.stopReason, "用户叫停", "保留用户叫停理由");
+});
+
+test("状态机：预算硬门 stop 后 exit 0 记 canceled 且保留预算耗尽回执", async () => {
+  const reg = new TaskRegistry();
+  await reg.submit({ kind: "spawn", record: record("budget-hard") });
+  await reg.submit({ kind: "transition", id: "budget-hard", to: "running" });
+  await reg.submit({
+    kind: "attach-budget",
+    id: "budget-hard",
+    budget: { maxUsd: 0.001, spentUsd: 0.01, spentTokens: 100 },
+    exhausted: true,
+  });
+  await reg.submit({
+    kind: "stop",
+    id: "budget-hard",
+    reason: "budget exhausted: 累计费用达到硬门",
+    cancelIntent: true,
+  });
+  const done = await reg.submit({ kind: "resolve-exit", id: "budget-hard", exitCode: 0 });
+  assert.equal(done.record.status, "canceled", "预算硬门后退出 0 必须记取消");
+  assert.equal(done.record.budgetExhausted, true, "预算耗尽回执不丢");
+  assert.equal(done.record.stopReason, "budget exhausted: 累计费用达到硬门", "保留预算硬门理由");
+});
+
+test("状态机：超时 stop 后优雅 exit 0 记 canceled 而非 succeeded", async () => {
+  const reg = new TaskRegistry();
+  await reg.submit({ kind: "spawn", record: record("timeout-stop") });
+  await reg.submit({ kind: "transition", id: "timeout-stop", to: "running" });
+  await reg.submit({
+    kind: "stop",
+    id: "timeout-stop",
+    reason: "timeout after 50ms",
+    cancelIntent: true,
+  });
+  const done = await reg.submit({ kind: "resolve-exit", id: "timeout-stop", exitCode: 0 });
+  assert.equal(done.record.status, "canceled", "超时停止后优雅退出 0 必须记取消");
+  assert.equal(done.record.stopReason, "timeout after 50ms", "保留超时停止理由");
+});
+
+test("状态机：stopping 取消意图跨 restore 保留且取消理由优先于退出 detail", async () => {
+  const reg = new TaskRegistry();
+  await reg.submit({ kind: "spawn", record: record("persist-cancel") });
+  await reg.submit({ kind: "transition", id: "persist-cancel", to: "running" });
+  const stopping = await reg.submit({
+    kind: "stop",
+    id: "persist-cancel",
+    reason: "用户叫停",
+    cancelIntent: true,
+  });
+  assert.equal(stopping.record.cancelIntent, true, "stop 落账显式取消意图");
+
+  const restoredReg = new TaskRegistry();
+  await restoredReg.submit({ kind: "restore", record: stopping.record });
+  const done = await restoredReg.submit({
+    kind: "resolve-exit",
+    id: "persist-cancel",
+    exitCode: 143,
+    detail: "exit code 143 — 143",
+  });
+  assert.equal(done.record.status, "canceled");
+  assert.equal(done.record.stopReason, "用户叫停", "取消理由优先于退出 detail");
+  // 老记录没有 cancelIntent 字段：默认按主动停止处理（fail-closed 记取消）
+  const legacy = applyResolveExit(
+    { ...stopping.record, status: "stopping", cancelIntent: undefined },
+    { kind: "resolve-exit", id: "persist-cancel", exitCode: 0 },
+  );
+  assert.equal(legacy?.to, "canceled", "缺省 cancelIntent 的老 stopping 记录不许装成成功");
+});
+
+test("纯函数：stopping 无既有取消理由时非零 detail 补进 stopReason，零退出不补", () => {
+  const stopping: TaskRecord = {
+    id: "no-reason",
+    status: "stopping",
+    task: "t",
+    cancelIntent: true,
+  };
+  const nonZero = applyResolveExit(stopping, {
+    kind: "resolve-exit",
+    id: "no-reason",
+    exitCode: 1,
+    detail: "exit code 1 — boom",
+  });
+  assert.equal(nonZero?.patch.stopReason, "exit code 1 — boom", "无叫停理由时补退出死因");
+  const zero = applyResolveExit(stopping, {
+    kind: "resolve-exit",
+    id: "no-reason",
+    exitCode: 0,
+    detail: "零退出不该写死因",
+  });
+  assert.equal(zero?.patch.stopReason, undefined, "exit 0 不写 detail 进 stopReason");
+});
+
+interface ExitFakeChild {
+  handle: ChildHandle;
+  emit: (text: string) => void;
+  exit: (code: number, stderr?: string) => void;
+  signals: NodeJS.Signals[];
+  outputSubscribed: () => boolean;
+}
+
+function exitFakeChild(): ExitFakeChild {
+  const outputs: Array<(chunk: string) => void> = [];
+  const exitCbs: Array<(code: number, stderr: string) => void> = [];
+  let exited: { code: number; stderr: string } | undefined;
+  const signals: NodeJS.Signals[] = [];
+  const finishExit = (code: number, stderr = ""): void => {
+    if (exited) return;
+    exited = { code, stderr };
+    for (const cb of exitCbs) cb(code, stderr);
+  };
+  const handle: ChildHandle = {
+    pid: 5432,
+    onOutput: (cb) => {
+      outputs.push(cb);
+    },
+    onExit: (cb) => {
+      exitCbs.push(cb);
+      if (exited) cb(exited.code, exited.stderr);
+    },
+    kill: (signal) => {
+      signals.push(signal);
+    },
+  };
+  return {
+    handle,
+    emit: (text) => {
+      for (const cb of outputs) cb(text);
+    },
+    exit: finishExit,
+    signals,
+    outputSubscribed: () => outputs.length > 0,
+  };
+}
+
+async function waitExitCond(cond: () => boolean): Promise<void> {
+  for (let i = 0; i < 300 && !cond(); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  assert.ok(cond(), "条件在超时内未满足");
+}
+
+function makeExitTestEngine(registry = new TaskRegistry()) {
+  const children: ExitFakeChild[] = [];
+  const machineReader: MachineReader = {
+    readSpec: (): MachineSpec => ({ totalBytes: 24 * 1024 ** 3, cpus: 8 }),
+    readAvailable: () => 12 * 1024 ** 3,
+  };
+  const engine = new TaskEngine({
+    registry,
+    machineReader,
+    host: fakeChildHost(() => {
+      const child = exitFakeChild();
+      children.push(child);
+      return child.handle;
+    }),
+    hostMode: "one-shot",
+    stallMs: 0,
+    verifyRunner: () => Promise.resolve({ exitCode: 0, output: "" }),
+  });
+  return { engine, registry, children };
+}
+
+test("引擎状态四格①：子进程先自然 exit 0、resolve-exit 前 stop 来晚 ⇒ succeeded 且不补发 SIGTERM", async () => {
+  const registry = new TaskRegistry();
+  let releaseAttachOutput!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseAttachOutput = resolve;
+  });
+  let attachOutputStarted = false;
+  const origSubmit = registry.submit.bind(registry);
+  registry.submit = async (command) => {
+    if (command.kind === "attach-output") {
+      attachOutputStarted = true;
+      await gate;
+    }
+    return origSubmit(command);
+  };
+  const { engine, children } = makeExitTestEngine(registry);
+  const pending = engine.dispatch({ task: "自然退出后晚到的 stop" });
+  await waitExitCond(() => children.length === 1 && children[0]!.outputSubscribed());
+  const taskId = registry.list()[0]!.id;
+  children[0]!.exit(0);
+  await waitExitCond(() => attachOutputStarted);
+
+  await engine.stop(taskId, "用户叫停");
+  assert.deepEqual(children[0]!.signals, [], "子进程已自然 exit 0，stop 来晚不许再发 SIGTERM");
+  releaseAttachOutput();
+  const result = (await pending) as DispatchResult;
+  assert.equal(result.status, "succeeded", "子进程先自然 exit 0 ⇒ stop 来晚仍记成功");
+  await engine.shutdown();
+});
+
+test("引擎状态四格②：主动 stop 后子进程优雅 exit 0 ⇒ canceled", async () => {
+  const { engine, registry, children } = makeExitTestEngine();
+  const pending = engine.dispatch({ task: "主动停止优雅退出" });
+  await waitExitCond(() => children.length === 1 && children[0]!.outputSubscribed());
+  const taskId = registry.list()[0]!.id;
+  await engine.stop(taskId, "用户叫停");
+  assert.ok(children[0]!.signals.includes("SIGTERM"), "主动停止已发 SIGTERM");
+  children[0]!.exit(0);
+  const result = (await pending) as DispatchResult;
+  assert.equal(result.status, "canceled", "主动停止后优雅退出 0 必须记取消");
+  assert.equal(result.errorMessage, "用户叫停", "终态错误摘要保留叫停理由");
+  await engine.shutdown();
+});
+
+test("引擎状态四格③：预算硬门收掉后子进程 exit 0 ⇒ canceled", async () => {
+  const { engine, registry, children } = makeExitTestEngine();
+  const pending = engine.dispatch({
+    task: "预算硬停优雅退出",
+    usageBudget: { maxUsd: 0.001, hardFactor: 2 },
+  });
+  await waitExitCond(() => children.length === 1 && children[0]!.outputSubscribed());
+  const taskId = registry.list()[0]!.id;
+  const usageEvent =
+    JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "半截正文" }],
+        usage: { input: 10, output: 5, cost: 0.01 },
+      },
+    }) + "\n";
+  children[0]!.emit(usageEvent);
+  await waitExitCond(() => children[0]!.signals.includes("SIGTERM"));
+  children[0]!.exit(0);
+  const result = (await pending) as DispatchResult;
+  assert.equal(result.status, "canceled", "预算硬门后优雅退出 0 必须记取消");
+  assert.equal(result.budgetExhausted, true, "结果保留预算耗尽标记");
+  assert.match(result.errorMessage ?? "", /budget exhausted/, "终态理由写明预算耗尽");
+  assert.equal(registry.get(taskId)?.exitCode, 0, "记录真实退出码 0");
+  await engine.shutdown();
+});
+
+test("引擎状态四格④：超时 stop 后子进程优雅 exit 0 ⇒ canceled", async () => {
+  const { engine, children } = makeExitTestEngine();
+  const pending = engine.dispatch({ task: "超时停止优雅退出", timeoutMs: 30 });
+  await waitExitCond(() => children.length === 1 && children[0]!.outputSubscribed());
+  await waitExitCond(() => children[0]!.signals.includes("SIGTERM"));
+  children[0]!.exit(0);
+  const result = (await pending) as DispatchResult;
+  assert.equal(result.status, "canceled", "超时停止后优雅退出 0 必须记取消");
+  assert.match(result.errorMessage ?? "", /timeout after 30ms/, "终态理由写明超时停止");
+  await engine.shutdown();
 });
 
 test("状态机：cancel-queued 只对 queued 生效", async () => {

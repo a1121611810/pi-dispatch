@@ -547,6 +547,57 @@ test("审计：mismatch 精确列出没对上的路径与命令", () => {
   assert.deepEqual(result.mismatch.commands, ["pnpm test"]);
 });
 
+test("审计 #6：异目录同后缀与缺 cwd 后缀都不能冒领路径自述", () => {
+  const cross = audit(
+    [{ kind: "meta", cwd: "/w/app" }, write("/w/other/src/index.ts")],
+    "改了 `src/index.ts`。",
+  );
+  assert.equal(
+    cross.deliverable,
+    "unverified",
+    "会话 cwd=/w/app 时 src/index.ts 不能后缀冒领 /w/other/src/index.ts",
+  );
+  assert.deepEqual(cross.mismatch.paths, ["src/index.ts"]);
+
+  const missingCwd = audit([write("/w/other/src/index.ts")], "改了 `src/index.ts`。");
+  assert.equal(
+    missingCwd.deliverable,
+    "unverified",
+    "缺会话 cwd 时相对自述也不能靠路径后缀冒领绝对收据",
+  );
+  assert.deepEqual(missingCwd.mismatch.paths, ["src/index.ts"]);
+
+  const toolCwdBeforeMeta = audit(
+    [write("src/index.ts", "/w/other"), { kind: "meta", cwd: "/w/app" }],
+    "改了 `src/index.ts`。",
+  );
+  assert.equal(
+    toolCwdBeforeMeta.deliverable,
+    "unverified",
+    "非 meta 工具事件自带的 cwd 不能冒充会话 meta.cwd",
+  );
+});
+
+test("审计 #6：相对自述按会话 cwd 解析并规范化精确命中", () => {
+  const normalized = audit(
+    [{ kind: "meta", cwd: "/w/app" }, write("/w/app/src/index.ts")],
+    "改了 `a/../src/index.ts`。",
+  );
+  assert.equal(
+    normalized.deliverable,
+    "verified",
+    "a/../src/index.ts 应按会话 cwd 归一为 /w/app/src/index.ts 后精确命中",
+  );
+  assert.deepEqual(normalized.mismatch.paths, []);
+  assert.equal(normalizePath("a/../b", "/w/app"), "/w/app/b");
+
+  const relativeReceipt = audit(
+    [{ kind: "meta", cwd: "/w/app" }, write("src/index.ts")],
+    "改了 `src/index.ts`。",
+  );
+  assert.equal(relativeReceipt.deliverable, "verified", "同 cwd 下的相对写盘收据也应解析命中");
+});
+
 test("命中：整串逐字相等走快路（无分隔符）", () => {
   assert.equal(
     claimHit(claim("pnpm test --silent"), [

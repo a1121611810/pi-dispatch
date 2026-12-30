@@ -386,7 +386,8 @@ _包描述是 2026-12-20 对着上游文档核的。上游动得快，用之前�
 `astEdit.maxFiles` ≤ 10000、`astEdit.maxCharsPerFile` ≤ 2000000，且 `acceptance.maxRounds` 范围是 0..3。
 
 - `astEdit`（`enabled`、`maxFiles` 默认 1000、`maxCharsPerFile` 默认 200000）控制孩子侧的 `ast_edit` 工具。
-  默认关：只有 `astEdit.enabled` 为 true 时孩子才装 `ast_edit`。
+  默认关：只有 `astEdit.enabled` 为 true 时孩子才装 `ast_edit`；而 `readOnly: "strict"` 的孩子即使开了
+  `astEdit.enabled` 也拿不到 `ast_edit`。
 - `writeGate`（`enabled`，默认 true）是孩子侧写后语法校验门。默认对孩子开；要关就写 `writeGate.enabled` 为 false。
   开关经 env 传给子代理（不加新的命令行旗标）。
 - `acceptance.maxRounds`（默认 1，范围 0..3）限制父方验收失败后自动返工的最大轮数。`0` 表示只验收、不返工。

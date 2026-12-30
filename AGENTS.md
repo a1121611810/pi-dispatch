@@ -24,7 +24,7 @@ pi 的扩展：派子代理（队列 / 座位池 / 生命周期），收四样�
 一条功能点 = 一条测试 + 一条破坏点（词见 GLOSSARY）。收尾跑这三条：
 
 ```bash
-pnpm exec vp run gate             # fmt:check + lint + 类型检查 + test + privacy
+pnpm exec vp run gate             # fmt:check + lint + 类型检查 + test + privacy + build:check
 pnpm exec vp run gate:breakpoints # 破坏点：改源码 → 指名用例必须红 → 复原
 pnpm check:discipline             # 纪律检查：src 行为变了要有测试与破坏点
 ```

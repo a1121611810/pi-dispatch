@@ -318,6 +318,7 @@ export function childEnvFor(
   steerFile?: string,
   astEdit?: { maxFiles: number; maxCharsPerFile: number },
   writeGate?: boolean,
+  readOnly?: "strict" | "lenient",
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...baseEnv,
@@ -330,12 +331,19 @@ export function childEnvFor(
   delete env.PI_DISPATCH_STEER_FILE;
   delete env.PI_DISPATCH_AST_EDIT;
   delete env.PI_DISPATCH_WRITE_GATE;
+  delete env.PI_DISPATCH_READ_ONLY;
   if (blackboard) {
     env.PI_DISPATCH_BLACKBOARD_DIR = blackboard.path;
     env.PI_DISPATCH_BLACKBOARD_ID = blackboard.boardId;
   }
   if (steerFile) env.PI_DISPATCH_STEER_FILE = steerFile;
-  if (astEdit) env.PI_DISPATCH_AST_EDIT = JSON.stringify(astEdit);
+  if (readOnly === "strict") {
+    env.PI_DISPATCH_READ_ONLY = "strict";
+    // strict = 只读：无论 astEdit.enabled 或继承来的开关如何，强制 ast_edit 关（"0"）。
+    env.PI_DISPATCH_AST_EDIT = "0";
+  } else if (astEdit) {
+    env.PI_DISPATCH_AST_EDIT = JSON.stringify(astEdit);
+  }
   if (writeGate) env.PI_DISPATCH_WRITE_GATE = "1";
   return env;
 }
@@ -485,6 +493,8 @@ export class TaskEngine {
   readonly #ready: Promise<void>;
   /** 在跑的孩子（占用座位） */
   readonly #children = new Map<string, ChildHandle>();
+  /** 已观测到 close 的子进程退出码（区分「stop 前已自然退出」与「主动 stop 后才退出」）。 */
+  readonly #observedExits = new Map<string, number>();
   /** 排队任务的入参（被提拔时拼 argv 用） */
   readonly #inputs = new Map<string, DispatchInput>();
   /** 一次性宿主等终态的 waiter */
@@ -959,6 +969,7 @@ export class TaskEngine {
     this.#thinkingSuffixes.delete(taskId);
     this.#playbookTexts.delete(taskId);
     this.#budgetSteerFailed.delete(taskId);
+    this.#observedExits.delete(taskId);
   }
 
   async #executeRun(taskId: string, input: DispatchInput): Promise<void> {
@@ -1297,6 +1308,7 @@ export class TaskEngine {
         ? { maxFiles: this.#astEdit.maxFiles, maxCharsPerFile: this.#astEdit.maxCharsPerFile }
         : undefined,
       this.#writeGate,
+      input.readOnly,
     );
   }
 
@@ -1403,6 +1415,7 @@ export class TaskEngine {
     input: DispatchInput,
     child: ChildHandle,
   ): Promise<AttemptOutcome> {
+    this.#observedExits.delete(taskId); // 返工再起新一轮：上一轮退出码不算本轮已退出
     const timeoutMs =
       typeof input.timeoutMs === "number" && input.timeoutMs > 0 ? input.timeoutMs : undefined;
     const timer = timeoutMs
@@ -1473,6 +1486,8 @@ export class TaskEngine {
     const exitCode = await new Promise<number>((resolveExit) => {
       child.onExit((code, stderr) => {
         exited = true;
+        // 先记已退出事实再 resolve：随后到达的 stop 才能认出「stop 来晚」而不补发 SIGTERM。
+        this.#observedExits.set(taskId, code);
         stderrTail = stderr;
         resolveExit(code);
       });
@@ -1701,9 +1716,15 @@ export class TaskEngine {
       return;
     }
     if (canceled.record.status !== "running") return;
+    // 取消意图：只有子进程尚未退出时才主动收掉（SIGTERM 后优雅 exit 0 也记取消）。
+    // 若 close 已先到达、resolve-exit 还在对账路上（stop 来晚），记 cancelIntent=false 且不补发信号。
+    const alreadyExited = this.#observedExits.has(taskId);
     // 第二次 stop（用户叫停与超时/停滞定时器撞车）会撞 stopping → stopping（非法转移）。
     // 那时另一条路已经在发 SIGTERM ⇒ 这里的拒绝是良性的，吞掉，不许把宿主带崩。
-    await this.#registry.submit({ kind: "stop", id: taskId, reason }).catch(() => undefined);
+    await this.#registry
+      .submit({ kind: "stop", id: taskId, reason, cancelIntent: !alreadyExited })
+      .catch(() => undefined);
+    if (alreadyExited) return;
     const child = this.#children.get(taskId);
     if (!child) return;
     child.kill("SIGTERM");

@@ -60,6 +60,8 @@ export interface AstEditRuntime {
   readonly cwd: string;
   readonly maxFiles: number;
   readonly maxCharsPerFile: number;
+  /** 可选写入门（每次调用实时判定，如 strict 只读拒写）；缺省允许以保留非 strict 合法写。 */
+  readonly canWrite?: () => boolean;
 }
 
 export interface PlannedFile {
@@ -410,6 +412,13 @@ export function createAstEditSession(runtime: AstEditRuntime): AstEditSession {
   let pending: AstEditProposal | undefined;
   return {
     execute(rawArgs: unknown): Record<string, unknown> {
+      if (runtime.canWrite?.() === false) {
+        return {
+          ok: false,
+          reason: "read-only-strict",
+          message: "strict 只读档位禁止 ast_edit（预览与写盘均拒绝）",
+        };
+      }
       const args =
         rawArgs !== null && typeof rawArgs === "object" && !Array.isArray(rawArgs)
           ? (rawArgs as Record<string, unknown>)
