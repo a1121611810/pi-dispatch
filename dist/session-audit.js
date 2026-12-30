@@ -8,10 +8,14 @@ import * as posix from "node:path/posix";
 // src/core/match.ts
 /**
 * 交付核对：自述的路径和收据里的路径是不是同一个文件。
-* 两边写法常不同（相对 vs 绝对），所以比结尾；但按分隔符对齐，
-* 否则 a.ts 会命中 xa.ts。
+* 给了绝对 cwd 时两边都按 cwd resolve 后精确相等（离线审计恒走此分支）；
+* 未给 cwd 的两参旧调用保留分隔符对齐后缀口径，供在线兼容调用方使用。
 */
-function pathMatches(claim, path) {
+function pathMatches(claim, path, cwd) {
+	if (typeof cwd === "string" && posix$1.isAbsolute(cwd)) {
+		const clean = (value) => value.trim().replaceAll("\\", "/");
+		return posix$1.resolve(cwd, clean(claim)) === posix$1.resolve(cwd, clean(path));
+	}
 	return claim === path || path.endsWith(`/${claim}`) || claim.endsWith(`/${path}`);
 }
 /**
@@ -650,13 +654,17 @@ function looksLikePath(raw) {
 	if (dot <= 0) return false;
 	return EXT.test(last.slice(dot + 1));
 }
-/** 相对路径只归一写法；带 `..` 的才按 cwd 解析成绝对路径。 */
+/** 会话路径基准：绝对 `meta.cwd` 优先，其次绝对 fallback（如 `opts.cwd`），否则 `/`。 */
+function pathBaseCwd(events, fallbackCwd) {
+	for (const event of events) if (event.kind === "meta" && typeof event.cwd === "string" && posix$1.isAbsolute(event.cwd)) return event.cwd;
+	return fallbackCwd !== void 0 && posix$1.isAbsolute(fallbackCwd) ? fallbackCwd : "/";
+}
+/** 给了绝对 cwd 时把相对路径也 resolve 成绝对路径；未给 cwd 时仅清理写法，`..` 才按 `/` 解析。 */
 function normalizePath(raw, cwd) {
-	let p = raw.trim().replaceAll("\\", "/").replaceAll(/\/+$/g, "").replaceAll(/^\.\//g, "");
+	const p = raw.trim().replaceAll("\\", "/").replaceAll(/[/]+$/g, "").replaceAll(/^[.][/]/g, "");
+	if (typeof cwd === "string" && posix$1.isAbsolute(cwd)) return posix$1.resolve(cwd, p);
 	if (!p.includes("..")) return p;
-	const base = typeof cwd === "string" && posix$1.isAbsolute(cwd) ? cwd : "/";
-	p = posix$1.resolve(base, p);
-	return p;
+	return posix$1.resolve("/", p);
 }
 /** 路径引用尾上的行号（`src/a.ts:12`）：实体核对认文件，不认行。 */
 function stripLineSuffix(raw) {
@@ -1161,7 +1169,7 @@ const toClaimSet = (claims) => ({
 *
 * - `events`：按时间顺序的归一化事件；
 * - `report`：agent 最后写给用户的那段话；`null` 时用流里最后一条主链 assistant 文本；
-* - `opts.cwd`：解析 `..` 的基准；相对路径当 `/`；
+* - `opts.cwd`：会话无绝对 `meta.cwd` 时的路径解析基准；相对或缺省按 `/`；路径精确比较不靠后缀；
 * - `opts.claims`：结构化自述（pi 的 child_report）——**收据优先**（规则 1）：
 *   给了就不跑散文抽取，结果 confidence=high；没给才抽散文，confidence=low。
 * - `opts.claimsReport`：`opts.claims` 的来源报告——`opts.judgeVacuous` 开时判词链
@@ -1177,8 +1185,10 @@ function audit(events, report, opts = {}) {
 	const text = (report ?? lastAssistantText(events) ?? "").trim();
 	const claims = opts.claims ?? extractClaims(text);
 	const claimsSource = opts.claims !== void 0 ? "structured" : "prose";
-	const pathClaims = claims.paths.map((p) => normalizePath(p, opts.cwd));
-	const pathHits = pathClaims.filter((claim) => receipts.paths.some((path) => pathMatches(claim, path)));
+	const baseCwd = pathBaseCwd(events, opts.cwd);
+	const pathClaims = claims.paths;
+	const pathClaimMatches = pathClaims.map((claim) => receipts.paths.some((path) => pathMatches(claim, path, baseCwd)));
+	const pathHits = pathClaims.filter((_, index) => pathClaimMatches[index] === true);
 	const { commandHits, toolHits, toolClaims } = hitCommandClaims(claims.commands, receipts);
 	const hitClaims = [...commandHits, ...toolHits];
 	const total = claims.paths.length + claims.commands.length;
@@ -1232,10 +1242,9 @@ function audit(events, report, opts = {}) {
 			return last !== void 0 && typeof last.exitCode === "number" && last.exitCode !== 0;
 		})) notes.push("self-reported failure");
 	}
-	const matchedPaths = new Set(pathHits);
 	const matchedCommands = new Set(hitClaims.map((c) => c.command));
 	const claimMatches = {
-		paths: pathClaims.map((claim) => receipts.paths.some((path) => pathMatches(claim, path))),
+		paths: pathClaimMatches,
 		commands: claims.commands.map((claim) => hitClaims.includes(claim))
 	};
 	const result = {
@@ -1243,7 +1252,7 @@ function audit(events, report, opts = {}) {
 		claims: toClaimSet(claims),
 		receipts,
 		mismatch: {
-			paths: claims.paths.filter((p) => !matchedPaths.has(normalizePath(p, opts.cwd))),
+			paths: claims.paths.filter((_, index) => !pathClaimMatches[index]),
 			commands: claims.commands.map((c) => c.command).filter((c) => !matchedCommands.has(c))
 		},
 		truncated: pathsTruncated || commandsTruncated || toolCallsTruncated,
@@ -1571,8 +1580,12 @@ const textOf$2 = (content) => {
 /** 一条 tool_result 对应的退出码。`undefined` = 不是收据。 */
 function exitCodeOf$2(output, isError, background) {
 	const marker = /^Exit code (\d+)/.exec(output.trim());
+	if (isError) {
+		if (marker === null) return void 0;
+		const code = Number(marker[1]);
+		return code === 0 ? void 0 : code;
+	}
 	if (marker !== null) return Number(marker[1]);
-	if (isError) return void 0;
 	if (background) return void 0;
 	if (BACKGROUND_MARKERS.some((m) => output.includes(m))) return void 0;
 	return 0;

@@ -2200,8 +2200,10 @@
           </tr>
           <tr>
             <td><b>在跑 → 成了</b></td>
-            <td>子代理退出，退出码是 0</td>
-            <td>记结束时刻</td>
+            <td>
+              子代理未主动叫停而退出，退出码是 0（含 stop 到达前已观测到 exit 0 的「stop 来晚」）
+            </td>
+            <td>记结束时刻；子进程先 exit 0 则不再补发 SIGTERM</td>
           </tr>
           <tr>
             <td><b>在跑 → 败了</b></td>
@@ -2210,13 +2212,22 @@
           </tr>
           <tr>
             <td><b>在跑 → 要停</b></td>
-            <td>有人叫停</td>
-            <td>记原因</td>
+            <td>
+              有人叫停（用户 stop / 超时 / 停滞护栏 / 预算硬门）；子进程已 exit 0 时记
+              cancelIntent=false（无取消意图）
+            </td>
+            <td>记原因与取消意图</td>
           </tr>
           <tr>
             <td><b>要停 → 取消了</b></td>
-            <td>子代理收完了；或孩子压根还没起就被叫停（建盘 / 等启动名额期间）</td>
-            <td>叫停过的一律算取消；没起过的清掉开始时刻</td>
+            <td>
+              主动叫停后子代理收完了（含 SIGTERM 后优雅 exit 0、预算硬门后 exit 0、超时 stop 后 exit
+              0）；或孩子压根还没起就被叫停（建盘 / 等启动名额期间）。例外：仅当 stop 前子进程已
+              exit 0（cancelIntent=false）时，退出 0 落「成了」
+            </td>
+            <td>
+              取消意图为真（或缺省）的一律算取消，取消理由优先于退出 detail；没起过的清掉开始时刻
+            </td>
           </tr>
           <tr>
             <td><b>→ 失联</b></td>
@@ -2449,8 +2460,11 @@
           <tr>
             <td><code>-e &lt;本扩展&gt;</code></td>
             <td>
-              把本扩展自己装进孩子，<b>回执工具（<code>child_report</code>）才在</b>——tool
-              通道首选、prompt 通道兜底。命令行显式给的扩展<b>不受减量旗标影响</b>
+              把本扩展自己装进孩子，<b>回执工具（<code>child_report</code>）与子进展工具（<code>child_progress</code>）才在</b>——tool
+              通道首选、prompt 通道兜底；进展由父方按 <code>toolCallId</code> 配对成功 start/end
+              后过节流闸发出（不进收据与判词）。退出收尾先由 parser.finish()
+              冲刷无尾换行的尾行进展再关闸；进入 stopping
+              宽限期与终态后不再发进展卡。命令行显式给的扩展<b>不受减量旗标影响</b>
             </td>
           </tr>
           <tr>
@@ -2954,9 +2968,10 @@
       <div class="card warn">
         <h3>两条轴：status 说进程怎么了，deliverable 说交付有没有实测支撑</h3>
         <p>
-          <code>status</code> 只有退出码一个来源（<code>succeeded</code> = 退出
-          0），它<b>不是</b>质量结论： 孩子什么都不干、打空输出、退出 0，账上照样是
-          <code>succeeded</code>。交付判据是另一列， 定终态时由 registry 用
+          <code>status</code> 由退出码与取消意图共同决定（未主动叫停的自然退出 0 =
+          <code>succeeded</code>；主动 stop / 超时 / 预算硬门后的优雅 exit 0 =
+          <code>canceled</code>；stop 前已 exit 0 的来晚 stop 不改成功），它<b>不是</b>质量结论： 孩子什么都不干、打空输出、自然退出
+          0，账上照样是 <code>succeeded</code>。交付判据是另一列， 定终态时由 registry 用
           <code>deliverableOf</code> 算一次，<b>永不改 status</b>。
         </p>
         <ul>

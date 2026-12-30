@@ -144,6 +144,7 @@ test("测试环境：继承来的测试上下文与派发注入全套擦掉、lo
     PI_DISPATCH_STEER_FILE: "/tmp/steer.jsonl",
     PI_DISPATCH_AST_EDIT: '{"maxFiles":10}',
     PI_DISPATCH_WRITE_GATE: "1",
+    PI_DISPATCH_READ_ONLY: "strict",
   });
   assert.deepEqual(env, {
     PATH: "/usr/bin",
@@ -157,6 +158,7 @@ test("测试环境：继承来的测试上下文与派发注入全套擦掉、lo
     "PI_DISPATCH_BLACKBOARD_DIR",
     "PI_DISPATCH_BLACKBOARD_ID",
     "PI_DISPATCH_DEPTH",
+    "PI_DISPATCH_READ_ONLY",
     "PI_DISPATCH_STEER_FILE",
     "PI_DISPATCH_TASK_ID",
     "PI_DISPATCH_WRITE_GATE",
@@ -656,4 +658,145 @@ test("破坏点跑器：to 里含 $ 替换模式也按字面量写盘（不触�
     why: "to 里的 $ 模式若被当 String.replace 展开符 ⇒ 写坏源码或改掉语义",
   });
   assert.equal(result.outcome, "killed", `${result.outcome} — ${result.note}`);
+});
+
+// ── T0 #14 定向变异边界补测（按候选 scripts/breakpoints.ts 实际纯函数补写） ──
+
+test("T0 #14 补测：failureBlock 在第 0 行 not ok 与 message: 字段同样精确提取", () => {
+  const tap0 = "not ok 1 - 第零行标题\n  error: '零行错误消息'\n  ...\n";
+  assert.equal(failureBlock(tap0, "第零行标题"), "  error: '零行错误消息'");
+  const tapMsg = "TAP version 13\nnot ok 1 - 消息标题\n  message: 'message 字段内容'\n  ...\n";
+  assert.equal(failureBlock(tapMsg, "消息标题"), "  message: 'message 字段内容'");
+});
+
+test("T0 #14 补测：failureBlock 对 error: |- 块标量逐字节截取，续行关键词有效且不含 code/stack", () => {
+  const lines = [
+    "TAP version 13",
+    "not ok 1 - T块标量",
+    "  ---",
+    "  error: |-",
+    "    首行关键字 alpha",
+    "",
+    "    末行beta关键词",
+    "  code: 'ERR_TEST_FAILURE'",
+    "  name: 'TypeError'",
+    "  stack: |-",
+    "    at fn (/Users/x/pi-dispatch/src/a.ts:1:1)",
+    "  ...",
+    "1..1",
+  ];
+  const tap = lines.join("\n") + "\n";
+  const expectedBlock = ["  error: |-", "    首行关键字 alpha", "", "    末行beta关键词"].join(
+    "\n",
+  );
+  assert.equal(failureBlock(tap, "T块标量"), expectedBlock);
+
+  const before = "ok 1 - T块标量\n";
+  assert.equal(
+    classifyBreakpointOutcome({
+      before,
+      after: tap,
+      bp: baseBp({ red: "T块标量", redKeyword: "末行beta关键词" }),
+    }).outcome,
+    "killed",
+  );
+  assert.equal(
+    classifyBreakpointOutcome({
+      before,
+      after: tap,
+      bp: baseBp({ red: "T块标量", redKeyword: "/Users/x/pi-dispatch/src/a.ts" }),
+    }).outcome,
+    "wrong-red",
+  );
+});
+
+test("T0 #14 补测：failureBlock 块标量后紧跟同缩进键准确停住且空行不中断更深缩进", () => {
+  const lines = [
+    "not ok 1 - T边界",
+    "  error: |",
+    "    唯一一行内容",
+    "",
+    "  code: 'ERR_TEST_FAILURE'",
+    "  extra: 1",
+    "  ...",
+  ];
+  assert.equal(failureBlock(lines.join("\n"), "T边界"), "  error: |\n    唯一一行内容\n");
+  // 反缩进（1 空格 < error 的 2 空格）必须立即终止块标量
+  const dedent = "not ok 1 - T边界\n  error: |\n    内容\n code: x\n  ...\n";
+  assert.equal(failureBlock(dedent, "T边界"), "  error: |\n    内容");
+  // error: 无值且无空格后缀时不应抛错，普通文本行原样进失败段
+  assert.equal(failureBlock("not ok 1 - E\n  error:\n  ...\n", "E"), "  error:");
+});
+
+test("T0 #14 补测：isAssertionFailure 忽略 stack 块内伪装 code 且识别 stack 后 code/name", () => {
+  const title = "元测试：stack 伪装 code 行";
+  const before = `ok 1 - ${title}\n`;
+  const stackFake = [
+    "TAP version 13",
+    `not ok 1 - ${title}`,
+    "  ---",
+    '  error: "Cannot read properties of null"',
+    "  code: 'ERR_TEST_FAILURE'",
+    "  name: 'TypeError'",
+    "  stack: |-",
+    "    at fn (/Users/x/pi-dispatch/src/a.ts:1:1)",
+    "",
+    "    code: 'ERR_ASSERTION'",
+    "  ...",
+    "",
+  ].join("\n");
+  assert.equal(
+    classifyBreakpointOutcome({ before, after: stackFake, bp: baseBp({ red: title }) }).outcome,
+    "wrong-red",
+  );
+
+  const afterStackCode = [
+    "TAP version 13",
+    `not ok 1 - ${title}`,
+    "  ---",
+    "  error: '断言失败'",
+    "  stack: |-",
+    "    at fn (/Users/x/pi-dispatch/src/a.ts:1:1)",
+    "  code: 'ERR_ASSERTION'",
+    "  ...",
+    "",
+  ].join("\n");
+  assert.equal(
+    classifyBreakpointOutcome({ before, after: afterStackCode, bp: baseBp({ red: title }) })
+      .outcome,
+    "killed",
+  );
+
+  const nameOnly = tapFailure(title, { error: "'断言消息'", code: "ERR_ASSERTION" }).replace(
+    "  code: 'ERR_ASSERTION'",
+    "  name: 'AssertionError'",
+  );
+  assert.equal(
+    classifyBreakpointOutcome({ before, after: nameOnly, bp: baseBp({ red: title }) }).outcome,
+    "killed",
+  );
+  const codeOnlyOtherName = tapFailure(title, {
+    error: "'断言消息'",
+    code: "ERR_ASSERTION",
+    name: "CustomAssert",
+  });
+  assert.equal(
+    classifyBreakpointOutcome({ before, after: codeOnlyOtherName, bp: baseBp({ red: title }) })
+      .outcome,
+    "killed",
+  );
+});
+
+test("T0 #14 补测：failureBlock 块标量延续到目标块末尾（无 ... 尾标）不越界且空标题不误判", () => {
+  const tap = "not ok 1 - 尾块\n  error: |-\n    末尾内容";
+  assert.equal(failureBlock(tap, "尾块"), "  error: |-\n    末尾内容");
+  const tap2 = "not ok 1 - 尾块\n  error: |- \n    内容二\n\n";
+  assert.equal(failureBlock(tap2, "尾块"), "  error: |- \n    内容二\n\n");
+  // 目标块终止符必须精确等于 trimEnd 后的 '  ...'（带后缀的深缩进行属于块标量内容）
+  assert.equal(
+    failureBlock("not ok 1 - A\n  error: |\n    行1\n    ...more\n    行2\n  ...\n", "A"),
+    "  error: |\n    行1\n    ...more\n    行2",
+  );
+  assert.equal(isRed("not ok 1 - abc\nnot ok 2 - ab", "ab"), true);
+  assert.equal(isGreen("ok 1 - abc\nnot ok 2 - ab\n", "ab"), false);
 });

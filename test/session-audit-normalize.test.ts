@@ -193,6 +193,37 @@ test("claude：`is_error` 且无标记 ⇒ 不是收据（命令根本没跑）"
   assert.equal(bashOf(normalizeClaude(lines).events).length, 0);
 });
 
+test("claude #7：is_error:true 否决 Exit code 0 洗白但保留非零失败码", () => {
+  const runBash = (content: string, isError?: boolean): ToolEvent[] => {
+    const lines = [
+      claudeLine("assistant", [
+        { type: "tool_use", id: "t1", name: "Bash", input: { command: "pnpm test" } },
+      ]),
+      claudeLine("user", [
+        {
+          type: "tool_result",
+          tool_use_id: "t1",
+          content,
+          ...(isError === undefined ? {} : { is_error: isError }),
+        },
+      ]),
+    ];
+    return bashOf(normalizeClaude(lines).events);
+  };
+
+  assert.deepEqual(
+    runBash("Exit code 0\n先打印成功标记，随后命令失败", true),
+    [],
+    "is_error:true 是失败实证，不能被正文 Exit code 0 洗成可信 0 码收据",
+  );
+  const failed = runBash("Exit code 7\nboom", true);
+  assert.equal(failed.length, 1, "is_error:true 配非零真实退出码仍保留失败收据");
+  assert.equal(failed[0]!.exitCode, 7);
+  const ok = runBash("Exit code 0\nok", false);
+  assert.equal(ok.length, 1, "对照组 is_error:false + Exit code 0 仍产成功收据");
+  assert.equal(ok[0]!.exitCode, 0);
+});
+
 test("claude：后台命令不是收据（退出码还没出来）", () => {
   const lines = [
     claudeLine("assistant", [
@@ -321,8 +352,12 @@ test("跨流：同一份任务在 codex 与 claude 两条流上判词相同", ()
   ];
   const a = normalizeCodex(codexLines);
   const b = normalizeClaude(claudeLines);
-  assert.equal(audit(a.events, a.report).deliverable, audit(b.events, b.report).deliverable);
-  assert.equal(audit(a.events, a.report).deliverable, "verified");
+  const cwd = { cwd: "/repo" };
+  assert.equal(
+    audit(a.events, a.report, cwd).deliverable,
+    audit(b.events, b.report, cwd).deliverable,
+  );
+  assert.equal(audit(a.events, a.report, cwd).deliverable, "verified");
 });
 
 test("claude：转向在报告之后 ⇒ unverified + notes", () => {
@@ -1246,7 +1281,9 @@ test("跨流（三家）：同一个任务三种形状判词相同", () => {
       message: { role: "assistant", content: [{ type: "text", text }] },
     }),
   ]);
-  const verdicts = [codex, claude, pi].map((r) => audit(r.events, r.report).deliverable);
+  const verdicts = [codex, claude, pi].map(
+    (r) => audit(r.events, r.report, { cwd: "/repo" }).deliverable,
+  );
   assert.deepEqual(verdicts, ["verified", "verified", "verified"]);
 });
 
@@ -2229,8 +2266,8 @@ test("跨流：同一份任务在 kimi 与 claude 两条流上判词相同", () 
     }),
     JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text }] } }),
   ]);
-  assert.equal(audit(kimi.events, kimi.report).deliverable, "verified");
-  assert.equal(audit(claude.events, claude.report).deliverable, "verified");
+  assert.equal(audit(kimi.events, kimi.report, { cwd: "/repo" }).deliverable, "verified");
+  assert.equal(audit(claude.events, claude.report, { cwd: "/repo" }).deliverable, "verified");
   void edit;
 });
 
@@ -3492,7 +3529,12 @@ test("minimax 真夹具（flat 布局）：10 命令收据条数与退出码分�
   assert.equal(writeOf(result.events).length, 8);
   // 三态口径后判词从 unverified 变 partial：路径那条（`eval/field-judging.ts`）兑现了，
   // 命令那条没有（报告里命令名拼错 + `pnpm test` 没有收据）⇒ 部分兑现。
-  assert.equal(audit(result.events, result.report).deliverable, "partial");
+  assert.equal(
+    audit(result.events, result.report, {
+      cwd: "/home/dev/develop/CD/candao-rocket-raccoon-web/packages/normalize-service",
+    }).deliverable,
+    "partial",
+  );
 });
 
 test("minimax 真夹具（PTC 布局）：24 个 run_code 展开出 29 条命令收据、2 条不可核对", () => {
@@ -3508,7 +3550,12 @@ test("minimax 真夹具（PTC 布局）：24 个 run_code 展开出 29 条命令
   assert.equal(result.uncheckedPtc, 2);
   assert.equal(writeOf(result.events).length, 8);
   // 收据补齐后判词从 partial 变 verified：之前「`git status` 跑通了」没有收据可兑现。
-  assert.equal(audit(result.events, result.report).deliverable, "verified");
+  assert.equal(
+    audit(result.events, result.report, {
+      cwd: "/home/dev/develop/CD/workspace-6.0",
+    }).deliverable,
+    "verified",
+  );
 });
 
 test("minimax：缺 message_id / turn_id 的行不认（别家日志不装成 minimax）", () => {

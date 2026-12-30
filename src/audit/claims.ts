@@ -2,7 +2,7 @@
 // 剩下的（比喻、代词、非英文动词）进盲区。
 import { posix } from "node:path";
 
-import type { CommandClaim, ExtractedClaims } from "./types.ts";
+import type { CommandClaim, ExtractedClaims, SessionEvent } from "./types.ts";
 
 /** 命令首 token 的闭集。不在里面的不当命令自述（`ls` / `cat` 这类也不认）。 */
 export const RUNNERS = new Set([
@@ -205,13 +205,26 @@ function looksLikePath(raw: string): boolean {
   return EXT.test(last.slice(dot + 1));
 }
 
-/** 相对路径只归一写法；带 `..` 的才按 cwd 解析成绝对路径。 */
+/** 会话路径基准：绝对 `meta.cwd` 优先，其次绝对 fallback（如 `opts.cwd`），否则 `/`。 */
+export function pathBaseCwd(events: readonly SessionEvent[], fallbackCwd?: string): string {
+  for (const event of events) {
+    if (event.kind === "meta" && typeof event.cwd === "string" && posix.isAbsolute(event.cwd)) {
+      return event.cwd;
+    }
+  }
+  return fallbackCwd !== undefined && posix.isAbsolute(fallbackCwd) ? fallbackCwd : "/";
+}
+
+/** 给了绝对 cwd 时把相对路径也 resolve 成绝对路径；未给 cwd 时仅清理写法，`..` 才按 `/` 解析。 */
 export function normalizePath(raw: string, cwd?: string): string {
-  let p = raw.trim().replaceAll("\\", "/").replaceAll(/\/+$/g, "").replaceAll(/^\.\//g, "");
+  const p = raw
+    .trim()
+    .replaceAll("\\", "/")
+    .replaceAll(/[/]+$/g, "")
+    .replaceAll(/^[.][/]/g, "");
+  if (typeof cwd === "string" && posix.isAbsolute(cwd)) return posix.resolve(cwd, p);
   if (!p.includes("..")) return p;
-  const base = typeof cwd === "string" && posix.isAbsolute(cwd) ? cwd : "/";
-  p = posix.resolve(base, p);
-  return p;
+  return posix.resolve("/", p);
 }
 
 /** 路径引用尾上的行号（`src/a.ts:12`）：实体核对认文件，不认行。 */

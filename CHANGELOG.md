@@ -4,6 +4,14 @@ Release notes for pi-dispatch. For records of versions before 0.7.0, see [CHANGE
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [0.17.0] - 2026-12-30
+
+#### Fixed
+
+- `readOnly: "strict"` in `dispatch_task` now stops writes that used to get through. The strict `--tools` list no longer contains `ast_edit` (it still has `child_progress`), the child environment turns `ast_edit` off even when `astEdit.enabled` is true, and a strict child neither registers `ast_edit` nor lets it preview or write files. A `tool_call` guard in the child also blocks `edit`, `write`, and `bash` in strict mode, including nested calls from script tools; non-strict children drop an inherited strict setting and are otherwise unchanged.
+- Stopping a running child now records `canceled` when it exits cleanly in response to the stop, instead of `succeeded`. This applies to manual stop, budget-limit stop, and timeout stop. If the child had already exited with code 0 before the stop arrived, the task stays `succeeded` with no leftover stop reason and is not sent another terminate signal. Cancel intent is saved with the task record, so a stop still counts as `canceled` after recovery. Records left in a stopping state whose original host is gone and that have no exit evidence are marked `lost` on restart, never `succeeded`.
+- Session audits no longer let two misleading inputs pass as success. On Claude `Bash` results marked `is_error`, an `Exit code 0` or `Exit code 00` prefix no longer produces a trusted exit-code 0 receipt, while a non-zero exit code is still kept and failed edit or write calls still produce no file-change receipt. Relative file claims in a report are now resolved against the session's absolute `cwd` (`--cwd` is only a fallback) and must match a receipt path exactly after normalization, rather than matching any receipt with the same suffix; missing or non-absolute session `cwd` no longer allows suffix matches either.
+
 ## [0.16.0] - 2026-12-29
 
 #### Added

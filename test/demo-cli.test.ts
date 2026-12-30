@@ -278,6 +278,7 @@ test("pi-dispatch audit：参数原样透传给 session-audit", () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-dispatch-audit-"));
   const path = join(dir, "s.jsonl");
   const lines = [
+    JSON.stringify({ type: "session_meta", payload: { cwd: "/repo" } }),
     JSON.stringify({
       type: "item.completed",
       item: { type: "file_change", changes: [{ path: "/repo/src/a.ts" }] },

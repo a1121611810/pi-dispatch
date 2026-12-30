@@ -90,11 +90,10 @@ verified    ⟸ hits===total ∧ total>0
 
 ## 5. 路径匹配
 
-- 复用 `pathMatches`（后缀 + 分隔符对齐）。
-- **只对含 `..` 的路径**做 `path.posix.resolve(base, p)`；不含 `..` 的相对路径保持相对。
-- `base = path.posix.isAbsolute(cwd ?? "") ? cwd : "/"`。相对 cwd 一律当 `/`，并记 `notes:["relative cwd ignored"]`。
-- **禁止** `process.cwd()` / `resolve("")` / `resolve(undefined, …)`。
-- `..` 越过根就停在根；归一化只做去尾斜杠、去 `./`、反斜杠转 `/`。
+- 离线审计路径自述恒传绝对基准给 `pathMatches(claim, path, base)`：两边都 `path.posix.resolve(base, p)` 后**精确相等**，禁止后缀冒领（两参旧调用仅供在线兼容路径）。
+- `base` 优先取会话绝对 `meta.cwd`（避免把自动发现分桶用的 `--cwd` 误当会话 cwd），否则取绝对 `opts.cwd`；相对、空串或缺失 cwd 一律按 `/` 处理，不读 `process.cwd()`。
+- 给了绝对 cwd（含工具事件的 `event.cwd`）时，`normalizePath` 对普通相对路径也 `posix.resolve(cwd, p)`；未给 cwd 时保留相对写法清理，`..` 仍按 `/` resolve。
+- `..` 越过根就停在根；比对前反斜杠转 `/` 并清理尾斜杠与 `./`，不靠字符串后缀猜测文件身份。
 
 ## 6. 命令分段与信任传播
 
@@ -167,9 +166,9 @@ visit(node, trusted):
 - 写类白名单：`Write` / `Edit` / `NotebookEdit`；`Read` / `Grep` / `Glob` / `LS` 不算。
 - **`tool_result` 永不变成 user 消息**；`isSidechain:true` 不算主链。
 - 退出码四分法（只对 `Bash`）：
-  1. `^Exit code (\d+)` ⇒ `N`
-  2. `is_error===true` 且无标记 ⇒ **整条丢弃**
-  3. `is_error===false` ∧ 配对 ∧ `run_in_background !== true` ∧ 结果文本**不以**这三个短语之一开头/包含 ⇒ `0`：`Command running in background` / `did not complete within` / `moved to the background`（不用宽正则，否则正文里出现 `background`/`timed out` 的正常成功输出会被误判）
+  1. `is_error===true` **优先于正文标记**：仅当 `^Exit code (\d+)` 的 `N !== 0` 时保留该非零失败码；`Exit code 0` 或无标记均**整条丢弃**，绝不产可信 exit 0 收据
+  2. `is_error!==true` ∧ 匹配 `^Exit code (\d+)` ⇒ `N`
+  3. `is_error!==true` ∧ 配对 ∧ `run_in_background !== true` ∧ 结果文本不包含这三个短语 ⇒ `0`：`Command running in background` / `did not complete within` / `moved to the background`（不用宽正则，否则正文里出现 `background`/`timed out` 的正常成功输出会被误判）
   4. 其余 ⇒ `undefined`
 - 不在非 Bash 的 result 里找 `Exit code`。
 - 判词只用 `exitCode===0` 判成功，不维护 `failedCommands`。

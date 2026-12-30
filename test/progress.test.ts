@@ -88,14 +88,14 @@ test("进展契约：常量与 CHILD_PROGRESS_SCHEMA 长度/必填一致", () =>
 
 // ── strict 白名单 ───────────────────────────────────────────────────────────
 
-test("进展白名单：strict 档 --tools 含 child_progress 且不含写工具；非 strict 不带 --tools", () => {
+test("进展白名单：strict 档 --tools 含 child_progress 且不含写工具（含 ast_edit）；非 strict 不带 --tools", () => {
   const strictArgv = buildPiArgv({ task: "t", readOnly: "strict" });
   const idx = strictArgv.indexOf("--tools");
   assert.notEqual(idx, -1, "strict 档必须发 --tools");
   const tools = (strictArgv[idx + 1] ?? "").split(",");
   assert.ok(tools.includes(CHILD_PROGRESS_TOOL_NAME), "--tools 里要有 child_progress");
   assert.ok(tools.includes("child_report"), "原回执工具不能丢");
-  assert.ok(tools.includes("ast_edit"), "ast_edit 白名单项不能丢");
+  assert.ok(!tools.includes("ast_edit"), "strict 白名单不得含可写工具 ast_edit");
   for (const writeTool of ["edit", "write", "bash"]) {
     assert.ok(!tools.includes(writeTool), `strict 白名单不该含 ${writeTool}`);
   }

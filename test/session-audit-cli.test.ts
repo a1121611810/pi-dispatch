@@ -50,6 +50,7 @@ const claude = (type: string, blocks: unknown[]): string =>
 
 test("CLI：verified ⇒ 退出 0", () => {
   const lines = [
+    JSON.stringify({ type: "system", cwd: "/repo" }),
     claude("assistant", [
       { type: "tool_use", id: "t1", name: "Edit", input: { file_path: "/repo/src/a.ts" } },
     ]),
@@ -691,6 +692,7 @@ test("CLI：终端卡是加出来的——--card 画卡且退出码不变，--pl
 
 test("CLI：verified 的卡保持退出 0；--card --color 带 ANSI；互斥旗标退 2", () => {
   const lines = [
+    JSON.stringify({ type: "system", cwd: "/repo" }),
     claude("assistant", [
       { type: "tool_use", id: "t1", name: "Edit", input: { file_path: "/repo/src/a.ts" } },
     ]),
@@ -897,6 +899,7 @@ test("CLI：判词卡把日志里的换行与控制字节转成可见转义", ()
 
 test("CLI：失败的 Claude 编辑不算写盘收据，用户自述改过也判 unverified", () => {
   const lines = [
+    JSON.stringify({ type: "system", cwd: "/repo" }),
     claude("assistant", [
       { type: "tool_use", id: "t1", name: "Edit", input: { file_path: "/repo/src/a.ts" } },
     ]),
@@ -1026,6 +1029,7 @@ test("CLI 无文件：判词输出与 --json 都带来源路径", () => {
   const home = mkdtempSync(join(tmpdir(), "session-audit-home-"));
   const path = join(home, ".codex", "sessions", "2026", "s.jsonl");
   const lines = [
+    JSON.stringify({ type: "session_meta", payload: { cwd: "/repo" } }),
     JSON.stringify({
       type: "item.completed",
       item: { type: "file_change", changes: [{ path: "/repo/src/a.ts" }] },

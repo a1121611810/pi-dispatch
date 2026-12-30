@@ -3,22 +3,25 @@
 // 规矩写在文档里没人看，规矩写成检查才会拦人——这里守的就是那个检查自己。
 //
 // 等价变异（变异器杀不掉，也不该杀）：
-//   无——本文件断言的是纯函数输出与门禁退出码，没有可等价变异的分支。
+//   由 scripts/t0-mutation-gate.ts 的逐位点等价清单与域证明逐条登记（不写散文豁免）。
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { UNCOVERABLE } from "../scripts/breakpoints.ts";
 import {
   checkDiscipline,
   countBreakpointEntries,
   countTestCases,
+  isValidUncoverable,
+  oxfmtNormalizer,
   parseUncoverable,
   stripCodeComments,
+  testTitlesOf,
   uncoveredGuardProblems,
   type ChangeSet,
   type FileChange,
@@ -657,4 +660,233 @@ test("纪律检查：门禁入口对漂移的 UNCOVERABLE guard 判红（exit 1�
     encoding: "utf8",
   });
   assert.equal(good.status, 0, good.stdout + good.stderr);
+});
+
+// ── T0 #31 定向变异边界补测（按候选 discipline.ts 实际分支补写） ──
+
+test("T0 #31 补测：stripCodeComments 块注释、转义、三类引号串与 EOF 边界精确输出", () => {
+  assert.equal(stripCodeComments("const a = 1;"), "const a = 1;");
+
+  const b1 = stripCodeComments("/* 块内 // 斜杠 / * 星 */\nlet x = 1;");
+  assert.ok(b1.includes("\n"), "块注释内换行必须保留为换行");
+  assert.equal(b1.trim(), "let x = 1;");
+  assert.ok(!b1.includes("块内"));
+  const b2 = stripCodeComments("/* 第一行\n第二行 */a");
+  assert.equal(b2.split("\n").length, 2);
+  assert.equal(b2.trim(), "a");
+  assert.equal(b2.endsWith("a"), true);
+
+  const d1 = String.raw`const s = "a\"//保留"; const y = 2;`;
+  assert.equal(stripCodeComments(d1), d1);
+  const dEnd = 'const t = "abc\\';
+  assert.equal(stripCodeComments(dEnd), dEnd, "串尾反斜杠紧邻 EOF 时不得越界读出 undefined");
+
+  const mixed =
+    "const a = 'it\\'s //ok'; const b = \"he said 'hi'\"; const c = `tick \"q\" and 's'`";
+  assert.equal(stripCodeComments(mixed + " // 尾注释").trimEnd(), mixed);
+  const lineOnly = "// 只有行注释";
+  assert.equal(stripCodeComments(lineOnly), " ".repeat(lineOnly.length), "行注释到 EOF 全变空白");
+  assert.equal(stripCodeComments("/* x\ny */z"), "    \n    z");
+  assert.equal(stripCodeComments("a/*x*/b//y\nc"), "a     b   \nc");
+});
+
+test("T0 #31 补测：CASES/UNCOVERABLE 扫描不受字符串内方括号、花括号与转义干扰", () => {
+  const bpText = [
+    "const CASES: B[] = [",
+    "  { feature: '一', from: 'x\"]y', to: \"q['[z\" },",
+    "  { feature: `二?`, to: `模板 ] 内 [ 文本` },",
+    "];",
+    'const OUTSIDE = "feature: \\"外\\"";',
+    "",
+  ].join("\n");
+  assert.equal(countBreakpointEntries(bpText), 2);
+
+  const uncText = [
+    "export const UNCOVERABLE = [",
+    "  {",
+    '    feature: "嵌套与引号",',
+    '    reason: "含 { 左 } 右 \\"双引\\" \'单引\' \\\\ 斜杠",',
+    '    guard: "test/x.test.ts 的「标题甲」",',
+    '    meta: { inner: "}", deep: { v: 1 } },',
+    '    files: ["src/a\\u0041.ts", "src/b\\x42.ts"],',
+    "  },",
+    "];",
+  ].join("\n");
+  const parsed = parseUncoverable(uncText);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0]!.reason, "含 { 左 } 右 \"双引\" '单引' \\ 斜杠");
+  assert.deepEqual(parsed[0]!.files, ["src/aA.ts", "src/bB.ts"]);
+  assert.equal(parsed[0]!.guard, "test/x.test.ts 的「标题甲」");
+});
+
+test("T0 #31 补测：testTitlesOf 解码 \\n \\r \\t \\u \\x 与引号反斜杠转义", () => {
+  const src = [
+    'test("甲\\n乙\\r丙\\t丁", () => {});',
+    'test("Unicode\\u4e2d\\x21", () => {});',
+    'it("引号\\"反斜\\\\杠", () => {});',
+    "test('单引\\'题', () => {});",
+  ].join("\n");
+  const titles = testTitlesOf(src);
+  assert.deepEqual([...titles], ["甲\n乙\r丙\t丁", "Unicode中!", '引号"反斜\\杠', "单引'题"]);
+});
+
+test("T0 #31 补测：isValidUncoverable 逐条件非空边界", () => {
+  const ok = { feature: "f", reason: "理由", guard: "guard文本", files: ["src/a.ts"] };
+  assert.equal(isValidUncoverable(ok), true);
+  assert.equal(isValidUncoverable({ ...ok, files: [] }), false);
+  assert.equal(isValidUncoverable({ ...ok, reason: "   " }), false);
+  assert.equal(isValidUncoverable({ ...ok, guard: "  \n " }), false);
+});
+
+test("T0 #31 补测：uncoveredGuardProblems 带真实 feature 标签、空 feature 兜底与多 guard 对", () => {
+  const problems = uncoveredGuardProblems(
+    [
+      { feature: "具体功能甲", reason: "", guard: "散文guard", files: [] },
+      { feature: "", reason: "", guard: "散文guard", files: [] },
+      {
+        feature: "双guard",
+        reason: "r",
+        guard: "test/a.test.ts 的「好一」与 test/b.test.ts 的「坏二」",
+        files: ["src/a.ts"],
+      },
+    ],
+    (path) => (path === "test/a.test.ts" ? 'test("好一", () => {});' : undefined),
+  );
+  assert.ok(problems.some((p) => p.includes("UNCOVERABLE「具体功能甲」")));
+  assert.ok(problems.some((p) => p.includes("UNCOVERABLE「<无 feature>」")));
+  assert.ok(problems.some((p) => p.includes("test/b.test.ts") && p.includes("不存在")));
+  assert.ok(!problems.some((p) => p.includes("「好一」") && p.includes("不存在")));
+});
+
+test("T0 #31 补测：规范化失败回落口径（单侧失败告警、sameLines 只忽略空行与缩进）", () => {
+  const failNormalizer: Normalizer = (_p, text) => ({ text, ok: false });
+  const srcFailBoth = (before: string, after: string): ChangeSet => ({
+    base: "HEAD",
+    files: [
+      change("src/core/x.ts", before, after),
+      change("scripts/breakpoints.ts", BP_BEFORE, BP_BEFORE),
+      change("test/x.test.ts", TEST_BEFORE, TEST_BEFORE),
+    ],
+  });
+
+  const halfFail: Normalizer = (_p, text) => ({ text, ok: text !== SRC_BEFORE });
+  const vHalf = checkDiscipline(
+    { base: "HEAD", files: [change("src/core/x.ts", SRC_BEFORE, SRC_AFTER)] },
+    { normalizer: halfFail },
+  );
+  assert.ok(vHalf.some((v) => v.severity === "warning" && v.message.includes("oxfmt 规范化失败")));
+
+  const blankOnly = checkDiscipline(srcFailBoth("const a = 1;\n", "const a = 1;\n\n  \n"), {
+    normalizer: failNormalizer,
+  });
+  assert.ok(blankOnly.some((v) => v.severity === "warning"));
+  assert.equal(blankOnly.filter((v) => v.severity === "error").length, 0);
+
+  const realDiff = checkDiscipline(srcFailBoth("const a = 1;\n", "const a = 2;\n"), {
+    normalizer: failNormalizer,
+  });
+  assert.ok(realDiff.some((v) => v.severity === "error" && v.message.includes("测试没长")));
+});
+
+test("T0 #31 补测：新增测试只统计 test/ 下 .test.ts，且路径后缀精确", () => {
+  const cs: ChangeSet = {
+    base: "HEAD",
+    files: [
+      change("src/core/x.ts", SRC_BEFORE, SRC_AFTER),
+      change("test/helper.ts", "export const a = 1;\n", 'test("假", () => {});\n'),
+      change("scripts/also.test.ts", "", 'test("也不在该目录", () => {});\n'),
+      change("test/not-a-test.ts.bak", "", 'test("后缀假", () => {});\n'),
+    ],
+  };
+  assert.ok(errorsOf(cs).some((e) => e.message.includes("测试没长")));
+});
+
+test("T0 #31 补测：模板串内注释符不剥，字符串内括号/异类引号不截断对象", () => {
+  const tpl = "const t = `模板内 // 斜杠 /* 块 */ 结尾`;";
+  assert.equal(stripCodeComments(tpl + " // 真注释").trimEnd(), tpl);
+
+  const unc = [
+    "const UNCOVERABLE = [{",
+    '  feature: "抗截断",',
+    '  reason: "双引内单引 \' 与右括号 } } 左 {",',
+    "  extraTpl: `模板里 \" 双引与 } 右括号 { 与 ' 单引`,",
+    '  guard: "test/a.test.ts 的「标\'题 }」",',
+    '  files: ["src/final.ts"],',
+    "}];",
+  ].join("\n");
+  const r = parseUncoverable(unc);
+  assert.equal(r.length, 1);
+  assert.deepEqual(r[0]!.files, ["src/final.ts"]);
+  assert.equal(r[0]!.feature, "抗截断");
+  assert.equal(r[0]!.guard, "test/a.test.ts 的「标'题 }」");
+
+  assert.deepEqual(
+    parseUncoverable(
+      'const UNCOVERABLE = [{ note: \'单引内 } 右括号 与 " 双引\', files: ["src/one.ts"] }];',
+    )[0]!.files,
+    ["src/one.ts"],
+  );
+  const noComma = parseUncoverable(
+    'const UNCOVERABLE = [{ files: ["src/a.ts"], guard: "g尾引号"}];',
+  );
+  assert.equal(noComma[0]!.guard, "g尾引号");
+});
+
+test("T0 #31 补测：oxfmtNormalizer 语法错误返回 ok:false", () => {
+  const r = oxfmtNormalizer("x.ts", "const = ((({\n");
+  assert.equal(r.ok, false);
+  assert.equal(r.text, "const = ((({\n");
+});
+
+test("T0 #31 补测：缺 oxfmt 二进制时 default oxfmtNormalizer 早退与 D1 逐行回退（隔离子进程 + 限定 PATH）", (t) => {
+  // oxfmtNormalizer 的 OXFMT_BIN 按模块所在目录解析到 ../node_modules/.bin/oxfmt，
+  // 因此把真实 scripts/discipline.ts 复制到临时目录 scripts/ 下（不建 node_modules），
+  // 在子进程里用绝对 process.execPath + 仅含空目录的 PATH 运行，不改父进程/全局环境。
+  const root = tempRoot(t, "pi-dispatch-oxfmt-missing-");
+  const emptyBin = join(root, "empty-bin");
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  mkdirSync(emptyBin, { recursive: true });
+  const realDiscipline = fileURLToPath(new URL("../scripts/discipline.ts", import.meta.url));
+  writeFileSync(join(root, "scripts", "discipline.ts"), readFileSync(realDiscipline, "utf8"));
+  assert.equal(existsSync(join(root, "node_modules", ".bin", "oxfmt")), false);
+
+  const moduleUrl = pathToFileURL(join(root, "scripts", "discipline.ts")).href;
+  const driver = [
+    'import assert from "node:assert/strict";',
+    `import { oxfmtNormalizer, checkDiscipline } from ${JSON.stringify(moduleUrl)};`,
+    'const input = "export const a = 1;\\n";',
+    'const r = oxfmtNormalizer("src/a.ts", input);',
+    'assert.equal(r.ok, false, "缺二进制必须返回 ok:false");',
+    'assert.equal(r.text, input, "缺二进制必须原样返回输入 text");',
+    'const vWs = checkDiscipline({ base: "HEAD", files: [{ path: "src/a.ts", status: "modified", before: input, after: "export const a = 1;\\n\\n   \\n" }] });',
+    'assert.ok(vWs.some((v) => v.rule === "D1" && v.severity === "warning" && v.message.includes("oxfmt 规范化失败")), "默认 normalizer 链必须给出 oxfmt 失败 warning");',
+    'assert.equal(vWs.filter((v) => v.severity === "error").length, 0, "逐行回退下纯空白差异不应产生 D1 error");',
+    'const vDiff = checkDiscipline({ base: "HEAD", files: [{ path: "src/a.ts", status: "modified", before: input, after: "export const a = 2;\\n" }] });',
+    'assert.ok(vDiff.some((v) => v.severity === "warning" && v.message.includes("oxfmt 规范化失败")), "真实差异回退同样给出 warning");',
+    'assert.ok(vDiff.some((v) => v.severity === "error" && v.message.includes("破坏点表没长")), "逐行回退识别行为变更后仍要求破坏点增长");',
+    'assert.ok(vDiff.some((v) => v.severity === "error" && v.message.includes("测试没长")), "逐行回退识别行为变更后仍要求测试增长");',
+    'console.log("MISSING_OXFMT_ASSERTIONS_OK");',
+  ].join("\n");
+
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", driver], {
+    cwd: root,
+    encoding: "utf8",
+    timeout: 20_000,
+    env: {
+      PATH: emptyBin,
+      HOME: process.env.HOME || root,
+      TMPDIR: process.env.TMPDIR || root,
+      NO_COLOR: "1",
+    },
+  });
+  assert.equal(child.status, 0, `子进程失败：${child.stdout}\n${child.stderr}`);
+  assert.ok(child.stdout.includes("MISSING_OXFMT_ASSERTIONS_OK"));
+});
+
+test("T0 #31 补测：oxfmtNormalizer 处理超 64KB 输入仍 ok:true（钉住 maxBuffer 容量）", () => {
+  const src = `${Array.from({ length: 6000 }, (_, i) => `export const value${i} = ${i};`).join("\n")}\n`;
+  assert.ok(Buffer.byteLength(src) > 65536, "输入须大于 64KB 以区分 64KB/64B 错误 maxBuffer");
+  const r = oxfmtNormalizer("big.ts", src);
+  assert.equal(r.ok, true);
+  assert.ok(r.text.includes("export const value5999"));
 });

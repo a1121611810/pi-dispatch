@@ -44,6 +44,7 @@ import {
   NotificationCenter,
   type AuditCompletionDetails,
 } from "./core/notifications.ts";
+import { isStrictReadOnlyEnv, strictToolCallBlock } from "./core/read-only.ts";
 import type { DispatchResult } from "./core/record-types.ts";
 import { TaskRegistry } from "./core/registry.ts";
 import {
@@ -404,6 +405,12 @@ export default function piDispatchEntry(pi: ExtensionAPI): void {
   // 写后语法校验门：孩子进程（depth>0）且父方开了 config writeGate（env 带开关）才挂。
   try {
     if (depth > 0) registerWriteGate(pi);
+  } catch {
+    // 老版本 pi 不认识 tool_call / tool_result 事件 ⇒ 不炸（不影响派发）
+  }
+  // strict 只读拒写纵深：即使工具被间接调起（含 codemode 子调用），tool_call 边界也拒写。
+  try {
+    if (depth > 0) registerStrictReadOnlyToolGuard(pi);
   } catch {
     // 老版本 pi 不认识 tool_call / tool_result 事件 ⇒ 不炸（不影响派发）
   }
@@ -1470,12 +1477,19 @@ export function registerWriteGate(pi: ExtensionAPI): void {
   pi.on("tool_result", (event) => checkWriteResult(pending, event));
 }
 
-/** 孩子的 ast_edit：只有父方在 config 的 astEdit 段开了（env 带开关）才注册。 */
+/** strict 只读孩子的 tool_call 拒写守卫：挂工厂层（与 writeGate 同层），实时读 env。 */
+function registerStrictReadOnlyToolGuard(pi: ExtensionAPI): void {
+  pi.on("tool_call", (event) => strictToolCallBlock(event.toolName, process.env));
+}
+
 const astEditSessions = new WeakMap<object, AstEditSession>();
 
+/** 孩子的 ast_edit：非 strict 且父方开了 astEdit（env 带开关）才注册；strict env 下注册边界拒注册。 */
 function registerAstEditTool(pi: ExtensionAPI): void {
   const raw = process.env[AST_EDIT_ENV];
   if (!raw) return;
+  if (raw === "0") return;
+  if (isStrictReadOnlyEnv(process.env)) return;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -1492,6 +1506,7 @@ function registerAstEditTool(pi: ExtensionAPI): void {
       cwd: process.cwd(),
       maxFiles: positiveInt(cfg.maxFiles, AST_EDIT_DEFAULT_MAX_FILES),
       maxCharsPerFile: positiveInt(cfg.maxCharsPerFile, AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE),
+      canWrite: () => !isStrictReadOnlyEnv(process.env),
     });
     astEditSessions.set(pi, session);
   }

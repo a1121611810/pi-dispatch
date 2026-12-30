@@ -151,6 +151,7 @@ test("原生扩展 toToolResult：exitCode 2 错误在 text 与 details 里给�
     const okOutcome: RunAuditOutcome = await runAudit({
       file: join(root, "test/fixtures/session-audit/codex-live.jsonl"),
       format: "codex",
+      cwd: "/tmp/cx",
     });
     assert.equal(okOutcome.exitCode, 0);
     assert.equal(toToolResult(okOutcome).details.exitCode, 0);
@@ -363,10 +364,12 @@ test("原生扩展注册 session_audit 与 /audit：工具默认审当前 pi 会
     mkdirSync(codexDir, { recursive: true });
     writeFileSync(
       join(codexDir, "c.jsonl"),
-      JSON.stringify({
-        type: "item.completed",
-        item: { type: "file_change", changes: [{ path: "/repo/src/a.ts" }] },
-      }) +
+      JSON.stringify({ type: "session_meta", payload: { cwd: "/repo" } }) +
+        "\n" +
+        JSON.stringify({
+          type: "item.completed",
+          item: { type: "file_change", changes: [{ path: "/repo/src/a.ts" }] },
+        }) +
         "\n" +
         JSON.stringify({
           type: "item.completed",

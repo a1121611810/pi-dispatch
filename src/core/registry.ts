@@ -43,7 +43,7 @@ export type TaskCommand =
    */
   | { kind: "restore"; record: TaskRecord }
   | { kind: "transition"; id: string; to: TaskStatus }
-  | { kind: "stop"; id: string; reason: string }
+  | { kind: "stop"; id: string; reason: string; cancelIntent?: boolean }
   | { kind: "cancel-queued"; id: string; reason: string }
   | {
       kind: "resolve-exit";
@@ -181,8 +181,24 @@ function deliverablePatch(current: TaskRecord): Partial<TaskRecord> {
 export const VERDICT_VERSION = 2;
 
 /**
+ * 退出状态映射（#1 四格）：
+ *   stopping + 取消意图（含缺省）⇒ canceled（SIGTERM 优雅 exit 0、预算硬门、超时都一样）；
+ *   stopping + 无取消意图（cancelIntent=false，子进程先 exit 0、stop 来晚）且 exit 0 ⇒ succeeded；
+ *   running ⇒ exitCode 0 为 succeeded，非 0 为 failed。
+ */
+export function resolveExitStatus(
+  record: TaskRecord,
+  exitCode: number,
+  cancelIntent: boolean = record.cancelIntent ?? true,
+): TaskStatus {
+  if (record.status !== "stopping") return exitCode === 0 ? "succeeded" : "failed";
+  if (cancelIntent || exitCode !== 0) return "canceled";
+  return "succeeded";
+}
+
+/**
  * resolve-exit 的判定：
- *   stopping（建盘/等启动名额期间被叫停）⇒ canceled（notStarted 清 startedAt）；
+ *   stopping ⇒ resolveExitStatus（主动取消意图 canceled；stop 来晚的 exit 0 为 succeeded）；
  *   running ⇒ succeeded / failed（notStarted 清 startedAt；非零退出的死因进 stopReason）；
  *   终态 ⇒ undefined（迟到消息静默丢弃）。
  * 只算「去哪 + 补什么」，真正的写入仍由 #move 在写锁内做。
@@ -192,19 +208,20 @@ export function applyResolveExit(
   command: ResolveExitCommand,
 ): { to: TaskStatus; patch: Partial<TaskRecord> } | undefined {
   if (current.status === "stopping") {
-    const to: TaskStatus = command.exitCode === 0 ? "succeeded" : "canceled";
+    const to = resolveExitStatus(current, command.exitCode);
     return {
-      // 孩子已经成功退出（退出码 0）时 stop 来晚了：记 succeeded，不是 canceled
       to,
       patch: {
         ...deliverablePatch(current),
         ...(command.notStarted ? { startedAt: undefined } : {}),
         // 叫停过也要记真实退出码：孩子确实以 143 退出的，账上不该回落 -1
         exitCode: command.exitCode,
-        // 死因只在没有别的理由时补：stop 命令已经写过 stopReason（用户为什么叫停），别覆盖它
-        ...(command.exitCode !== 0 && command.detail && !current.stopReason
-          ? { stopReason: command.detail }
-          : {}),
+        // 自然成功（stop 来晚）清掉取消理由；取消态的 stopReason（用户叫停理由）优先于退出 detail
+        ...(to === "succeeded"
+          ? { stopReason: undefined }
+          : command.exitCode !== 0 && command.detail && !current.stopReason
+            ? { stopReason: command.detail }
+            : {}),
       },
     };
   }
@@ -214,7 +231,7 @@ export function applyResolveExit(
     const failure = command.failure;
     const verdict = deliverablePatch(current);
     return {
-      to: failure ? "failed" : command.exitCode === 0 ? "succeeded" : "failed",
+      to: failure ? "failed" : resolveExitStatus(current, command.exitCode),
       patch: {
         // 判词对所有终态都落账（见 deliverablePatch）：failed 也有「交付了什么」要说
         ...verdict,
@@ -350,7 +367,10 @@ export class TaskRegistry {
       case "transition":
         return this.#move(command.id, command.to, {});
       case "stop":
-        return this.#move(command.id, "stopping", { stopReason: command.reason });
+        return this.#move(command.id, "stopping", {
+          stopReason: command.reason,
+          cancelIntent: command.cancelIntent ?? true,
+        });
       case "cancel-queued": {
         // 写入器读当前状态——还是 queued 才 canceled，不是则原样返回、不写、不报错
         const current = this.#require(command.id);

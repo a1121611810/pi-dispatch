@@ -2,7 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as nodePath from "node:path";
-import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, matchesGlob, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import { Lang, parse } from "@ast-grep/napi";
@@ -724,6 +724,11 @@ function parsePaths(raw) {
 function createAstEditSession(runtime) {
 	let pending;
 	return { execute(rawArgs) {
+		if (runtime.canWrite?.() === false) return {
+			ok: false,
+			reason: "read-only-strict",
+			message: "strict 只读档位禁止 ast_edit（预览与写盘均拒绝）"
+		};
 		const args = rawArgs !== null && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
 		const resolveReason = args.resolve;
 		if (typeof resolveReason === "string" && resolveReason.trim() !== "") {
@@ -777,10 +782,14 @@ function createAstEditSession(runtime) {
 // src/core/match.ts
 /**
 * 交付核对：自述的路径和收据里的路径是不是同一个文件。
-* 两边写法常不同（相对 vs 绝对），所以比结尾；但按分隔符对齐，
-* 否则 a.ts 会命中 xa.ts。
+* 给了绝对 cwd 时两边都按 cwd resolve 后精确相等（离线审计恒走此分支）；
+* 未给 cwd 的两参旧调用保留分隔符对齐后缀口径，供在线兼容调用方使用。
 */
-function pathMatches(claim, path) {
+function pathMatches(claim, path, cwd) {
+	if (typeof cwd === "string" && posix.isAbsolute(cwd)) {
+		const clean = (value) => value.trim().replaceAll("\\", "/");
+		return posix.resolve(cwd, clean(claim)) === posix.resolve(cwd, clean(path));
+	}
 	return claim === path || path.endsWith(`/${claim}`) || claim.endsWith(`/${path}`);
 }
 /**
@@ -5352,7 +5361,7 @@ async function prepareIsolationFor(git, repoRoot, record) {
 	};
 }
 /** 深度 + 编号：孩子知道自己 depth 与父任务 id；继承来的黑板/转向/ast_edit env 一律擦掉（G5）。 */
-function childEnvFor(baseEnv, taskId, blackboard, steerFile, astEdit, writeGate) {
+function childEnvFor(baseEnv, taskId, blackboard, steerFile, astEdit, writeGate, readOnly) {
 	const env = {
 		...baseEnv,
 		PI_DISPATCH_DEPTH: String(Number(baseEnv.PI_DISPATCH_DEPTH ?? 0) + 1),
@@ -5363,12 +5372,16 @@ function childEnvFor(baseEnv, taskId, blackboard, steerFile, astEdit, writeGate)
 	delete env.PI_DISPATCH_STEER_FILE;
 	delete env.PI_DISPATCH_AST_EDIT;
 	delete env.PI_DISPATCH_WRITE_GATE;
+	delete env.PI_DISPATCH_READ_ONLY;
 	if (blackboard) {
 		env.PI_DISPATCH_BLACKBOARD_DIR = blackboard.path;
 		env.PI_DISPATCH_BLACKBOARD_ID = blackboard.boardId;
 	}
 	if (steerFile) env.PI_DISPATCH_STEER_FILE = steerFile;
-	if (astEdit) env.PI_DISPATCH_AST_EDIT = JSON.stringify(astEdit);
+	if (readOnly === "strict") {
+		env.PI_DISPATCH_READ_ONLY = "strict";
+		env.PI_DISPATCH_AST_EDIT = "0";
+	} else if (astEdit) env.PI_DISPATCH_AST_EDIT = JSON.stringify(astEdit);
 	if (writeGate) env.PI_DISPATCH_WRITE_GATE = "1";
 	return env;
 }
@@ -5491,6 +5504,8 @@ var TaskEngine = class {
 	#ready;
 	/** 在跑的孩子（占用座位） */
 	#children = /* @__PURE__ */ new Map();
+	/** 已观测到 close 的子进程退出码（区分「stop 前已自然退出」与「主动 stop 后才退出」）。 */
+	#observedExits = /* @__PURE__ */ new Map();
 	/** 排队任务的入参（被提拔时拼 argv 用） */
 	#inputs = /* @__PURE__ */ new Map();
 	/** 一次性宿主等终态的 waiter */
@@ -5907,6 +5922,7 @@ var TaskEngine = class {
 		this.#thinkingSuffixes.delete(taskId);
 		this.#playbookTexts.delete(taskId);
 		this.#budgetSteerFailed.delete(taskId);
+		this.#observedExits.delete(taskId);
 	}
 	async #executeRun(taskId, input) {
 		if (!(await this.#registry.submit({
@@ -6163,7 +6179,7 @@ var TaskEngine = class {
 		return childEnvFor(process.env, taskId, input.blackboard === true ? board : void 0, this.#storage?.steerPath(taskId), this.#astEdit?.enabled === true ? {
 			maxFiles: this.#astEdit.maxFiles,
 			maxCharsPerFile: this.#astEdit.maxCharsPerFile
-		} : void 0, this.#writeGate);
+		} : void 0, this.#writeGate, input.readOnly);
 	}
 	/**
 	* 盯住任务直到终态：跑孩子 → 成功且有 verify 时父方实跑验收 → 失败按 maxRounds 自动返工
@@ -6255,6 +6271,7 @@ var TaskEngine = class {
 	}
 	/** 盯住已起好的一个孩子：超时 / 卡住 / 收四样 / 附报告与产出，返回这次尝试的结果给验收环节。 */
 	async #runAttempt(taskId, input, child) {
+		this.#observedExits.delete(taskId);
 		const timeoutMs = typeof input.timeoutMs === "number" && input.timeoutMs > 0 ? input.timeoutMs : void 0;
 		const timer = timeoutMs ? setTimeout(() => {
 			this.stop(taskId, `timeout after ${timeoutMs}ms`).catch(() => {});
@@ -6299,6 +6316,7 @@ var TaskEngine = class {
 		const exitCode = await new Promise((resolveExit) => {
 			child.onExit((code, stderr) => {
 				exited = true;
+				this.#observedExits.set(taskId, code);
 				stderrTail = stderr;
 				resolveExit(code);
 			});
@@ -6477,11 +6495,14 @@ var TaskEngine = class {
 			return;
 		}
 		if (canceled.record.status !== "running") return;
+		const alreadyExited = this.#observedExits.has(taskId);
 		await this.#registry.submit({
 			kind: "stop",
 			id: taskId,
-			reason
+			reason,
+			cancelIntent: !alreadyExited
 		}).catch(() => void 0);
+		if (alreadyExited) return;
 		const child = this.#children.get(taskId);
 		if (!child) return;
 		child.kill("SIGTERM");
@@ -6745,6 +6766,32 @@ var NotificationCenter = class {
 function isTerminalStatus(status) {
 	return status === "succeeded" || status === "failed" || status === "canceled" || status === "lost";
 }
+// src/core/read-only.ts
+const READ_ONLY_ENV = "PI_DISPATCH_READ_ONLY";
+const STRICT_READ_ONLY_VALUE = "strict";
+/** strict 下在 tool_call 边界拒写的工具（黑板写是显式契约例外，不在此列）。 */
+const STRICT_BLOCKED_WRITE_TOOLS = /* @__PURE__ */ new Set([
+	"edit",
+	"write",
+	"ast_edit",
+	"bash"
+]);
+/** 环境是否声明了 strict 只读档位。 */
+function isStrictReadOnlyEnv(env) {
+	return env[READ_ONLY_ENV] === STRICT_READ_ONLY_VALUE;
+}
+/**
+* tool_call 边界的 strict 拒写判定：非 strict 或非写工具返回 undefined（放行，不误伤）；
+* strict 下的写/shell 工具（含 codemode 经 ctx.executeTool 发出的子调用）返回 block。
+*/
+function strictToolCallBlock(toolName, env) {
+	if (!isStrictReadOnlyEnv(env)) return void 0;
+	if (typeof toolName !== "string" || !STRICT_BLOCKED_WRITE_TOOLS.has(toolName)) return void 0;
+	return {
+		block: true,
+		reason: "readOnly: strict 只读档位禁止写工具调用（ast_edit/edit/write/bash，含 codemode 间接调用）"
+	};
+}
 // src/core/registry.ts
 /** 收据只能前进：迟到的 sent 不许把 seen 降回去。 */
 const STEER_ORDER = {
@@ -6825,27 +6872,41 @@ function deliverablePatch(current) {
 	};
 }
 /**
+* 退出状态映射（#1 四格）：
+*   stopping + 取消意图（含缺省）⇒ canceled（SIGTERM 优雅 exit 0、预算硬门、超时都一样）；
+*   stopping + 无取消意图（cancelIntent=false，子进程先 exit 0、stop 来晚）且 exit 0 ⇒ succeeded；
+*   running ⇒ exitCode 0 为 succeeded，非 0 为 failed。
+*/
+function resolveExitStatus(record, exitCode, cancelIntent = record.cancelIntent ?? true) {
+	if (record.status !== "stopping") return exitCode === 0 ? "succeeded" : "failed";
+	if (cancelIntent || exitCode !== 0) return "canceled";
+	return "succeeded";
+}
+/**
 * resolve-exit 的判定：
-*   stopping（建盘/等启动名额期间被叫停）⇒ canceled（notStarted 清 startedAt）；
+*   stopping ⇒ resolveExitStatus（主动取消意图 canceled；stop 来晚的 exit 0 为 succeeded）；
 *   running ⇒ succeeded / failed（notStarted 清 startedAt；非零退出的死因进 stopReason）；
 *   终态 ⇒ undefined（迟到消息静默丢弃）。
 * 只算「去哪 + 补什么」，真正的写入仍由 #move 在写锁内做。
 */
 function applyResolveExit(current, command) {
-	if (current.status === "stopping") return {
-		to: command.exitCode === 0 ? "succeeded" : "canceled",
-		patch: {
-			...deliverablePatch(current),
-			...command.notStarted ? { startedAt: void 0 } : {},
-			exitCode: command.exitCode,
-			...command.exitCode !== 0 && command.detail && !current.stopReason ? { stopReason: command.detail } : {}
-		}
-	};
+	if (current.status === "stopping") {
+		const to = resolveExitStatus(current, command.exitCode);
+		return {
+			to,
+			patch: {
+				...deliverablePatch(current),
+				...command.notStarted ? { startedAt: void 0 } : {},
+				exitCode: command.exitCode,
+				...to === "succeeded" ? { stopReason: void 0 } : command.exitCode !== 0 && command.detail && !current.stopReason ? { stopReason: command.detail } : {}
+			}
+		};
+	}
 	if (current.status === "running") {
 		const failure = command.failure;
 		const verdict = deliverablePatch(current);
 		return {
-			to: failure ? "failed" : command.exitCode === 0 ? "succeeded" : "failed",
+			to: failure ? "failed" : resolveExitStatus(current, command.exitCode),
 			patch: {
 				...verdict,
 				...command.notStarted ? { startedAt: void 0 } : {},
@@ -6961,7 +7022,10 @@ var TaskRegistry = class {
 					changed: true
 				};
 			case "transition": return this.#move(command.id, command.to, {});
-			case "stop": return this.#move(command.id, "stopping", { stopReason: command.reason });
+			case "stop": return this.#move(command.id, "stopping", {
+				stopReason: command.reason,
+				cancelIntent: command.cancelIntent ?? true
+			});
 			case "cancel-queued": {
 				const current = this.#require(command.id);
 				if (current.status !== "queued") return {
@@ -7356,8 +7420,7 @@ function buildPiArgv(options) {
 * 只读档位的工具名单；非 strict 不收窄——收窄会把 bash/edit/write 全砍掉。
 * allowScripts 时读集里必须含 codemode，否则「能力进来了也调不到」
 * （实测：--tools 白名单会砍掉没列进去的扩展工具）。
-* ast_edit 也列在白名单里：strict 档的 --tools 会把它砍掉（没开 astEdit 时孩子没注册
-* 这个工具，列个不存在的名字不激活任何东西）。
+* ast_edit 不写进 strict 白名单：strict 只读契约不允许 AST 重写写盘（也避免被 codemode 间接调起）。
 * 黑板是唯一的例外：strict 档也放行黑板那两个工具——只读子代理要能跟兄弟交换信息。
 */
 function strictToolsArgv(options) {
@@ -7366,7 +7429,6 @@ function strictToolsArgv(options) {
 		...READ_ONLY_TOOLS,
 		CHILD_REPORT_TOOL_NAME,
 		CHILD_PROGRESS_TOOL_NAME,
-		"ast_edit",
 		...options.allowScripts ? ["codemode"] : [],
 		...options.blackboard ? [BLACKBOARD_READ, BLACKBOARD_WRITE] : []
 	].join(",")];
@@ -8982,6 +9044,9 @@ function piDispatchEntry(pi) {
 	try {
 		if (depth > 0) registerWriteGate(pi);
 	} catch {}
+	try {
+		if (depth > 0) registerStrictReadOnlyToolGuard(pi);
+	} catch {}
 	pi.on("session_start", (_event, ctx) => {
 		cleanup?.();
 		engine?.shutdown();
@@ -9864,11 +9929,17 @@ function registerWriteGate(pi) {
 	});
 	pi.on("tool_result", (event) => checkWriteResult(pending, event));
 }
-/** 孩子的 ast_edit：只有父方在 config 的 astEdit 段开了（env 带开关）才注册。 */
+/** strict 只读孩子的 tool_call 拒写守卫：挂工厂层（与 writeGate 同层），实时读 env。 */
+function registerStrictReadOnlyToolGuard(pi) {
+	pi.on("tool_call", (event) => strictToolCallBlock(event.toolName, process.env));
+}
 const astEditSessions = /* @__PURE__ */ new WeakMap();
+/** 孩子的 ast_edit：非 strict 且父方开了 astEdit（env 带开关）才注册；strict env 下注册边界拒注册。 */
 function registerAstEditTool(pi) {
 	const raw = process.env[AST_EDIT_ENV];
 	if (!raw) return;
+	if (raw === "0") return;
+	if (isStrictReadOnlyEnv(process.env)) return;
 	let parsed;
 	try {
 		parsed = JSON.parse(raw);
@@ -9883,7 +9954,8 @@ function registerAstEditTool(pi) {
 		session = createAstEditSession({
 			cwd: process.cwd(),
 			maxFiles: positiveInt(cfg.maxFiles, AST_EDIT_DEFAULT_MAX_FILES),
-			maxCharsPerFile: positiveInt(cfg.maxCharsPerFile, AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE)
+			maxCharsPerFile: positiveInt(cfg.maxCharsPerFile, AST_EDIT_DEFAULT_MAX_CHARS_PER_FILE),
+			canWrite: () => !isStrictReadOnlyEnv(process.env)
 		});
 		astEditSessions.set(pi, session);
 	}

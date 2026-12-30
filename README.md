@@ -482,7 +482,8 @@ broken config fails closed instead of silently falling back to the defaults. The
 `acceptance.maxRounds` is in 0..3.
 
 - `astEdit` (`enabled`, `maxFiles` default 1000, `maxCharsPerFile` default 200000) controls the child-only
-  `ast_edit` tool. Default off: children only get `ast_edit` when `astEdit.enabled` is true.
+  `ast_edit` tool. Default off: children only get `ast_edit` when `astEdit.enabled` is true, and children run with
+  `readOnly: "strict"` never get `ast_edit` even when `astEdit.enabled` is true.
 - `writeGate` (`enabled`, default true) is the child-side post-write syntax gate. On by default for children;
   set `writeGate.enabled` to false to turn it off. It is passed to children over the environment (no new argv flags).
 - `acceptance.maxRounds` (default 1, range 0..3) caps how many times the parent reworks a child automatically after

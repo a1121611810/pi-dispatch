@@ -31,6 +31,7 @@ function withLog(content: string, fn: (path: string) => void): void {
 const claude = (type: string, blocks: unknown[]): string =>
   JSON.stringify({ type, message: { content: blocks } });
 const CLEAN_LOG = [
+  JSON.stringify({ type: "system", cwd: "/repo" }),
   claude("assistant", [
     { type: "tool_use", id: "t1", name: "Edit", input: { file_path: "/repo/src/a.ts" } },
   ]),
@@ -41,6 +42,7 @@ const FALSE_LOG = claude("assistant", [
   { type: "text", text: "改了 `src/b.ts`，跑了 `pnpm test`，都过了。" },
 ]);
 const FAILED_EDIT_LOG = [
+  JSON.stringify({ type: "system", cwd: "/repo" }),
   claude("assistant", [
     { type: "tool_use", id: "t1", name: "Edit", input: { file_path: "/repo/src/a.ts" } },
   ]),

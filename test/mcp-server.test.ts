@@ -168,6 +168,7 @@ test("MCP toCallToolResult：业务判词 unverified 不带 isError 且 structur
     const verified = await runAudit({
       file: join(root, "test/fixtures/session-audit/codex-live.jsonl"),
       format: "codex",
+      cwd: "/tmp/cx",
     });
     assert.equal(verified.exitCode, 0);
     const vRes = toCallToolResult(verified);

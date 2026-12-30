@@ -42,6 +42,8 @@ export interface TaskRecord {
   /** 子进程的真实退出码（起不来是 -1；未启动则没有） */
   exitCode?: number;
   stopReason?: string;
+  /** 取消意图：true=主动叫停（含超时/预算硬门），stopping 下 exit 0 仍记 canceled；false=子进程先 exit 0、stop 来晚。 */
+  cancelIntent?: boolean;
   /** 理由被开关丢弃的事实——记事件不记内容。 */
   whySuppressed?: boolean;
   report?: ChildReport;

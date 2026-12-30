@@ -5,6 +5,14 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.17.0] - 2026-12-30
+
+#### 修复
+
+- `dispatch_task` 的 `readOnly: "strict"` 现在能挡住以前会漏过去的写入。strict 的 `--tools` 名单不再包含 `ast_edit`（仍保留 `child_progress`），孩子环境即使在 `astEdit.enabled` 开启时也会强制关掉 `ast_edit`，strict 孩子既不注册 `ast_edit`，也不允许它预览或写盘。孩子侧的 `tool_call` 守卫还会在 strict 模式拦截 `edit`、`write` 和 `bash`，包括脚本工具发起的嵌套调用；非 strict 孩子会丢掉继承来的 strict 标记，其余行为不变。
+- 主动叫停运行中的孩子后，若孩子响应停止并正常退出，现在记为 `canceled` 而不是 `succeeded`；手动叫停、预算硬门停止和超时停止都按此处理。若孩子在收到停止前已经以退出码 0 结束，任务保持 `succeeded`、不残留停止理由，也不会再被补发终止信号。取消意图随任务记录落盘，恢复后依然按 `canceled` 计。重启恢复时，原宿主已死且没有退出证据的旧停止中记录标为 `lost`，绝不会误报 `succeeded`。
+- 会话审计不再让两类误导输入通过。Claude 的 `Bash` 结果带 `is_error` 时，正文以 `Exit code 0` 或 `Exit code 00` 开头不再产出可信的退出码 0 收据，非零退出码仍保留，失败的编辑或写入调用也不产出改文件收据。报告里的相对路径自述改为按会话的绝对 `cwd`（`--cwd` 只作兜底）解析，归一后必须与收据路径精确相等，不再凭相同结尾冒领；会话缺少 `cwd` 或它不是绝对路径时，同样不能靠后缀匹配通过。
+
 ## [0.16.0] - 2026-12-29
 
 #### 新增

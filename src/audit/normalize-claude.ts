@@ -3,8 +3,8 @@
 // 只认顶层 `assistant` / `user`（历史里没有 `result` 行）。三条硬规矩：
 //   1. `tool_result` 永不变成 user 消息——否则每次工具返回都会把报告判成陈旧；
 //   2. `Read` / `Grep` / `Glob` 不算改过（`Read` 的 result 里也带 filePath，只能按工具名白名单取）；
-//   3. claude 没有结构化退出码：`^Exit code N` 才算数字退出码；`is_error` 且无标记的命令
-//      根本没跑（hook / 审批拦下），整条丢弃；其余无标记的前台调用按 0。
+//   3. claude 没有结构化退出码：`is_error:true` 优先——`Exit code 0` 或无标记整条丢弃，
+//      非零标记保留为失败码；非 `is_error` 时 `^Exit code N` 取 N，其余无标记前台调用按 0。
 import type { SessionEvent } from "./types.ts";
 
 interface NormalizedClaude {
@@ -45,8 +45,12 @@ interface PendingTool {
 /** 一条 tool_result 对应的退出码。`undefined` = 不是收据。 */
 function exitCodeOf(output: string, isError: boolean, background: boolean): number | undefined {
   const marker = /^Exit code (\d+)/.exec(output.trim());
+  if (isError) {
+    if (marker === null) return undefined;
+    const code = Number(marker[1]);
+    return code === 0 ? undefined : code;
+  }
   if (marker !== null) return Number(marker[1]);
-  if (isError) return undefined;
   if (background) return undefined;
   if (BACKGROUND_MARKERS.some((m) => output.includes(m))) return undefined;
   return 0;

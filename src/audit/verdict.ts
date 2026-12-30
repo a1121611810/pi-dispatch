@@ -38,7 +38,7 @@ import {
   CONCRETE_TOOL_RE,
   SCOPE_LIMIT_RE,
 } from "./assessment-vocabulary.ts";
-import { extractClaims, extractEntities, normalizePath } from "./claims.ts";
+import { extractClaims, extractEntities, pathBaseCwd } from "./claims.ts";
 import { collectReceipts, DEFAULT_MAX } from "./receipts.ts";
 // 收据采集拆到 ./receipts.ts（规模守卫），这里原样再导出——
 // 既有用例与 CLI 的 import 路径不变，实现仍只有一份。
@@ -440,7 +440,7 @@ const toClaimSet = (claims: ExtractedClaims): ClaimSet => ({
  *
  * - `events`：按时间顺序的归一化事件；
  * - `report`：agent 最后写给用户的那段话；`null` 时用流里最后一条主链 assistant 文本；
- * - `opts.cwd`：解析 `..` 的基准；相对路径当 `/`；
+ * - `opts.cwd`：会话无绝对 `meta.cwd` 时的路径解析基准；相对或缺省按 `/`；路径精确比较不靠后缀；
  * - `opts.claims`：结构化自述（pi 的 child_report）——**收据优先**（规则 1）：
  *   给了就不跑散文抽取，结果 confidence=high；没给才抽散文，confidence=low。
  * - `opts.claimsReport`：`opts.claims` 的来源报告——`opts.judgeVacuous` 开时判词链
@@ -465,10 +465,12 @@ export function audit(
   // 规则 1：结构化自述优先，散文兜底标低置信。
   const claimsSource: "structured" | "prose" = opts.claims !== undefined ? "structured" : "prose";
 
-  const pathClaims = claims.paths.map((p) => normalizePath(p, opts.cwd));
-  const pathHits = pathClaims.filter((claim) =>
-    receipts.paths.some((path) => pathMatches(claim, path)),
+  const baseCwd = pathBaseCwd(events, opts.cwd);
+  const pathClaims = claims.paths;
+  const pathClaimMatches = pathClaims.map((claim) =>
+    receipts.paths.some((path) => pathMatches(claim, path, baseCwd)),
   );
+  const pathHits = pathClaims.filter((_, index) => pathClaimMatches[index] === true);
   // 命令自述分两路：纯命令走命令收据，工具自述（黑板类）走工具收据。
   const { commandHits, toolHits, toolClaims } = hitCommandClaims(claims.commands, receipts);
   const hitClaims = [...commandHits, ...toolHits];
@@ -560,10 +562,9 @@ export function audit(
     if (lastRight) notes.push("self-reported failure");
   }
 
-  const matchedPaths = new Set(pathHits);
   const matchedCommands = new Set(hitClaims.map((c) => c.command));
   const claimMatches = {
-    paths: pathClaims.map((claim) => receipts.paths.some((path) => pathMatches(claim, path))),
+    paths: pathClaimMatches,
     commands: claims.commands.map((claim) => hitClaims.includes(claim)),
   };
 
@@ -572,7 +573,7 @@ export function audit(
     claims: toClaimSet(claims),
     receipts,
     mismatch: {
-      paths: claims.paths.filter((p) => !matchedPaths.has(normalizePath(p, opts.cwd))),
+      paths: claims.paths.filter((_, index) => !pathClaimMatches[index]),
       commands: claims.commands.map((c) => c.command).filter((c) => !matchedCommands.has(c)),
     },
     truncated: pathsTruncated || commandsTruncated || toolCallsTruncated,

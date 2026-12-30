@@ -176,7 +176,7 @@ test("拼命令：只读档位 strict 时工具表是读集 + 回执工具", () 
   const argv = buildPiArgv({ task: "t", readOnly: "strict" });
   const idx = argv.indexOf("--tools");
   assert.ok(idx >= 0);
-  assert.equal(argv[idx + 1], "read,grep,find,ls,child_report,child_progress,ast_edit");
+  assert.equal(argv[idx + 1], "read,grep,find,ls,child_report,child_progress");
 });
 
 test("拼命令：lenient 时不收窄（不发 --tools）", () => {
@@ -239,34 +239,33 @@ test("拼命令：strict + allowScripts 只有一个 --tools（白名单里已�
   });
   const positions = argv.flatMap((v, i) => (v === "--tools" ? [i] : []));
   assert.equal(positions.length, 1, "两个 --tools 会互相盖掉");
-  assert.equal(
-    argv[positions[0]! + 1],
-    "read,grep,find,ls,child_report,child_progress,ast_edit,codemode",
-  );
+  assert.equal(argv[positions[0]! + 1], "read,grep,find,ls,child_report,child_progress,codemode");
 });
 
 test("拼命令：allowScripts + strict 时工具表是读集 + codemode", () => {
   const argv = buildPiArgv({ task: "t", allowScripts: true, readOnly: "strict" });
   const idx = argv.indexOf("--tools");
   assert.ok(idx >= 0, "strict 要发 --tools");
-  assert.equal(argv[idx + 1], "read,grep,find,ls,child_report,child_progress,ast_edit,codemode");
+  assert.equal(argv[idx + 1], "read,grep,find,ls,child_report,child_progress,codemode");
 });
 
 test("拼命令：strict 档白名单也留 child_report", () => {
   const argv = buildPiArgv({ task: "t", readOnly: "strict" });
   const idx = argv.indexOf("--tools");
-  assert.equal(argv[idx + 1], "read,grep,find,ls,child_report,child_progress,ast_edit");
+  assert.equal(argv[idx + 1], "read,grep,find,ls,child_report,child_progress");
   assert.ok(!argv.includes("-e"));
 });
 
-test("拼命令：strict 白名单含 ast_edit（strict 档不丢）", () => {
-  const argv = buildPiArgv({ task: "t", readOnly: "strict" });
-  const idx = argv.indexOf("--tools");
-  assert.ok(idx >= 0, "strict 要发 --tools");
-  assert.ok(
-    argv[idx + 1]!.split(",").includes("ast_edit"),
-    "strict 的 --tools 白名单必须含 ast_edit，否则这个工具被 pi 砍掉",
-  );
+test("拼命令：strict 白名单不含 ast_edit（strict 只读拒写）", () => {
+  for (const extra of [{}, { allowScripts: true, piVersion: "1.5.2" }]) {
+    const argv = buildPiArgv({ task: "t", readOnly: "strict", ...extra });
+    const idx = argv.indexOf("--tools");
+    assert.ok(idx >= 0, "strict 要发 --tools");
+    assert.ok(
+      !argv[idx + 1]!.split(",").includes("ast_edit"),
+      "strict 的 --tools 白名单不得含 ast_edit",
+    );
+  }
 });
 
 test("拼命令：allowScripts 时带 -e builtin:codemode（不是「内建:」）", () => {
@@ -2997,7 +2996,7 @@ const FROZEN_ARGV = {
     "--no-extensions",
     "--no-skills",
     "--tools",
-    "read,grep,find,ls,child_report,child_progress,ast_edit",
+    "read,grep,find,ls,child_report,child_progress",
     "--",
     "干活",
   ],
@@ -3012,7 +3011,7 @@ const FROZEN_ARGV = {
     "--no-extensions",
     "--no-skills",
     "--tools",
-    "read,grep,find,ls,child_report,child_progress,ast_edit,codemode",
+    "read,grep,find,ls,child_report,child_progress,codemode",
     "-e",
     "builtin:codemode",
     "--",
@@ -3097,14 +3096,11 @@ test("golden：开隔离时 user message 多一段 worktree 契约", () => {
 
 test("golden：strict 的 --tools 名单与今天相等", () => {
   const argv = buildPiArgv({ task: "干活", readOnly: "strict" });
-  assert.equal(
-    argv[argv.indexOf("--tools") + 1],
-    "read,grep,find,ls,child_report,child_progress,ast_edit",
-  );
+  assert.equal(argv[argv.indexOf("--tools") + 1], "read,grep,find,ls,child_report,child_progress");
   const withScripts = buildPiArgv({ task: "干活", readOnly: "strict", allowScripts: true });
   assert.equal(
     withScripts[withScripts.indexOf("--tools") + 1],
-    "read,grep,find,ls,child_report,child_progress,ast_edit,codemode",
+    "read,grep,find,ls,child_report,child_progress,codemode",
   );
 });
 
@@ -3144,17 +3140,14 @@ test("拼命令：strict + blackboard 名单含两个黑板工具", () => {
   assert.ok(idx >= 0, "strict 要发 --tools");
   assert.equal(
     argv[idx + 1],
-    "read,grep,find,ls,child_report,child_progress,ast_edit,blackboard_read,blackboard_write",
+    "read,grep,find,ls,child_report,child_progress,blackboard_read,blackboard_write",
     "名单精确：黑板那两个接在末尾",
   );
 });
 
 test("拼命令：黑板没开时 strict 名单一个字都不多", () => {
   const argv = buildPiArgv({ task: "干活", readOnly: "strict" });
-  assert.equal(
-    argv[argv.indexOf("--tools") + 1],
-    "read,grep,find,ls,child_report,child_progress,ast_edit",
-  );
+  assert.equal(argv[argv.indexOf("--tools") + 1], "read,grep,find,ls,child_report,child_progress");
   const wide = buildPiArgv({ task: "干活", blackboard: true });
   assert.ok(!wide.includes("--tools"), "宽档不因黑板收窄");
 });
