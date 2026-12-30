@@ -23,11 +23,19 @@
 //   2 = 用法错或基线解析失败 ⇒ 判红（宁可红，别假绿）
 
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { checkDiscipline, type FileChange, type ChangeSet } from "./discipline.ts";
+import {
+  checkDiscipline,
+  parseUncoverable,
+  readFileOrEmpty,
+  uncoveredGuardProblems,
+  type FileChange,
+  type ChangeSet,
+  type Violation,
+} from "./discipline.ts";
 
 function git(args: string[], cwd = process.cwd()): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
@@ -243,7 +251,7 @@ function main(): void {
     }
   }
   const changeSet = collectChanges(resolved, staged);
-  const violations = checkDiscipline(changeSet);
+  const violations = [...checkDiscipline(changeSet), ...guardViolations()];
   if (json) {
     console.log(
       JSON.stringify({ base: resolved, source, files: changeSet.files.length, violations }),
@@ -267,6 +275,22 @@ function main(): void {
     process.exit(1);
   }
   console.log("纪律检查：无 error");
+}
+
+/** UNCOVERABLE 的 guard 必须指向真实存在的测试标题（防散文 guard 漂移）。 */
+export function guardViolations(cwd = process.cwd()): Violation[] {
+  const bpText = readFileOrEmpty("scripts/breakpoints.ts", cwd);
+  if (!bpText.includes("UNCOVERABLE")) return [];
+  const problems = uncoveredGuardProblems(parseUncoverable(bpText), (rel) => {
+    const full = join(cwd, rel);
+    return existsSync(full) ? readFileSync(full, "utf8") : undefined;
+  });
+  return problems.map((message) => ({
+    rule: "D1" as const,
+    severity: "error" as const,
+    message,
+    paths: ["scripts/breakpoints.ts"],
+  }));
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) main();
