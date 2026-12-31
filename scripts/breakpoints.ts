@@ -174,6 +174,55 @@ export const UNCOVERABLE: Uncovered[] = [
     guard: "test/config-write.test.ts 的「config set：写后读回核对，目标字段等于写入值」",
     files: ["src/core/config.ts"],
   },
+  {
+    feature: "undo 先全量完成私有备份与 manifest 落盘再进入工作区写入循环",
+    reason:
+      "顺序类：备份整段循环与 manifest 落盘必须先于写入循环完成；单行 from→to 替换表达不了两个语句块的先后次序（把备份挪到写入之后会破坏回滚来源）。",
+    guard:
+      "test/freehand-snapshot-store.test.ts 的「FG-7 4 个文件在 index=2 写入前与 onBeforeIndexCommit 注入失败均完整补偿且释放锁」",
+    files: ["src/host/freehand-snapshot-store.ts"],
+  },
+  {
+    feature: "undo 提交索引前的双次 CAS 检查位于写后哈希核对之后与 index rename 紧前方的临界区位置",
+    reason:
+      "临界区位置/顺序类：!== 谓词虽可单行改，但把第二次 indexRawAtStart 比对（onBeforeIndexCommit 钩子后紧邻 tmpIndex rename）挪到写文件之前或写后哈希核对之前的语句位置缺陷，单行替换表达不了。",
+    guard:
+      "test/freehand-snapshot-store.test.ts 的「CAS 保护：onBeforeWriteFile 外部改动 snapshots.json 触发回滚并恢复原索引与文件」 与 test/freehand-snapshot-store.test.ts 的「FG-7 4 个文件在 index=2 写入前与 onBeforeIndexCommit 注入失败均完整补偿且释放锁」",
+    files: ["src/host/freehand-snapshot-store.ts"],
+  },
+  {
+    feature: "undo 失败补偿先还原索引原文再逆序恢复 manifest 文件并整体复核 originalOid 哈希",
+    reason:
+      "补偿次序与逆序结构类：catch 块里按「索引原文恢复 → i 递减逆序恢复备份/删除新增并清 tmp → 逐项 originalOid 哈希与索引原文终检」三步先后执行，单行文本替换无法调换或删除整层循环次序而仍保持类型与语法可执行。",
+    guard:
+      "test/freehand-snapshot-store.test.ts 的「FG-7 4 个文件在 index=2 写入前与 onBeforeIndexCommit 注入失败均完整补偿且释放锁」 与 test/freehand-snapshot-store.test.ts 的「undo 事务中崩溃点在写第 1 个文件前（index=0）时索引与磁盘原样不动」",
+    files: ["src/host/freehand-snapshot-store.ts"],
+  },
+  {
+    feature: "undo 跨进程目录锁临界区覆盖从读取索引到索引提交/补偿收尾全程",
+    reason:
+      "临界区跨度/语句位置类：acquireUndoLock 必须在 readSnapshotIndex 取 indexRawAtStart 之前、release 必须在索引提交或补偿完成之后；单行替换改不了锁的获取/释放语句位置。",
+    guard:
+      "test/freehand-snapshot-store.test.ts 的「FG-9 6 个并发 undo 只成功 1 个、其余拒绝、锁释放且旧 expected 重放必拒」",
+    files: ["src/host/freehand-snapshot-store.ts"],
+  },
+  {
+    feature: "previewUndo 纯只读：没有写工作区文件或写快照索引的代码路径",
+    reason:
+      "结构缺席类：previewUndo 函数体内本就没有写工作区或写索引语句，不存在可删除/改反的单行写路径代码。",
+    guard:
+      "test/freehand-snapshot-store.test.ts 的「previewUndo 正常返回计划且不写任何文件或索引；0 ops 空回合成功」",
+    files: ["src/host/freehand-snapshot-store.ts"],
+  },
+  {
+    feature:
+      "executeFreehandUndoCommand 的 inFlight.has 检查与 add 在同一同步区间且先于首个 await preview",
+    reason:
+      "跨 await 原子认领顺序类：has 条件谓词已有单行破坏点，但「has 判定与 add 之间不夹入 await、且 add 在首个 await preview() 之前」的语句相对位置与同步区间跨度无法靠单行替换表达。",
+    guard:
+      "test/freehand-undo.test.ts 的「executeFreehandUndoCommand 并发 5 个请求共享 inFlight 最多执行 1 次且结束后锁清空」",
+    files: ["src/core/freehand-undo.ts"],
+  },
 ];
 //
 // 成本控制（本轮）：
