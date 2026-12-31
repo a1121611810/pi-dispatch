@@ -754,9 +754,9 @@ export async function previewUndo(params: {
   const nowSeconds = params.nowSeconds ?? Date.now() / 1000;
   const index = readSnapshotIndex({ sessionDir: params.sessionDir, nowSeconds });
   if (index.status !== "ok") return { ok: false, code: index.status };
-  const all = index.allEntries;
-  const last = all[all.length - 1];
-  if (last === undefined || index.entries.length === 0) {
+  const entries = index.entries;
+  const last = entries[entries.length - 1];
+  if (last === undefined || entries.length === 0) {
     return { ok: false, code: "no-checkpoint" };
   }
   const paths = resolveStorePaths(params);
@@ -768,13 +768,13 @@ export async function previewUndo(params: {
     freehandHome: params.freehandHome,
     nowSeconds,
     lastEntry: last,
-    allEntries: all,
+    allEntries: entries,
   });
   const lastEnd = typeof last.end === "string" ? last.end : "";
   const pre = checkUndoPreconditions({
     indexRawMatches: true,
-    entriesCount: all.length,
-    expectedEntryCount: params.expectedEntryCount ?? all.length,
+    entriesCount: entries.length,
+    expectedEntryCount: params.expectedEntryCount ?? entries.length,
     lastCommit: last.commit,
     lastEnd,
     expectedCommit: params.expectedCommit ?? last.commit,
@@ -837,8 +837,8 @@ export async function undo(params: UndoParams): Promise<UndoResult> {
     const index = readSnapshotIndex({ sessionDir: params.sessionDir, nowSeconds });
     if (index.status !== "ok") return { ok: false, code: index.status };
     const indexRawAtStart = index.rawText;
-    const all = index.allEntries;
-    const last = all[all.length - 1];
+    const entries = index.entries;
+    const last = entries[entries.length - 1];
     if (last === undefined || index.entries.length === 0) {
       return { ok: false, code: "no-checkpoint" };
     }
@@ -849,12 +849,12 @@ export async function undo(params: UndoParams): Promise<UndoResult> {
       freehandHome: params.freehandHome,
       nowSeconds,
       lastEntry: last,
-      allEntries: all,
+      allEntries: entries,
     });
     const lastEnd = typeof last.end === "string" ? last.end : "";
     const pre = checkUndoPreconditions({
       indexRawMatches: true,
-      entriesCount: all.length,
+      entriesCount: entries.length,
       expectedEntryCount: params.expectedEntryCount,
       lastCommit: last.commit,
       lastEnd,
@@ -964,7 +964,7 @@ export async function undo(params: UndoParams): Promise<UndoResult> {
       }
 
       const tmpIndex = `${indexPath}.${process.pid}.tmp`;
-      const nextIndexText = JSON.stringify(all.slice(0, -1), null, 1) + "\n";
+      const nextIndexText = JSON.stringify(entries.slice(0, -1), null, 1) + "\n";
       writeFileSync(tmpIndex, nextIndexText, "utf8");
       renameSync(tmpIndex, indexPath);
 

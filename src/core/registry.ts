@@ -121,6 +121,11 @@ export type TaskCommand =
       traceTruncated?: boolean;
     }
   | {
+      kind: "attach-undone";
+      id: string;
+      undone: NonNullable<TaskRecord["undone"]>;
+    }
+  | {
       kind: "attach-budget";
       id: string;
       budget: NonNullable<TaskRecord["budget"]>;
@@ -499,6 +504,16 @@ export class TaskRegistry {
         if (isTerminal(current.status))
           return { record: current, fromStatus: current.status, changed: false };
         const next: TaskRecord = { ...current, reworkRounds: command.rounds };
+        this.#records.set(command.id, next);
+        this.#emit(next, current);
+        return { record: next, fromStatus: current.status, changed: true };
+      }
+      case "attach-undone": {
+        const current = this.#require(command.id);
+        if (current.undone !== undefined) {
+          return { record: current, fromStatus: current.status, changed: false };
+        }
+        const next: TaskRecord = { ...current, undone: command.undone };
         this.#records.set(command.id, next);
         this.#emit(next, current);
         return { record: next, fromStatus: current.status, changed: true };

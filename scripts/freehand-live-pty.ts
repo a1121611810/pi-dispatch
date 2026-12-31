@@ -219,6 +219,9 @@ def snap(force=False):
         if ("Freehand" in line) or ("freehand" in line) or (non_default_fg is not None):
             samples.append({"text": line.strip()[:240], "fg": fg})
     frames.append({"t": now - start, "display": "\n".join(display_lines), "samples": samples})
+    with open(out_path + ".live.tmp", "w", encoding="utf-8") as f:
+        json.dump(frames, f, ensure_ascii=False)
+    os.replace(out_path + ".live.tmp", out_path)
 
 while time.time() - start < timeout_s:
     r, _, _ = select.select([master], [], [], 0.1)

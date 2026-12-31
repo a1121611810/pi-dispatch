@@ -621,8 +621,8 @@ test("真实命令控制器 /freehand diff 与 review 发持久卡、写 patch�
       await ctrl.runCommand("off", (m) => switchNotes.push(m));
       await ctrl.runCommand("status", (m) => switchNotes.push(m), cmdCtx);
       assert.ok(switchNotes.some((n) => n.includes("关闭")));
-      await cmd.handler("undo " + taskId, cmdCtx);
-      assert.ok(notifies.some((n) => n.includes("尚未开放")));
+      await cmd.handler("undo", cmdCtx);
+      assert.ok(notifies.some((n) => n.includes("用法：/freehand undo")));
     } finally {
       session.cleanup();
       await engine.shutdown();

@@ -142,6 +142,8 @@ export interface TaskRecord {
   externalRef?: { externalId: string; sessionDir?: string };
   /** Freehand 回合对应的影子仓检查点锚（终态钉入，供快照 diff/review 回查）。 */
   freehandSnapshot?: { sessionDir: string; commit: string; end: string; entryCount: number };
+  /** 人类执行 Freehand 快照回滚的回执（不修改历史 deliverable 判词）。 */
+  undone?: { at: number; source: "human"; files: Array<{ path: string; status: string }> };
   /** Freehand 实际生效的 --effort（映射成功时写入）。 */
   freehandEffort?: string;
   /** 项目 AGENTS/skills 是否加载（Freehand 目录未信任告警时为 false）。 */

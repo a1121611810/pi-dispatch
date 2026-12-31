@@ -53,6 +53,7 @@ import {
   resolveFreehandRuntimeOptions,
   runFreehandSwitchCommand,
 } from "./core/freehand-switch.ts";
+import { executeFreehandUndoCommand, parseFreehandUndoArgs } from "./core/freehand-undo.ts";
 import { parseDepth } from "./core/gates.ts";
 import {
   AUDIT_COMPLETION_DETAILS_KIND,
@@ -84,7 +85,9 @@ import { buildFreehandHost } from "./host/freehand-protocol.ts";
 import {
   inspectFreehandSnapshot,
   resolveDefaultFreehandHome,
+  previewUndo as hostPreviewUndo,
   snapshotDiff,
+  undo as hostUndo,
   writeFreehandReviewPatch,
 } from "./host/freehand-snapshot-store.ts";
 import { piChildHost } from "./host/pi-host.ts";
@@ -701,8 +704,87 @@ export function startSession(
       }
     },
   };
+  const undoInFlight = new Set<string>();
+  const emitFreehandCardText = async (
+    text: string,
+    targetUi?: { setWidget?: (key: string, content: string[] | undefined) => void },
+  ): Promise<void> => {
+    let sent = false;
+    try {
+      const cardMsg = { customType: "freehand-review", content: text, display: true };
+      await pi.sendMessage(cardMsg, { triggerTurn: false });
+      sent = true;
+    } catch {
+      sent = false;
+    }
+    if (!sent) {
+      try {
+        (targetUi ?? ctx.ui)?.setWidget?.("freehand-review", text.split("\n").slice(0, 10));
+      } catch {
+        // best-effort
+      }
+    }
+  };
+
   const freehandController: FreehandSessionController = {
     async runCommand(args, notify, commandCtx) {
+      const undoParsed = parseFreehandUndoArgs(args);
+      if (undoParsed.kind !== "not-undo") {
+        if (undoParsed.kind === "error") {
+          notify(undoParsed.message, "warning");
+          return;
+        }
+        const freehandHome = resolveDefaultFreehandHome();
+        const undoResult = await executeFreehandUndoCommand({
+          parsed: undoParsed,
+          allRecords: engine.registry.list(),
+          deps: {
+            inFlight: undoInFlight,
+            nowMs: () => Date.now(),
+            getRecord: (id) => engine.registry.get(id),
+            preview: (p) =>
+              hostPreviewUndo({
+                sessionDir: p.sessionDir,
+                workdir: p.workdir !== "" ? p.workdir : (commandCtx?.cwd ?? ctx.cwd),
+                freehandHome,
+                expectedCommit: p.expectedCommit,
+                expectedEnd: p.expectedEnd,
+                expectedEntryCount: p.expectedEntryCount,
+                alreadyUndone: p.alreadyUndone,
+                sessionHasActiveTask: p.sessionHasActiveTask,
+              }),
+            undo: (p) =>
+              hostUndo({
+                sessionDir: p.sessionDir,
+                workdir: p.workdir !== "" ? p.workdir : (commandCtx?.cwd ?? ctx.cwd),
+                freehandHome,
+                expectedCommit: p.expectedCommit,
+                expectedEnd: p.expectedEnd,
+                expectedEntryCount: p.expectedEntryCount,
+                alreadyUndone: p.alreadyUndone,
+                sessionHasActiveTask: p.sessionHasActiveTask,
+              }),
+            ...(commandCtx?.hasUI && typeof commandCtx.ui.select === "function"
+              ? {
+                  confirmSelect: (title: string, options: string[]) =>
+                    commandCtx.ui.select!(title, options),
+                }
+              : {}),
+            submitUndone: async (taskId, undoneReceipt) => {
+              const res = await engine.registry.submit({
+                kind: "attach-undone",
+                id: taskId,
+                undone: undoneReceipt,
+              });
+              return res.changed || engine.registry.get(taskId)?.undone !== undefined;
+            },
+          },
+        });
+        notify(undoResult.text.split("\n")[0] ?? undoResult.text, "info");
+        await emitFreehandCardText(undoResult.text, commandCtx?.ui ?? ctx.ui);
+        return;
+      }
+
       const parsed = parseFreehandReviewArgs(args);
       if (parsed.kind === "switch") {
         await runFreehandSwitchCommand(args, switchState, {
@@ -764,23 +846,8 @@ export function startSession(
         },
       });
 
-      const firstLine = result.text.split("\n")[0] ?? result.text;
-      notify(firstLine, "info");
-      let sent = false;
-      try {
-        const reviewMsg = { customType: "freehand-review", content: result.text, display: true };
-        await pi.sendMessage(reviewMsg, { triggerTurn: false });
-        sent = true;
-      } catch {
-        sent = false;
-      }
-      if (!sent) {
-        try {
-          commandCtx?.ui.setWidget?.("freehand-review", result.text.split("\n").slice(0, 10));
-        } catch {
-          // best-effort
-        }
-      }
+      notify(result.text.split("\n")[0] ?? result.text, "info");
+      await emitFreehandCardText(result.text, commandCtx?.ui ?? ctx.ui);
     },
   };
   freehandControllerByEngine.set(engine, freehandController);
@@ -1416,6 +1483,9 @@ function registerTools(
             ? { whyUnverifiedCommands: r.whyUnverifiedCommands }
             : {}),
           ...(r.reportStale ? { reportStale: r.reportStale } : {}),
+          ...(r.undone !== undefined
+            ? { undone: { ...r.undone, files: [...r.undone.files] } }
+            : {}),
           ...(r.backend !== undefined ? { backend: r.backend } : {}),
           ...(r.requestedBackend !== undefined ? { requestedBackend: r.requestedBackend } : {}),
           ...(r.skippedParams && r.skippedParams.length > 0

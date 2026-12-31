@@ -205,7 +205,9 @@ test("formatFreehandReviewText changes 按 maxFiles 截断并标 binary 与 skip
   assert.ok(!text.includes("src/third.ts"));
   assert.ok(text.includes("…另有 1 个文件未列出"));
   assert.ok(text.includes("本单已跳过保护参数：usageBudget、timeoutMs——相关保护未生效"));
-  assert.ok(text.includes("可用 /freehand diff abcd1234 查看完整 diff；/freehand undo 尚未开放"));
+  assert.ok(
+    text.includes("可用 /freehand diff abcd1234 查看完整 diff；/freehand undo abcd1234 预览回滚"),
+  );
   assert.ok(!text.includes("verified") && !text.includes("已核实"));
 });
 
@@ -318,7 +320,7 @@ test("parseFreehandReviewArgs undo 明确提示尚未开放", () => {
   for (const raw of ["undo", "undo abcd"]) {
     const r = parseFreehandReviewArgs(raw);
     assert.equal(r.kind, "error");
-    if (r.kind === "error") assert.ok(r.message.includes("尚未开放"));
+    if (r.kind === "error") assert.ok(r.message.includes("/freehand undo <taskId>"));
   }
 });
 
@@ -873,7 +875,7 @@ test("补充锋利断言：L194 重构后各子命令分支互不错入", () => 
   assert.deepEqual(parseFreehandReviewArgs("review abcd"), { kind: "review", taskId: "abcd" });
   assert.deepEqual(parseFreehandReviewArgs("undo"), {
     kind: "error",
-    message: "用法：/freehand undo 尚未开放（将在后续切片提供）",
+    message: "用法：/freehand undo <taskId> [confirm]（预览确认后回滚该单快照内文件改动）",
   });
 });
 

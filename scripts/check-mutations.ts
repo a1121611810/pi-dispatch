@@ -75,13 +75,18 @@ export const GROUP_C: MutationGroup = {
 
 export const GROUP_D: MutationGroup = {
   id: "d",
-  files: ["src/core/freehand-snapshot.ts", "src/core/freehand-review.ts"],
+  files: [
+    "src/core/freehand-snapshot.ts",
+    "src/core/freehand-review.ts",
+    "src/core/freehand-undo.ts",
+  ],
   testCommand:
-    "node scripts/test.ts test/freehand-snapshot.test.ts test/freehand-snapshot-store.test.ts test/freehand-review.test.ts",
-  minPass: 114,
+    "node scripts/test.ts test/freehand-snapshot.test.ts test/freehand-snapshot-store.test.ts test/freehand-review.test.ts test/freehand-undo.test.ts",
+  minPass: 149,
   minSites: {
     "src/core/freehand-snapshot.ts": 156,
     "src/core/freehand-review.ts": 106,
+    "src/core/freehand-undo.ts": 102,
   },
 };
 

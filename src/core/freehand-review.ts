@@ -171,9 +171,7 @@ export function formatFreehandReviewText(
   for (const note of card.notes) {
     lines.push(`备注：${note}`);
   }
-  lines.push(
-    `可用 /freehand diff ${shortId} 查看完整 diff；/freehand undo 尚未开放（后续切片提供）`,
-  );
+  lines.push(`可用 /freehand diff ${shortId} 查看完整 diff；/freehand undo ${shortId} 预览回滚`);
   return lines.join("\n");
 }
 
@@ -219,7 +217,7 @@ export function parseFreehandReviewArgs(raw: string): ParsedFreehandReviewArgs {
   if (first === "undo") {
     return {
       kind: "error",
-      message: "用法：/freehand undo 尚未开放（将在后续切片提供）",
+      message: "用法：/freehand undo <taskId> [confirm]（预览确认后回滚该单快照内文件改动）",
     };
   }
   return { kind: "switch" };

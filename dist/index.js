@@ -1,6 +1,6 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { accessSync, appendFileSync, chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import * as nodePath from "node:path";
 import path, { basename, delimiter, dirname, isAbsolute, join, matchesGlob, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -4593,6 +4593,18 @@ function isRestorableRecord(value) {
 		if (typeof snap.end !== "string" || !/^[0-9a-f]{40}$/.test(snap.end)) return false;
 		if (!Number.isInteger(snap.entryCount) || snap.entryCount < 1 || snap.entryCount > 1e5) return false;
 	}
+	if (record.undone !== void 0) {
+		const undone = record.undone;
+		if (!undone || typeof undone !== "object" || Array.isArray(undone)) return false;
+		if (typeof undone.at !== "number" || !Number.isFinite(undone.at)) return false;
+		if (undone.source !== "human") return false;
+		if (!Array.isArray(undone.files) || undone.files.length > 5e3) return false;
+		for (const item of undone.files) {
+			if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+			if (typeof item.path !== "string" || item.path.length < 1 || item.path.length > 1024) return false;
+			if (typeof item.status !== "string" || item.status.length < 1 || item.status.length > 32) return false;
+		}
+	}
 	if (record.ownedProcess !== void 0) {
 		const owned = record.ownedProcess;
 		if (!owned || typeof owned !== "object" || !Number.isInteger(owned.pid) || owned.pid <= 0 || !Number.isFinite(owned.processStartMs) || owned.processStartMs <= 0 || typeof owned.commandSignature !== "string" || owned.commandSignature === "") return false;
@@ -7808,6 +7820,7 @@ function createFreehandPreflighter(config, io = {}, opts = {}) {
 const SHA1_HEX_RE = /^[0-9a-fA-F]{40}$/;
 const LEFT_OUT_PREFIX = "left out: ";
 const MAX_SNAPSHOT_AGE_SECONDS = 2592e3;
+const DEFAULT_FILE_MODE = "100644";
 function isHexSha1(value) {
 	return typeof value === "string" && SHA1_HEX_RE.test(value);
 }
@@ -7950,6 +7963,132 @@ function computeDiffFiles(nameStatusZ, numstatZ, isOmitted) {
 	}
 	return files;
 }
+function isOwnedUndoStatus(status) {
+	return status === "M" || status === "A" || status === "D" || status === "T";
+}
+function computeUndoOwned(nameStatusZ, isBeforeLeftOut) {
+	const out = [];
+	for (const row of parseNameStatusZ(nameStatusZ)) {
+		if (!isOwnedUndoStatus(row.status)) continue;
+		if (row.status === "A" && isBeforeLeftOut(row.path)) continue;
+		out.push({
+			path: row.path,
+			status: row.status
+		});
+	}
+	return out;
+}
+function parseLsTreeZ(text) {
+	const map = /* @__PURE__ */ new Map();
+	for (const record of text.split("\0")) record.replace(/^(\S+) (\S+) (\S+)\t([\s\S]+)$/, (_whole, mode, type, oid, filePath) => {
+		map.set(filePath, {
+			mode,
+			type,
+			oid
+		});
+		return "";
+	});
+	return map;
+}
+function evaluateWholeFileUndo(owned, currentDisk) {
+	for (const item of owned) if (!isSafeRelativePath(item.path)) return {
+		ok: false,
+		code: "unsafe-path"
+	};
+	const byPath = /* @__PURE__ */ new Map();
+	for (const state of currentDisk) byPath.set(state.path, state);
+	const conflicts = [];
+	for (const item of owned) {
+		const current = byPath.get(item.path);
+		if (item.afterOid === null) {
+			if (current !== void 0 && current.kind !== "missing") conflicts.push({
+				path: item.path,
+				reason: "deleted in turn but present on disk now"
+			});
+		} else if (current === void 0 || current.kind !== "file") conflicts.push({
+			path: item.path,
+			reason: "expected regular file on disk now"
+		});
+		else if (current.oid !== item.afterOid) conflicts.push({
+			path: item.path,
+			reason: "file content changed since turn end"
+		});
+	}
+	if (conflicts.length > 0) return {
+		ok: false,
+		code: "conflict",
+		conflicts
+	};
+	const ops = [];
+	for (const item of owned) if (item.beforeOid === null) ops.push({
+		kind: "delete",
+		path: item.path
+	});
+	else ops.push({
+		kind: "write",
+		path: item.path,
+		sourceOid: item.beforeOid,
+		mode: item.beforeMode === null ? DEFAULT_FILE_MODE : item.beforeMode
+	});
+	return {
+		ok: true,
+		ops
+	};
+}
+function checkUndoPreconditions(input) {
+	if (input.alreadyUndone) return {
+		ok: false,
+		code: "already-undone"
+	};
+	if (input.sessionHasActiveTask) return {
+		ok: false,
+		code: "session-busy"
+	};
+	if (input.disabledPathReason !== null) return {
+		ok: false,
+		code: "disabled-path"
+	};
+	if (input.overlapWithOtherSession) return {
+		ok: false,
+		code: "overlap"
+	};
+	if (!input.indexRawMatches) return {
+		ok: false,
+		code: "index-changed"
+	};
+	if (input.entriesCount !== input.expectedEntryCount || input.lastCommit !== input.expectedCommit) return {
+		ok: false,
+		code: "checkpoint-mismatch"
+	};
+	if (!input.hasRecordedEnd || !isHexSha1(input.lastEnd)) return {
+		ok: false,
+		code: "checkpoint-incomplete"
+	};
+	if (input.lastEnd !== input.expectedEnd) return {
+		ok: false,
+		code: "checkpoint-mismatch"
+	};
+	return { ok: true };
+}
+function gitBlobSha1(data) {
+	const header = Buffer.from(`blob ${data.byteLength}\0`, "utf8");
+	return createHash("sha1").update(Buffer.concat([header, Buffer.from(data)])).digest("hex");
+}
+function isSessionOverlap(turn, otherEntries) {
+	for (const other of otherEntries) {
+		if (other.owner === turn.selfSessionId) continue;
+		if (turn.commitIds.has(other.commit)) continue;
+		const otherEnd = other.end_time === void 0 ? 1e400 : other.end_time;
+		if (other.time < turn.lastEndTime && otherEnd > turn.firstTime) return true;
+	}
+	return false;
+}
+function isUndoDisabledPath(workdirReal, homeReal, freehandHomeReal) {
+	if (workdirReal === homeReal) return "workdir is the user home directory";
+	if (workdirReal === freehandHomeReal) return "workdir is the Freehand home directory";
+	if (path.dirname(workdirReal) === workdirReal) return "workdir is the filesystem root";
+	return null;
+}
 // src/core/freehand-review.ts
 const BASE_REVIEW_NOTE = "基于 Freehand 快照的文件变更对账（快照覆盖范围外的 .gitignore/大文件改动不在内，非模型自述判词）";
 const ABSOLUTE_PATH_RE = /(^|[\s(（:：，,])\/[^\s/，。；:：,;:'"()（）[\]<>]+(?:\/[^\s/，。；:：,;:'"()（）[\]<>]+)*\/?/g;
@@ -8036,12 +8175,12 @@ function formatFreehandReviewText(card, opts) {
 	if (card.cut) lines.push("（diff 文本已按上限截断，请用完整 diff 文件核对全部改动）");
 	if (card.patchPath !== void 0 && card.patchPath !== "") lines.push(`完整 diff 文件：${card.patchPath}`);
 	for (const note of card.notes) lines.push(`备注：${note}`);
-	lines.push(`可用 /freehand diff ${shortId} 查看完整 diff；/freehand undo 尚未开放（后续切片提供）`);
+	lines.push(`可用 /freehand diff ${shortId} 查看完整 diff；/freehand undo ${shortId} 预览回滚`);
 	return lines.join("\n");
 }
 const USAGE_DIFF = "用法：/freehand diff <taskId> [相对路径]";
 const USAGE_REVIEW = "用法：/freehand review [taskId]";
-const SAFE_TASK_ID_RE = /^[A-Za-z0-9_-]{4,}$/;
+const SAFE_TASK_ID_RE$1 = /^[A-Za-z0-9_-]{4,}$/;
 function parseFreehandReviewArgs(raw) {
 	const trimmed = raw.trim();
 	const tokens = trimmed === "" ? [] : trimmed.split(/\s+/);
@@ -8049,7 +8188,7 @@ function parseFreehandReviewArgs(raw) {
 	if (first !== "diff" && first !== "review" && first !== "undo") return { kind: "switch" };
 	if (first === "diff") {
 		const taskId = tokens[1];
-		if (taskId === void 0 || !SAFE_TASK_ID_RE.test(taskId)) return {
+		if (taskId === void 0 || !SAFE_TASK_ID_RE$1.test(taskId)) return {
 			kind: "error",
 			message: USAGE_DIFF
 		};
@@ -8081,7 +8220,7 @@ function parseFreehandReviewArgs(raw) {
 		};
 		const taskId = tokens[1];
 		if (taskId !== void 0) {
-			if (!SAFE_TASK_ID_RE.test(taskId)) return {
+			if (!SAFE_TASK_ID_RE$1.test(taskId)) return {
 				kind: "error",
 				message: USAGE_REVIEW
 			};
@@ -8094,7 +8233,7 @@ function parseFreehandReviewArgs(raw) {
 	}
 	if (first === "undo") return {
 		kind: "error",
-		message: "用法：/freehand undo 尚未开放（将在后续切片提供）"
+		message: "用法：/freehand undo <taskId> [confirm]（预览确认后回滚该单快照内文件改动）"
 	};
 	return { kind: "switch" };
 }
@@ -8302,6 +8441,207 @@ function countDecisionIntoCounters(counters, decision) {
 			counters.lastSkippedParams = [...decision.skippedParams];
 		}
 	} else if (decision.fallbackReason !== void 0) counters.fallbackCount += 1;
+}
+// src/core/freehand-undo.ts
+const UNDO_USAGE_LINE = "用法：/freehand undo <taskId> [confirm]（预览确认后回滚该单快照内文件改动）";
+const SAFE_TASK_ID_RE = /^[A-Za-z0-9_-]{4,}$/;
+function parseFreehandUndoArgs(raw) {
+	const trimmed = raw.trim();
+	const tokens = trimmed === "" ? [] : trimmed.split(/\s+/);
+	if (tokens[0] !== "undo") return { kind: "not-undo" };
+	if (tokens.length > 3) return {
+		kind: "error",
+		message: UNDO_USAGE_LINE
+	};
+	const taskId = tokens[1];
+	if (taskId === void 0 || !SAFE_TASK_ID_RE.test(taskId)) return {
+		kind: "error",
+		message: UNDO_USAGE_LINE
+	};
+	const second = tokens[2];
+	if (second === void 0) return {
+		kind: "undo",
+		taskId,
+		confirm: false
+	};
+	if (second === "confirm" || second === "--yes") return {
+		kind: "undo",
+		taskId,
+		confirm: true
+	};
+	return {
+		kind: "error",
+		message: UNDO_USAGE_LINE
+	};
+}
+function recordWorkdir(record) {
+	if (record.isolation === "worktree" && record.worktree !== void 0) return record.worktree.path;
+	return record.workCwd === void 0 ? "" : record.workCwd;
+}
+function checkFreehandUndoEligibility(params) {
+	const record = params.record;
+	if (record === void 0) return {
+		ok: false,
+		code: "not-found",
+		message: "未找到指定任务"
+	};
+	if (record.backend !== "freehand") {
+		if (record.requestedBackend === "freehand") return {
+			ok: false,
+			code: "not-freehand",
+			message: "该任务因异常已降级 pi 执行，不能用 Freehand 快照回滚，请用 git 处理"
+		};
+		return {
+			ok: false,
+			code: "not-freehand",
+			message: "该任务由 pi 执行，不能用 Freehand 快照回滚"
+		};
+	}
+	if (!isTerminal(record.status)) return {
+		ok: false,
+		code: "task-active",
+		message: `任务尚未终态（当前 ${record.status}），不能执行快照撤销`
+	};
+	if (record.undone !== void 0) return {
+		ok: false,
+		code: "already-undone",
+		message: `该单已在 ${new Date(record.undone.at).toISOString()} 执行过回滚，不可重复撤销`
+	};
+	if (record.freehandSnapshot === void 0) return {
+		ok: false,
+		code: "no-snapshot-anchor",
+		message: "该 Freehand 任务没有可用的快照检查点锚，无法执行快照回滚"
+	};
+	const selfSessionDir = record.freehandSnapshot.sessionDir;
+	const selfWorkdir = recordWorkdir(record);
+	if (params.allRecords.some((r) => {
+		if (r.id === record.id || r.backend !== "freehand" || isTerminal(r.status)) return false;
+		if (r.freehandSnapshot?.sessionDir === selfSessionDir) return true;
+		return selfWorkdir !== "" && recordWorkdir(r) === selfWorkdir;
+	})) return {
+		ok: false,
+		code: "session-busy",
+		message: "同会话或同工作目录有其它 Freehand 任务正在执行，请等它结束后再撤销"
+	};
+	return { ok: true };
+}
+function formatUndoPreview(params) {
+	const { record, preview } = params;
+	const writeCount = preview.ops.filter((op) => op.kind === "write").length;
+	const deleteCount = preview.ops.filter((op) => op.kind === "delete").length;
+	const lines = [`【快照回滚预览】任务 ${record.id.slice(0, 8)}（检查点 ${preview.commit.slice(0, 8)}）`, `将恢复 ${writeCount} 个文件，将移除 ${deleteCount} 个新增文件`];
+	for (const op of preview.ops.slice(0, 20)) lines.push(`  ${op.kind === "write" ? "恢复" : "删除"} ${op.path}`);
+	if (preview.ops.length > 20) lines.push(`…另有 ${preview.ops.length - 20} 个`);
+	lines.push("① 仅恢复工作区文件到该回合前状态，不回滚项目 Git 分支中已有的 commit", "② `.gitignore` 忽略项、`node_modules`、超大或快照超时未入库的文件不在恢复范围内", "③ 历史 `deliverable`/`acceptance` 保留为交付时刻判词，Undo 后会另记 `undone` 回执");
+	if (record.isolation === "worktree") lines.push("本单在隔离 worktree 中：若你已将 worktree 分支合并进主仓，主仓的提交不会被此操作撤回");
+	return lines.join("\n");
+}
+function previewUndoCodeMessage(code, extra) {
+	if (code === "conflict") {
+		let paths = [];
+		if (extra !== void 0 && extra.conflicts !== void 0) paths = extra.conflicts.slice(0, 10).map((c) => c.path);
+		return `为避免覆盖任务后的修改，整单未回滚、0 文件改动${paths.length > 0 ? `（冲突文件：${paths.join("、")}）` : ""}`;
+	}
+	if (code === "checkpoint-mismatch") return "检查点已被后续回合顶掉或已被撤销，未回滚任何文件";
+	if (code === "already-undone") return "该单已撤销过，不可重复撤销";
+	if (code === "overlap") return "同目录有其它会话并发回合重叠，为避免误撤其它回合未执行回滚";
+	if (code === "no-checkpoint" || code === "invalid-index") return "快照索引缺失或损坏，未执行回滚";
+	if (code === "disabled-path") return "工作目录处于 HOME/根目录/Freehand 配置目录，快照回滚禁用";
+	if (code === "locked") return "另一撤销进程持有锁，请稍后重试";
+	if (code === "CRITICAL_PARTIAL_UNDO") return `撤销中途失败且自动补偿未完成，请人工检查工作目录并查看备份${extra?.backupDir !== void 0 ? `\n备份目录：${extra.backupDir}` : ""}`;
+	return `回滚未执行（原因码：${code}），未写入 undone 回执`;
+}
+async function executeFreehandUndoCommand(input) {
+	const { deps, parsed } = input;
+	const found = pickTaskByIdOrPrefix(input.allRecords, parsed.taskId);
+	if (!found.ok) return {
+		text: found.message,
+		executed: false
+	};
+	let record = found.record;
+	const initialEligibility = checkFreehandUndoEligibility({
+		record,
+		allRecords: input.allRecords
+	});
+	if (!initialEligibility.ok) return {
+		text: initialEligibility.message,
+		executed: false
+	};
+	if (deps.inFlight.has(record.id)) return {
+		text: "该任务正在执行回滚，忽略重复请求",
+		executed: false
+	};
+	deps.inFlight.add(record.id);
+	try {
+		const anchor = record.freehandSnapshot;
+		const baseParams = {
+			sessionDir: anchor.sessionDir,
+			workdir: recordWorkdir(record),
+			expectedCommit: anchor.commit,
+			expectedEnd: anchor.end,
+			expectedEntryCount: anchor.entryCount,
+			alreadyUndone: false,
+			sessionHasActiveTask: false
+		};
+		const preview = await deps.preview(baseParams);
+		if (!preview.ok) return {
+			text: previewUndoCodeMessage(preview.code, preview),
+			executed: false
+		};
+		const previewText = formatUndoPreview({
+			record,
+			preview
+		});
+		if (!parsed.confirm) {
+			if (deps.confirmSelect !== void 0) {
+				if (await deps.confirmSelect(`撤销这些文件改动？任务 ${record.id.slice(0, 8)}`, ["确认恢复这些文件", "取消"]) !== "确认恢复这些文件") return {
+					text: previewText + "\n\n已取消：未修改任何文件。",
+					executed: false
+				};
+			} else return {
+				text: previewText + `\n\n未执行：请先核对以上清单，确认后执行：/freehand undo ${record.id.slice(0, 8)} confirm`,
+				executed: false
+			};
+		}
+		const freshRecord = deps.getRecord !== void 0 ? deps.getRecord(record.id) : record;
+		const recheck = checkFreehandUndoEligibility({
+			record: freshRecord,
+			allRecords: input.allRecords
+		});
+		if (!recheck.ok) return {
+			text: recheck.message,
+			executed: false
+		};
+		record = freshRecord;
+		const undoRes = await deps.undo(baseParams);
+		if (!undoRes.ok) return {
+			text: previewUndoCodeMessage(undoRes.code, undoRes),
+			executed: false
+		};
+		const undone = {
+			at: deps.nowMs !== void 0 ? deps.nowMs() : Date.now(),
+			source: "human",
+			files: undoRes.files.map((f) => ({
+				path: f.path,
+				status: f.action === "delete" ? "removed" : "restored"
+			}))
+		};
+		if (!await deps.submitUndone(record.id, undone)) return {
+			text: "文件已回滚，但 undone 账本回执落盘失败！请人工核对磁盘文件与任务记录。",
+			executed: true,
+			persisted: false
+		};
+		const detailLines = undone.files.map((f) => `  ${f.status === "removed" ? "移除" : "恢复"} ${f.path}`);
+		const lines = [`回滚完成：恢复/移除了 ${undone.files.length} 个文件，已记 undone 回执（历史判词保留）。`, ...detailLines];
+		if (record.isolation === "worktree") lines.push("注意：主仓中已合并的 commit 不会被本次文件恢复撤回。");
+		return {
+			text: lines.join("\n"),
+			executed: true,
+			persisted: true
+		};
+	} finally {
+		deps.inFlight.delete(record.id);
+	}
 }
 // src/core/notifications.ts
 /** 诊断说明入列表前的体积闸：最多前 3 条、每条单行 ≤120 字。 */
@@ -8802,6 +9142,25 @@ var TaskRegistry = class {
 					changed: true
 				};
 			}
+			case "attach-undone": {
+				const current = this.#require(command.id);
+				if (current.undone !== void 0) return {
+					record: current,
+					fromStatus: current.status,
+					changed: false
+				};
+				const next = {
+					...current,
+					undone: command.undone
+				};
+				this.#records.set(command.id, next);
+				this.#emit(next, current);
+				return {
+					record: next,
+					fromStatus: current.status,
+					changed: true
+				};
+			}
 			case "attach-output": {
 				const current = this.#require(command.id);
 				if (isTerminal(current.status)) return {
@@ -9201,6 +9560,7 @@ const MAX_STDOUT_BYTES = 16777216;
 const MAX_STDERR_BYTES = 65536;
 const DEFAULT_PATCH_CHARS = 2e5;
 const MAX_PATCH_CHARS_LIMIT = 5e5;
+const STALE_LOCK_WITHOUT_PID_MS = 6e4;
 /** 去掉所有 GIT_* 环境变量，避免调用方仓库污染影子仓。 */
 function hasErrCode(err, code) {
 	return typeof err === "object" && err !== null && err.code === code;
@@ -9541,6 +9901,538 @@ async function snapshotDiff(params) {
 			ok: false,
 			code: "diff-failed"
 		};
+	}
+}
+function diskStatesForPaths(workdirReal, filePaths) {
+	const out = [];
+	for (const filePath of filePaths) {
+		const abs = path.resolve(workdirReal, filePath);
+		if (!abs.startsWith(workdirReal + path.sep)) {
+			out.push({
+				path: filePath,
+				kind: "other",
+				oid: null
+			});
+			continue;
+		}
+		let st;
+		try {
+			st = lstatSync(abs);
+		} catch (err) {
+			if (err.code === "ENOENT") out.push({
+				path: filePath,
+				kind: "missing",
+				oid: null
+			});
+			else out.push({
+				path: filePath,
+				kind: "other",
+				oid: null
+			});
+			continue;
+		}
+		if (st.isSymbolicLink()) out.push({
+			path: filePath,
+			kind: "symlink",
+			oid: null
+		});
+		else if (st.isDirectory()) out.push({
+			path: filePath,
+			kind: "dir",
+			oid: null
+		});
+		else if (st.isFile()) out.push({
+			path: filePath,
+			kind: "file",
+			oid: gitBlobSha1(readFileSync(abs))
+		});
+		else out.push({
+			path: filePath,
+			kind: "other",
+			oid: null
+		});
+	}
+	return out;
+}
+async function prepareUndoPlan(ctx, commit, end) {
+	try {
+		await assertCommitExists(ctx, commit);
+		await assertCommitExists(ctx, end);
+	} catch {
+		return {
+			ok: false,
+			code: "invalid-checkpoint"
+		};
+	}
+	try {
+		const beforeTreeOut = await runShadow(ctx, [
+			"ls-tree",
+			"-r",
+			"-z",
+			commit
+		]);
+		const afterTreeOut = await runShadow(ctx, [
+			"ls-tree",
+			"-r",
+			"-z",
+			end
+		]);
+		const beforeTree = parseLsTreeZ(beforeTreeOut.toString("utf8"));
+		const afterTree = parseLsTreeZ(afterTreeOut.toString("utf8"));
+		const leftOutResult = await readLeftOut(ctx, commit);
+		if (!leftOutResult.ok) return {
+			ok: false,
+			code: "invalid-left-out"
+		};
+		const leftOutSet = leftOutResult.leftOut;
+		const ownedStates = computeUndoOwned((await runShadow(ctx, [
+			"diff",
+			"--name-status",
+			"--no-renames",
+			"--no-color",
+			"--no-ext-diff",
+			"-z",
+			commit,
+			end
+		])).toString("utf8"), (filePath) => isLeftOutPath(leftOutSet, filePath)).map((row) => {
+			const before = beforeTree.get(row.path);
+			const after = afterTree.get(row.path);
+			return {
+				path: row.path,
+				beforeOid: before === void 0 ? null : before.oid,
+				afterOid: after === void 0 ? null : after.oid,
+				beforeMode: before === void 0 ? null : before.mode
+			};
+		});
+		const evaluation = evaluateWholeFileUndo(ownedStates, diskStatesForPaths(ctx.workdirReal, ownedStates.map((s) => s.path)));
+		if (!evaluation.ok) {
+			if (evaluation.code === "conflict") return {
+				ok: false,
+				code: "conflict",
+				conflicts: evaluation.conflicts
+			};
+			return {
+				ok: false,
+				code: evaluation.code
+			};
+		}
+		return {
+			ok: true,
+			ops: evaluation.ops,
+			commit,
+			end
+		};
+	} catch {
+		return {
+			ok: false,
+			code: "undo-prepare-failed"
+		};
+	}
+}
+function readSessionConfigWorkdir(dir) {
+	try {
+		const parsed = JSON.parse(readFileSync(path.join(dir, "config.json"), "utf8"));
+		if (typeof parsed === "object" && parsed !== null) {
+			const wd = parsed.workdir;
+			if (typeof wd === "string") return wd;
+		}
+	} catch {
+		return;
+	}
+}
+function checkSessionSafety(params) {
+	const homeReal = realpathOrResolve(homedir());
+	const freehandHomeReal = realpathOrResolve(params.freehandHome);
+	const disabledPathReason = isUndoDisabledPath(params.workdirReal, homeReal, freehandHomeReal);
+	const sessionsRoot = path.dirname(path.resolve(params.sessionDir));
+	const selfDir = path.resolve(params.sessionDir);
+	const selfSessionId = path.basename(selfDir);
+	const otherEntries = [];
+	let dirs;
+	try {
+		dirs = readdirSync(sessionsRoot, { withFileTypes: true });
+	} catch {
+		dirs = [];
+	}
+	for (const dirent of dirs) {
+		if (!dirent.isDirectory()) continue;
+		const childDir = path.join(sessionsRoot, dirent.name);
+		if (path.resolve(childDir) === selfDir) continue;
+		const cfgWorkdir = readSessionConfigWorkdir(childDir);
+		if (cfgWorkdir !== void 0 && realpathOrResolve(cfgWorkdir) !== params.workdirReal) continue;
+		const idx = readSnapshotIndex({
+			sessionDir: childDir,
+			nowSeconds: params.nowSeconds
+		});
+		if (idx.status === "ok") otherEntries.push(...idx.allEntries);
+	}
+	const commitIds = /* @__PURE__ */ new Set();
+	for (const e of params.allEntries) {
+		commitIds.add(e.commit);
+		if (e.end !== void 0) commitIds.add(e.end);
+	}
+	return {
+		disabledPathReason,
+		overlapWithOtherSession: isSessionOverlap({
+			firstTime: params.lastEntry.time,
+			lastEndTime: params.lastEntry.end_time === void 0 ? params.lastEntry.time : params.lastEntry.end_time,
+			selfSessionId,
+			commitIds
+		}, otherEntries)
+	};
+}
+function undoLockPath(storeDir) {
+	const hash16 = createHash("sha256").update(path.resolve(storeDir), "utf8").digest("hex").slice(0, 16);
+	return path.join(tmpdir(), `pi-dispatch-fh-snap-${hash16}.lock`);
+}
+function acquireUndoLock(storeDir) {
+	const lockDir = undoLockPath(storeDir);
+	for (let attempt = 0; attempt < 2; attempt++) try {
+		mkdirSync(lockDir);
+		writeFileSync(path.join(lockDir, "owner"), JSON.stringify({
+			pid: process.pid,
+			at: Date.now()
+		}), "utf8");
+		return {
+			ok: true,
+			release: () => {
+				rmSync(lockDir, {
+					recursive: true,
+					force: true
+				});
+			}
+		};
+	} catch (err) {
+		if (err.code !== "EEXIST") return { ok: false };
+		let pid;
+		let lockMtimeMs = 0;
+		try {
+			const raw = JSON.parse(readFileSync(path.join(lockDir, "owner"), "utf8"));
+			if (raw !== null && typeof raw === "object" && typeof raw.pid === "number") pid = raw.pid;
+			lockMtimeMs = lstatSync(lockDir).mtimeMs;
+		} catch {
+			return { ok: false };
+		}
+		if (pid === void 0) {
+			if (Date.now() - lockMtimeMs < STALE_LOCK_WITHOUT_PID_MS) return { ok: false };
+			rmSync(lockDir, {
+				recursive: true,
+				force: true
+			});
+			continue;
+		}
+		let alive = true;
+		try {
+			process.kill(pid, 0);
+		} catch (killErr) {
+			if (killErr.code === "ESRCH") alive = false;
+		}
+		if (!alive) {
+			rmSync(lockDir, {
+				recursive: true,
+				force: true
+			});
+			continue;
+		}
+		return { ok: false };
+	}
+	return { ok: false };
+}
+function safeDetail(err) {
+	if (err instanceof Error) {
+		const msg = err.message;
+		if (msg.length > 0 && msg.length <= 120 && !msg.includes("/")) return msg;
+		return err.name;
+	}
+	return "Error";
+}
+async function previewUndo(params) {
+	const nowSeconds = params.nowSeconds ?? Date.now() / 1e3;
+	const index = readSnapshotIndex({
+		sessionDir: params.sessionDir,
+		nowSeconds
+	});
+	if (index.status !== "ok") return {
+		ok: false,
+		code: index.status
+	};
+	const entries = index.entries;
+	const last = entries[entries.length - 1];
+	if (last === void 0 || entries.length === 0) return {
+		ok: false,
+		code: "no-checkpoint"
+	};
+	const paths = resolveStorePaths(params);
+	if (!paths.ok) return {
+		ok: false,
+		code: paths.code
+	};
+	const safety = checkSessionSafety({
+		sessionDir: params.sessionDir,
+		workdirReal: paths.workdirReal,
+		freehandHome: params.freehandHome,
+		nowSeconds,
+		lastEntry: last,
+		allEntries: entries
+	});
+	const lastEnd = typeof last.end === "string" ? last.end : "";
+	const pre = checkUndoPreconditions({
+		indexRawMatches: true,
+		entriesCount: entries.length,
+		expectedEntryCount: params.expectedEntryCount ?? entries.length,
+		lastCommit: last.commit,
+		lastEnd,
+		expectedCommit: params.expectedCommit ?? last.commit,
+		expectedEnd: params.expectedEnd ?? lastEnd,
+		alreadyUndone: params.alreadyUndone ?? false,
+		sessionHasActiveTask: params.sessionHasActiveTask ?? false,
+		overlapWithOtherSession: safety.overlapWithOtherSession,
+		disabledPathReason: safety.disabledPathReason,
+		hasRecordedEnd: typeof last.end === "string" && last.end !== ""
+	});
+	if (!pre.ok) return {
+		ok: false,
+		code: pre.code
+	};
+	if (params.expectedCommit !== void 0 && !isHexSha1(params.expectedCommit)) return {
+		ok: false,
+		code: "checkpoint-mismatch"
+	};
+	if (!isHexSha1(last.commit) || !isHexSha1(lastEnd)) return {
+		ok: false,
+		code: "checkpoint-incomplete"
+	};
+	const prepared = await prepareUndoPlan(makeGitContext(paths, params.runGit, params.ignoreCase), last.commit, lastEnd);
+	if (!prepared.ok) return {
+		ok: false,
+		code: prepared.code,
+		...prepared.conflicts !== void 0 ? { conflicts: prepared.conflicts } : {}
+	};
+	return {
+		ok: true,
+		commit: prepared.commit,
+		end: prepared.end,
+		files: prepared.ops.map((op) => op.path),
+		ops: prepared.ops
+	};
+}
+async function undo(params) {
+	if (isUndoDisabledPath(realpathOrResolve(params.workdir), realpathOrResolve(homedir()), realpathOrResolve(params.freehandHome)) !== null) return {
+		ok: false,
+		code: "disabled-path"
+	};
+	const paths = resolveStorePaths(params);
+	if (!paths.ok) return {
+		ok: false,
+		code: paths.code
+	};
+	const lock = acquireUndoLock(paths.storeDir);
+	if (!lock.ok) return {
+		ok: false,
+		code: "locked"
+	};
+	try {
+		const nowSeconds = params.nowSeconds ?? Date.now() / 1e3;
+		const indexPath = path.join(params.sessionDir, "snapshots.json");
+		const index = readSnapshotIndex({
+			sessionDir: params.sessionDir,
+			nowSeconds
+		});
+		if (index.status !== "ok") return {
+			ok: false,
+			code: index.status
+		};
+		const indexRawAtStart = index.rawText;
+		const entries = index.entries;
+		const last = entries[entries.length - 1];
+		if (last === void 0 || index.entries.length === 0) return {
+			ok: false,
+			code: "no-checkpoint"
+		};
+		const safety = checkSessionSafety({
+			sessionDir: params.sessionDir,
+			workdirReal: paths.workdirReal,
+			freehandHome: params.freehandHome,
+			nowSeconds,
+			lastEntry: last,
+			allEntries: entries
+		});
+		const lastEnd = typeof last.end === "string" ? last.end : "";
+		const pre = checkUndoPreconditions({
+			indexRawMatches: true,
+			entriesCount: entries.length,
+			expectedEntryCount: params.expectedEntryCount,
+			lastCommit: last.commit,
+			lastEnd,
+			expectedCommit: params.expectedCommit,
+			expectedEnd: params.expectedEnd,
+			alreadyUndone: params.alreadyUndone ?? false,
+			sessionHasActiveTask: params.sessionHasActiveTask ?? false,
+			overlapWithOtherSession: safety.overlapWithOtherSession,
+			disabledPathReason: safety.disabledPathReason,
+			hasRecordedEnd: typeof last.end === "string" && last.end !== ""
+		});
+		if (!pre.ok) return {
+			ok: false,
+			code: pre.code
+		};
+		if (!isHexSha1(last.commit) || !isHexSha1(lastEnd)) return {
+			ok: false,
+			code: "checkpoint-incomplete"
+		};
+		const ctx = makeGitContext(paths, params.runGit, params.ignoreCase);
+		let prepared;
+		try {
+			prepared = await prepareUndoPlan(ctx, last.commit, lastEnd);
+		} catch (err) {
+			return {
+				ok: false,
+				code: "undo-prepare-failed",
+				detail: safeDetail(err)
+			};
+		}
+		if (!prepared.ok) return {
+			ok: false,
+			code: prepared.code,
+			...prepared.conflicts !== void 0 ? { conflicts: prepared.conflicts } : {}
+		};
+		const ops = prepared.ops;
+		const backupDir = mkdtempSync(path.join(tmpdir(), "fh-undo-bak-"));
+		let keepBackupDir = false;
+		const manifest = [];
+		const workdirReal = ctx.workdirReal;
+		try {
+			chmodSync(backupDir, 448);
+			for (let i = 0; i < ops.length; i++) {
+				const op = ops[i];
+				const absPath = path.join(workdirReal, op.path);
+				const backupFile = path.join(backupDir, `item-${i}.bin`);
+				let existed = false;
+				let originalOid = null;
+				let mode = 420;
+				try {
+					const st = lstatSync(absPath);
+					if (st.isFile()) {
+						existed = true;
+						mode = st.mode & 511;
+						copyFileSync(absPath, backupFile);
+						chmodSync(backupFile, mode);
+						originalOid = gitBlobSha1(readFileSync(absPath));
+					}
+				} catch (err) {
+					if (err.code !== "ENOENT") throw err;
+				}
+				manifest.push({
+					absPath,
+					backupFile: existed ? backupFile : null,
+					existed,
+					originalOid,
+					mode
+				});
+			}
+			writeFileSync(path.join(backupDir, "manifest.json"), JSON.stringify(manifest, null, 2));
+			for (let i = 0; i < ops.length; i++) {
+				const op = ops[i];
+				params.hooks?.onBeforeWriteFile?.(i, op.path);
+				const absPath = path.join(workdirReal, op.path);
+				if (op.kind === "write") {
+					const dir = path.dirname(absPath);
+					mkdirSync(dir, { recursive: true });
+					const realDir = realpathSync(dir);
+					if (realDir !== workdirReal && !realDir.startsWith(workdirReal + path.sep)) throw new Error("path-outside-workdir");
+					const blob = await runShadow(ctx, [
+						"cat-file",
+						"blob",
+						op.sourceOid
+					]);
+					const tmpPath = `${absPath}.${process.pid}.tmp`;
+					writeFileSync(tmpPath, blob);
+					chmodSync(tmpPath, parseInt(op.mode.slice(-4), 8));
+					renameSync(tmpPath, absPath);
+				} else unlinkSync(absPath);
+			}
+			for (const op of ops) {
+				const absPath = path.join(workdirReal, op.path);
+				if (op.kind === "write") {
+					if (gitBlobSha1(readFileSync(absPath)) !== op.sourceOid) throw new Error("post-write-hash-mismatch");
+				} else if (existsSync(absPath)) throw new Error("post-delete-still-present");
+			}
+			if (readFileSync(indexPath, "utf8") !== indexRawAtStart) throw new Error("index-cas-changed");
+			params.hooks?.onBeforeIndexCommit?.();
+			if (readFileSync(indexPath, "utf8") !== indexRawAtStart) throw new Error("index-cas-changed");
+			const tmpIndex = `${indexPath}.${process.pid}.tmp`;
+			const nextIndexText = JSON.stringify(entries.slice(0, -1), null, 1) + "\n";
+			writeFileSync(tmpIndex, nextIndexText, "utf8");
+			renameSync(tmpIndex, indexPath);
+			rmSync(backupDir, {
+				recursive: true,
+				force: true
+			});
+			return {
+				ok: true,
+				files: ops.map((op) => ({
+					path: op.path,
+					action: op.kind
+				})),
+				removedCheckpoint: {
+					commit: prepared.commit,
+					end: prepared.end
+				}
+			};
+		} catch (applyErr) {
+			let compensationOk = true;
+			try {
+				if (readFileSync(indexPath, "utf8") !== indexRawAtStart) {
+					const tmpIndex = `${indexPath}.${process.pid}.tmp`;
+					writeFileSync(tmpIndex, indexRawAtStart, "utf8");
+					renameSync(tmpIndex, indexPath);
+				}
+				for (let i = manifest.length - 1; i >= 0; i--) {
+					const item = manifest[i];
+					const tmpTarget = `${item.absPath}.${process.pid}.tmp`;
+					if (existsSync(tmpTarget)) unlinkSync(tmpTarget);
+					if (item.existed) {
+						if (item.backupFile === null) throw new Error("missing-backup-file", { cause: applyErr });
+						const dir = path.dirname(item.absPath);
+						mkdirSync(dir, { recursive: true });
+						writeFileSync(tmpTarget, readFileSync(item.backupFile));
+						chmodSync(tmpTarget, item.mode);
+						renameSync(tmpTarget, item.absPath);
+					} else if (existsSync(item.absPath)) unlinkSync(item.absPath);
+				}
+				for (const item of manifest) if (item.existed) {
+					if (!existsSync(item.absPath)) compensationOk = false;
+					else if (gitBlobSha1(readFileSync(item.absPath)) !== item.originalOid) compensationOk = false;
+				} else if (existsSync(item.absPath)) compensationOk = false;
+				if (readFileSync(indexPath, "utf8") !== indexRawAtStart) compensationOk = false;
+			} catch {
+				compensationOk = false;
+			}
+			if (compensationOk) {
+				rmSync(backupDir, {
+					recursive: true,
+					force: true
+				});
+				return {
+					ok: false,
+					code: "apply-rolled-back",
+					detail: safeDetail(applyErr)
+				};
+			}
+			keepBackupDir = true;
+			return {
+				ok: false,
+				code: "CRITICAL_PARTIAL_UNDO",
+				backupDir
+			};
+		} finally {
+			if (!keepBackupDir && existsSync(backupDir)) rmSync(backupDir, {
+				recursive: true,
+				force: true
+			});
+		}
+	} finally {
+		lock.release();
 	}
 }
 function resolveDefaultFreehandHome() {
@@ -11741,7 +12633,73 @@ function startSession(pi, ctx) {
 			}
 		}
 	};
+	const undoInFlight = /* @__PURE__ */ new Set();
+	const emitFreehandCardText = async (text, targetUi) => {
+		let sent = false;
+		try {
+			const cardMsg = {
+				customType: "freehand-review",
+				content: text,
+				display: true
+			};
+			await pi.sendMessage(cardMsg, { triggerTurn: false });
+			sent = true;
+		} catch {
+			sent = false;
+		}
+		if (!sent) try {
+			(targetUi ?? ctx.ui)?.setWidget?.("freehand-review", text.split("\n").slice(0, 10));
+		} catch {}
+	};
 	const freehandController = { async runCommand(args, notify, commandCtx) {
+		const undoParsed = parseFreehandUndoArgs(args);
+		if (undoParsed.kind !== "not-undo") {
+			if (undoParsed.kind === "error") {
+				notify(undoParsed.message, "warning");
+				return;
+			}
+			const freehandHome = resolveDefaultFreehandHome();
+			const undoResult = await executeFreehandUndoCommand({
+				parsed: undoParsed,
+				allRecords: engine.registry.list(),
+				deps: {
+					inFlight: undoInFlight,
+					nowMs: () => Date.now(),
+					getRecord: (id) => engine.registry.get(id),
+					preview: (p) => previewUndo({
+						sessionDir: p.sessionDir,
+						workdir: p.workdir !== "" ? p.workdir : commandCtx?.cwd ?? ctx.cwd,
+						freehandHome,
+						expectedCommit: p.expectedCommit,
+						expectedEnd: p.expectedEnd,
+						expectedEntryCount: p.expectedEntryCount,
+						alreadyUndone: p.alreadyUndone,
+						sessionHasActiveTask: p.sessionHasActiveTask
+					}),
+					undo: (p) => undo({
+						sessionDir: p.sessionDir,
+						workdir: p.workdir !== "" ? p.workdir : commandCtx?.cwd ?? ctx.cwd,
+						freehandHome,
+						expectedCommit: p.expectedCommit,
+						expectedEnd: p.expectedEnd,
+						expectedEntryCount: p.expectedEntryCount,
+						alreadyUndone: p.alreadyUndone,
+						sessionHasActiveTask: p.sessionHasActiveTask
+					}),
+					...commandCtx?.hasUI && typeof commandCtx.ui.select === "function" ? { confirmSelect: (title, options) => commandCtx.ui.select(title, options) } : {},
+					submitUndone: async (taskId, undoneReceipt) => {
+						return (await engine.registry.submit({
+							kind: "attach-undone",
+							id: taskId,
+							undone: undoneReceipt
+						})).changed || engine.registry.get(taskId)?.undone !== void 0;
+					}
+				}
+			});
+			notify(undoResult.text.split("\n")[0] ?? undoResult.text, "info");
+			await emitFreehandCardText(undoResult.text, commandCtx?.ui ?? ctx.ui);
+			return;
+		}
 		const parsed = parseFreehandReviewArgs(args);
 		if (parsed.kind === "switch") {
 			await runFreehandSwitchCommand(args, switchState, {
@@ -11806,21 +12764,7 @@ function startSession(pi, ctx) {
 			}
 		});
 		notify(result.text.split("\n")[0] ?? result.text, "info");
-		let sent = false;
-		try {
-			const reviewMsg = {
-				customType: "freehand-review",
-				content: result.text,
-				display: true
-			};
-			await pi.sendMessage(reviewMsg, { triggerTurn: false });
-			sent = true;
-		} catch {
-			sent = false;
-		}
-		if (!sent) try {
-			commandCtx?.ui.setWidget?.("freehand-review", result.text.split("\n").slice(0, 10));
-		} catch {}
+		await emitFreehandCardText(result.text, commandCtx?.ui ?? ctx.ui);
 	} };
 	freehandControllerByEngine.set(engine, freehandController);
 	freehandControllerByPi.set(pi, freehandController);
@@ -12296,6 +13240,10 @@ function registerTools(pi, current, projectRoot, hostMode, config) {
 				...r.whyDupCriteria && r.whyDupCriteria.length > 0 ? { whyDupCriteria: r.whyDupCriteria } : {},
 				...r.whyUnverifiedCommands && r.whyUnverifiedCommands.length > 0 ? { whyUnverifiedCommands: r.whyUnverifiedCommands } : {},
 				...r.reportStale ? { reportStale: r.reportStale } : {},
+				...r.undone !== void 0 ? { undone: {
+					...r.undone,
+					files: [...r.undone.files]
+				} } : {},
 				...r.backend !== void 0 ? { backend: r.backend } : {},
 				...r.requestedBackend !== void 0 ? { requestedBackend: r.requestedBackend } : {},
 				...r.skippedParams && r.skippedParams.length > 0 ? { skippedParams: [...r.skippedParams] } : {},

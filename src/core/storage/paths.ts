@@ -131,6 +131,20 @@ export function isRestorableRecord(value: unknown): value is TaskRecord {
     if (!Number.isInteger(snap.entryCount) || snap.entryCount < 1 || snap.entryCount > 100000)
       return false;
   }
+  if (record.undone !== undefined) {
+    const undone = record.undone;
+    if (!undone || typeof undone !== "object" || Array.isArray(undone)) return false;
+    if (typeof undone.at !== "number" || !Number.isFinite(undone.at)) return false;
+    if (undone.source !== "human") return false;
+    if (!Array.isArray(undone.files) || undone.files.length > 5000) return false;
+    for (const item of undone.files) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      if (typeof item.path !== "string" || item.path.length < 1 || item.path.length > 1024)
+        return false;
+      if (typeof item.status !== "string" || item.status.length < 1 || item.status.length > 32)
+        return false;
+    }
+  }
   if (record.ownedProcess !== undefined) {
     const owned = record.ownedProcess;
     if (
