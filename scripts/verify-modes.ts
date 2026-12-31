@@ -907,7 +907,7 @@ while time.time() - start < 180:
     if not sent_cr and elapsed >= 5:
         os.write(master, b"\r"); sent_cr = True
     if not sent_steer and elapsed >= 9:
-        os.write(master, b"/steer After the sleep finishes, reply exactly STEERED instead of DONE.")
+        os.write(master, b"/steer After the sleep finishes, run the bash command echo STEERED and then reply exactly STEERED instead of DONE.")
         sent_steer = True
     if not sent_steer_cr and elapsed >= 10:
         os.write(master, b"\r"); sent_steer_cr = True
