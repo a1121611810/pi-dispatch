@@ -591,14 +591,13 @@ test("executeFreehandUndoCommand 并发 5 个请求共享 inFlight 最多执行 
     undo: () => {
       undoCalls++;
       return new Promise((resolve) => {
-        const t = setTimeout(() => {
+        setTimeout(() => {
           resolve({
             ok: true as const,
             files: [{ path: "a", action: "write" }],
             removedCheckpoint: { commit: SHA_C, end: SHA_E },
           });
         }, 50);
-        t.unref?.();
       });
     },
     inFlight,

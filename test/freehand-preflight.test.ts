@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   createFreehandPreflighter,
@@ -1022,4 +1024,28 @@ test("预检残余位点：homeDir 默认路径传给 readConfigText、string st
     ok: false,
     reason: "Freehand 本机模型服务不可达（127.0.0.1:23999）",
   });
+});
+
+test("预检预算超时定时器在无其它句柄子进程中真实触发返回超时判词", () => {
+  const modPath = fileURLToPath(new URL("../src/core/freehand-preflight.ts", import.meta.url));
+  const script = [
+    `import { createFreehandPreflighter } from ${JSON.stringify(modPath)};`,
+    'const p = createFreehandPreflighter({ executable: "fh", envAllow: ["ALLOWED_ONE"] }, { resolveExecutable: () => "/bin/sh", isExecutableFile: () => true, execFile: () => new Promise(() => {}), readConfigText: () => undefined, tcpConnect: async () => true, env: { PATH: "/usr/bin:/bin", ALLOWED_ONE: "1" }, homeDir: "/tmp" }, { totalBudgetMs: 40 });',
+    "const r = await p.preflight();",
+    'console.log("PROBE_DONE", JSON.stringify(r));',
+  ].join("\n");
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: fileURLToPath(new URL("..", import.meta.url)),
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.equal(
+    r.status,
+    0,
+    `子进程应正常退出，实际 status=${r.status} stderr=${r.stderr.slice(-200)}`,
+  );
+  const line = r.stdout.split("\n").find((l) => l.startsWith("PROBE_DONE "));
+  assert.ok(line, `子进程应输出 PROBE_DONE，stdout=${r.stdout}`);
+  const parsed: unknown = JSON.parse(line.slice("PROBE_DONE ".length));
+  assert.deepEqual(parsed, { ok: false, reason: "Freehand 预检超时（>40ms）" });
 });

@@ -62,7 +62,7 @@ export const GROUP_C: MutationGroup = {
   ],
   testCommand:
     "node scripts/test.ts test/freehand-switch.test.ts test/freehand-skip.test.ts test/freehand-preflight.test.ts test/freehand-protocol.test.ts test/process-tree.test.ts test/tui-freehand.test.ts",
-  minPass: 89,
+  minPass: 91,
   minSites: {
     "src/core/freehand-switch.ts": 51,
     "src/core/freehand-skip.ts": 61,

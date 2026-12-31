@@ -11263,6 +11263,24 @@ export const CASES: Breakpoint[] = [
     red: "snapshotDiff now:true 对比 end→当前工作目录（新增/修改/删除、gitignore 与 left_out 排除、path 过滤与截断）",
     why: "跳过 now 分支走普通 commit→end diff ⇒ 返回无 now:true 且文件集合不符",
   },
+  {
+    feature: "预检预算超时定时器保持 ref 直到预算触发或完成清理",
+    file: "src/core/freehand-preflight.ts",
+    from: "        }, budgetMs);",
+    to: "        }, budgetMs);\n        timer?.unref();",
+    test: "test/freehand-preflight.test.ts",
+    red: "预检预算超时定时器在无其它句柄子进程中真实触发返回超时判词",
+    why: "预算定时器被 unref 后在仅有该句柄时事件循环提前排空，挂起任务永远等不到超时判词",
+  },
+  {
+    feature: "进程树宽限 defaultSleep 定时器在宽限期间保持事件循环存活",
+    file: "src/core/process-tree.ts",
+    from: "    setTimeout(resolvePromise, ms);",
+    to: "    const t = setTimeout(resolvePromise, ms);\n    t.unref();",
+    test: "test/process-tree.test.ts",
+    red: "terminateExternalTree 默认宽限 sleep 在无其它句柄子进程中不被事件循环提前排空",
+    why: "宽限 sleep 定时器被 unref 时子进程在宽限结束前退出，SIGKILL 升级不会执行",
+  },
 ]; /** 数一个子串在文本里出现几次。 */
 function countOf(haystack: string, needle: string): number {
   return haystack.split(needle).length - 1;

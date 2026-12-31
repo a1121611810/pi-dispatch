@@ -412,7 +412,6 @@ export function createFreehandPreflighter(
         timer = setTimeout(() => {
           resolvePromise({ ok: false, reason: `Freehand 预检超时（>${budgetMs}ms）` });
         }, budgetMs);
-        timer.unref();
         runInner(explicitModel).then(resolvePromise, (error) =>
           resolvePromise({
             ok: false,
