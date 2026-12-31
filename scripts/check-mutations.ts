@@ -6,7 +6,7 @@
 //        killed + survived + uncovered === sites 且与 scan 位点总数一致、timeout 为 0；
 //   闸 4 幸存白名单闸：所有幸存必须能在 EQUIVALENT_MUTANTS 里找到（未登记幸存 > 0 即退 1）。
 //
-// 用法：node scripts/check-mutations.ts [--group a|b|c]
+// 用法：node scripts/check-mutations.ts [--group a|b|c|d]
 
 import { spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 import { isDirectInvocation, passedCount } from "./test.ts";
 
 export interface MutationGroup {
-  id: "a" | "b" | "c";
+  id: "a" | "b" | "c" | "d";
   files: string[];
   testCommand: string;
   minPass: number;
@@ -73,7 +73,18 @@ export const GROUP_C: MutationGroup = {
   },
 };
 
-export const MUTATION_GROUPS: readonly MutationGroup[] = [GROUP_A, GROUP_B, GROUP_C];
+export const GROUP_D: MutationGroup = {
+  id: "d",
+  files: ["src/core/freehand-snapshot.ts"],
+  testCommand:
+    "node scripts/test.ts test/freehand-snapshot.test.ts test/freehand-snapshot-store.test.ts",
+  minPass: 63,
+  minSites: {
+    "src/core/freehand-snapshot.ts": 156,
+  },
+};
+
+export const MUTATION_GROUPS: readonly MutationGroup[] = [GROUP_A, GROUP_B, GROUP_C, GROUP_D];
 
 /** 真等价幸存白名单：match 用稳定的 old -> new 片段（不含行号），证明文字写在 docs/audit-mutation.md 同编号下。 */
 export const EQUIVALENT_MUTANTS: Array<{ id: string; file: string; match: string }> = [
@@ -270,15 +281,15 @@ export function runCheckMutations(argv: string[], deps: CheckMutationsDeps = {})
       }
     });
 
-  let onlyGroup: "a" | "b" | "c" | undefined;
+  let onlyGroup: "a" | "b" | "c" | "d" | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const next = argv[i + 1];
-    if (arg === "--group" && (next === "a" || next === "b" || next === "c")) {
+    if (arg === "--group" && (next === "a" || next === "b" || next === "c" || next === "d")) {
       onlyGroup = next;
       i++;
     } else {
-      err(`check-mutations: 不认识的参数：${arg}（只支持 --group a、b 或 c）`);
+      err(`check-mutations: 不认识的参数：${arg}（只支持 --group a、b、c 或 d）`);
       return 2;
     }
   }

@@ -21,6 +21,7 @@ import {
   GROUP_A,
   GROUP_B,
   GROUP_C,
+  GROUP_D,
   MUTATION_GROUPS,
   checkScanMinimums,
   evaluateMutationRun,
@@ -288,7 +289,8 @@ test("check-mutations 固定分组与卫生契约：A/B 文件与测试命令精
     GROUP_B.testCommand,
     "node scripts/test.ts test/init-cli.test.ts test/mcp-server.test.ts test/check-mutations.test.ts",
   );
-  assert.equal(MUTATION_GROUPS.length, 3);
+  assert.equal(MUTATION_GROUPS.length, 4);
+  assert.equal(GROUP_D.id, "d");
   assert.equal(GROUP_C.id, "c");
   for (const g of MUTATION_GROUPS) {
     assert.ok(g.minPass > 1);
@@ -328,7 +330,7 @@ function buildRunText(total: number, killed: number, survivorLines: string[] = [
 }
 
 interface FakeScenario {
-  failGateForGroup?: "a" | "b" | "c";
+  failGateForGroup?: "a" | "b" | "c" | "d";
   baselineStatus?: number;
   baselinePass?: number | "missing";
   scanStatus?: number;
@@ -431,12 +433,13 @@ function makeFakeHarness(scenario: FakeScenario = {}) {
   };
 }
 
-test("runCheckMutations 全绿路径与 --group a/b/c 过滤：fake spawn 驱动退出 0 且组选择精确", () => {
+test("runCheckMutations 全绿路径与 --group a/b/c/d 过滤：fake spawn 驱动退出 0 且组选择精确", () => {
   for (const [args, expectedCalls] of [
-    [[], 9],
+    [[], 12],
     [["--group", "a"], 3],
     [["--group", "b"], 3],
     [["--group", "c"], 3],
+    [["--group", "d"], 3],
   ] as const) {
     const h = makeFakeHarness();
     try {
@@ -454,8 +457,12 @@ test("runCheckMutations 全绿路径与 --group a/b/c 过滤：fake spawn 驱动
         assert.ok(
           baselineCalls.every((c) => c.args.some((a) => a.includes("freehand-skip.test.ts"))),
         );
+      } else if (args[1] === "d") {
+        assert.ok(
+          baselineCalls.every((c) => c.args.some((a) => a.includes("freehand-snapshot.test.ts"))),
+        );
       } else {
-        assert.equal(baselineCalls.length, 3);
+        assert.equal(baselineCalls.length, 4);
       }
       // mutator 参数契约：必须带 --mutate-all、--no-coverage、--timeout-factor 5、--max-workers 6 与单字符串 --test-command
       const runCalls = h.calls.filter((c) => c.args.includes("--mutate-all"));
@@ -503,7 +510,7 @@ test("runCheckMutations 全绿路径与 --group a/b/c 过滤：fake spawn 驱动
 });
 
 test("runCheckMutations 参数错与 mutator 缺失：退 2 / 退 1 且不误放行", () => {
-  for (const bad of [["--bogus"], ["--group"], ["--group", "d"]]) {
+  for (const bad of [["--bogus"], ["--group"], ["--group", "z"]]) {
     const h = makeFakeHarness();
     try {
       assert.equal(runCheckMutations(bad, h.deps), 2);
@@ -529,7 +536,7 @@ test("runCheckMutations 闸 1 反假绿：缺测试文件、基线非 0、缺 pa
     assert.equal(runCheckMutations([], miss.deps), 1);
     assert.ok(miss.errs.join("\n").includes("测试文件不存在"));
     const runs = miss.calls.filter((c) => c.args.includes("--mutate-all"));
-    assert.equal(runs.length, 2, "缺文件的组不进入正式 mutator，其余两组仍跑完");
+    assert.equal(runs.length, 3, "缺文件的组不进入正式 mutator，其余三组仍跑完");
   } finally {
     miss.cleanup();
   }
@@ -652,12 +659,12 @@ test("runCheckMutations 闸 2/3/4 反假绿：scan 非 0、位点 0、mutator �
     mismatch.cleanup();
   }
 
-  // A 组未登记幸存判红，B 组仍照常跑完，整体退 1 且打印每条未登记位置
+  // A 组未登记幸存判红，其余三组仍照常跑完，整体退 1 且打印每条未登记位置
   const partial = makeFakeHarness({ failGateForGroup: "a", runUnregisteredSurvivor: true });
   try {
     assert.equal(runCheckMutations([], partial.deps), 1);
     assert.ok(partial.errs.some((l) => l.includes("未登记幸存 src/bin/init.ts:99")));
-    assert.equal(partial.calls.filter((c) => c.args.includes("--mutate-all")).length, 3);
+    assert.equal(partial.calls.filter((c) => c.args.includes("--mutate-all")).length, 4);
   } finally {
     partial.cleanup();
   }

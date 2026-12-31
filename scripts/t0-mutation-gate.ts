@@ -230,15 +230,15 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
 const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   {
     file: "scripts/breakpoints.ts",
-    line: 10201,
+    line: 10561,
     mutation: "> -> >=",
-    needle: "index > start",
+    needle: 'index > start && line.trimEnd() === "  ..."',
     reason:
       "targetBlockLines 的 start 行已匹配 redLineRegex（^not ok \\d+ - ...$），不可能同时满足 line.trimEnd()==='  ...'，故 findIndex 谓词在 index===start 处恒 false，index>start 与 index>=start 找出的首个命中下标完全相同。",
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 10202,
+    line: 10562,
     mutation: "> -> >=",
     needle: "end > start",
     reason:
@@ -246,7 +246,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 10206,
+    line: 10566,
     mutation: "delete ?.",
     needle: "exec(line)?.[0]",
     reason:
@@ -254,24 +254,24 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 10206,
+    line: 10566,
     mutation: "?? -> ||",
-    needle: "?? 0",
+    needle: "length ?? 0",
     reason:
       "左侧 /^ */.exec(line)?.[0].length 在 exec 永不 null 的前提下恒为非负整数 number（非 nullish）：length=0 时 0??0=0 且 0||0=0，length>0 时两者都返回 length，故 ?? 与 || 在该值域等价。",
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 10206,
+    line: 10566,
     mutation: "0 -> 1",
-    needle: "?? 0",
+    needle: "length ?? 0",
     siblingNeedle: "[0]",
     reason:
       "本行有两个 0：本 needle 精确指向 `?? 0` 右操作数。左侧 exec(line)[0].length 恒为 number 非 nullish，?? 右侧从不求值，0 改 1 不可观测；兄弟 `[0]` 改为 `[1]` 会取 undefined.length 抛 TypeError（siblingNeedle 实测杀死）。",
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 10221,
+    line: 10581,
     mutation: "0 -> 1",
     needle: "let i = 0",
     reason:
@@ -279,7 +279,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 10221,
+    line: 10581,
     mutation: "< -> <=",
     needle: "i < lines.length",
     reason:
@@ -287,7 +287,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 10224,
+    line: 10584,
     mutation: "?? -> ||",
     needle: "?? /^( *)message:",
     reason:
@@ -295,15 +295,15 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 10227,
+    line: 10587,
     mutation: "?? -> ||",
-    needle: '?? ""',
+    needle: 'm[2] ?? ""',
     reason:
       "m[2] 来自可选捕获组，类型值域 string | undefined，其中 falsy 只有空串 '' 与 undefined；两者经 ?? '' 与 || '' 都得 ''，非空字符串在两者下均原样传入 isBlockHeader，结果等价。",
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 10244,
+    line: 10604,
     mutation: "0 -> 1",
     needle: "let i = 0",
     reason:
@@ -311,7 +311,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 10244,
+    line: 10604,
     mutation: "< -> <=",
     needle: "i < lines.length",
     reason:
@@ -319,17 +319,17 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 10335,
+    line: 10695,
     mutation: "?? -> ||",
-    needle: '?? ""',
+    needle: 'keywordAllowed && block.includes(bp.redKeyword ?? "")',
     reason:
       "bp.redKeyword 类型 string | undefined，falsy 值域仅 '' 与 undefined，经 ?? '' 与 || '' 均归一为 ''；非空字符串两者均原样保留给 block.includes，且 keywordAllowedFor 先行限制语义，故等价。",
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 10370,
+    line: 10730,
     mutation: "?? -> ||",
-    needle: "?? null",
+    needle: "titlesCache.get(bp.test) ?? null",
     reason:
       "titlesCache 只缓存 Set<string>（对象恒真）或 null；Map.get 可返回 undefined，undefined/null 经 ?? null 与 || null 均得 null，Set 均原样保留，全值域结果一致。",
   },
