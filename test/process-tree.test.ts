@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   parseProcessTable,
@@ -392,4 +393,24 @@ test("captureProcessTreeTargets 回退与默认 readTable；signalDescendantTree
     termGraceMs: 0,
   });
   assert.ok(Date.now() - t0 < 1500);
+});
+
+test("terminateExternalTree 默认宽限 sleep 在无其它句柄子进程中不被事件循环提前排空", () => {
+  const modPath = fileURLToPath(new URL("../src/core/process-tree.ts", import.meta.url));
+  const script = [
+    `import { terminateExternalTree } from ${JSON.stringify(modPath)};`,
+    'await terminateExternalTree(999999, { termGraceMs: 40, fixedTargets: [], readTable: () => Promise.resolve(""), kill: () => {} });',
+    'console.log("PROBE_DONE");',
+  ].join("\n");
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: fileURLToPath(new URL("..", import.meta.url)),
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.equal(
+    r.status,
+    0,
+    `子进程应正常退出完成宽限，实际 status=${r.status} signal=${r.signal} stderr=${r.stderr.slice(-200)}`,
+  );
+  assert.ok(r.stdout.includes("PROBE_DONE"), `子进程应执行到宽限结束，stdout=${r.stdout}`);
 });

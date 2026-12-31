@@ -101,8 +101,7 @@ function defaultReadTable(): Promise<string> {
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolvePromise) => {
-    const timer = setTimeout(resolvePromise, ms);
-    timer.unref();
+    setTimeout(resolvePromise, ms);
   });
 }
 

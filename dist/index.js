@@ -4109,7 +4109,7 @@ function defaultReadTable() {
 }
 function defaultSleep(ms) {
 	return new Promise((resolvePromise) => {
-		setTimeout(resolvePromise, ms).unref();
+		setTimeout(resolvePromise, ms);
 	});
 }
 function defaultKill(pid, sig) {
@@ -7785,7 +7785,6 @@ function createFreehandPreflighter(config, io = {}, opts = {}) {
 						reason: `Freehand 预检超时（>${budgetMs}ms）`
 					});
 				}, budgetMs);
-				timer.unref();
 				runInner(explicitModel).then(resolvePromise, (error) => resolvePromise({
 					ok: false,
 					reason: error instanceof Error ? error.message : String(error)
