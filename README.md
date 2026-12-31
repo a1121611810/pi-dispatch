@@ -708,6 +708,57 @@ the board is just noise.
   can finish and free a slot, so the dispatch returns "machine is too tight" rather than hanging.
 - **`readOnly: "strict"` is not a sandbox.** It blocks writes, not reads.
 
+## Freehand external agent switch (beta)
+
+Phase 1 can route dispatches from pi children to the external Freehand runtime (`freehand -p - --json`). Freehand runs as its own agent process with its own config, default model, sign-in state, and tool loop; pi-dispatch still owns the queue, seats, worktrees, timeouts, stop, receipt checks, and acceptance. With the switch OFF (default), behavior is byte-for-byte unchanged.
+
+**The switch belongs to the human, not the model.** The `DISPATCH_TASK_SCHEMA` gains no `target` parameter, and `dispatch_config` stays read-only.
+
+- Persistent default: `freehand.enabled` in config (default `false`). Global `~/.pi/dispatch/config.json` or project-bucket config may set this boolean; execution fields such as `executable`, `maxConcurrent`, and `envAllow` are global-only.
+- Per-session override: slash command `/freehand on`, `/freehand off`, `/freehand status` (no argument behaves like `status`) updates the current session immediately and refreshes the footer without writing config files. A new `session_start` (`/new`, `/resume`, `/fork`) resets the override to the config default.
+- You can also persist it from a terminal with the existing CLI, e.g. `pi-dispatch-config set freehand.enabled true`, then verify with `pi-dispatch-config validate`.
+- Requires Freehand CLI installed on the machine (probed via `--version` / `--help` without model calls; pi-dispatch never auto-installs it).
+
+**Three dispatch outcomes.**
+
+1. Switch OFF: dispatch to pi as before.
+2. Switch ON and Freehand preflight passes: dispatch to Freehand.
+3. Switch ON and Freehand preflight fails: **automatically fall back to pi with the original, unskipped parameters preserved** (so `strict` read-only or budgets are still honored natively by pi).
+
+"Preflight failure" means Freehand itself is unavailable: executable missing or not executable, `--version`/`--help` probe timeout/failure/missing flags, unreadable Freehand `config.json` or empty `model`, or a configured `http://127.0.0.1` / `http://localhost` port refusing TCP connections (local model service not running). Probes use caching and singleflight and finish within 4 seconds total.
+
+It does **not** fall back when Freehand's concurrency slots (`maxConcurrent`, default 2) are full (tasks queue normally) or after Freehand has started running and failed (it finishes honestly as failed, never silently re-dispatched to pi, to avoid duplicate side effects). Invalid task inputs (empty/oversize/NUL text, unknown `dependsOn`, malformed `doneWhen`, `worktree` isolation outside git) are rejected as usual with no record.
+
+**Unsupported parameters are skipped, never fallen back to pi.** When Freehand is healthy, the following optional parameters are skipped in fixed canonical order and the task still goes to Freehand:
+
+- `readOnly` set to `strict` (the yellow note warns it will run writable); `lenient` is not skipped.
+- `projectContext` set to `none` (Freehand loads its default context); `auto` is not skipped.
+- `allowScripts` set to `true` (pi codemode feature, not available in Freehand).
+- `blackboard` set to `true` (no shared blackboard is opened).
+- A valid `usageBudget` with `maxUsd`/`maxTokens` (Freehand only reports usage at the end, so live budget gates are impossible; malformed budget values with no limit are still rejected by the general budget gate).
+- `auditOnComplete` set to `true` (audit cards are skipped for Freehand in phase 1).
+- `thinkingLevel` when it has no exact `--effort` mapping (`off` maps to `none` and `low`/`medium`/`high`/`xhigh`/`max` map to themselves; `minimal` is skipped).
+- `model` ending in a pi `:thinking` level suffix such as `:high` (the whole `model` override is skipped so Freehand uses its own default model). Plain model strings pass through `--model`, and an omitted `model` never inherits the parent pi session model.
+
+Skipped names are stored in `record.skippedParams`, never appear in the child's argv/prompt, and never produce fake budget receipts; the dispatch tool return also includes a short note so the model knows those constraints were skipped.
+
+**TUI display and yellow prompt.**
+
+- When ON, the bottom footer always shows `freehand（beta）` (or `freehand（beta） · 异常降级 pi` during a fallback episode, still containing `freehand（beta）`); when OFF it clears.
+- On parameter skip or preflight fallback, a single host `warning` notification renders a theme-yellow line in the TUI transcript (persistent for review, coalesced per signature over 5 seconds), and a yellow line painted with the theme warning color appears in the active widget (strictly counted within the 10-line budget; the widget still clears when all tasks finish).
+- The skip message fits on one line of at most 160 characters and always preserves the risk phrases for writable mode and missing token/USD budget cap.
+
+**Capability boundaries and receipt honesty.**
+
+- **No mid-run steering**: a one-shot Freehand process closes stdin after reading the prompt. `dispatch_steer` on it fails clearly (and it is excluded from `/steer` choices); steering remains a pi-child feature.
+- **No enforced read-only**: skipping `strict` means Freehand can write files. Use `isolation: "worktree"` and review the diff for sensitive work.
+- **No automatic rework**: parent `verify` and `doneWhen` receipt checks still run and write `acceptance`, but failed acceptance does not trigger automatic rework rounds. Playbook is off by default for Freehand (injected only with explicit `playbook: true`).
+- **Exit code 0 is not completion**: Freehand exits 0 for `stopped_max_cost`, `stopped_max_turns`, and `stopped_refusal`. pi-dispatch checks `result.status` and treats only `done` as normal completion.
+- **Receipt sources**: bash exit codes come from the harness's trailing exit tag; hook/argument-blocked calls that never ran do not produce command attendance receipts. Write paths use the same redirection attribution as pi when the whole command exits 0. Freehand's `input_tokens` includes cached and cache-write tokens, which are subtracted when mapping `input` so cache is not double-counted. `cost_usd` is omitted from ledger cost by default because missing model pricing silently yields 0 (`trustCostUsd` opts in).
+- **Directory trust**: a fresh worktree path may not be `trusted` in Freehand. Freehand then loads no project AGENTS.md or project skills (user-level instructions still load) without prompting. pi-dispatch never edits Freehand's trust config; it records `projectInstructionsApplied: false` and surfaces this in `dispatch_list` and the terminal notification without falling back to pi.
+- **Stop and restart cleanup**: Freehand runs each bash command in a new session/process group, so stop sends SIGINT to Freehand's direct pid first for self-cleanup, then kills the recorded descendant tree after a grace period. `ownedProcess` is persisted right after spawn so a restarted parent can verify process identity and clean orphans as `lost`. Raw protocol events are redacted to `trace.jsonl` for review, while `output.log` holds the deliverable text for `dispatch_read`.
+- **Manual live scripts** (spend model money, excluded from default tests): after `pnpm build`, run `pnpm test:freehand` for the four switch scenarios including real pty/pyte yellow-color checks (fails non-zero instead of skipping if pyte is missing). Manual blind A and blind B scripts are also under `scripts/` for on-demand runs.
+
 ## Documentation
 
 - [`docs/spec/core-spec.html`](./docs/spec/core-spec.html): design and the delivery verdict rules

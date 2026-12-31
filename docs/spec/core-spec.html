@@ -4055,6 +4055,90 @@
           </li>
         </ul>
       </div>
+      <h2><span class="n">22</span>Freehand 外部执行体开关（beta）</h2>
+      <p>
+        第一期允许把派发包从 pi 子代理切到外部执行体 Freehand。开关由人掌握，模型没有拨开关的工具，
+        任务派发工具 schema 不加新参数；默认关闭时 pi
+        路径（argv、stdin、prompt、转向、预算、停止、记录键）逐字节不变。
+      </p>
+      <div class="card">
+        <ul>
+          <li>
+            <b>配置与人类开关</b>：全局或项目桶 <code>config.json</code> 的
+            <code>freehand.enabled</code>（默认 false）决定默认后端，
+            <code>freehand.executable</code>、<code>maxConcurrent</code>、<code>envAllow</code>
+            等执行定义只准写全局私有配置。
+            人类斜杠命令 <code>/freehand on|off|status</code>（无参等价
+            status）设置当前会话覆盖，立即刷新底部状态；
+            <code>session_start</code> 重置覆盖回配置默认。<code>dispatch_config</code> 保持只读。
+          </li>
+          <li>
+            <b>三类结果与受理快照</b>：开关关 ⇒ 派 pi；开关开且 Freehand 本体预检通过 ⇒ 派
+            Freehand；开关开且本体预检异常 ⇒ 自动降级 pi。
+            后端与跳过/降级结果在受理时快照进初始
+            <code>TaskRecord</code>，排队期拨开关不改已排队任务。
+          </li>
+          <li>
+            <b>参数跳过（不降级）</b>：Freehand 承接不了的可选参数在过滤层直接跳过并继续派
+            Freehand——
+            <code>readOnly</code
+            >=strict、<code>projectContext</code>=none、<code>allowScripts</code>=true、<code>blackboard</code>=true、合法
+            <code>usageBudget</code>、 <code>auditOnComplete</code>=true、未映射的
+            <code>thinkingLevel</code>（如 minimal）、末尾带 pi 档位后缀的 <code>model</code>。
+            跳过项不进 argv、prompt、磁盘黑板或假预算回执，参数名写入
+            <code>record.skippedParams</code> 并在工具返回里给模型一句说明。
+            通用结构/安全闸（正文非空/无 NUL/64KiB UTF-8、依赖合法性、非 git
+            拒绝隔离、畸形预算值域）照旧拒单，不跳过也不降级。
+          </li>
+          <li>
+            <b>本体预检 P1–P4</b>（<code>src/core/freehand-preflight.ts</code>）：P1
+            可执行文件存在可执行；P2 <code>--version</code>/<code>--help</code> 在超时内成功且含
+            <code>-p</code>、<code>--json</code>、<code>--effort</code>；P3 Freehand 配置 JSON
+            可解析且模型非空（文件不存在走默认配置放行）； P4 仅当 <code>api_base</code> 为 http
+            loopback 时 TCP 探测端口在听（500ms，不发 HTTP）。P2 有 singleflight 与 TTL 缓存（成功
+            60s/失败 10s），
+            单次预检总预算 ≤4s。仅 P1–P4 失败触发降级 pi，且给 pi
+            的是<strong>未跳过</strong>的原始参数。槽位满正常排队不降级；开跑后失败不重派
+            pi（防重复副作用）。
+          </li>
+          <li>
+            <b>TUI 与黄字</b>：独立 footer 键（<code>00-</code> 前缀排最左）在开关开时恒含纯文本
+            <code>freehand（beta）</code>（降级期间为
+            <code>freehand（beta） · 异常降级 pi</code>），
+            关闭即清 undefined。参数跳过或本体降级时用
+            <code>ui.notify(text, "warning")</code> 走宿主
+            <code>theme.fg("warning", …)</code> 在聊天区渲染黄色持久行，
+            并在在飞 widget 经注入的 <code>paintWarning</code> 画一行黄色横幅（计入 10 行上限，跑完
+            widget 照常清）。
+            黄字合并为一句 ≤160 字符并始终保留「可写模式」「无 token/USD 预算上限」风险词。
+          </li>
+          <li>
+            <b>Freehand 原生 CLI 协议与收据</b>：<code>freehand -p - --json</code> 的 prompt 走
+            stdin 并立刻关 EOF（不进 argv）， <code>schema:1</code> 行校验，单槽工具配对（内建工具仅
+            bash 且串行执行），bash 退出码只取末行尾标（拦截不产命令出勤），
+            写路径在整串 exit 0 时走与 pi 同一 <code>attributableRedirectTargets</code> 归因。非
+            done 非 interrupted 的 result（含 exit 0 的 <code>stopped_max_cost</code> 等）写
+            <code>runError</code> 判 failed。
+            用量按 <code>input = input_tokens - cached - cache_write</code> 去重；<code
+              >cost_usd</code
+            >
+            缺 <code>cost_known</code> 默认不写进账本（<code>trustCostUsd</code>
+            可开）；无逐轮明细省略 <code>cache</code>。
+          </li>
+          <li>
+            <b>进程与持久化</b>：Freehand 的 bash 自立新会话（start_new_session），停止先对直接 pid
+            发 SIGINT 触发其 KeyboardInterrupt 自清理，宽限后按固定 PPID 后代名单跨会话清树；<code
+              >shutdown</code
+            >
+            同样同步发 SIGINT 并带兜底。 spawn 即持久化 <code>ownedProcess</code>，重启按
+            pid+启动时刻+命令特征核验清孤儿并落 <code>lost</code>。Freehand 不支持运行中
+            steer（明确拒绝）、自动返工 maxRounds=0（父方 verify 照跑出 acceptance）、
+            <code>auditOnComplete</code> 跳过。原始流落脱敏后的
+            <code>trace.jsonl</code>（不污染在线解析截断位），正文落 <code>output.log</code> 供
+            <code>dispatch_read</code> 直读。
+          </li>
+        </ul>
+      </div>
     </div>
 
     <script>

@@ -549,6 +549,59 @@ review 完自己 `git merge --ff-only pi-dispatch/<taskId>`，然后移除 workt
   所以返回 "machine is too tight"，不让父方挂死。
 - **`readOnly: "strict"` 不是沙箱。** 它挡写，不挡读。
 
+## Freehand 外部执行体开关（beta）
+
+第一期可以把派发后端从 pi 子代理切到外部 Freehand 运行时（`freehand -p - --json`）。它跑的是独立的
+Freehand 智能体进程：用自己的配置、默认模型、登录态和工具循环干活，pi-dispatch 负责排队、座位、worktree、超时、停止、收据核对与验收。
+开关 OFF（默认）时行为与旧版完全一致。
+
+**开关由人掌握，模型不能拨。** `DISPATCH_TASK_SCHEMA` 不加 `target` 参数，`dispatch_config` 保持只读。
+
+- 持久默认写配置里的 `freehand.enabled`（默认 `false`）。全局 `~/.pi/dispatch/config.json` 或项目桶配置都可设这个布尔值；`executable`、`maxConcurrent`、`envAllow` 等执行定义只准写全局配置。
+- 会话内用斜杠命令 `/freehand on`、`/freehand off`、`/freehand status`（无参等价 `status`）切换本会话覆盖，立即刷新底部状态，不写配置文件。`/new`、`/resume`、`/fork` 新会话回到配置默认。
+- 也可以在终端用现成 CLI 改持久配置，例如 `pi-dispatch-config set freehand.enabled true`（随后用 `pi-dispatch-config validate` 校验）。
+- 需要机器上已安装 Freehand CLI（probe 会检查 `--version` / `--help`；pi-dispatch 不自动安装它，也不花模型钱做 probe）。
+
+**后端三种去向。**
+
+1. 开关 OFF：派 pi，走原有子代理通道。
+2. 开关 ON 且 Freehand 本体预检通过：派 Freehand。
+3. 开关 ON 但 Freehand 本体预检异常：**自动降级 pi，并把原始参数一个不跳地交给 pi 执行**（例如 strict 只读或预算仍由 pi 原生执行）。
+
+「本体预检异常」只指 Freehand 自身不可用：可执行文件缺失/不可执行、`--version`/`--help` 探测超时或失败或缺旗标、Freehand `config.json` 损坏或 `model` 为空、配置的 `http://127.0.0.1` / `http://localhost` 端口 TCP 连不上（本地模型服务没起）。探测带缓存与并发复用，单次预检不超过 4 秒。
+
+以下情况**不降级**：Freehand 并发槽（`maxConcurrent`，默认 2）满时正常排队；预检通过、Freehand 开跑后失败时如实落失败，不自动重派 pi（避免重复改文件）。任务本身的非法输入（空/超长/NUL、未知 `dependsOn`、坏 `doneWhen` 形状、非 git 仓要求 `worktree`）照旧拒单，不留记录。
+
+**不合适的参数直接跳过（继续派 Freehand，绝不因此降级 pi）。** 固定顺序跳过以下可选参数：
+
+- `readOnly` 为 `strict` 时跳过（黄字明确提示将以可写模式运行）；`lenient` 不跳过。
+- `projectContext` 为 `none` 时跳过（按 Freehand 默认加载上下文）；`auto` 不跳过。
+- `allowScripts` 为 `true` 时跳过（pi 的 codemode 专属，Freehand 没有对应机制）。
+- `blackboard` 为 `true` 时跳过（不建共享黑板）。
+- 合法的 `usageBudget`（带 `maxUsd`/`maxTokens`）跳过（Freehand 只在结束时才报用量，运行中做不了预算门；预算值域畸形的预算仍由通用预算闸拒单）。
+- `auditOnComplete` 为 `true` 时跳过（Freehand 一期不附审计卡）。
+- `thinkingLevel` 只在能精确映射时传 `--effort`（`off→none` 与 `low`/`medium`/`high`/`xhigh`/`max` 同名）；`minimal` 等无对应档的值跳过。
+- `model` 末尾带 pi 的 `:thinking` 档位后缀（如 `:high`）时跳过整个 `model`（用 Freehand 自身默认模型）；普通模型串原样传 `--model`，未传时不回落父 pi 的会话模型。
+
+被跳过的参数名写进记录的可选字段 `skippedParams`，不进 argv/prompt，也不生成假预算回执；派发工具返回里也会给模型一行简短说明，提醒模型这些保护没生效。
+
+**TUI 显示与黄色提示。**
+
+- 开关 ON 时底部 footer 恒显示 `freehand（beta）`（Freehand 异常降级期间显示 `freehand（beta） · 异常降级 pi`，仍含 `freehand（beta）`）；开关 OFF 时清掉。
+- 发生参数跳过或本体异常降级时，用宿主 `warning` 通知在 TUI 聊天区画一句主题黄色提示（`Warning: ...` 行持久保留可回看，同签名 5 秒内合并节流），同时在在飞 widget 里画一行同样用 `theme` 警告色染黄的提示行（严格计入 10 行预算，跑完后 widget 照常清掉）。
+- 参数跳过的黄字一句话不超过 160 字符，且始终保留风险词「可写模式」（跳了 strict）与「无 token/USD 预算上限」（跳了预算）。
+
+**能力边界与收据诚实（Freehand 与 pi 子代理的差异）。**
+
+- **不支持运行中转向**：一次性进程读完 stdin 就关输入流，对它调 `dispatch_steer` 会明确失败（`/steer` 候选列表也不含它）；转向只适用于 pi 目标。
+- **不收窄只读**：`strict` 被跳过意味着 Freehand 可以写文件，敏感任务请用 `isolation: "worktree"` 隔离并由父方 review。
+- **不支持自动返工**：父方 verify 验收与 `doneWhen` 收据核对照常跑并写 `acceptance`，但验收失败不自动返工（`maxRounds` 恒为 0）；playbook 默认不注入（显式 `playbook: true` 才注入）。
+- **退出码 0 不等于完成**：Freehand 的 `stopped_max_cost`、`stopped_max_turns`、`stopped_refusal` 进程退出码也是 0；pi-dispatch 以 `result.status` 为准，只有 `done` 才走正常成功路径。
+- **收据来源**：bash 退出码解析自 harness 固定尾标，钩子/参数拦截未执行的命令不记出勤；写路径在命令整体 exit 0 时按与 pi 相同的重定向归因。`result.usage` 里的输入数含缓存，账本映射时减去 `cached` 与 `cache_write` 防重复计；`cost_usd` 在模型组无单价时可能静默为 0，默认不写进账本（profile `trustCostUsd` 可开）。
+- **目录信任**：worktree 新路径若在 Freehand 中未被 `trusted`，Freehand 不弹窗、只跳过项目 AGENTS.md 与项目技能（用户个人 AGENTS.md 仍加载）。pi-dispatch 不替用户改 Freehand 信任配置；这种情况在 `projectInstructionsApplied: false`、`dispatch_list` 和终态通知里如实提示，不触发降级 pi。
+- **停止与重启清理**：Freehand 的 bash 各自跑在独立新会话里，停止先给 Freehand 直接 pid 发 SIGINT 让它自清理当前命令，宽限后按进程树清单强杀剩余后代；`ownedProcess` 落盘后重启会核验进程身份清理孤儿并标 `lost`。原始流脱敏落 `trace.jsonl` 供复查，`dispatch_read` 直接读交付正文。
+- **手动真机验收脚本**（花模型钱，不进默认测试）：`pnpm build` 后可用 `pnpm test:freehand` 跑开关四场景真机检查（含真 pty/pyte 黄字色值验证，缺 pyte 非零退出不假绿）；仓库 `scripts/` 下另有手动盲测 A/B 脚本按需运行。
+
 ## 文档
 
 - [`docs/spec/core-spec.html`](./docs/spec/core-spec.html)：设计与交付结果核对规则
