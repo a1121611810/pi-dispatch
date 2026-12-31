@@ -105,6 +105,7 @@ export function freehandUsageOf(raw: unknown, trustCostUsd = false): ChildUsage 
 }
 
 interface FreehandEvent {
+  path?: unknown;
   type?: string;
   schema?: unknown;
   id?: unknown;
@@ -156,6 +157,7 @@ export function createFreehandStreamParser(options: FreehandParserOptions = {}):
   let resultUsage: ChildUsage | null = null;
   let schemaError: string | undefined;
   let externalId: string | undefined;
+  let sessionDir: string | undefined;
   let pendingTool: { name: string; command?: string } | null = null;
   let errors = 0;
   let malformed = 0;
@@ -238,6 +240,13 @@ export function createFreehandStreamParser(options: FreehandParserOptions = {}):
       }
       if (typeof event.id === "string" && event.id !== "" && externalId === undefined) {
         externalId = event.id;
+      }
+      if (
+        typeof event.path === "string" &&
+        event.path.startsWith("/") &&
+        sessionDir === undefined
+      ) {
+        sessionDir = event.path;
       }
       return;
     }
@@ -324,7 +333,9 @@ export function createFreehandStreamParser(options: FreehandParserOptions = {}):
       },
       declaredTools: [],
       steerEvidence: { queued: [], delivered: [], seen: [] },
-      ...(externalId !== undefined ? { externalRef: { externalId } } : {}),
+      ...(externalId !== undefined
+        ? { externalRef: sessionDir !== undefined ? { externalId, sessionDir } : { externalId } }
+        : {}),
       ...(diagnosticNotes.length > 0 ? { diagnosticNotes } : {}),
     };
   };

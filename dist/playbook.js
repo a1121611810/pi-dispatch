@@ -666,6 +666,18 @@ function isRestorableRecord(value) {
 	if (record.projectInstructionsApplied !== void 0 && typeof record.projectInstructionsApplied !== "boolean") return false;
 	if (record.externalRef !== void 0) {
 		if (!record.externalRef || typeof record.externalRef.externalId !== "string" || record.externalRef.externalId === "") return false;
+		if (record.externalRef.sessionDir !== void 0) {
+			const dir = record.externalRef.sessionDir;
+			if (typeof dir !== "string" || dir.length < 1 || dir.length > 4096) return false;
+		}
+	}
+	if (record.freehandSnapshot !== void 0) {
+		const snap = record.freehandSnapshot;
+		if (!snap || typeof snap !== "object" || Array.isArray(snap)) return false;
+		if (typeof snap.sessionDir !== "string" || snap.sessionDir.length < 1 || snap.sessionDir.length > 4096) return false;
+		if (typeof snap.commit !== "string" || !/^[0-9a-f]{40}$/.test(snap.commit)) return false;
+		if (typeof snap.end !== "string" || !/^[0-9a-f]{40}$/.test(snap.end)) return false;
+		if (!Number.isInteger(snap.entryCount) || snap.entryCount < 1 || snap.entryCount > 1e5) return false;
 	}
 	if (record.ownedProcess !== void 0) {
 		const owned = record.ownedProcess;

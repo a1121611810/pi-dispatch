@@ -35,7 +35,7 @@ export interface ParsedChildStream {
   /** 运行中转向的投递证据（queue_update → user 回显 → assistant） */
   steerEvidence: SteerEvidence;
   /** 宿主外部会话引用（Freehand session id，不含目录路径）；pi 流不产此键。 */
-  externalRef?: { externalId: string };
+  externalRef?: { externalId: string; sessionDir?: string };
   /** 项目 AGENTS/skills 是否实际加载（Freehand stderr 目录未信任告警 ⇒ false）。 */
   projectInstructionsApplied?: boolean;
   /** 非判词诊断说明（拦截命令等），不混入判词 notes。 */

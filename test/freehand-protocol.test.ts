@@ -147,8 +147,11 @@ test("session 头 schema 闸、ExternalRef、跨 chunk 等价与 EOF 半行冲�
   const once = full.finish();
   assert.equal(once.text, "最终交付摘要");
   assert.equal(once.runError, undefined);
-  assert.deepEqual(once.externalRef, { externalId: "sess-123" });
-  assert.equal(JSON.stringify(once).includes("/private/secret"), false);
+  assert.deepEqual(once.externalRef, {
+    externalId: "sess-123",
+    sessionDir: "/private/secret/sess-123",
+  });
+  assert.deepEqual(full.runtimeInfo?.(), { externalId: "sess-123" });
   assert.equal(once.observedModel, "fh-model");
 
   for (const step of [1, 2, 7, 13, 64]) {
@@ -871,4 +874,30 @@ test("session id 空串/多 session 不覆盖/schema 非 1 与 text.delta 非字
   p.push(lines({ type: "session", schema: 1, id: "rt-1" }, { type: "tool_start", name: "read" }));
   assert.deepEqual(p.runtimeInfo?.(), { externalId: "rt-1" });
   assert.equal(p.openTools(), 1);
+});
+
+test("session.path 相对路径不进 sessionDir（externalRef 严格只有 externalId）", () => {
+  const p = createFreehandStreamParser();
+  p.push(
+    JSON.stringify({ type: "session", schema: 1, id: "sess-x", path: "relative/path" }) +
+      "\n" +
+      JSON.stringify({ type: "session", schema: 1, id: "sess-x2", path: "also/relative" }) +
+      "\n",
+  );
+  const res = p.finish();
+  assert.deepEqual(res.externalRef, { externalId: "sess-x" });
+  assert.equal("sessionDir" in res.externalRef, false);
+});
+
+test("session.path 第二帧不覆盖第一帧已捕获的 sessionDir", () => {
+  const p = createFreehandStreamParser();
+  p.push(
+    JSON.stringify({ type: "session", schema: 1, id: "sess-first", path: "/tmp/fh-first" }) +
+      "\n" +
+      JSON.stringify({ type: "session", schema: 1, id: "sess-second", path: "/tmp/fh-second" }) +
+      "\n",
+  );
+  const res = p.finish();
+  assert.equal(res.externalRef?.sessionDir, "/tmp/fh-first");
+  assert.deepEqual(res.externalRef, { externalId: "sess-first", sessionDir: "/tmp/fh-first" });
 });

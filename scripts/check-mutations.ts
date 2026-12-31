@@ -67,7 +67,7 @@ export const GROUP_C: MutationGroup = {
     "src/core/freehand-switch.ts": 51,
     "src/core/freehand-skip.ts": 63,
     "src/core/freehand-preflight.ts": 120,
-    "src/host/freehand-protocol.ts": 168,
+    "src/host/freehand-protocol.ts": 173,
     "src/core/process-tree.ts": 62,
     "src/core/tui-backend-lines.ts": 33,
   },
@@ -75,12 +75,13 @@ export const GROUP_C: MutationGroup = {
 
 export const GROUP_D: MutationGroup = {
   id: "d",
-  files: ["src/core/freehand-snapshot.ts"],
+  files: ["src/core/freehand-snapshot.ts", "src/core/freehand-review.ts"],
   testCommand:
-    "node scripts/test.ts test/freehand-snapshot.test.ts test/freehand-snapshot-store.test.ts",
-  minPass: 63,
+    "node scripts/test.ts test/freehand-snapshot.test.ts test/freehand-snapshot-store.test.ts test/freehand-review.test.ts",
+  minPass: 114,
   minSites: {
     "src/core/freehand-snapshot.ts": 156,
+    "src/core/freehand-review.ts": 106,
   },
 };
 

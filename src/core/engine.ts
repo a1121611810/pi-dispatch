@@ -160,6 +160,12 @@ export interface EngineDeps {
   freehandMaxConcurrent?: number;
   /** Freehand 子进程 envAllow 白名单。 */
   freehandEnvAllow?: readonly string[];
+  /** Freehand 终态钉快照锚（host 注入；抛错当无锚，绝不影响任务终态）。 */
+  freehandSnapshotInspector?: (params: {
+    sessionDir: string;
+    startedAt: number;
+    finishedAt: number;
+  }) => Promise<TaskRecord["freehandSnapshot"] | undefined>;
   /** 会话 cwd（非隔离 Freehand 的 workCwd 与 verify cwd）。 */
   sessionCwd?: string;
   /** 受理快照完成后回调（TUI 黄字/计数用），回调异常不影响派发。 */
@@ -611,6 +617,7 @@ export class TaskEngine {
   readonly #freehandExecutablePaths = new Map<string, string>();
   readonly #freehandMaxConcurrent: number;
   readonly #freehandEnvAllow: readonly string[];
+  readonly #freehandSnapshotInspector?: EngineDeps["freehandSnapshotInspector"];
   readonly #sessionCwd?: string;
   readonly #onBackendDecision?: (decision: EngineBackendDecision) => void;
   readonly #terminateTree: (pid: number, fixedTargets?: readonly number[]) => Promise<void>;
@@ -697,6 +704,7 @@ export class TaskEngine {
     this.#captureTreeTargets = deps.captureTreeTargets ?? ((pid) => captureProcessTreeTargets(pid));
     this.#freehandMaxConcurrent = deps.freehandMaxConcurrent ?? 2;
     this.#freehandEnvAllow = deps.freehandEnvAllow ?? [];
+    this.#freehandSnapshotInspector = deps.freehandSnapshotInspector;
     this.#sessionCwd = deps.sessionCwd;
     this.#onBackendDecision = deps.onBackendDecision;
     this.#terminateTree =
@@ -1899,10 +1907,24 @@ export class TaskEngine {
         traceTruncated = trace.truncated || rawStreamClipped;
       }
       const untrusted = stderrTail.includes(FREEHAND_UNTRUSTED_STDERR_MARK);
+      const snapSessionDir = parsed.externalRef?.sessionDir;
+      let freehandSnapshot: TaskRecord["freehandSnapshot"] | undefined;
+      if (snapSessionDir !== undefined && this.#freehandSnapshotInspector !== undefined) {
+        try {
+          freehandSnapshot = await this.#freehandSnapshotInspector({
+            sessionDir: snapSessionDir,
+            startedAt: attemptRecord?.startedAt ?? 0,
+            finishedAt: Date.now(),
+          });
+        } catch {
+          freehandSnapshot = undefined;
+        }
+      }
       await this.#registry.submit({
         kind: "attach-runtime",
         id: taskId,
         ...(parsed.externalRef ? { externalRef: parsed.externalRef } : {}),
+        ...(freehandSnapshot !== undefined ? { freehandSnapshot } : {}),
         ...(parsed.observedModel ? { model: parsed.observedModel } : {}),
         ...(untrusted ? { projectInstructionsApplied: false } : {}),
         ...(parsed.diagnosticNotes && parsed.diagnosticNotes.length > 0

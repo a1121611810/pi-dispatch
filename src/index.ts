@@ -39,6 +39,11 @@ import {
 import type { DoneWhenOutcome, DoneWhenReport, WhyCoverage } from "./core/delivery-types.ts";
 import { DEFAULT_ENGINE_VALUES, TaskEngine } from "./core/engine.ts";
 import { createFreehandPreflighter } from "./core/freehand-preflight.ts";
+import {
+  executeFreehandReviewCommand,
+  parseFreehandReviewArgs,
+  type FreehandReviewCandidate,
+} from "./core/freehand-review.ts";
 import { formatBackendToolLine } from "./core/freehand-skip.ts";
 import {
   countDecisionIntoCounters,
@@ -56,7 +61,7 @@ import {
   type AuditCompletionDetails,
 } from "./core/notifications.ts";
 import { isStrictReadOnlyEnv, strictToolCallBlock } from "./core/read-only.ts";
-import type { DispatchResult } from "./core/record-types.ts";
+import type { DispatchResult, TaskRecord } from "./core/record-types.ts";
 import { TaskRegistry } from "./core/registry.ts";
 import {
   clearAuditSessionToken,
@@ -76,6 +81,12 @@ import {
   type TurnDispatchFact,
 } from "./dispatch-guidance.ts";
 import { buildFreehandHost } from "./host/freehand-protocol.ts";
+import {
+  inspectFreehandSnapshot,
+  resolveDefaultFreehandHome,
+  snapshotDiff,
+  writeFreehandReviewPatch,
+} from "./host/freehand-snapshot-store.ts";
 import { piChildHost } from "./host/pi-host.ts";
 import {
   CHILD_PROGRESS_SCHEMA,
@@ -498,6 +509,22 @@ function flushTurnReceipt(pi: ExtensionAPI, state: TurnAuditState, cwd: string):
 let sessionGeneration = 0;
 
 /** 一个会话的装配：引擎 + 通知投递 + 退订句柄。 */
+export function createFreehandSnapshotInspector(
+  freehandHome?: string,
+): (params: {
+  sessionDir: string;
+  startedAt: number;
+  finishedAt: number;
+}) => Promise<TaskRecord["freehandSnapshot"] | undefined> {
+  return (params) =>
+    inspectFreehandSnapshot({
+      sessionDir: params.sessionDir,
+      startedAt: params.startedAt,
+      finishedAt: params.finishedAt,
+      freehandHome: freehandHome ?? resolveDefaultFreehandHome(),
+    });
+}
+
 export function startSession(
   pi: ExtensionAPI,
   ctx: Parameters<Parameters<ExtensionAPI["on"]>[1]>[1],
@@ -549,6 +576,7 @@ export function startSession(
     freehandPreflight: (explicitModel) => preflighter.preflight(explicitModel),
     freehandMaxConcurrent: freehandOptions.maxConcurrent,
     freehandEnvAllow: freehandOptions.envAllow,
+    freehandSnapshotInspector: createFreehandSnapshotInspector(),
     sessionCwd: ctx.cwd,
     onBackendDecision: (decision) => {
       countDecisionIntoCounters(freehandCounters, decision);
@@ -674,18 +702,85 @@ export function startSession(
     },
   };
   const freehandController: FreehandSessionController = {
-    async runCommand(args, notify) {
-      await runFreehandSwitchCommand(args, switchState, {
-        preflight: () => preflighter.preflight(),
-        refreshFooter: () => notifySwitchChange(),
-        clearStickyFallback: () => {
-          stickyFallback = false;
+    async runCommand(args, notify, commandCtx) {
+      const parsed = parseFreehandReviewArgs(args);
+      if (parsed.kind === "switch") {
+        await runFreehandSwitchCommand(args, switchState, {
+          preflight: () => preflighter.preflight(),
+          refreshFooter: () => notifySwitchChange(),
+          clearStickyFallback: () => {
+            stickyFallback = false;
+          },
+          notify,
+          executable: freehandOptions.executable,
+          counters: freehandCounters,
+          lastPreflight: () => preflighter.lastResult(),
+        });
+        return;
+      }
+
+      if (parsed.kind === "error") {
+        notify(parsed.message, "info");
+        return;
+      }
+
+      const freehandHome = resolveDefaultFreehandHome();
+      let selectTask:
+        | ((candidates: FreehandReviewCandidate[]) => Promise<string | undefined>)
+        | undefined;
+      if (commandCtx?.hasUI && typeof commandCtx.ui.select === "function") {
+        const uiSelect = commandCtx.ui.select;
+        selectTask = async (candidates) => {
+          const labels = candidates.map((c) => c.label);
+          if (labels.length === 0) return undefined;
+          const chosen = await uiSelect("选择要查看快照审查的 Freehand 任务", labels);
+          if (chosen === undefined) return undefined;
+          const idx = labels.indexOf(chosen);
+          return idx >= 0 ? candidates[idx]!.taskId : undefined;
+        };
+      }
+
+      const result = await executeFreehandReviewCommand({
+        parsed,
+        records: engine.registry.list(),
+        nowMs: Date.now(),
+        freehandHome,
+        workdirFallback: commandCtx?.cwd ?? ctx.cwd,
+        ...(selectTask !== undefined ? { selectTask } : {}),
+        deps: {
+          runDiff: async (input) => {
+            const diff = await snapshotDiff({
+              sessionDir: input.sessionDir,
+              workdir: input.workdir !== "" ? input.workdir : (commandCtx?.cwd ?? ctx.cwd),
+              freehandHome: input.freehandHome ?? freehandHome,
+              commit: input.commit,
+              to: input.to,
+              ...(input.path !== undefined ? { path: input.path } : {}),
+            });
+            if (!diff.ok) return { ok: false, code: diff.code };
+            return { ok: true, files: diff.files, cut: diff.cut, patch: diff.patch };
+          },
+          writePatch: (input) => writeFreehandReviewPatch(input),
         },
-        notify,
-        executable: freehandOptions.executable,
-        counters: freehandCounters,
-        lastPreflight: () => preflighter.lastResult(),
       });
+
+      const firstLine = result.text.split("\n")[0] ?? result.text;
+      notify(firstLine, "info");
+      let sent = false;
+      try {
+        const reviewMsg = { customType: "freehand-review", content: result.text, display: true };
+        await pi.sendMessage(reviewMsg, { triggerTurn: false });
+        sent = true;
+      } catch {
+        sent = false;
+      }
+      if (!sent) {
+        try {
+          commandCtx?.ui.setWidget?.("freehand-review", result.text.split("\n").slice(0, 10));
+        } catch {
+          // best-effort
+        }
+      }
     },
   };
   freehandControllerByEngine.set(engine, freehandController);
@@ -1011,10 +1106,21 @@ export function deliverSteerFeedback(
   uiNotify(message, level);
 }
 
+export interface FreehandCommandContext {
+  hasUI: boolean;
+  mode: string;
+  cwd: string;
+  ui: {
+    select?: (title: string, options: string[]) => Promise<string | undefined>;
+    setWidget?: (key: string, content: string[] | undefined) => void;
+  };
+}
+
 export interface FreehandSessionController {
   runCommand(
     args: string,
     notify: (message: string, level: "info" | "warning" | "error") => void,
+    ctx?: FreehandCommandContext,
   ): Promise<void>;
 }
 
@@ -1044,7 +1150,7 @@ export function registerFreehandSwitchCommand(pi: ExtensionAPI): void {
         notify("派单引擎未就绪，Freehand 开关未变", "warning");
         return;
       }
-      await controller.runCommand(args, notify);
+      await controller.runCommand(args, notify, ctx);
     },
   });
 }

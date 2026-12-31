@@ -2,12 +2,15 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   type Dirent,
+  closeSync,
+  constants as fsConstants,
   chmodSync,
   copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -44,6 +47,7 @@ import {
   type TreeEntry,
   type UndoOp,
 } from "../core/freehand-snapshot.ts";
+import type { TaskRecord } from "../core/record-types.ts";
 
 const DEFAULT_GIT_TIMEOUT_MS = 15_000;
 const MAX_STDOUT_BYTES = 16 * 1024 * 1024;
@@ -1023,4 +1027,93 @@ export async function undo(params: UndoParams): Promise<UndoResult> {
   } finally {
     lock.release();
   }
+}
+
+export function resolveDefaultFreehandHome(): string {
+  const fromEnv = process.env.FREEHAND_HOME;
+  if (fromEnv !== undefined && fromEnv.trim() !== "") return fromEnv;
+  return path.join(homedir(), ".freehand");
+}
+
+export function inspectFreehandSnapshot(params: {
+  sessionDir: string;
+  workdir?: string;
+  startedAt: number;
+  finishedAt: number;
+  freehandHome?: string;
+  nowSeconds?: number;
+}): Promise<TaskRecord["freehandSnapshot"] | undefined> {
+  try {
+    const freehandHome = params.freehandHome ?? resolveDefaultFreehandHome();
+    const index = readSnapshotIndex({
+      sessionDir: params.sessionDir,
+      freehandHome,
+      nowSeconds: params.nowSeconds ?? Date.now() / 1000,
+    });
+    if (index.status !== "ok") return Promise.resolve(undefined);
+    const entries = index.entries;
+    const minTime = params.startedAt / 1000 - 15;
+    const maxTime = params.finishedAt / 1000 + 15;
+    let chosen: SnapshotEntry | undefined;
+    for (const entry of entries) {
+      if (entry.end === undefined || !isHexSha1(entry.end)) continue;
+      const t = entry.end_time === undefined ? entry.time : entry.end_time;
+      if (t >= minTime && t <= maxTime) chosen = entry;
+    }
+    if (chosen === undefined || chosen.end === undefined) return Promise.resolve(undefined);
+    return Promise.resolve({
+      sessionDir: params.sessionDir,
+      commit: chosen.commit,
+      end: chosen.end,
+      entryCount: entries.length,
+    });
+  } catch {
+    return Promise.resolve(undefined);
+  }
+}
+
+export function writeFreehandReviewPatch(params: {
+  taskId: string;
+  patch: string;
+}): Promise<{ ok: true; path: string } | { ok: false }> {
+  return new Promise((resolve) => {
+    let dir: string | undefined;
+    let fd: number | undefined;
+    let done = false;
+    try {
+      dir = mkdtempSync(path.join(tmpdir(), "pi-fh-review-"));
+      chmodSync(dir, 0o700);
+      const safeId = params.taskId.replaceAll(/[^A-Za-z0-9_-]/g, "_") || "task";
+      const filePath = path.join(dir, "snapshot-" + safeId + ".patch");
+      const flags =
+        fsConstants.O_WRONLY |
+        fsConstants.O_CREAT |
+        fsConstants.O_EXCL |
+        (fsConstants.O_NOFOLLOW ?? 0);
+      fd = openSync(filePath, flags, 0o600);
+      writeFileSync(fd, params.patch, "utf8");
+      closeSync(fd);
+      fd = undefined;
+      const realPath = realpathSync(filePath);
+      done = true;
+      resolve({ ok: true, path: realPath });
+    } catch {
+      resolve({ ok: false });
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+      }
+      if (!done && dir !== undefined) {
+        try {
+          rmSync(dir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup error
+        }
+      }
+    }
+  });
 }

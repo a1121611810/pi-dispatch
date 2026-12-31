@@ -1,12 +1,12 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { accessSync, appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as nodePath from "node:path";
-import { basename, delimiter, dirname, isAbsolute, join, matchesGlob, posix, relative, resolve, sep } from "node:path";
+import path, { basename, delimiter, dirname, isAbsolute, join, matchesGlob, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import { Lang, parse } from "@ast-grep/napi";
-import { constants as constants$1, homedir } from "node:os";
+import { constants as constants$1, homedir, tmpdir } from "node:os";
 import { Socket } from "node:net";
 import { createGunzip, gunzipSync, gzipSync } from "node:zlib";
 // src/ast-edit/paths.ts
@@ -4580,6 +4580,18 @@ function isRestorableRecord(value) {
 	if (record.projectInstructionsApplied !== void 0 && typeof record.projectInstructionsApplied !== "boolean") return false;
 	if (record.externalRef !== void 0) {
 		if (!record.externalRef || typeof record.externalRef.externalId !== "string" || record.externalRef.externalId === "") return false;
+		if (record.externalRef.sessionDir !== void 0) {
+			const dir = record.externalRef.sessionDir;
+			if (typeof dir !== "string" || dir.length < 1 || dir.length > 4096) return false;
+		}
+	}
+	if (record.freehandSnapshot !== void 0) {
+		const snap = record.freehandSnapshot;
+		if (!snap || typeof snap !== "object" || Array.isArray(snap)) return false;
+		if (typeof snap.sessionDir !== "string" || snap.sessionDir.length < 1 || snap.sessionDir.length > 4096) return false;
+		if (typeof snap.commit !== "string" || !/^[0-9a-f]{40}$/.test(snap.commit)) return false;
+		if (typeof snap.end !== "string" || !/^[0-9a-f]{40}$/.test(snap.end)) return false;
+		if (!Number.isInteger(snap.entryCount) || snap.entryCount < 1 || snap.entryCount > 1e5) return false;
 	}
 	if (record.ownedProcess !== void 0) {
 		const owned = record.ownedProcess;
@@ -6001,6 +6013,7 @@ var TaskEngine = class {
 	#freehandExecutablePaths = /* @__PURE__ */ new Map();
 	#freehandMaxConcurrent;
 	#freehandEnvAllow;
+	#freehandSnapshotInspector;
 	#sessionCwd;
 	#onBackendDecision;
 	#terminateTree;
@@ -6089,6 +6102,7 @@ var TaskEngine = class {
 		this.#captureTreeTargets = deps.captureTreeTargets ?? ((pid) => captureProcessTreeTargets(pid));
 		this.#freehandMaxConcurrent = deps.freehandMaxConcurrent ?? 2;
 		this.#freehandEnvAllow = deps.freehandEnvAllow ?? [];
+		this.#freehandSnapshotInspector = deps.freehandSnapshotInspector;
 		this.#sessionCwd = deps.sessionCwd;
 		this.#onBackendDecision = deps.onBackendDecision;
 		this.#terminateTree = deps.terminateTree ?? ((pid, fixedTargets) => terminateExternalTree(pid, fixedTargets ? { fixedTargets } : {}));
@@ -7028,10 +7042,22 @@ var TaskEngine = class {
 				traceTruncated = trace.truncated || rawStreamClipped;
 			}
 			const untrusted = stderrTail.includes(FREEHAND_UNTRUSTED_STDERR_MARK);
+			const snapSessionDir = parsed.externalRef?.sessionDir;
+			let freehandSnapshot;
+			if (snapSessionDir !== void 0 && this.#freehandSnapshotInspector !== void 0) try {
+				freehandSnapshot = await this.#freehandSnapshotInspector({
+					sessionDir: snapSessionDir,
+					startedAt: attemptRecord?.startedAt ?? 0,
+					finishedAt: Date.now()
+				});
+			} catch {
+				freehandSnapshot = void 0;
+			}
 			await this.#registry.submit({
 				kind: "attach-runtime",
 				id: taskId,
 				...parsed.externalRef ? { externalRef: parsed.externalRef } : {},
+				...freehandSnapshot !== void 0 ? { freehandSnapshot } : {},
 				...parsed.observedModel ? { model: parsed.observedModel } : {},
 				...untrusted ? { projectInstructionsApplied: false } : {},
 				...parsed.diagnosticNotes && parsed.diagnosticNotes.length > 0 ? { diagnosticNotes: parsed.diagnosticNotes } : {},
@@ -7778,6 +7804,421 @@ function createFreehandPreflighter(config, io = {}, opts = {}) {
 		}
 	};
 }
+// src/core/freehand-snapshot.ts
+const SHA1_HEX_RE = /^[0-9a-fA-F]{40}$/;
+const LEFT_OUT_PREFIX = "left out: ";
+const MAX_SNAPSHOT_AGE_SECONDS = 2592e3;
+function isHexSha1(value) {
+	return typeof value === "string" && SHA1_HEX_RE.test(value);
+}
+function isSafeRelativePath(value) {
+	if (value.length === 0) return false;
+	if (value.includes("\0") || value.includes("\\") || value.startsWith("/")) return false;
+	return !value.split("/").some((seg) => seg === "" || seg === ".." || seg === ".");
+}
+function isValidSnapshotEntry(item) {
+	if (typeof item !== "object" || item === null || Array.isArray(item)) return false;
+	const rec = item;
+	if (!isHexSha1(rec.commit)) return false;
+	if (typeof rec.time !== "number" || !Number.isFinite(rec.time)) return false;
+	if (rec.end !== void 0 && typeof rec.end !== "string") return false;
+	if (rec.end_time !== void 0 && (typeof rec.end_time !== "number" || !Number.isFinite(rec.end_time))) return false;
+	if (rec.label !== void 0 && typeof rec.label !== "string") return false;
+	if (rec.owner !== void 0 && typeof rec.owner !== "string") return false;
+	if (rec.bytes !== void 0 && (typeof rec.bytes !== "number" || !Number.isFinite(rec.bytes))) return false;
+	return true;
+}
+/** Freehand retained()：最新 end_time/time 超过 30 天则视为过期，否则保留最后 100 条。 */
+function retainSnapshotEntries(entries, nowSeconds) {
+	let lastTime = 0;
+	for (const entry of entries) {
+		const t = entry.end_time === void 0 ? entry.time : entry.end_time;
+		lastTime = Math.max(lastTime, t);
+	}
+	if (lastTime > 0 && lastTime < nowSeconds - MAX_SNAPSHOT_AGE_SECONDS) return [];
+	return entries.slice(-100);
+}
+function parseSnapshotIndex(input, nowSeconds) {
+	if (!input.exists) return { status: "no-checkpoint" };
+	if (input.text === null) return {
+		status: "invalid-index",
+		detail: "missing-text"
+	};
+	let parsed;
+	try {
+		parsed = JSON.parse(input.text);
+	} catch {
+		return {
+			status: "invalid-index",
+			detail: "json-parse"
+		};
+	}
+	if (!Array.isArray(parsed)) return {
+		status: "invalid-index",
+		detail: "not-array"
+	};
+	for (const item of parsed) if (!isValidSnapshotEntry(item)) return {
+		status: "invalid-index",
+		detail: "bad-entry"
+	};
+	const allEntries = parsed;
+	return {
+		status: "ok",
+		entries: retainSnapshotEntries(allEntries, nowSeconds),
+		allEntries,
+		rawText: input.text
+	};
+}
+function shadowStorePath(params) {
+	if (params.hasLegacyStore) return path.join(params.sessionDir, "snapshots.git");
+	const hash16 = createHash("sha256").update(params.resolvedWorkdir, "utf8").digest("hex").slice(0, 16);
+	const dirName = path.basename(params.resolvedWorkdir) || "root";
+	return path.join(params.freehandHome, "snapshots", `${dirName}-${hash16}`);
+}
+function parseLeftOut(message) {
+	const trimmed = message.trim();
+	const lastLine = trimmed.slice(trimmed.lastIndexOf("\n") + 1);
+	if (!lastLine.startsWith(LEFT_OUT_PREFIX)) return {
+		ok: true,
+		present: false,
+		leftOut: /* @__PURE__ */ new Set()
+	};
+	try {
+		const parsed = JSON.parse(lastLine.slice(10));
+		if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) return {
+			ok: false,
+			code: "invalid-left-out"
+		};
+		return {
+			ok: true,
+			present: true,
+			leftOut: new Set(parsed)
+		};
+	} catch {
+		return {
+			ok: false,
+			code: "invalid-left-out"
+		};
+	}
+}
+function isLeftOutPath(leftOut, filePath) {
+	if (!isSafeRelativePath(filePath)) return false;
+	if (leftOut.has(filePath)) return true;
+	let dir = path.posix.dirname(filePath);
+	while (dir !== ".") {
+		if (leftOut.has(dir + "/")) return true;
+		dir = path.posix.dirname(dir);
+	}
+	return false;
+}
+function parseNameStatusZ(nameStatusZ) {
+	const out = [];
+	nameStatusZ.replaceAll(/([^\0]+)\0([^\0]+)\0/g, (_whole, statusRaw, pathRaw) => {
+		out.push({
+			status: statusRaw.slice(0, 1),
+			path: pathRaw
+		});
+		return "";
+	});
+	return out;
+}
+function shouldOmitDiffFile(status, wasBeforeLeftOut, wasEndLeftOut) {
+	return status === "A" && wasBeforeLeftOut || status === "D" && wasEndLeftOut;
+}
+function computeDiffFiles(nameStatusZ, numstatZ, isOmitted) {
+	const stats = /* @__PURE__ */ new Map();
+	for (const record of numstatZ.split("\0")) record.replace(/^(\S+)\t(\S+)\t([\s\S]+)$/, (_whole, addedRaw, deletedRaw, filePath) => {
+		const binary = addedRaw === "-" || deletedRaw === "-";
+		stats.set(filePath, {
+			added: binary ? 0 : Number.parseInt(addedRaw, 10),
+			deleted: binary ? 0 : Number.parseInt(deletedRaw, 10),
+			binary
+		});
+		return "";
+	});
+	const files = [];
+	for (const row of parseNameStatusZ(nameStatusZ)) {
+		if (isOmitted(row.status, row.path)) continue;
+		const stat = stats.get(row.path);
+		files.push({
+			path: row.path,
+			status: row.status,
+			binary: stat === void 0 ? false : stat.binary,
+			added: stat === void 0 ? 0 : stat.added,
+			deleted: stat === void 0 ? 0 : stat.deleted
+		});
+	}
+	return files;
+}
+// src/core/freehand-review.ts
+const BASE_REVIEW_NOTE = "基于 Freehand 快照的文件变更对账（快照覆盖范围外的 .gitignore/大文件改动不在内，非模型自述判词）";
+const ABSOLUTE_PATH_RE = /(^|[\s(（:：，,])\/[^\s/，。；:：,;:'"()（）[\]<>]+(?:\/[^\s/，。；:：,;:'"()（）[\]<>]+)*\/?/g;
+const C0_CONTROL_RE = /[\u0000-\u001F\u007F]+/g;
+const BIDI_CONTROL_RE = /[\u202A-\u202E\u2066-\u2069]/g;
+/** 把原因压成单行、抹掉控制/双向符与绝对路径、限长 ≤200 码点。 */
+function sanitizeReviewReason(text) {
+	const singleLine = text.replaceAll(C0_CONTROL_RE, " ").replaceAll(BIDI_CONTROL_RE, "").replaceAll(ABSOLUTE_PATH_RE, "$1<路径>").replaceAll(/\s+/g, " ").trim();
+	const limited = Array.from(singleLine).slice(0, 200).join("").trim();
+	return limited.length > 0 ? limited : "快照回查失败";
+}
+function buildFreehandReview(input) {
+	const outcome = input.diffOutcome;
+	const base = {
+		kind: "freehand-snapshot-diff",
+		schemaVersion: 1,
+		reviewKind: "freehand-snapshot-diff",
+		taskId: input.taskId,
+		status: input.status,
+		...input.skippedParams !== void 0 && input.skippedParams.length > 0 ? { skippedParams: [...input.skippedParams] } : {},
+		notes: [BASE_REVIEW_NOTE]
+	};
+	if ("anchorMissing" in outcome) return {
+		...base,
+		snapshotState: "unavailable",
+		files: [],
+		totalFiles: 0,
+		totalAdded: 0,
+		totalDeleted: 0,
+		cut: false,
+		unavailableReason: sanitizeReviewReason("任务没有可用的快照检查点锚")
+	};
+	if (!outcome.ok) {
+		const rawReason = outcome.reason !== void 0 ? outcome.reason : outcome.code;
+		return {
+			...base,
+			snapshotState: "unavailable",
+			files: [],
+			totalFiles: 0,
+			totalAdded: 0,
+			totalDeleted: 0,
+			cut: false,
+			unavailableReason: sanitizeReviewReason(rawReason)
+		};
+	}
+	const files = outcome.files.map((f) => ({
+		path: f.path,
+		status: f.status,
+		added: f.added,
+		deleted: f.deleted,
+		binary: f.binary
+	}));
+	let totalAdded = 0;
+	let totalDeleted = 0;
+	for (const f of files) {
+		totalAdded += f.added;
+		totalDeleted += f.deleted;
+	}
+	return {
+		...base,
+		snapshotState: files.length > 0 ? "changes" : "no-changes",
+		files,
+		totalFiles: files.length,
+		totalAdded,
+		totalDeleted,
+		cut: outcome.cut
+	};
+}
+function formatFreehandReviewText(card, opts) {
+	const maxFiles = opts?.maxFiles ?? 20;
+	const shortId = card.taskId.slice(0, 8);
+	const lines = [];
+	if (card.snapshotState === "changes") lines.push(`【快照审查】任务 ${shortId}（${card.status}）快照内改动 ${card.totalFiles} 个文件（+${card.totalAdded} / -${card.totalDeleted}）`);
+	else if (card.snapshotState === "no-changes") lines.push(`【快照审查】任务 ${shortId}（${card.status}）快照覆盖范围内 0 文件改动（只读或未改快照内文件）`);
+	else lines.push(`【快照审查】任务 ${shortId}（${card.status}）快照回查不可用：${card.unavailableReason ?? "未知原因"}`);
+	if (card.snapshotState === "changes") {
+		for (const file of card.files.slice(0, maxFiles)) {
+			const stat = file.binary ? "(binary)" : `(+${file.added}/-${file.deleted})`;
+			lines.push(`  ${file.status} ${file.path} ${stat}`);
+		}
+		if (card.files.length > maxFiles) lines.push(`…另有 ${card.files.length - maxFiles} 个文件未列出`);
+	}
+	if (card.skippedParams !== void 0 && card.skippedParams.length > 0) lines.push(`（本单已跳过保护参数：${card.skippedParams.join("、")}——相关保护未生效）`);
+	if (card.cut) lines.push("（diff 文本已按上限截断，请用完整 diff 文件核对全部改动）");
+	if (card.patchPath !== void 0 && card.patchPath !== "") lines.push(`完整 diff 文件：${card.patchPath}`);
+	for (const note of card.notes) lines.push(`备注：${note}`);
+	lines.push(`可用 /freehand diff ${shortId} 查看完整 diff；/freehand undo 尚未开放（后续切片提供）`);
+	return lines.join("\n");
+}
+const USAGE_DIFF = "用法：/freehand diff <taskId> [相对路径]";
+const USAGE_REVIEW = "用法：/freehand review [taskId]";
+const SAFE_TASK_ID_RE = /^[A-Za-z0-9_-]{4,}$/;
+function parseFreehandReviewArgs(raw) {
+	const trimmed = raw.trim();
+	const tokens = trimmed === "" ? [] : trimmed.split(/\s+/);
+	const first = tokens[0];
+	if (first !== "diff" && first !== "review" && first !== "undo") return { kind: "switch" };
+	if (first === "diff") {
+		const taskId = tokens[1];
+		if (taskId === void 0 || !SAFE_TASK_ID_RE.test(taskId)) return {
+			kind: "error",
+			message: USAGE_DIFF
+		};
+		if (tokens.length > 3) return {
+			kind: "error",
+			message: USAGE_DIFF
+		};
+		const filePath = tokens[2];
+		if (filePath !== void 0) {
+			if (!isSafeRelativePath(filePath)) return {
+				kind: "error",
+				message: USAGE_DIFF
+			};
+			return {
+				kind: "diff",
+				taskId,
+				path: filePath
+			};
+		}
+		return {
+			kind: "diff",
+			taskId
+		};
+	}
+	if (first === "review") {
+		if (tokens.length > 2) return {
+			kind: "error",
+			message: USAGE_REVIEW
+		};
+		const taskId = tokens[1];
+		if (taskId !== void 0) {
+			if (!SAFE_TASK_ID_RE.test(taskId)) return {
+				kind: "error",
+				message: USAGE_REVIEW
+			};
+			return {
+				kind: "review",
+				taskId
+			};
+		}
+		return { kind: "review" };
+	}
+	if (first === "undo") return {
+		kind: "error",
+		message: "用法：/freehand undo 尚未开放（将在后续切片提供）"
+	};
+	return { kind: "switch" };
+}
+function pickTaskByIdOrPrefix(records, taskIdOrPrefix) {
+	const exact = records.find((r) => r.id === taskIdOrPrefix);
+	if (exact !== void 0) return {
+		ok: true,
+		record: exact
+	};
+	const candidates = taskIdOrPrefix.length >= 4 ? records.filter((r) => r.id.startsWith(taskIdOrPrefix)) : [];
+	if (candidates.length === 0) return {
+		ok: false,
+		code: "not-found",
+		message: `未找到匹配「${taskIdOrPrefix}」的任务`
+	};
+	if (candidates.length > 1) return {
+		ok: false,
+		code: "ambiguous",
+		message: `taskId 前缀「${taskIdOrPrefix}」匹配多个任务（${candidates.map((c) => c.id.slice(0, 8)).join("、")}），请给更完整 id`
+	};
+	return {
+		ok: true,
+		record: candidates[0]
+	};
+}
+function finishSortKey(r) {
+	return r.finishedAt === void 0 ? 0 : r.finishedAt;
+}
+async function executeFreehandReviewCommand(input) {
+	let targetId;
+	const requestedId = input.parsed.taskId;
+	if (requestedId !== void 0) targetId = requestedId;
+	else {
+		const recent = input.records.filter((r) => r.backend === "freehand" && isTerminal(r.status)).sort((a, b) => finishSortKey(b) - finishSortKey(a)).slice(0, 20);
+		if (input.selectTask === void 0) return {
+			text: "非交互环境请显式给 taskId：/freehand review <taskId>",
+			persisted: false
+		};
+		const options = recent.map((r) => ({
+			taskId: r.id,
+			label: `${r.id.slice(0, 8)} · ${r.status} · ${r.task.slice(0, 30)}`,
+			record: r
+		}));
+		const chosen = await input.selectTask(options);
+		if (chosen === void 0) return {
+			text: "已取消选择",
+			persisted: false
+		};
+		targetId = chosen;
+	}
+	const found = pickTaskByIdOrPrefix(input.records, targetId);
+	if (!found.ok) return {
+		text: found.message,
+		persisted: false
+	};
+	const record = found.record;
+	if (record.backend !== "freehand") {
+		if (record.requestedBackend === "freehand") return {
+			text: "该任务因 Freehand 异常已降级 pi 执行（无 Freehand 快照），请用 git diff 查看",
+			persisted: false
+		};
+		return {
+			text: "该任务由 pi 执行，不是 Freehand 任务",
+			persisted: false
+		};
+	}
+	if (record.freehandSnapshot === void 0) return {
+		text: "该 Freehand 任务没有可用的快照检查点锚（可能是只读零检查点、快照超时或升级前任务）",
+		persisted: false
+	};
+	const anchor = record.freehandSnapshot;
+	const pathFilter = input.parsed.kind === "diff" ? input.parsed.path : void 0;
+	let outcome;
+	let patchText = "";
+	try {
+		const raw = await input.deps.runDiff({
+			sessionDir: anchor.sessionDir,
+			workdir: record.workCwd ?? input.workdirFallback ?? "",
+			commit: anchor.commit,
+			to: anchor.end,
+			...input.freehandHome !== void 0 ? { freehandHome: input.freehandHome } : {},
+			...pathFilter !== void 0 ? { path: pathFilter } : {}
+		});
+		if (raw.ok) {
+			outcome = {
+				ok: true,
+				files: raw.files,
+				cut: raw.cut
+			};
+			patchText = raw.patch;
+		} else outcome = {
+			ok: false,
+			code: raw.code,
+			...raw.reason !== void 0 ? { reason: raw.reason } : {}
+		};
+	} catch (err) {
+		outcome = {
+			ok: false,
+			code: "run-diff-threw",
+			reason: err instanceof Error ? err.message : "run-diff-threw"
+		};
+	}
+	const card = buildFreehandReview({
+		taskId: record.id,
+		status: record.status,
+		...record.skippedParams !== void 0 ? { skippedParams: record.skippedParams } : {},
+		diffOutcome: outcome
+	});
+	if (patchText !== "") try {
+		const written = await input.deps.writePatch({
+			taskId: record.id,
+			patch: patchText
+		});
+		if (written.ok) card.patchPath = written.path;
+		else card.notes.push("完整 diff 落盘不可用");
+	} catch {
+		card.notes.push("完整 diff 落盘不可用");
+	}
+	return {
+		text: formatFreehandReviewText(card, { maxFiles: 20 }),
+		persisted: true,
+		card
+	};
+}
 // src/core/freehand-switch.ts
 function createFreehandSwitchState(configDefault) {
 	return {
@@ -8285,6 +8726,7 @@ var TaskRegistry = class {
 					...current,
 					...command.ownedProcess !== void 0 ? { ownedProcess: command.ownedProcess } : {},
 					...command.externalRef !== void 0 ? { externalRef: command.externalRef } : {},
+					...command.freehandSnapshot !== void 0 ? { freehandSnapshot: command.freehandSnapshot } : {},
 					...command.model !== void 0 ? { model: command.model } : {},
 					...command.projectInstructionsApplied !== void 0 ? { projectInstructionsApplied: command.projectInstructionsApplied } : {},
 					...command.diagnosticNotes !== void 0 ? { diagnosticNotes: [...command.diagnosticNotes] } : {},
@@ -8555,6 +8997,7 @@ function createFreehandStreamParser(options = {}) {
 	let resultUsage = null;
 	let schemaError;
 	let externalId;
+	let sessionDir;
 	let pendingTool = null;
 	let errors = 0;
 	let malformed = 0;
@@ -8619,6 +9062,7 @@ function createFreehandStreamParser(options = {}) {
 		if (event.type === "session") {
 			if (event.schema !== 1) schemaError = `Freehand session schema 非 1（${String(event.schema)}）`;
 			if (typeof event.id === "string" && event.id !== "" && externalId === void 0) externalId = event.id;
+			if (typeof event.path === "string" && event.path.startsWith("/") && sessionDir === void 0) sessionDir = event.path;
 			return;
 		}
 		if (event.type === "text") {
@@ -8701,7 +9145,10 @@ function createFreehandStreamParser(options = {}) {
 				delivered: [],
 				seen: []
 			},
-			...externalId !== void 0 ? { externalRef: { externalId } } : {},
+			...externalId !== void 0 ? { externalRef: sessionDir !== void 0 ? {
+				externalId,
+				sessionDir
+			} : { externalId } } : {},
 			...diagnosticNotes.length > 0 ? { diagnosticNotes } : {}
 		};
 	};
@@ -8747,6 +9194,424 @@ function buildFreehandHost(options = {}) {
 			...parserOptions?.workCwd !== void 0 ? { workCwd: parserOptions.workCwd } : {}
 		})
 	};
+}
+// src/host/freehand-snapshot-store.ts
+const DEFAULT_GIT_TIMEOUT_MS = 15e3;
+const MAX_STDOUT_BYTES = 16777216;
+const MAX_STDERR_BYTES = 65536;
+const DEFAULT_PATCH_CHARS = 2e5;
+const MAX_PATCH_CHARS_LIMIT = 5e5;
+/** 去掉所有 GIT_* 环境变量，避免调用方仓库污染影子仓。 */
+function hasErrCode(err, code) {
+	return typeof err === "object" && err !== null && err.code === code;
+}
+function cleanGitEnv(baseEnv = process.env) {
+	const env = {};
+	for (const [key, value] of Object.entries(baseEnv)) if (!key.startsWith("GIT_")) env[key] = value;
+	env.GIT_CONFIG_NOSYSTEM = "1";
+	env.GIT_CONFIG_GLOBAL = "/dev/null";
+	return env;
+}
+/** 只读 git 执行器：超时/超 stdout 上限/非零退出码一律 reject；stdout 保留原始 Buffer。 */
+const runGitShadow = (fullArgv, options = {}) => new Promise((resolve, reject) => {
+	const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
+	const maxOutputBytes = options.maxOutputBytes ?? MAX_STDOUT_BYTES;
+	let child;
+	try {
+		child = spawn("git", [...fullArgv], {
+			env: cleanGitEnv(),
+			stdio: [
+				"pipe",
+				"pipe",
+				"pipe"
+			]
+		});
+	} catch (err) {
+		reject(err instanceof Error ? err : /* @__PURE__ */ new Error("git-spawn-failed"));
+		return;
+	}
+	const stdout = [];
+	const stderr = [];
+	let stdoutBytes = 0;
+	let stderrBytes = 0;
+	let settled = false;
+	let timedOut = false;
+	let tooLarge = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		child.kill("SIGKILL");
+	}, timeoutMs);
+	timer.unref();
+	const finish = (err) => {
+		if (settled) return;
+		settled = true;
+		clearTimeout(timer);
+		if (err !== null) reject(err);
+		else resolve(Buffer.concat(stdout));
+	};
+	child.stdout.on("data", (chunk) => {
+		stdoutBytes += chunk.length;
+		if (stdoutBytes > maxOutputBytes) {
+			tooLarge = true;
+			child.kill("SIGKILL");
+			return;
+		}
+		stdout.push(Buffer.from(chunk));
+	});
+	child.stderr.on("data", (chunk) => {
+		stderrBytes += chunk.length;
+		if (stderrBytes <= MAX_STDERR_BYTES) stderr.push(Buffer.from(chunk));
+	});
+	child.on("error", () => {
+		finish(/* @__PURE__ */ new Error("git-spawn-error"));
+	});
+	child.on("close", (code) => {
+		if (timedOut) finish(/* @__PURE__ */ new Error("git-timeout"));
+		else if (tooLarge) finish(/* @__PURE__ */ new Error("git-output-too-large"));
+		else if (code !== 0) finish(/* @__PURE__ */ new Error(`git-exit-${String(code)}`));
+		else finish(null);
+	});
+	child.stdin.on("error", () => {});
+	if (options.input !== void 0) child.stdin.end(options.input);
+	else child.stdin.end();
+});
+let cachedHooksDir;
+function emptyHooksDir() {
+	if (cachedHooksDir === void 0) cachedHooksDir = mkdtempSync(path.join(tmpdir(), "pi-dispatch-fh-hooks-"));
+	return cachedHooksDir;
+}
+/** 探测大小写是否不敏感：交换字母大小写后 lstat 仍指向同一 dev+ino 文件。 */
+function detectIgnoreCase(workdir) {
+	try {
+		const entries = readdirSync(workdir).slice(0, 200);
+		for (const name of entries) {
+			if (!/[A-Za-z]/.test(name)) continue;
+			const swapped = name.replaceAll(/[A-Za-z]/g, (ch) => ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase());
+			if (swapped === name) continue;
+			try {
+				const a = lstatSync(path.join(workdir, name));
+				const b = lstatSync(path.join(workdir, swapped));
+				if (a.dev === b.dev && a.ino === b.ino) return true;
+			} catch {}
+		}
+	} catch {
+		return false;
+	}
+	return false;
+}
+function buildShadowGitPrefix(params) {
+	const ignoreCase = params.ignoreCase ?? detectIgnoreCase(params.workdir);
+	return [
+		"-c",
+		`core.hooksPath=${emptyHooksDir()}`,
+		"-c",
+		"core.fsmonitor=false",
+		"-c",
+		"core.autocrlf=false",
+		"-c",
+		`core.ignorecase=${String(ignoreCase)}`,
+		`--git-dir=${path.resolve(params.storeDir)}`,
+		`--work-tree=${path.resolve(params.workdir)}`
+	];
+}
+function realpathOrResolve(target) {
+	try {
+		return realpathSync(target);
+	} catch {
+		return path.resolve(target);
+	}
+}
+function resolveStorePaths(params) {
+	const legacyDir = path.join(params.sessionDir, "snapshots.git");
+	const hasLegacyStore = existsSync(path.join(legacyDir, "HEAD"));
+	const workdirAbs = path.resolve(params.workdir);
+	const workdirReal = realpathOrResolve(workdirAbs);
+	const storeDir = hasLegacyStore ? legacyDir : shadowStorePath({
+		sessionDir: params.sessionDir,
+		freehandHome: params.freehandHome,
+		resolvedWorkdir: workdirReal,
+		hasLegacyStore: false
+	});
+	let isDir = false;
+	try {
+		isDir = statSync(storeDir).isDirectory();
+	} catch {
+		isDir = false;
+	}
+	if (!isDir || !existsSync(path.join(storeDir, "HEAD"))) return {
+		ok: false,
+		code: "no-snapshot-store"
+	};
+	return {
+		ok: true,
+		storeDir,
+		workdir: workdirAbs,
+		workdirReal,
+		legacy: hasLegacyStore
+	};
+}
+function readSnapshotIndex(params) {
+	const indexPath = path.join(params.sessionDir, "snapshots.json");
+	const nowSeconds = params.nowSeconds ?? Date.now() / 1e3;
+	const reader = params.fileIO?.readFile ?? ((p) => readFileSync(p, "utf8"));
+	try {
+		const text = reader(indexPath);
+		const parsed = parseSnapshotIndex({
+			exists: true,
+			text
+		}, nowSeconds);
+		if (parsed.status === "ok") return { ...parsed };
+		return {
+			status: "invalid-index",
+			detail: parsed.status,
+			rawText: text
+		};
+	} catch (err) {
+		if (hasErrCode(err, "ENOENT")) return {
+			status: "no-checkpoint",
+			rawText: null
+		};
+		return {
+			status: "invalid-index",
+			detail: "read-failed",
+			rawText: null
+		};
+	}
+}
+function makeGitContext(paths, runGit, ignoreCase) {
+	const prefix = buildShadowGitPrefix({
+		storeDir: paths.storeDir,
+		workdir: paths.workdirReal,
+		ignoreCase
+	});
+	return {
+		storeDir: paths.storeDir,
+		workdir: paths.workdirReal,
+		workdirReal: paths.workdirReal,
+		prefix,
+		runGit: runGit ?? runGitShadow
+	};
+}
+function runShadow(ctx, args, options) {
+	return ctx.runGit([...ctx.prefix, ...args], options);
+}
+async function assertCommitExists(ctx, sha) {
+	try {
+		await runShadow(ctx, [
+			"cat-file",
+			"-e",
+			sha
+		]);
+	} catch {
+		throw new Error("checkpoint-object-missing");
+	}
+}
+async function readLeftOut(ctx, commit) {
+	return parseLeftOut((await runShadow(ctx, [
+		"show",
+		"-s",
+		"--format=%B",
+		commit
+	])).toString("utf8"));
+}
+async function snapshotDiff(params) {
+	const maxChars = params.maxChars ?? DEFAULT_PATCH_CHARS;
+	if (!Number.isInteger(maxChars) || maxChars < 0 || maxChars > MAX_PATCH_CHARS_LIMIT) return {
+		ok: false,
+		code: "invalid-max-chars"
+	};
+	if (!isHexSha1(params.commit)) return {
+		ok: false,
+		code: "invalid-checkpoint"
+	};
+	if (params.path !== void 0 && !isSafeRelativePath(params.path)) return {
+		ok: false,
+		code: "unsafe-path"
+	};
+	const index = readSnapshotIndex({
+		sessionDir: params.sessionDir,
+		nowSeconds: params.nowSeconds
+	});
+	if (index.status !== "ok") return {
+		ok: false,
+		code: index.status
+	};
+	if (index.entries.length === 0) return {
+		ok: false,
+		code: "no-checkpoint"
+	};
+	let to;
+	if (params.to !== void 0) to = params.to;
+	else {
+		const found = index.allEntries.find((entry) => entry.commit === params.commit);
+		if (found === void 0 || found.end === void 0 || !isHexSha1(found.end)) return {
+			ok: false,
+			code: "checkpoint-incomplete"
+		};
+		to = found.end;
+	}
+	if (!isHexSha1(to)) return {
+		ok: false,
+		code: "invalid-checkpoint"
+	};
+	const paths = resolveStorePaths(params);
+	if (!paths.ok) return {
+		ok: false,
+		code: paths.code
+	};
+	const ctx = makeGitContext(paths, params.runGit, params.ignoreCase);
+	try {
+		await assertCommitExists(ctx, params.commit);
+		await assertCommitExists(ctx, to);
+	} catch {
+		return {
+			ok: false,
+			code: "invalid-checkpoint"
+		};
+	}
+	try {
+		const beforeLeft = await readLeftOut(ctx, params.commit);
+		const endLeft = await readLeftOut(ctx, to);
+		if (!beforeLeft.ok || !endLeft.ok) return {
+			ok: false,
+			code: "invalid-left-out"
+		};
+		const filterArgs = params.path !== void 0 ? ["--", `:(literal)${params.path}`] : [];
+		const nameStatus = await runShadow(ctx, [
+			"diff",
+			"--name-status",
+			"--no-renames",
+			"--no-color",
+			"--no-ext-diff",
+			"-z",
+			params.commit,
+			to,
+			...filterArgs
+		]);
+		const numstat = await runShadow(ctx, [
+			"diff",
+			"--numstat",
+			"--no-renames",
+			"--no-color",
+			"--no-ext-diff",
+			"-z",
+			params.commit,
+			to,
+			...filterArgs
+		]);
+		const beforeSet = beforeLeft.leftOut;
+		const endSet = endLeft.leftOut;
+		const files = computeDiffFiles(nameStatus.toString("utf8"), numstat.toString("utf8"), (status, filePath) => shouldOmitDiffFile(status, isLeftOutPath(beforeSet, filePath), isLeftOutPath(endSet, filePath)));
+		let patchText = "";
+		if (files.length > 0) {
+			const pathspec = files.map((file) => `:(literal)${file.path}`);
+			patchText = (await runShadow(ctx, [
+				"diff",
+				"--no-renames",
+				"--no-color",
+				"--no-ext-diff",
+				params.commit,
+				to,
+				"--",
+				...pathspec
+			])).toString("utf8");
+		}
+		const codePoints = Array.from(patchText);
+		const cut = codePoints.length > maxChars;
+		const patch = cut ? codePoints.slice(0, maxChars).join("") : patchText;
+		let totalAdded = 0;
+		let totalDeleted = 0;
+		for (const file of files) {
+			totalAdded += file.added;
+			totalDeleted += file.deleted;
+		}
+		return {
+			ok: true,
+			commit: params.commit,
+			to,
+			files,
+			patch,
+			cut,
+			totalFiles: files.length,
+			totalAdded,
+			totalDeleted
+		};
+	} catch {
+		return {
+			ok: false,
+			code: "diff-failed"
+		};
+	}
+}
+function resolveDefaultFreehandHome() {
+	const fromEnv = process.env.FREEHAND_HOME;
+	if (fromEnv !== void 0 && fromEnv.trim() !== "") return fromEnv;
+	return path.join(homedir(), ".freehand");
+}
+function inspectFreehandSnapshot(params) {
+	try {
+		const freehandHome = params.freehandHome ?? resolveDefaultFreehandHome();
+		const index = readSnapshotIndex({
+			sessionDir: params.sessionDir,
+			freehandHome,
+			nowSeconds: params.nowSeconds ?? Date.now() / 1e3
+		});
+		if (index.status !== "ok") return Promise.resolve(void 0);
+		const entries = index.entries;
+		const minTime = params.startedAt / 1e3 - 15;
+		const maxTime = params.finishedAt / 1e3 + 15;
+		let chosen;
+		for (const entry of entries) {
+			if (entry.end === void 0 || !isHexSha1(entry.end)) continue;
+			const t = entry.end_time === void 0 ? entry.time : entry.end_time;
+			if (t >= minTime && t <= maxTime) chosen = entry;
+		}
+		if (chosen === void 0 || chosen.end === void 0) return Promise.resolve(void 0);
+		return Promise.resolve({
+			sessionDir: params.sessionDir,
+			commit: chosen.commit,
+			end: chosen.end,
+			entryCount: entries.length
+		});
+	} catch {
+		return Promise.resolve(void 0);
+	}
+}
+function writeFreehandReviewPatch(params) {
+	return new Promise((resolve) => {
+		let dir;
+		let fd;
+		let done = false;
+		try {
+			dir = mkdtempSync(path.join(tmpdir(), "pi-fh-review-"));
+			chmodSync(dir, 448);
+			const safeId = params.taskId.replaceAll(/[^A-Za-z0-9_-]/g, "_") || "task";
+			const filePath = path.join(dir, "snapshot-" + safeId + ".patch");
+			const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+			fd = openSync(filePath, flags, 384);
+			writeFileSync(fd, params.patch, "utf8");
+			closeSync(fd);
+			fd = void 0;
+			const realPath = realpathSync(filePath);
+			done = true;
+			resolve({
+				ok: true,
+				path: realPath
+			});
+		} catch {
+			resolve({ ok: false });
+		} finally {
+			if (fd !== void 0) try {
+				closeSync(fd);
+			} catch {}
+			if (!done && dir !== void 0) try {
+				rmSync(dir, {
+					recursive: true,
+					force: true
+				});
+			} catch {}
+		}
+	});
 }
 // src/host/pi-protocol.ts
 /**
@@ -10723,6 +11588,14 @@ function flushTurnReceipt(pi, state, cwd) {
 /** 每次 startSession 递增：旧会话捕获的迟到进展回调据此判代次失效。 */
 let sessionGeneration = 0;
 /** 一个会话的装配：引擎 + 通知投递 + 退订句柄。 */
+function createFreehandSnapshotInspector(freehandHome) {
+	return (params) => inspectFreehandSnapshot({
+		sessionDir: params.sessionDir,
+		startedAt: params.startedAt,
+		finishedAt: params.finishedAt,
+		freehandHome: freehandHome ?? resolveDefaultFreehandHome()
+	});
+}
 function startSession(pi, ctx) {
 	const notifications = new NotificationCenter();
 	const projectRoot = findProjectRoot(ctx.cwd);
@@ -10759,6 +11632,7 @@ function startSession(pi, ctx) {
 		freehandPreflight: (explicitModel) => preflighter.preflight(explicitModel),
 		freehandMaxConcurrent: freehandOptions.maxConcurrent,
 		freehandEnvAllow: freehandOptions.envAllow,
+		freehandSnapshotInspector: createFreehandSnapshotInspector(),
 		sessionCwd: ctx.cwd,
 		onBackendDecision: (decision) => {
 			countDecisionIntoCounters(freehandCounters, decision);
@@ -10867,18 +11741,86 @@ function startSession(pi, ctx) {
 			}
 		}
 	};
-	const freehandController = { async runCommand(args, notify) {
-		await runFreehandSwitchCommand(args, switchState, {
-			preflight: () => preflighter.preflight(),
-			refreshFooter: () => notifySwitchChange(),
-			clearStickyFallback: () => {
-				stickyFallback = false;
-			},
-			notify,
-			executable: freehandOptions.executable,
-			counters: freehandCounters,
-			lastPreflight: () => preflighter.lastResult()
+	const freehandController = { async runCommand(args, notify, commandCtx) {
+		const parsed = parseFreehandReviewArgs(args);
+		if (parsed.kind === "switch") {
+			await runFreehandSwitchCommand(args, switchState, {
+				preflight: () => preflighter.preflight(),
+				refreshFooter: () => notifySwitchChange(),
+				clearStickyFallback: () => {
+					stickyFallback = false;
+				},
+				notify,
+				executable: freehandOptions.executable,
+				counters: freehandCounters,
+				lastPreflight: () => preflighter.lastResult()
+			});
+			return;
+		}
+		if (parsed.kind === "error") {
+			notify(parsed.message, "info");
+			return;
+		}
+		const freehandHome = resolveDefaultFreehandHome();
+		let selectTask;
+		if (commandCtx?.hasUI && typeof commandCtx.ui.select === "function") {
+			const uiSelect = commandCtx.ui.select;
+			selectTask = async (candidates) => {
+				const labels = candidates.map((c) => c.label);
+				if (labels.length === 0) return void 0;
+				const chosen = await uiSelect("选择要查看快照审查的 Freehand 任务", labels);
+				if (chosen === void 0) return void 0;
+				const idx = labels.indexOf(chosen);
+				return idx >= 0 ? candidates[idx].taskId : void 0;
+			};
+		}
+		const result = await executeFreehandReviewCommand({
+			parsed,
+			records: engine.registry.list(),
+			nowMs: Date.now(),
+			freehandHome,
+			workdirFallback: commandCtx?.cwd ?? ctx.cwd,
+			...selectTask !== void 0 ? { selectTask } : {},
+			deps: {
+				runDiff: async (input) => {
+					const diff = await snapshotDiff({
+						sessionDir: input.sessionDir,
+						workdir: input.workdir !== "" ? input.workdir : commandCtx?.cwd ?? ctx.cwd,
+						freehandHome: input.freehandHome ?? freehandHome,
+						commit: input.commit,
+						to: input.to,
+						...input.path !== void 0 ? { path: input.path } : {}
+					});
+					if (!diff.ok) return {
+						ok: false,
+						code: diff.code
+					};
+					return {
+						ok: true,
+						files: diff.files,
+						cut: diff.cut,
+						patch: diff.patch
+					};
+				},
+				writePatch: (input) => writeFreehandReviewPatch(input)
+			}
 		});
+		notify(result.text.split("\n")[0] ?? result.text, "info");
+		let sent = false;
+		try {
+			const reviewMsg = {
+				customType: "freehand-review",
+				content: result.text,
+				display: true
+			};
+			await pi.sendMessage(reviewMsg, { triggerTurn: false });
+			sent = true;
+		} catch {
+			sent = false;
+		}
+		if (!sent) try {
+			commandCtx?.ui.setWidget?.("freehand-review", result.text.split("\n").slice(0, 10));
+		} catch {}
 	} };
 	freehandControllerByEngine.set(engine, freehandController);
 	freehandControllerByPi.set(pi, freehandController);
@@ -11151,7 +12093,7 @@ function registerFreehandSwitchCommand(pi) {
 				notify("派单引擎未就绪，Freehand 开关未变", "warning");
 				return;
 			}
-			await controller.runCommand(args, notify);
+			await controller.runCommand(args, notify, ctx);
 		}
 	});
 }
@@ -11813,4 +12755,4 @@ function safe(fn) {
 		return;
 	}
 }
-export { READ_DEFAULT_CONTEXT_LINES, READ_DEFAULT_MAX_CHARS, acceptanceHint, anchoredRead, piDispatchEntry as default, deliver, deliverSteerFeedback, doneWhenHint, dupCriteriaHint, excerptDeliverable, freehandControllerForEngine, isGitRepoAt, lineHash, registerFreehandSwitchCommand, registerSteerCommand, registerWriteGate, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode, whyCoverageHint, whyUnverifiedHint };
+export { READ_DEFAULT_CONTEXT_LINES, READ_DEFAULT_MAX_CHARS, acceptanceHint, anchoredRead, createFreehandSnapshotInspector, piDispatchEntry as default, deliver, deliverSteerFeedback, doneWhenHint, dupCriteriaHint, excerptDeliverable, freehandControllerForEngine, isGitRepoAt, lineHash, registerFreehandSwitchCommand, registerSteerCommand, registerWriteGate, resolveRepoRoot, startSession, steerHint, steerRows, textResult, thinkingCatalogOf, toHostMode, whyCoverageHint, whyUnverifiedHint };

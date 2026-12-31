@@ -113,6 +113,7 @@ export type TaskCommand =
       id: string;
       ownedProcess?: TaskRecord["ownedProcess"];
       externalRef?: TaskRecord["externalRef"];
+      freehandSnapshot?: TaskRecord["freehandSnapshot"];
       model?: string;
       projectInstructionsApplied?: boolean;
       diagnosticNotes?: string[];
@@ -441,6 +442,9 @@ export class TaskRegistry {
           ...current,
           ...(command.ownedProcess !== undefined ? { ownedProcess: command.ownedProcess } : {}),
           ...(command.externalRef !== undefined ? { externalRef: command.externalRef } : {}),
+          ...(command.freehandSnapshot !== undefined
+            ? { freehandSnapshot: command.freehandSnapshot }
+            : {}),
           ...(command.model !== undefined ? { model: command.model } : {}),
           ...(command.projectInstructionsApplied !== undefined
             ? { projectInstructionsApplied: command.projectInstructionsApplied }

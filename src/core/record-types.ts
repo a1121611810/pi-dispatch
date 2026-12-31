@@ -139,7 +139,9 @@ export interface TaskRecord {
   /** spawn 出 pid 立即落盘的拥有进程凭证。 */
   ownedProcess?: OwnedProcessInfo;
   /** 外部会话引用（Freehand session id，不含目录路径）。 */
-  externalRef?: { externalId: string };
+  externalRef?: { externalId: string; sessionDir?: string };
+  /** Freehand 回合对应的影子仓检查点锚（终态钉入，供快照 diff/review 回查）。 */
+  freehandSnapshot?: { sessionDir: string; commit: string; end: string; entryCount: number };
   /** Freehand 实际生效的 --effort（映射成功时写入）。 */
   freehandEffort?: string;
   /** 项目 AGENTS/skills 是否加载（Freehand 目录未信任告警时为 false）。 */
