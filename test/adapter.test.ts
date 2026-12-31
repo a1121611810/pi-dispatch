@@ -2799,3 +2799,66 @@ test("适配层：auditOnComplete 授权只在当前会话内存，普通、拒�
     else process.env.HOME = oldHome;
   }
 });
+
+test("deliver 审计上下文：record 带 freehandSnapshot/workCwd/undone/backend 时条件写入 details.tasks，不带时不出现新键", async () => {
+  const runDeliver = async (rec?: Partial<TaskRecord>) => {
+    const reg = new TaskRegistry();
+    const center = new NotificationCenter();
+    center.attach(reg);
+    const id = "fh-deliver-001";
+    await reg.submit({
+      kind: "spawn",
+      record: {
+        id,
+        status: "succeeded",
+        task: "t",
+        finishedAt: 1700000000000,
+        ...rec,
+      } as TaskRecord,
+    });
+    const sent: Array<{ details?: { tasks?: Array<Record<string, unknown>> } }> = [];
+    deliver(
+      {
+        sendMessage: (m: { details?: { tasks?: Array<Record<string, unknown>> } }) => {
+          sent.push(m);
+          return Promise.resolve();
+        },
+      } as never,
+      center,
+      {
+        tasksDir: "/tmp/fake-tasks-dir",
+        isOptedIn: () => true,
+        getRecord: () => rec as TaskRecord,
+      },
+    );
+    return sent[0]?.details?.tasks?.[0];
+  };
+
+  const full = await runDeliver({
+    backend: "freehand",
+    freehandSnapshot: {
+      sessionDir: "/tmp/sd",
+      commit: "a".repeat(40),
+      end: "b".repeat(40),
+      entryCount: 1,
+    },
+    workCwd: "/tmp/work-wd",
+    undone: { at: 12345, source: "human", files: [] },
+  } as Partial<TaskRecord>);
+  assert.ok(full !== undefined);
+  assert.equal(full!.backend, "freehand");
+  assert.deepEqual(full!.freehandSnapshot, {
+    sessionDir: "/tmp/sd",
+    commit: "a".repeat(40),
+    end: "b".repeat(40),
+  });
+  assert.equal(full!.workCwd, "/tmp/work-wd");
+  assert.equal(full!.undone, true);
+
+  const bare = await runDeliver({});
+  assert.ok(bare !== undefined);
+  assert.equal("backend" in bare!, false);
+  assert.equal("freehandSnapshot" in bare!, false);
+  assert.equal("workCwd" in bare!, false);
+  assert.equal("undone" in bare!, false);
+});

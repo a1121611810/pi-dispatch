@@ -16,6 +16,7 @@ import { isAbsolute, join, resolve } from "node:path";
 
 import type { AuditResult } from "./audit/index.ts";
 import type { RunAuditOutcome } from "./bin/audit-runner.ts";
+import type { FreehandReviewCard } from "./core/freehand-review.ts";
 
 /** Orca 聊天视觉页面上限（SKILL.md：单个 HTML 小于 512 KB）。 */
 export const AUDIT_CARD_MAX_BYTES = 512 * 1024;
@@ -272,4 +273,187 @@ export function auditCardNotification(outcome: RunAuditOutcome, file: string): s
     `卡片已生成：${file}。`,
     `请直接用一两句中文向用户说明以上结论，并另起一行原样输出 ::orca-visual{file="${file}" title="会话审计结果"}；不要调用工具，不要重新审计或改写页面。`,
   ].join("");
+}
+
+function reviewStateSummaryText(card: FreehandReviewCard): string {
+  if (card.snapshotState === "changes") {
+    return `快照内改动 ${card.totalFiles} 个文件（+${card.totalAdded} / -${card.totalDeleted}）`;
+  }
+  if (card.snapshotState === "no-changes") {
+    return "快照覆盖范围内 0 文件改动";
+  }
+  return `快照回查不可用：${cleanCardText(redactAbsolutePaths(card.unavailableReason ?? "原因未给出"), 120)}`;
+}
+
+/** 生成纯静态 Freehand 快照审查 HTML（只含清洗后的相对文件路径，不含 patch 与 verified 判词）。 */
+export function renderFreehandReviewHtml(card: FreehandReviewCard, undone = false): string {
+  const stateLabel =
+    card.snapshotState === "changes"
+      ? "快照内有改动"
+      : card.snapshotState === "no-changes"
+        ? "快照覆盖范围内 0 改动"
+        : "快照回查不可用";
+  const shortId = card.taskId.slice(0, 8);
+  const fileRows = card.files.slice(0, AUDIT_CARD_MAX_ITEMS).map((f) => {
+    const p = cardText(f.path, AUDIT_CARD_ITEM_CHARS);
+    const st = cardText(f.status, 8);
+    const stat = f.binary ? "(binary)" : `(+${f.added}/-${f.deleted})`;
+    return `<li><code>${st} ${p}</code> <span class="meta">${stat}</span></li>`;
+  });
+  const rest = Math.max(0, card.files.length - AUDIT_CARD_MAX_ITEMS);
+  const listHtml =
+    card.files.length === 0
+      ? `<p class="empty">${escapeHtml(reviewStateSummaryText(card))}</p>`
+      : `<ul>${fileRows.join("")}</ul>`;
+  const undoneHtml = undone ? `<p class="warn">该单文件已被 Undo</p>` : "";
+  const reasonHtml =
+    card.snapshotState === "unavailable"
+      ? `<p class="warn">${escapeHtml(reviewStateSummaryText(card))}</p>`
+      : `<p class="meta">${escapeHtml(reviewStateSummaryText(card))}</p>`;
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Freehand 快照审查</title>
+<style>
+  body { margin: 0; font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); background: var(--background, #fff); color: var(--foreground, #171717); line-height: 1.5; }
+  .wrap { display: grid; gap: 14px; }
+  .head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 16px; background: var(--card, #fafafa); color: var(--card-foreground, #171717); border: 1px solid var(--border, #e5e5e5); border-radius: var(--radius, 12px); }
+  h1 { margin: 0; font-size: 18px; }
+  h2 { margin: 0 0 8px; font-size: 13px; color: var(--muted-foreground, #666); font-weight: 600; }
+  .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--secondary, #f1f1f1); color: var(--secondary-foreground, #171717); }
+  .meta { font-size: 12px; color: var(--muted-foreground, #666); font-family: var(--font-mono, monospace); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
+  .stat { padding: 12px; border: 1px solid var(--border, #e5e5e5); border-radius: var(--radius, 12px); background: var(--card, #fafafa); }
+  .stat b { display: block; font-size: 19px; }
+  .stat span { font-size: 12px; color: var(--muted-foreground, #666); }
+  .block { padding: 16px; border: 1px solid var(--border, #e5e5e5); border-radius: var(--radius, 12px); background: var(--background, #fff); }
+  ul { margin: 0; padding-left: 20px; font-size: 13px; }
+  li { margin: 3px 0; }
+  code { font-family: var(--font-mono, monospace); font-size: 12px; background: var(--muted, #f1f1f1); padding: 1px 5px; border-radius: 4px; word-break: break-all; }
+  .empty, .more { margin: 0; font-size: 12px; color: var(--muted-foreground, #666); }
+  .warn { margin: 0; font-size: 13px; color: var(--destructive, #b91c1c); font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="head">
+    <h1>Freehand 快照审查</h1>
+    <span class="badge">${escapeHtml(stateLabel)}</span>
+  </header>
+  <div class="meta">任务 ${cardText(shortId, 16)} · 状态 ${cardText(card.status, 24)} · 快照变更对账</div>
+  ${undoneHtml}
+  <div class="grid">
+    <div class="stat"><b>${card.totalFiles}</b><span>文件数</span></div>
+    <div class="stat"><b>+${card.totalAdded}</b><span>新增行</span></div>
+    <div class="stat"><b>-${card.totalDeleted}</b><span>删除行</span></div>
+  </div>
+  ${reasonHtml}
+  <section class="block"><h2>快照内文件清单</h2>${listHtml}${rest > 0 ? `<p class="more">另有 ${rest} 条未列出</p>` : ""}</section>
+  <p class="meta">用 /freehand diff ${cardText(shortId, 16)} 查看完整 diff；快照范围外的 .gitignore/大文件不在对账内。</p>
+</div>
+</body>
+</html>
+`;
+}
+
+export function writeFreehandReviewPage(
+  card: FreehandReviewCard,
+  opts: { undone?: boolean; env?: NodeJS.ProcessEnv } = {},
+): CardWriteResult {
+  const env = opts.env ?? process.env;
+  const scratch = trustedScratchDir(env);
+  if (!scratch.ok) return scratch;
+  let html: string;
+  try {
+    html = renderFreehandReviewHtml(card, opts.undone === true);
+  } catch {
+    return { ok: false, reason: "render-failed" };
+  }
+  const bytes = Buffer.byteLength(html, "utf8");
+  if (bytes > AUDIT_CARD_MAX_BYTES) return { ok: false, reason: "too-large" };
+
+  const tag = sessionTag(env.ORCA_AGENT_SESSION_ID ?? "");
+  const reviewNonce = randomBytes(8).toString("hex");
+  const file = `freehand-review-${tag}-${reviewNonce}.html`;
+  if (!/^[A-Za-z0-9._-]+\.html$/.test(file)) return { ok: false, reason: "bad-name" };
+  const target = join(scratch.dir, file);
+
+  let fd: number;
+  try {
+    fd = openSync(target, "wx", 0o600);
+  } catch {
+    return { ok: false, reason: "write-failed" };
+  }
+  try {
+    writeSync(fd, html, null, "utf8");
+  } catch {
+    try {
+      closeSync(fd);
+    } catch {
+      // 忽略关闭失败
+    }
+    try {
+      unlinkSync(target);
+    } catch {
+      // 忽略清理失败
+    }
+    return { ok: false, reason: "write-failed" };
+  }
+  closeSync(fd);
+  return { ok: true, file, bytes };
+}
+
+export function freehandReviewCardNotification(card: FreehandReviewCard, file: string): string {
+  const safeFile = cardText(file, 120);
+  const summary = reviewStateSummaryText(card);
+  return [
+    `Freehand 快照审查完成（任务 ${card.taskId.slice(0, 8)}）：${summary}。`,
+    `卡片已生成：${safeFile}。`,
+    `请直接用一两句中文向用户说明以上快照变更对账结果，并另起一行原样输出 ::orca-visual{file="${safeFile}" title="Freehand 快照审查"}；不要调用工具。`,
+  ].join("");
+}
+
+function summaryInline(value: string, maxChars: number): string {
+  return cleanCardText(value.replaceAll(/[\r\n]+/g, " "), maxChars);
+}
+
+export function formatFreehandReviewSummary(
+  card: FreehandReviewCard,
+  opts: { undone?: boolean; maxFiles?: number; maxChars?: number } = {},
+): string {
+  const maxFiles = opts.maxFiles ?? 6;
+  const maxChars = opts.maxChars ?? 900;
+  const shortId = card.taskId.slice(0, 8);
+  const undoneLine = opts.undone === true ? "该单文件已被 Undo" : "";
+  const lines: string[] = [];
+  if (card.snapshotState === "changes") {
+    lines.push(
+      `【快照审查】任务 ${shortId}：快照内改动 ${card.totalFiles} 个文件（+${card.totalAdded} / -${card.totalDeleted}）`,
+    );
+    for (const f of card.files.slice(0, Math.max(0, maxFiles))) {
+      const p = summaryInline(cardText(f.path, 60), 60);
+      const stat = f.binary ? "(binary)" : `(+${f.added}/-${f.deleted})`;
+      lines.push(`  ${summaryInline(f.status, 4)} ${p} ${stat}`);
+    }
+    if (card.files.length > maxFiles) {
+      lines.push(`  另有 ${card.files.length - Math.max(0, maxFiles)} 个文件未列出`);
+    }
+  } else if (card.snapshotState === "no-changes") {
+    lines.push(`【快照审查】任务 ${shortId}：快照覆盖范围内 0 文件改动`);
+  } else {
+    const reason = summaryInline(redactAbsolutePaths(card.unavailableReason ?? "原因未给出"), 80);
+    lines.push(`【快照审查】任务 ${shortId}：快照回查不可用：${reason}`);
+  }
+  if (undoneLine !== "") lines.push(undoneLine);
+  lines.push(`/freehand diff ${shortId} 可看完整 diff`);
+
+  let text = lines.map((l) => cleanCardText(l, maxChars)).join("\n");
+  if (text.length > maxChars) {
+    const chars = Array.from(text);
+    text = `${chars.slice(0, Math.max(0, maxChars - 1)).join("")}…`;
+  }
+  return text;
 }

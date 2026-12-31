@@ -1,14 +1,13 @@
 import { usageBudgetGate } from "./gates.ts";
 import type { DispatchInput } from "./task-types.ts";
 
-/** Freehand 支持跳过的 8 个可选修饰参数（固定规范顺序）。 */
+/** Freehand 支持跳过的 7 个可选修饰参数（固定规范顺序；auditOnComplete 由快照审查承接）。 */
 export const SKIPPED_PARAM_ORDER = [
   "readOnly",
   "projectContext",
   "allowScripts",
   "blackboard",
   "usageBudget",
-  "auditOnComplete",
   "thinkingLevel",
   "model",
 ] as const;
@@ -50,7 +49,7 @@ export function hasPiModelThinkingSuffix(model: string | undefined): boolean {
 }
 
 /**
- * 纯函数参数跳过过滤：固定 8 条规则按规范顺序判定，与输入对象键顺序无关。
+ * 纯函数参数跳过过滤：固定 7 条规则按规范顺序判定，与输入对象键顺序无关。
  * 不碰通用结构/安全闸字段（task/dependsOn/doneWhen/isolation），那些由引擎先行拒单。
  */
 export function collectSkippedParams(rawInput: FreehandInput): SkipPlan {
@@ -89,10 +88,6 @@ export function collectSkippedParams(rawInput: FreehandInput): SkipPlan {
     skipped.push("usageBudget");
     delete input.usageBudget;
   }
-  if (input.auditOnComplete === true) {
-    skipped.push("auditOnComplete");
-    delete input.auditOnComplete;
-  }
   if (input.thinkingLevel !== undefined && freehandEffortOf(input.thinkingLevel) === undefined) {
     skipped.push("thinkingLevel");
     delete input.thinkingLevel;
@@ -116,7 +111,6 @@ const FULL_DESCRIPTIONS: Readonly<Record<string, string>> = {
   allowScripts: "allowScripts(true 被跳过)",
   blackboard: "blackboard(共享黑板被跳过)",
   usageBudget: "usageBudget(预算被跳过，本次无 token/USD 预算上限)",
-  auditOnComplete: "auditOnComplete(审计卡被跳过)",
   thinkingLevel: "thinkingLevel(minimal 等无对应档值被跳过)",
   model: "model(带 pi 档位后缀被跳过，用 Freehand 默认模型)",
 };
@@ -128,7 +122,6 @@ const COMPACT_DESCRIPTIONS: Readonly<Record<string, string>> = {
   allowScripts: "allowScripts",
   blackboard: "blackboard",
   usageBudget: "usageBudget(无 token/USD 预算上限)",
-  auditOnComplete: "auditOnComplete",
   thinkingLevel: "thinkingLevel",
   model: "model",
 };

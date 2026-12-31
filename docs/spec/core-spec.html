@@ -4080,11 +4080,11 @@
           </li>
           <li>
             <b>参数跳过（不降级）</b>：Freehand 承接不了的可选参数在过滤层直接跳过并继续派
-            Freehand——
+            Freehand（共 7 项，`auditOnComplete` 不在跳过列表）——
             <code>readOnly</code
             >=strict、<code>projectContext</code>=none、<code>allowScripts</code>=true、<code>blackboard</code>=true、合法
-            <code>usageBudget</code>、 <code>auditOnComplete</code>=true、未映射的
-            <code>thinkingLevel</code>（如 minimal）、末尾带 pi 档位后缀的 <code>model</code>。
+            <code>usageBudget</code>、未映射的 <code>thinkingLevel</code>（如 minimal）、末尾带 pi
+            档位后缀的 <code>model</code>。
             跳过项不进 argv、prompt、磁盘黑板或假预算回执，参数名写入
             <code>record.skippedParams</code> 并在工具返回里给模型一句说明。
             通用结构/安全闸（正文非空/无 NUL/64KiB UTF-8、依赖合法性、非 git
@@ -4133,7 +4133,7 @@
             同样同步发 SIGINT 并带兜底。 spawn 即持久化 <code>ownedProcess</code>，重启按
             pid+启动时刻+命令特征核验清孤儿并落 <code>lost</code>。Freehand 不支持运行中
             steer（明确拒绝）、自动返工 maxRounds=0（父方 verify 照跑出 acceptance）、
-            <code>auditOnComplete</code> 跳过。原始流落脱敏后的
+            原生日志审计对 pi 执行，`auditOnComplete` 对 Freehand 触发快照审查。原始流落脱敏后的
             <code>trace.jsonl</code>（不污染在线解析截断位），正文落 <code>output.log</code> 供
             <code>dispatch_read</code> 直读。
           </li>
@@ -4204,14 +4204,17 @@
             不改写，二次回滚被拒。文件落盘成功但回执写入失败时明确提示落账失败而不谎报全成。
           </li>
           <li>
-            <b>Undo 边界与 auditOnComplete 现状</b>：只恢复工作区文件到回合前，不回滚项目 Git
+            <b>Undo 边界与 auditOnComplete 承接</b>：只恢复工作区文件到回合前，不回滚项目 Git
             分支中已存在的 commit；worktree 已合入主仓的提交不会被撤回；<code>.gitignore</code>
             忽略项、<code>node_modules</code>、&gt;10MB
             大文件或快照超时未入库文件不在恢复范围；检查点受 Freehand 30 天 / 100 条保留与
-            <code>freehand gc</code> 约束。<strong
-              ><code>auditOnComplete</code> 在本阶段仍属参数跳过项</strong
-            >，快照回查由人类 <code>/freehand review</code> 或
-            <code>/freehand diff</code> 手动触发，模型无调用 Undo 的工具或参数。
+            <code>freehand gc</code> 约束。<code>auditOnComplete: true</code> 在 Freehand
+            上触发快照审查（成功/失败终态在 TUI 或非 Orca 通知正文附摘要、Orca
+            原生会话生成快照审查卡页并附 <code>::orca-visual</code>；取消/失联跳过，已 undone
+            的任务标注已 Undo）；降级到 pi 的任务仍走 pi 原生日志审计卡；人类手动
+            <code>/freehand review</code> 与 <code>/freehand diff</code> 仍可用，模型无调用 Undo
+            的工具或参数，<code>auditOnComplete</code> 授权只在会话内存不落
+            <code>TaskRecord</code>。
           </li>
         </ul>
       </div>

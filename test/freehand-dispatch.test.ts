@@ -291,7 +291,6 @@ test("参数不合适但 Freehand 健康：只派 Freehand 且 pi launch 为 0�
       "allowScripts",
       "blackboard",
       "usageBudget",
-      "auditOnComplete",
       "thinkingLevel",
       "model",
     ]);
@@ -738,7 +737,7 @@ test("registry attach-runtime 可写观测字段且 isRestorableRecord 校验新
   assert.equal(r.record.traceTruncated, true);
 });
 
-test("适配层集成：真 stub Freehand 二进制过 P1-P4、stdin 跑完、工具返回后端行、auditOnComplete 不进 opted", async () => {
+test("适配层集成：真 stub Freehand 二进制过 P1-P4、stdin 跑完、工具返回后端行、auditOnComplete 进 opted 附快照审查", async () => {
   const { default: piDispatchEntry, AUDIT_COMPLETION_DETAILS_KIND_FOR_TEST } =
     await import("../src/index.ts").then(async (m) => ({
       default: m.default,
@@ -872,7 +871,7 @@ test("适配层集成：真 stub Freehand 二进制过 P1-P4、stdin 跑完、�
     }
     assert.equal(row?.status, "succeeded", JSON.stringify(row));
     assert.equal(row?.backend, "freehand");
-    assert.deepEqual(row?.skippedParams, ["readOnly", "usageBudget", "auditOnComplete"]);
+    assert.deepEqual(row?.skippedParams, ["readOnly", "usageBudget"]);
     assert.equal(
       row?.projectInstructionsApplied,
       false,
@@ -896,15 +895,43 @@ test("适配层集成：真 stub Freehand 二进制过 P1-P4、stdin 跑完、�
       await new Promise((r) => setTimeout(r, 25));
     }
     assert.equal(untrustedNotice, true, "终态通知正文带目录未信任提示");
-    await new Promise((r) => setTimeout(r, 50));
-    assert.ok(
-      sentMessages.every(
+    let auditDetailsMsg: { details?: unknown } | undefined;
+    for (let i = 0; i < 80; i++) {
+      auditDetailsMsg = sentMessages.find(
         (m) =>
-          !m.details ||
-          (m.details as { kind?: string }).kind !== AUDIT_COMPLETION_DETAILS_KIND_FOR_TEST,
-      ),
-      "auditOnComplete 被跳过，不附审计卡 details",
+          (m.details as { kind?: string } | undefined)?.kind ===
+          AUDIT_COMPLETION_DETAILS_KIND_FOR_TEST,
+      );
+      if (auditDetailsMsg) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(
+      auditDetailsMsg !== undefined,
+      "Freehand 传 auditOnComplete:true 时完成通知附快照审查 details",
     );
+    const dObj = auditDetailsMsg?.details as { tasks?: Array<Record<string, unknown>> } | undefined;
+    const auditTasks = dObj?.tasks ?? [];
+    const matched = auditTasks.find((t) => t.taskId === taskId);
+    assert.ok(matched !== undefined, "details.tasks 包含该 Freehand 任务");
+    assert.equal(matched.backend, "freehand");
+
+    // 未传 auditOnComplete 的第二个 Freehand 任务不进 opted（不再产生第二条带 details 的新通知任务）
+    sentMessages.length = 0;
+    const secondCall = await fhTool.execute("call-2-plain", {
+      taskDescription: "适配层真子进程 不授权审计",
+    });
+    const sText = secondCall.content[0]!.text;
+    const sAt = sText.lastIndexOf("\n后端：");
+    const p2 = JSON.parse(sAt >= 0 ? sText.slice(0, sAt) : sText) as { taskId: string };
+    await new Promise((r) => setTimeout(r, 500));
+    const detailsForPlain = sentMessages.filter((m) => {
+      const ds = m.details as { kind?: string; tasks?: Array<{ taskId?: string }> } | undefined;
+      return (
+        ds?.kind === AUDIT_COMPLETION_DETAILS_KIND_FOR_TEST &&
+        ds.tasks?.some((t) => t.taskId === p2.taskId)
+      );
+    });
+    assert.equal(detailsForPlain.length, 0, "未授权 auditOnComplete 的 Freehand 任务不附 details");
 
     // /freehand 命令会话覆盖：off 后 status 报关闭
     await commands.get("freehand")!.handler("off", ctx);

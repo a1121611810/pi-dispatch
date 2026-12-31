@@ -88,6 +88,10 @@ export interface AuditCompletionTaskRef {
   status: string;
   outputPath?: string;
   outputTruncated?: boolean;
+  backend?: "pi" | "freehand";
+  freehandSnapshot?: { sessionDir: string; commit: string; end: string };
+  workCwd?: string;
+  undone?: boolean;
 }
 
 export interface AuditCompletionDetails {

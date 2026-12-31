@@ -230,7 +230,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
 const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   {
     file: "scripts/breakpoints.ts",
-    line: 11011,
+    line: 11155,
     mutation: "> -> >=",
     needle: 'index > start && line.trimEnd() === "  ..."',
     reason:
@@ -238,7 +238,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11012,
+    line: 11156,
     mutation: "> -> >=",
     needle: "end > start",
     reason:
@@ -246,7 +246,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11016,
+    line: 11160,
     mutation: "delete ?.",
     needle: "exec(line)?.[0]",
     reason:
@@ -254,7 +254,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11016,
+    line: 11160,
     mutation: "?? -> ||",
     needle: "length ?? 0",
     reason:
@@ -262,7 +262,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11016,
+    line: 11160,
     mutation: "0 -> 1",
     needle: "length ?? 0",
     siblingNeedle: "[0]",
@@ -271,7 +271,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11031,
+    line: 11175,
     mutation: "0 -> 1",
     needle: "let i = 0",
     reason:
@@ -279,7 +279,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11031,
+    line: 11175,
     mutation: "< -> <=",
     needle: "i < lines.length",
     reason:
@@ -287,7 +287,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11034,
+    line: 11178,
     mutation: "?? -> ||",
     needle: "?? /^( *)message:",
     reason:
@@ -295,7 +295,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11037,
+    line: 11181,
     mutation: "?? -> ||",
     needle: 'm[2] ?? ""',
     reason:
@@ -303,7 +303,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11054,
+    line: 11198,
     mutation: "0 -> 1",
     needle: "let i = 0",
     reason:
@@ -311,7 +311,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11054,
+    line: 11198,
     mutation: "< -> <=",
     needle: "i < lines.length",
     reason:
@@ -319,7 +319,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11145,
+    line: 11289,
     mutation: "?? -> ||",
     needle: 'keywordAllowed && block.includes(bp.redKeyword ?? "")',
     reason:
@@ -327,7 +327,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11180,
+    line: 11324,
     mutation: "?? -> ||",
     needle: "titlesCache.get(bp.test) ?? null",
     reason:

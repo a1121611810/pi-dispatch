@@ -14,7 +14,14 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { auditCardNotification, writeAuditCardPage } from "./audit-card-page.ts";
+import {
+  auditCardNotification,
+  formatFreehandReviewSummary,
+  freehandReviewCardNotification,
+  writeAuditCardPage,
+  writeFreehandReviewPage,
+} from "./audit-card-page.ts";
+import type { CardWriteResult } from "./audit-card-page.ts";
 import type { AuditResult } from "./audit/index.ts";
 import {
   AUDIT_FORMATS,
@@ -26,6 +33,8 @@ import {
   type RunAuditOptions,
   type RunAuditOutcome,
 } from "./bin/audit-runner.ts";
+import { buildFreehandReview, type FreehandReviewCard } from "./core/freehand-review.ts";
+import { isHexSha1 } from "./core/freehand-snapshot.ts";
 import {
   AUDIT_COMPLETION_DETAILS_KIND,
   type AuditCompletionDetails,
@@ -33,6 +42,7 @@ import {
 } from "./core/notifications.ts";
 import { getAuditSessionToken } from "./core/session-token.ts";
 import { isSafeTaskId } from "./core/storage/paths.ts";
+import { resolveDefaultFreehandHome, snapshotDiff } from "./host/freehand-snapshot-store.ts";
 
 export const SESSION_AUDIT_TOOL_NAME = "session_audit";
 export const AUDIT_WIDGET_KEY = "session-audit";
@@ -129,6 +139,16 @@ const AUDIT_COMPLETION_MAX_TASKS = 32;
 export interface TaskAuditDeps {
   runAudit?: typeof runAudit;
   writeCard?: typeof writeAuditCardPage;
+  runFreehandReview?: (input: {
+    taskId: string;
+    status: string;
+    snapshot?: { sessionDir: string; commit: string; end: string };
+    workdir: string;
+  }) => Promise<FreehandReviewCard>;
+  writeFreehandCard?: (
+    card: FreehandReviewCard,
+    opts?: { undone?: boolean; env?: NodeJS.ProcessEnv },
+  ) => CardWriteResult;
 }
 
 function parseAuditCompletionDetails(value: unknown): AuditCompletionDetails | undefined {
@@ -148,11 +168,26 @@ function parseAuditCompletionDetails(value: unknown): AuditCompletionDetails | u
     if (!item || typeof item !== "object") continue;
     const t = item as Partial<AuditCompletionTaskRef>;
     if (typeof t.taskId !== "string" || typeof t.status !== "string") continue;
+    const snap = t.freehandSnapshot;
+    const validSnap =
+      snap !== null &&
+      typeof snap === "object" &&
+      !Array.isArray(snap) &&
+      typeof snap.sessionDir === "string" &&
+      snap.sessionDir.length > 0 &&
+      isHexSha1(snap.commit) &&
+      isHexSha1(snap.end)
+        ? { sessionDir: snap.sessionDir, commit: snap.commit, end: snap.end }
+        : undefined;
     tasks.push({
       taskId: t.taskId,
       status: t.status,
       ...(typeof t.outputPath === "string" ? { outputPath: t.outputPath } : {}),
       ...(t.outputTruncated === true ? { outputTruncated: true } : {}),
+      ...(t.backend === "pi" || t.backend === "freehand" ? { backend: t.backend } : {}),
+      ...(validSnap !== undefined ? { freehandSnapshot: validSnap } : {}),
+      ...(typeof t.workCwd === "string" ? { workCwd: t.workCwd } : {}),
+      ...(t.undone === true ? { undone: true } : {}),
     });
   }
   return {
@@ -226,9 +261,70 @@ function verifyTaskLogFile(
   }
 }
 
+export function createFreehandReviewRunner(deps: {
+  runDiff: (input: {
+    sessionDir: string;
+    workdir: string;
+    freehandHome: string;
+    commit: string;
+    to: string;
+  }) => Promise<
+    | { ok: true; files: FreehandReviewCard["files"]; cut: boolean }
+    | { ok: false; code: string; reason?: string }
+  >;
+  freehandHome?: () => string;
+}): NonNullable<TaskAuditDeps["runFreehandReview"]> {
+  return async (input) => {
+    if (input.snapshot === undefined) {
+      return buildFreehandReview({
+        taskId: input.taskId,
+        status: input.status,
+        diffOutcome: { anchorMissing: true },
+      });
+    }
+    const freehandHome =
+      deps.freehandHome !== undefined ? deps.freehandHome() : resolveDefaultFreehandHome();
+    let diffOutcome: Parameters<typeof buildFreehandReview>[0]["diffOutcome"];
+    try {
+      const raw = await deps.runDiff({
+        sessionDir: input.snapshot.sessionDir,
+        workdir: input.workdir,
+        freehandHome,
+        commit: input.snapshot.commit,
+        to: input.snapshot.end,
+      });
+      diffOutcome = raw.ok
+        ? { ok: true, files: raw.files, cut: raw.cut }
+        : {
+            ok: false,
+            code: raw.code,
+            ...(raw.reason !== undefined ? { reason: raw.reason } : {}),
+          };
+    } catch (err) {
+      diffOutcome = {
+        ok: false,
+        code: "run-diff-threw",
+        reason: err instanceof Error ? err.message : "run-diff-threw",
+      };
+    }
+    return buildFreehandReview({
+      taskId: input.taskId,
+      status: input.status,
+      diffOutcome,
+    });
+  };
+}
+
 export function registerAuditExtension(pi: ExtensionAPI, taskDeps?: TaskAuditDeps): void {
   const runAuditTask = taskDeps?.runAudit ?? runAudit;
   const writeCard = taskDeps?.writeCard ?? writeAuditCardPage;
+  const runFreehandReviewTask =
+    taskDeps?.runFreehandReview ??
+    createFreehandReviewRunner({ runDiff: snapshotDiff, freehandHome: resolveDefaultFreehandHome });
+  const writeFreehandCardTask =
+    taskDeps?.writeFreehandCard ??
+    ((card: FreehandReviewCard, opts?: { undone?: boolean; env?: NodeJS.ProcessEnv }) =>
+      writeFreehandReviewPage(card, { ...opts, env: opts?.env ?? process.env }));
   let generation = 0;
   let claimedTaskIds = new Set<string>();
 
@@ -277,6 +373,43 @@ export function registerAuditExtension(pi: ExtensionAPI, taskDeps?: TaskAuditDep
       claimedTaskIds.add(item.taskId);
       if (item.status !== "succeeded" && item.status !== "failed") {
         addReason("任务取消或失联，未审日志");
+        continue;
+      }
+      if (item.backend === "freehand") {
+        const workdir = item.workCwd ?? (ctx?.cwd !== undefined ? ctx.cwd : "");
+        let card: FreehandReviewCard;
+        try {
+          card = await runFreehandReviewTask({
+            taskId: item.taskId,
+            status: item.status,
+            ...(item.freehandSnapshot !== undefined ? { snapshot: item.freehandSnapshot } : {}),
+            workdir,
+          });
+        } catch {
+          if (gen !== generation) return;
+          addReason("快照审查执行失败");
+          continue;
+        }
+        if (gen !== generation) return;
+        if (ctx?.mode !== "tui" && process.env.ORCA_STRUCTURED_SESSION === "1") {
+          if (cards >= ORCA_VISUAL_MAX_PER_REPLY) {
+            addReason("超出单回复卡片上限");
+            continue;
+          }
+          const written = writeFreehandCardTask(card, {
+            undone: item.undone === true,
+            env: process.env,
+          });
+          if (gen !== generation) return;
+          if (!written.ok) {
+            addReason("视觉目录不可写或预生成失败");
+            continue;
+          }
+          cards += 1;
+          notices.push(freehandReviewCardNotification(card, written.file));
+        } else {
+          notices.push(formatFreehandReviewSummary(card, { undone: item.undone === true }));
+        }
         continue;
       }
       if (ctx?.mode === "tui" || process.env.ORCA_STRUCTURED_SESSION !== "1") {

@@ -3873,14 +3873,13 @@ const defaultChildHost = {
 	parser: emptyStreamParser
 };
 // src/core/freehand-skip.ts
-/** Freehand 支持跳过的 8 个可选修饰参数（固定规范顺序）。 */
+/** Freehand 支持跳过的 7 个可选修饰参数（固定规范顺序；auditOnComplete 由快照审查承接）。 */
 const SKIPPED_PARAM_ORDER = [
 	"readOnly",
 	"projectContext",
 	"allowScripts",
 	"blackboard",
 	"usageBudget",
-	"auditOnComplete",
 	"thinkingLevel",
 	"model"
 ];
@@ -3903,7 +3902,7 @@ function hasPiModelThinkingSuffix(model) {
 	return typeof model === "string" && PI_MODEL_SUFFIX_RE.test(model);
 }
 /**
-* 纯函数参数跳过过滤：固定 8 条规则按规范顺序判定，与输入对象键顺序无关。
+* 纯函数参数跳过过滤：固定 7 条规则按规范顺序判定，与输入对象键顺序无关。
 * 不碰通用结构/安全闸字段（task/dependsOn/doneWhen/isolation），那些由引擎先行拒单。
 */
 function collectSkippedParams(rawInput) {
@@ -3934,10 +3933,6 @@ function collectSkippedParams(rawInput) {
 		skipped.push("usageBudget");
 		delete input.usageBudget;
 	}
-	if (input.auditOnComplete === true) {
-		skipped.push("auditOnComplete");
-		delete input.auditOnComplete;
-	}
 	if (input.thinkingLevel !== void 0 && freehandEffortOf(input.thinkingLevel) === void 0) {
 		skipped.push("thinkingLevel");
 		delete input.thinkingLevel;
@@ -3959,7 +3954,6 @@ const FULL_DESCRIPTIONS = {
 	allowScripts: "allowScripts(true 被跳过)",
 	blackboard: "blackboard(共享黑板被跳过)",
 	usageBudget: "usageBudget(预算被跳过，本次无 token/USD 预算上限)",
-	auditOnComplete: "auditOnComplete(审计卡被跳过)",
 	thinkingLevel: "thinkingLevel(minimal 等无对应档值被跳过)",
 	model: "model(带 pi 档位后缀被跳过，用 Freehand 默认模型)"
 };
@@ -3970,7 +3964,6 @@ const COMPACT_DESCRIPTIONS = {
 	allowScripts: "allowScripts",
 	blackboard: "blackboard",
 	usageBudget: "usageBudget(无 token/USD 预算上限)",
-	auditOnComplete: "auditOnComplete",
 	thinkingLevel: "thinkingLevel",
 	model: "model"
 };
@@ -12380,7 +12373,7 @@ const DISPATCH_TASK_SCHEMA = {
 		},
 		auditOnComplete: {
 			type: "boolean",
-			description: "仅明确 true 时，本会话该任务在成功/失败且有合格本任务日志的终态里，随既有完成通知附带审计卡（默认 false）。授权只在当前会话内存，不持久化、不随恢复继承；取消/失联/截断/无合格日志只在原通知附短原因。"
+			description: "仅明确 true 时，本会话该任务在成功/失败终态随既有完成通知附审查（pi 走原生日志审计卡，Freehand 走快照审查摘要或卡片；默认 false）。授权只在当前会话内存，不持久化、不随恢复继承；取消/失联/截断/无合格日志只在原通知附短原因。"
 		},
 		dependsOn: {
 			type: "array",
@@ -12934,7 +12927,15 @@ function deliver(pi, notifications, audit) {
 					taskId: n.taskId,
 					status: n.status,
 					...record?.outputPath !== void 0 ? { outputPath: record.outputPath } : {},
-					...record?.outputTruncated ? { outputTruncated: true } : {}
+					...record?.outputTruncated ? { outputTruncated: true } : {},
+					...record?.backend !== void 0 ? { backend: record.backend } : {},
+					...record?.freehandSnapshot !== void 0 ? { freehandSnapshot: {
+						sessionDir: record.freehandSnapshot.sessionDir,
+						commit: record.freehandSnapshot.commit,
+						end: record.freehandSnapshot.end
+					} } : {},
+					...record?.workCwd !== void 0 ? { workCwd: record.workCwd } : {},
+					...record?.undone !== void 0 ? { undone: true } : {}
 				};
 			})
 		} : void 0;
@@ -13164,7 +13165,7 @@ function registerTools(pi, current, projectRoot, hostMode, config) {
 			const outcome = await engine.dispatch(input);
 			const outcomeTaskId = outcome.status !== "rejected" && "taskId" in outcome ? outcome.taskId : void 0;
 			const outcomeRecord = outcomeTaskId ? engine.registry.get(outcomeTaskId) : void 0;
-			if (a.auditOnComplete === true && outcomeTaskId !== void 0 && outcomeRecord?.backend !== "freehand") sessionAuditAuthByEngine.get(engine)?.opted.add(outcomeTaskId);
+			if (a.auditOnComplete === true && outcomeTaskId !== void 0) sessionAuditAuthByEngine.get(engine)?.opted.add(outcomeTaskId);
 			const seatsFree = hostMode === "one-shot" ? void 0 : engine.seatsFree();
 			if (state !== void 0) state.dispatches.push({
 				seatsFree,

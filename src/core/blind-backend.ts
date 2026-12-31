@@ -68,7 +68,6 @@ export const BLIND_SKIPPED_RULE_ORDER = [
   "allowScripts",
   "blackboard",
   "usageBudget",
-  "auditOnComplete",
   "thinkingLevel",
   "model",
 ] as const;

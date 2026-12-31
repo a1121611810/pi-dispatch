@@ -1,4 +1,4 @@
-// 等价变异说明：纯字符串裁剪的上界分支由 160/150 边界用例与 8 项全量文案共同钉住。
+// 等价变异说明：纯字符串裁剪的上界分支由 160/150 边界用例与 7 项全量文案共同钉住。
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -15,7 +15,7 @@ import {
 } from "../src/core/freehand-skip.ts";
 import type { DispatchInput } from "../src/core/task-types.ts";
 
-const ALL_EIGHT: DispatchInput & { auditOnComplete?: boolean } = {
+const ALL_SEVEN_PLUS_AUDIT: DispatchInput & { auditOnComplete?: boolean } = {
   task: "干活",
   readOnly: "strict",
   projectContext: "none",
@@ -28,13 +28,26 @@ const ALL_EIGHT: DispatchInput & { auditOnComplete?: boolean } = {
 };
 
 test("collectSkippedParams：8 条规则全触发时按固定规范顺序输出且彻底净化输入", () => {
-  const plan = collectSkippedParams(ALL_EIGHT);
+  const plan = collectSkippedParams(ALL_SEVEN_PLUS_AUDIT);
+  assert.equal(SKIPPED_PARAM_ORDER.length, 7);
+  assert.deepEqual(SKIPPED_PARAM_ORDER, [
+    "readOnly",
+    "projectContext",
+    "allowScripts",
+    "blackboard",
+    "usageBudget",
+    "thinkingLevel",
+    "model",
+  ]);
   assert.deepEqual(plan.skipped, [...SKIPPED_PARAM_ORDER]);
+  assert.equal(plan.skipped.includes("auditOnComplete" as never), false);
   assert.deepEqual(plan.freehandInput, {
     task: "干活",
     projectContext: "auto",
     allowScripts: false,
+    auditOnComplete: true,
   });
+  assert.equal(plan.freehandInput.auditOnComplete, true);
   assert.equal(plan.freehandEffort, undefined);
   for (const key of ["readOnly", "blackboard", "usageBudget", "model", "thinkingLevel"]) {
     assert.equal(key in plan.freehandInput, false, `${key} 键必须不存在`);
@@ -42,7 +55,9 @@ test("collectSkippedParams：8 条规则全触发时按固定规范顺序输出�
 });
 
 test("collectSkippedParams：与输入对象键顺序无关、不触发项保持原样且不跳", () => {
-  const reversed = Object.fromEntries(Object.entries(ALL_EIGHT).reverse()) as typeof ALL_EIGHT;
+  const reversed = Object.fromEntries(
+    Object.entries(ALL_SEVEN_PLUS_AUDIT).reverse(),
+  ) as typeof ALL_SEVEN_PLUS_AUDIT;
   assert.deepEqual(collectSkippedParams(reversed).skipped, [...SKIPPED_PARAM_ORDER]);
 
   const clean: DispatchInput = {
@@ -215,10 +230,10 @@ test("黄字精确文案：单批/多批前缀、compact 边界 160、full 边�
   assert.equal(expectedCompact.length, 160);
   assert.equal(formatSkippedYellowText(["readOnly", fillerCompact]), expectedCompact);
 
-  // 8 项全触发走 compact，精确等于紧凑模板
+  // 7 项全触发走 compact，精确等于紧凑模板
   assert.equal(
     formatSkippedYellowText(SKIPPED_PARAM_ORDER),
-    "Freehand 参数提示：已跳过 readOnly(可写模式)、projectContext、allowScripts、blackboard、usageBudget(无 token/USD 预算上限)、auditOnComplete、thinkingLevel、model；任务仍派给 Freehand",
+    "Freehand 参数提示：已跳过 readOnly(可写模式)、projectContext、allowScripts、blackboard、usageBudget(无 token/USD 预算上限)、thinkingLevel、model；任务仍派给 Freehand",
   );
 });
 

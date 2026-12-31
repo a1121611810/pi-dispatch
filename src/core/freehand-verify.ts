@@ -56,7 +56,6 @@ export function verifySkipEffectiveness(input: {
   ) {
     return false;
   }
-  if (skipped.has("auditOnComplete") && input.effectiveInput.auditOnComplete === true) return false;
   if (
     skipped.has("model") &&
     (input.argv.includes("--model") || input.effectiveInput.model !== undefined)

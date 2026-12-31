@@ -361,7 +361,7 @@ const DISPATCH_TASK_SCHEMA = {
     auditOnComplete: {
       type: "boolean",
       description:
-        "仅明确 true 时，本会话该任务在成功/失败且有合格本任务日志的终态里，随既有完成通知附带审计卡（默认 false）。授权只在当前会话内存，不持久化、不随恢复继承；取消/失联/截断/无合格日志只在原通知附短原因。",
+        "仅明确 true 时，本会话该任务在成功/失败终态随既有完成通知附审查（pi 走原生日志审计卡，Freehand 走快照审查摘要或卡片；默认 false）。授权只在当前会话内存，不持久化、不随恢复继承；取消/失联/截断/无合格日志只在原通知附短原因。",
     },
     dependsOn: {
       type: "array",
@@ -981,7 +981,16 @@ export function isGitRepoAt(repoRoot: string | undefined): boolean {
 export interface DeliverAuditContext {
   tasksDir: string;
   isOptedIn: (taskId: string) => boolean;
-  getRecord: (taskId: string) => { outputPath?: string; outputTruncated?: boolean } | undefined;
+  getRecord: (taskId: string) =>
+    | {
+        outputPath?: string;
+        outputTruncated?: boolean;
+        backend?: "pi" | "freehand";
+        freehandSnapshot?: { sessionDir: string; commit: string; end: string };
+        workCwd?: string;
+        undone?: { at: number };
+      }
+    | undefined;
 }
 
 /** 把待投递的通知按批发出。best-effort：失败不阻塞 turn。 */
@@ -1071,6 +1080,18 @@ export function deliver(
                 status: n.status,
                 ...(record?.outputPath !== undefined ? { outputPath: record.outputPath } : {}),
                 ...(record?.outputTruncated ? { outputTruncated: true } : {}),
+                ...(record?.backend !== undefined ? { backend: record.backend } : {}),
+                ...(record?.freehandSnapshot !== undefined
+                  ? {
+                      freehandSnapshot: {
+                        sessionDir: record.freehandSnapshot.sessionDir,
+                        commit: record.freehandSnapshot.commit,
+                        end: record.freehandSnapshot.end,
+                      },
+                    }
+                  : {}),
+                ...(record?.workCwd !== undefined ? { workCwd: record.workCwd } : {}),
+                ...(record?.undone !== undefined ? { undone: true } : {}),
               };
             }),
           }
@@ -1395,11 +1416,7 @@ function registerTools(
       const outcomeTaskId =
         outcome.status !== "rejected" && "taskId" in outcome ? outcome.taskId : undefined;
       const outcomeRecord = outcomeTaskId ? engine.registry.get(outcomeTaskId) : undefined;
-      if (
-        a.auditOnComplete === true &&
-        outcomeTaskId !== undefined &&
-        outcomeRecord?.backend !== "freehand"
-      ) {
+      if (a.auditOnComplete === true && outcomeTaskId !== undefined) {
         sessionAuditAuthByEngine.get(engine)?.opted.add(outcomeTaskId);
       }
       // 座位读数：一次性宿主（print/json）结构上不可能并行 ⇒ 没有读数（undefined，不是 0）。

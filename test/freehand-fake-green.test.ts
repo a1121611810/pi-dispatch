@@ -187,7 +187,6 @@ test("FG-4 黄色提示吞掉风险词判红：伪造截断句过不了判据，
     "allowScripts",
     "blackboard",
     "usageBudget",
-    "auditOnComplete",
     "thinkingLevel",
     "model",
   ]);

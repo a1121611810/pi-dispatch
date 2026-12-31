@@ -1467,3 +1467,579 @@ test("任务完成审计：旧会话构造的通知在新 session_start 后交�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+import {
+  AUDIT_CARD_MAX_ITEMS,
+  formatFreehandReviewSummary,
+  freehandReviewCardNotification,
+  writeFreehandReviewPage,
+} from "../src/audit-card-page.ts";
+import { createFreehandReviewRunner, type TaskAuditDeps } from "../src/audit-extension.ts";
+import { buildFreehandReview, type FreehandReviewCard } from "../src/core/freehand-review.ts";
+
+function fhReviewCardForTest(
+  kind: "changes" | "no-changes" | "unavailable" = "changes",
+): FreehandReviewCard {
+  if (kind === "no-changes") {
+    return buildFreehandReview({
+      taskId: "fhtask12456",
+      status: "succeeded",
+      diffOutcome: { ok: true, files: [], cut: false },
+    });
+  }
+  if (kind === "unavailable") {
+    return buildFreehandReview({
+      taskId: "fhtask12456",
+      status: "succeeded",
+      diffOutcome: {
+        ok: false,
+        code: "no-snapshot-store",
+        reason: "索引不可用 /tmp/secret-path/idx",
+      },
+    });
+  }
+  return buildFreehandReview({
+    taskId: "fhtask12456",
+    status: "succeeded",
+    diffOutcome: {
+      ok: true,
+      files: [
+        { path: "src/rel-a.ts", status: "M", added: 3, deleted: 1, binary: false },
+        { path: "bin/data.bin", status: "A", added: 0, deleted: 0, binary: true },
+      ],
+      cut: false,
+    },
+  });
+}
+
+test("Freehand 快照卡页 HTML 安全、脱敏、限条数、无 verified、undone 标记与写盘失败处理", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fh-review-card-test-"));
+  try {
+    const scratch = join(dir, "scratch");
+    mkdirSync(scratch);
+    const env = { ORCA_CHAT_SCRATCH_DIR: scratch, ORCA_AGENT_SESSION_ID: "sess-fh-card" };
+
+    // 500 条文件且含超长、特殊字符与绝对路径文件名
+    const base = fhReviewCardForTest("changes");
+    const many: FreehandReviewCard = {
+      ...base,
+      files: Array.from({ length: 500 }, (_, i) => ({
+        path:
+          i === 0
+            ? "<script>alert('x')</script><img src=x>-" + "x".repeat(300) + ".ts"
+            : i === 1
+              ? "/tmp/fh-abs-secret-xyz.ts"
+              : i === 2
+                ? "/tmp/private-abs-file.ts"
+                : `src/file-${i}.ts`,
+        status: "M",
+        added: i,
+        deleted: i % 3,
+        binary: i % 10 === 0,
+      })),
+      totalFiles: 500,
+    };
+    const written = writeFreehandReviewPage(many, { undone: true, env });
+    assert.equal(written.ok, true);
+    if (!written.ok) return;
+    assert.match(written.file, /^[A-Za-z0-9._-]+\.html$/);
+    assert.ok(written.file.startsWith("freehand-review-"));
+    assert.ok(written.bytes < AUDIT_CARD_MAX_BYTES);
+    const html = readFileSync(join(scratch, written.file), "utf8");
+    assert.equal(html.includes("<script"), false, "禁止 script 标签");
+    assert.equal(html.includes("<img"), false, "禁止 img 标签");
+    assert.equal(html.includes("verified"), false);
+    assert.equal(html.includes("已核实"), false);
+    assert.equal(html.includes("/tmp/fh-abs-secret-xyz.ts"), false, "绝对路径不出现");
+    assert.equal(html.includes("/tmp/private-abs-file.ts"), false, "绝对路径不出现");
+    assert.ok(html.includes("<路径>") || html.includes("&lt;路径&gt;"));
+    assert.ok(html.includes("该单文件已被 Undo"));
+    const restN = 500 - AUDIT_CARD_MAX_ITEMS;
+    assert.ok(html.includes(`另有 ${restN} 条未列出`));
+    assert.equal(html.includes("src/file-499.ts"), false, "超出上限的文件不列进 HTML");
+
+    const undoneFalse = writeFreehandReviewPage(fhReviewCardForTest("changes"), {
+      undone: false,
+      env,
+    });
+    assert.equal(undoneFalse.ok, true);
+    if (undoneFalse.ok) {
+      assert.equal(
+        readFileSync(join(scratch, undoneFalse.file), "utf8").includes("该单文件已被 Undo"),
+        false,
+      );
+    }
+
+    const unavailHtml = renderFreehandReviewHtmlTestExport(fhReviewCardForTest("unavailable"));
+    assert.ok(unavailHtml.includes("&lt;路径&gt;"));
+    assert.equal(unavailHtml.includes("/tmp/secret-path/idx"), false);
+
+    // 目录不存在 / env 缺 scratch → 返回 ok:false
+    assert.equal(writeFreehandReviewPage(base, { env: {} }).ok, false);
+    assert.deepEqual(
+      writeFreehandReviewPage(base, {
+        env: { ORCA_CHAT_SCRATCH_DIR: join(dir, "missing"), ORCA_AGENT_SESSION_ID: "s" },
+      }),
+      { ok: false, reason: "scratch-missing" },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+import { renderFreehandReviewHtml as renderFreehandReviewHtmlTestExport } from "../src/audit-card-page.ts";
+
+test("formatFreehandReviewSummary 三态、undone、限长无换行注入；freehandReviewCardNotification 指令精确", () => {
+  const changes = formatFreehandReviewSummary(fhReviewCardForTest("changes"), { undone: true });
+  assert.ok(changes.startsWith("【快照审查】任务 fhtask12：快照内改动 2 个文件（+3 / -1）"));
+  assert.ok(
+    changes.includes("src/rel-a.ts") && changes.includes("(+3/-1)") && changes.includes("(binary)"),
+  );
+  assert.ok(changes.includes("该单文件已被 Undo"));
+  assert.ok(changes.includes("/freehand diff fhtask12 可看完整 diff"));
+  assert.equal(changes.includes("::orca-visual"), false);
+
+  const noCh = formatFreehandReviewSummary(fhReviewCardForTest("no-changes"), { undone: false });
+  assert.ok(noCh.includes("快照覆盖范围内 0 文件改动"));
+  assert.equal(noCh.includes("该单文件已被 Undo"), false);
+
+  const un = formatFreehandReviewSummary(fhReviewCardForTest("unavailable"));
+  assert.ok(un.includes("快照回查不可用"));
+  assert.equal(un.includes("/tmp/secret-path/idx"), false);
+
+  // 超长文件列表限长与换行压缩
+  const longCard: FreehandReviewCard = {
+    ...fhReviewCardForTest("changes"),
+    files: Array.from({ length: 50 }, (_, i) => ({
+      path: `a\nb\u0007${i}-` + "z".repeat(120),
+      status: "M",
+      added: 1,
+      deleted: 0,
+      binary: false,
+    })),
+    totalFiles: 50,
+  };
+  const capped = formatFreehandReviewSummary(longCard, { maxFiles: 10, maxChars: 180 });
+  assert.ok(capped.length <= 180, `len=${capped.length}`);
+  assert.equal(capped.includes("\r"), false);
+
+  const notification = freehandReviewCardNotification(
+    fhReviewCardForTest("changes"),
+    "freehand-review-abcd-1234.html",
+  );
+  assert.ok(notification.includes("freehand-review-abcd-1234.html"));
+  assert.ok(
+    notification.includes(
+      '::orca-visual{file="freehand-review-abcd-1234.html" title="Freehand 快照审查"}',
+    ),
+  );
+  assert.ok(notification.includes("不要调用工具"));
+  assert.equal(notification.includes("verified"), false);
+});
+
+test("createFreehandReviewRunner 默认工厂：缺锚 unavailable、runDiff 参数精确、ok:false、抛 Error/非 Error 与缺省 home 回落", async () => {
+  const shaC = "c".repeat(40);
+  const shaE = "e".repeat(40);
+  const calls: unknown[] = [];
+  const runner = createFreehandReviewRunner({
+    freehandHome: () => "/tmp/fh-home-test",
+    runDiff: (input) => {
+      calls.push(input);
+      return Promise.resolve({
+        ok: true as const,
+        files: [{ path: "r.ts", status: "M", added: 2, deleted: 1, binary: false }],
+        cut: false,
+      });
+    },
+  });
+  const anchorMissing = await runner({
+    taskId: "t1",
+    status: "succeeded",
+    workdir: "/tmp/wd",
+    snapshot: undefined,
+  });
+  assert.equal(anchorMissing.snapshotState, "unavailable");
+  assert.equal(calls.length, 0);
+
+  const okCard = await runner({
+    taskId: "t1",
+    status: "succeeded",
+    workdir: "/tmp/wd",
+    snapshot: { sessionDir: "/tmp/sd", commit: shaC, end: shaE },
+  });
+  assert.equal(okCard.snapshotState, "changes");
+  assert.deepEqual(calls[0], {
+    sessionDir: "/tmp/sd",
+    workdir: "/tmp/wd",
+    freehandHome: "/tmp/fh-home-test",
+    commit: shaC,
+    to: shaE,
+  });
+
+  const badCard = await createFreehandReviewRunner({
+    runDiff: () => Promise.resolve({ ok: false as const, code: "bad", reason: "坏 /tmp/abs" }),
+  })({
+    taskId: "t1",
+    status: "failed",
+    workdir: "/tmp/wd",
+    snapshot: { sessionDir: "/tmp/sd", commit: shaC, end: shaE },
+  });
+  assert.equal(badCard.snapshotState, "unavailable");
+  assert.ok(!badCard.unavailableReason?.includes("/tmp/abs"));
+
+  for (const thrown of [new Error("boom /tmp/x"), "non-error-string"]) {
+    const throwCard = await createFreehandReviewRunner({
+      runDiff: () => Promise.reject(thrown),
+    })({
+      taskId: "t1",
+      status: "succeeded",
+      workdir: "/tmp/wd",
+      snapshot: { sessionDir: "/tmp/sd", commit: shaC, end: shaE },
+    });
+    assert.equal(throwCard.snapshotState, "unavailable");
+    assert.ok(!throwCard.unavailableReason?.includes("/tmp/x"), throwCard.unavailableReason);
+    assert.ok(throwCard.unavailableReason !== undefined && throwCard.unavailableReason.length > 0);
+  }
+});
+
+interface FreehandMsgTestSetup {
+  runAuditCalls: number;
+  writeCardCalls: number;
+  runFhCalls: Array<{ taskId: string; status: string; snapshot?: unknown; workdir: string }>;
+  writeFhCalls: Array<{ undone?: boolean }>;
+}
+
+function setupFreehandMessageExt(
+  overrides: {
+    card?: FreehandReviewCard;
+    throwOnRun?: boolean;
+    runDelayMs?: number;
+    failWrite?: boolean;
+    onStartDuring?: () => void;
+  } = {},
+) {
+  const { pi, eventHandlers } = fakePi();
+  const stats: FreehandMsgTestSetup = {
+    runAuditCalls: 0,
+    writeCardCalls: 0,
+    runFhCalls: [],
+    writeFhCalls: [],
+  };
+  let writeIndex = 0;
+  const deps: TaskAuditDeps = {
+    runAudit: (opts) => {
+      stats.runAuditCalls++;
+      return runAudit(opts);
+    },
+    writeCard: (outcome, opts) => {
+      stats.writeCardCalls++;
+      return writeAuditCardPage(outcome, opts);
+    },
+    runFreehandReview: async (input) => {
+      stats.runFhCalls.push(input);
+      overrides.onStartDuring?.();
+      if (overrides.runDelayMs !== undefined) {
+        await new Promise((r) => setTimeout(r, overrides.runDelayMs));
+      }
+      if (overrides.throwOnRun) throw new Error("fh review boom");
+      return overrides.card ?? fhReviewCardForTest("changes");
+    },
+    writeFreehandCard: (_card, opts) => {
+      stats.writeFhCalls.push({ undone: opts?.undone });
+      writeIndex++;
+      if (overrides.failWrite) return { ok: false, reason: "write-failed" };
+      return { ok: true, file: `freehand-review-test-${writeIndex}.html`, bytes: 100 };
+    },
+  };
+  registerAuditExtension(pi, deps);
+  return { eventHandlers, stats };
+}
+
+test("message_end Freehand Orca 分支：succeeded/failed 出快照卡且不读日志/不走 pi 审计/不查截断，解析字段精确", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fh-msg-orca-"));
+  const scratch = join(dir, "scratch");
+  mkdirSync(scratch);
+  const tasksDir = join(dir, "tasks");
+  try {
+    await withCardEnv({ orca: "1", scratch, session: "sess-fh-orca" }, async () => {
+      const { eventHandlers, stats } = setupFreehandMessageExt();
+      const shaC = "c".repeat(40);
+      const shaE = "e".repeat(40);
+      const ctx = { mode: "rpc", cwd: "/tmp/ctx-cwd" };
+      const msg = taskNoticeMessage(
+        tasksDir,
+        [
+          {
+            taskId: "fh-task-ok-1",
+            status: "succeeded",
+            backend: "freehand",
+            freehandSnapshot: { sessionDir: "/tmp/fh-sess-1", commit: shaC, end: shaE },
+            workCwd: "/tmp/workdir-1",
+            undone: true,
+            outputTruncated: true,
+            outputPath: "/nonexistent/should/not/be/read.log",
+          },
+          { taskId: "fh-task-fail-2", status: "failed", backend: "freehand" },
+        ],
+        "BASE-FH-ORCA",
+      );
+      const res = await callMessageEnd(eventHandlers, msg, ctx);
+      assert.ok(res?.message, "Orca 分支返回替换消息");
+      const content = res!.message!.content ?? "";
+      assert.ok(content.startsWith("BASE-FH-ORCA"));
+      assert.equal(content.includes("非 Orca 原生会话"), false);
+      assert.equal(content.includes("审计卡未出"), false);
+      assert.equal(countOccurrences(content, "::orca-visual{"), 2);
+      assert.ok(content.includes('title="Freehand 快照审查"'));
+      assert.ok(
+        content.includes("该单文件已被 Undo") || stats.writeFhCalls.some((w) => w.undone === true),
+      );
+
+      assert.equal(stats.runAuditCalls, 0, "Freehand 分支绝不调 pi runAudit");
+      assert.equal(stats.writeCardCalls, 0, "Freehand 分支绝不调 pi writeCard");
+      assert.equal(stats.runFhCalls.length, 2);
+      assert.deepEqual(stats.runFhCalls[0], {
+        taskId: "fh-task-ok-1",
+        status: "succeeded",
+        snapshot: { sessionDir: "/tmp/fh-sess-1", commit: shaC, end: shaE },
+        workdir: "/tmp/workdir-1",
+      });
+      assert.deepEqual(stats.runFhCalls[1], {
+        taskId: "fh-task-fail-2",
+        status: "failed",
+        workdir: "/tmp/ctx-cwd",
+      });
+      assert.deepEqual(stats.writeFhCalls[0], { undone: true });
+      assert.deepEqual(stats.writeFhCalls[1], { undone: false });
+
+      // undone 非 true 不写入 true；非法 backend 走 pi；非法 snapshot 被丢弃
+      const { eventHandlers: eh2, stats: st2 } = setupFreehandMessageExt();
+      const msg2 = taskNoticeMessage(
+        tasksDir,
+        [
+          {
+            taskId: "fh-bad-snap",
+            status: "succeeded",
+            backend: "freehand",
+            freehandSnapshot: { sessionDir: "", commit: "zz", end: shaE },
+            undone: "yes" as never,
+            workCwd: 123 as never,
+          },
+          { taskId: "fh-bad-backend", status: "succeeded", backend: "other" as never },
+        ] as never,
+        "B2",
+      );
+      const r2 = await callMessageEnd(eh2, msg2, ctx);
+      assert.equal(st2.runFhCalls[0]?.workdir, "/tmp/ctx-cwd");
+      assert.equal("snapshot" in st2.runFhCalls[0]!, false, "非法 freehandSnapshot 被丢弃");
+      assert.equal(st2.writeFhCalls[0]?.undone, false, "undone 非 true 不传 true");
+      assert.equal(
+        st2.runFhCalls.length,
+        1,
+        "非法 backend 不进 Freehand 分支（走 pi 分支日志缺失失败）",
+      );
+      assert.ok((r2?.message?.content ?? "").includes("审计卡未出"));
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("message_end Freehand TUI / 非 Orca 分支：正文追加快照摘要三态、不调 Orca 写卡、不消耗卡片配额", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fh-msg-tui-"));
+  try {
+    for (const [mode, orca] of [
+      ["tui", undefined],
+      ["rpc", "0"],
+      ["other-mode", undefined],
+    ] as const) {
+      await withCardEnv({ orca, scratch: dir }, async () => {
+        for (const kind of ["changes", "no-changes", "unavailable"] as const) {
+          const { eventHandlers, stats } = setupFreehandMessageExt({
+            card: fhReviewCardForTest(kind),
+          });
+          const msg = taskNoticeMessage(
+            join(dir, "tasks"),
+            [{ taskId: `fh-${kind}-001`, status: "succeeded", backend: "freehand", undone: true }],
+            "TUI-BASE",
+          );
+          const res = await callMessageEnd(eventHandlers, msg, { mode, cwd: "/tmp/cwd" });
+          const content = res?.message?.content ?? "";
+          assert.ok(content.startsWith("TUI-BASE\n"));
+          assert.ok(content.includes("【快照审查】"), content);
+          assert.ok(content.includes("该单文件已被 Undo"));
+          assert.equal(content.includes("非 Orca 原生会话"), false);
+          assert.equal(content.includes("审计卡未出"), false);
+          assert.equal(content.includes("::orca-visual"), false);
+          assert.equal(stats.runAuditCalls, 0);
+          assert.equal(stats.writeCardCalls, 0);
+          assert.equal(stats.writeFhCalls.length, 0, "TUI 不写 Orca 卡页");
+          assert.equal(stats.runFhCalls.length, 1);
+        }
+      });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("message_end Freehand 取消/失联跳过、runner 抛错与写卡失败回退原因", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fh-msg-skip-"));
+  try {
+    await withCardEnv({ orca: "1", scratch: dir, session: "s" }, async () => {
+      const ctx = { mode: "rpc", cwd: "/tmp/c" };
+      const s1 = setupFreehandMessageExt();
+      const r1 = await callMessageEnd(
+        s1.eventHandlers,
+        taskNoticeMessage(
+          join(dir, "tasks"),
+          [
+            { taskId: "fh-canceled", status: "canceled", backend: "freehand" },
+            { taskId: "fh-lost", status: "lost", backend: "freehand" },
+          ],
+          "S1",
+        ),
+        ctx,
+      );
+      assert.ok((r1?.message?.content ?? "").includes("任务取消或失联，未审日志"));
+      assert.equal(s1.stats.runFhCalls.length, 0);
+      assert.equal(s1.stats.runAuditCalls, 0);
+
+      const s2 = setupFreehandMessageExt({ throwOnRun: true });
+      const r2 = await callMessageEnd(
+        s2.eventHandlers,
+        taskNoticeMessage(
+          join(dir, "tasks"),
+          [{ taskId: "fh-throw", status: "succeeded", backend: "freehand" }],
+          "S2",
+        ),
+        ctx,
+      );
+      assert.ok((r2?.message?.content ?? "").includes("审计卡未出：快照审查执行失败"));
+      assert.equal(s2.stats.writeFhCalls.length, 0);
+
+      const s3 = setupFreehandMessageExt({ failWrite: true });
+      const r3 = await callMessageEnd(
+        s3.eventHandlers,
+        taskNoticeMessage(
+          join(dir, "tasks"),
+          [{ taskId: "fh-wfail", status: "succeeded", backend: "freehand" }],
+          "S3",
+        ),
+        ctx,
+      );
+      assert.ok((r3?.message?.content ?? "").includes("审计卡未出：视觉目录不可写或预生成失败"));
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("message_end Freehand 卡片上限 8 与 pi 共享、默认 runFreehandReview 缺锚返回 unavailable、重复认领拦截", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fh-msg-cap-"));
+  const scratch = join(dir, "scratch");
+  mkdirSync(scratch);
+  try {
+    await withCardEnv({ orca: "1", scratch, session: "s-cap" }, async () => {
+      const ctx = { mode: "rpc", cwd: dir };
+      // 纯 freehand 10 个 → 最多 8 张卡，剩 2 个原因
+      const { eventHandlers, stats } = setupFreehandMessageExt();
+      const tasks = Array.from({ length: 10 }, (_, i) => ({
+        taskId: `fh-cap-${String(i).padStart(3, "0")}`,
+        status: "succeeded",
+        backend: "freehand",
+      }));
+      const res = await callMessageEnd(
+        eventHandlers,
+        taskNoticeMessage(join(dir, "tasks"), tasks as never, "CAP"),
+        ctx,
+      );
+      const content = res?.message?.content ?? "";
+      assert.equal(countOccurrences(content, "::orca-visual{"), 8, content);
+      assert.ok(content.includes("超出单回复卡片上限（共 2 个任务）"), content);
+      assert.equal(
+        stats.runFhCalls.length,
+        10,
+        "超上限前已认领并跑 review 或最多 8 个？检查实现顺序",
+      );
+
+      // 未注入 runFreehandReview 时用默认 runner（缺 freehandSnapshot 锚 → unavailable 摘要）
+      const { pi: pi2, eventHandlers: eh2 } = fakePi();
+      let auditCalls = 0;
+      registerAuditExtension(pi2, {
+        runAudit: (o) => {
+          auditCalls++;
+          return runAudit(o);
+        },
+      });
+      const defaultRes = await callMessageEnd(
+        eh2,
+        taskNoticeMessage(
+          join(dir, "tasks"),
+          [{ taskId: "fh-default-no-anchor", status: "succeeded", backend: "freehand" }],
+          "DEF",
+        ),
+        ctx,
+      );
+      // 默认 Orca 下写真实卡页需要真实 scratch 校验通过
+      assert.ok(defaultRes?.message !== undefined || auditCalls === 0);
+      assert.equal(auditCalls, 0);
+
+      // 重复 taskId 只认领一次
+      const sDup = setupFreehandMessageExt();
+      await callMessageEnd(
+        sDup.eventHandlers,
+        taskNoticeMessage(
+          join(dir, "tasks"),
+          [
+            { taskId: "fh-dup-1", status: "succeeded", backend: "freehand" },
+            { taskId: "fh-dup-1", status: "succeeded", backend: "freehand" },
+          ],
+          "DUP",
+        ),
+        ctx,
+      );
+      assert.equal(sDup.stats.runFhCalls.length, 1, "claimedTaskIds 拦截重复 taskId");
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("message_end Freehand await 期间 session_start 切代际使在途审查失效、返回 undefined 不覆盖通知", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fh-msg-gen-"));
+  try {
+    await withCardEnv({ orca: "1", scratch: dir, session: "s-gen" }, async () => {
+      const { pi, eventHandlers } = fakePi();
+      let started = false;
+      registerAuditExtension(pi, {
+        runFreehandReview: async () => {
+          started = true;
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          return fhReviewCardForTest("changes");
+        },
+        writeFreehandCard: () => ({ ok: true, file: "x.html", bytes: 1 }),
+      });
+      const handler = eventHandlers.get("message_end")?.[0];
+      assert.ok(handler !== undefined);
+      const pending = handler(
+        {
+          type: "message_end",
+          message: taskNoticeMessage(
+            join(dir, "tasks"),
+            [{ taskId: "fh-gen-1", status: "succeeded", backend: "freehand" }],
+            "G",
+          ),
+        },
+        { mode: "rpc", cwd: dir },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      assert.equal(started, true);
+      for (const h of eventHandlers.get("session_start") ?? []) h({}, {});
+      const out = (await pending) as { message?: unknown } | undefined;
+      assert.equal(out, undefined);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

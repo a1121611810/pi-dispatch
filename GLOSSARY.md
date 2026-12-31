@@ -184,14 +184,14 @@ _Avoid_: 模型自选后端、自动偷换目标
 _Avoid_: 子模型、换模型名
 
 **参数跳过**：
-开启 Freehand 开关且 Freehand 本体健康时，对接不住的任务可选参数直接省略并继续派 Freehand，而非改派 pi 或拒单。
+开启 Freehand 开关且 Freehand 本体健康时，对接不住的任务 7 个可选修饰参数（readOnly、projectContext、allowScripts、blackboard、usageBudget、thinkingLevel、model；不含 auditOnComplete）直接省略并继续派 Freehand，而非改派 pi 或拒单。
 跳过项记录在 `skippedParams`，并以一句黄色提示告知人与模型（含可写模式、无预算上限风险词）。
 _Avoid_: 参数降级到 pi、静默丢参数
 
 **快照审查**：
-人类运行 /freehand review 或 /freehand diff 时，基于 Freehand 影子仓该回合 commit→end 快照比出的文件变更对账结果，分快照内有改动、快照覆盖范围内 0 改动、快照回查不可用三态（缺索引或坏索引绝不报 0 改动）。
+人类运行 /freehand review 或 /freehand diff，或任务以 auditOnComplete: true 完成时自动附加快照审查（TUI 通知摘要 / Orca 卡页）时，基于 Freehand 影子仓该回合 commit→end 快照比出的文件变更对账结果，分快照内有改动、快照覆盖范围内 0 改动、快照回查不可用三态（缺索引或坏索引绝不报 0 改动）。
 它只对账快照覆盖的文件路径与增删行，不代表模型自述已兑现，也不包含 gitignore 忽略项或大文件。
-_Avoid_: 自述判词、auditOnComplete 自动审查
+_Avoid_: 自述判词
 
 **undone 回执**：
 人类执行 /freehand undo 成功回滚工作区文件后写进 TaskRecord.undone 的回执（含 at、source 为 human 与恢复/移除文件列表），随 dispatch_list 条件展示。

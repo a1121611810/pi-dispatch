@@ -29,11 +29,11 @@ export const GROUP_A: MutationGroup = {
   files: ["src/bin/audit-runner.ts", "src/bin/discover-session.ts", "src/audit-extension.ts"],
   testCommand:
     "node scripts/test.ts test/audit-runner.test.ts test/discover-session.test.ts test/audit-extension.test.ts test/session-audit-cli.test.ts",
-  minPass: 80,
+  minPass: 112,
   minSites: {
-    "src/bin/audit-runner.ts": 190,
-    "src/bin/discover-session.ts": 38,
-    "src/audit-extension.ts": 32,
+    "src/bin/audit-runner.ts": 210,
+    "src/bin/discover-session.ts": 41,
+    "src/audit-extension.ts": 225,
   },
 };
 
@@ -62,10 +62,10 @@ export const GROUP_C: MutationGroup = {
   ],
   testCommand:
     "node scripts/test.ts test/freehand-switch.test.ts test/freehand-skip.test.ts test/freehand-preflight.test.ts test/freehand-protocol.test.ts test/process-tree.test.ts test/tui-freehand.test.ts",
-  minPass: 87,
+  minPass: 89,
   minSites: {
     "src/core/freehand-switch.ts": 51,
-    "src/core/freehand-skip.ts": 63,
+    "src/core/freehand-skip.ts": 61,
     "src/core/freehand-preflight.ts": 120,
     "src/host/freehand-protocol.ts": 173,
     "src/core/process-tree.ts": 62,

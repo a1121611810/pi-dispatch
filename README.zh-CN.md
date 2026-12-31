@@ -572,14 +572,13 @@ Freehand 智能体进程：用自己的配置、默认模型、登录态和工�
 
 以下情况**不降级**：Freehand 并发槽（`maxConcurrent`，默认 2）满时正常排队；预检通过、Freehand 开跑后失败时如实落失败，不自动重派 pi（避免重复改文件）。任务本身的非法输入（空/超长/NUL、未知 `dependsOn`、坏 `doneWhen` 形状、非 git 仓要求 `worktree`）照旧拒单，不留记录。
 
-**不合适的参数直接跳过（继续派 Freehand，绝不因此降级 pi）。** 固定顺序跳过以下可选参数：
+**不合适的参数直接跳过（继续派 Freehand，绝不因此降级 pi）。** 固定顺序跳过以下 7 个可选参数：
 
 - `readOnly` 为 `strict` 时跳过（黄字明确提示将以可写模式运行）；`lenient` 不跳过。
 - `projectContext` 为 `none` 时跳过（按 Freehand 默认加载上下文）；`auto` 不跳过。
 - `allowScripts` 为 `true` 时跳过（pi 的 codemode 专属，Freehand 没有对应机制）。
 - `blackboard` 为 `true` 时跳过（不建共享黑板）。
 - 合法的 `usageBudget`（带 `maxUsd`/`maxTokens`）跳过（Freehand 只在结束时才报用量，运行中做不了预算门；预算值域畸形的预算仍由通用预算闸拒单）。
-- `auditOnComplete` 为 `true` 时跳过（Freehand 一期不附审计卡）。
 - `thinkingLevel` 只在能精确映射时传 `--effort`（`off→none` 与 `low`/`medium`/`high`/`xhigh`/`max` 同名）；`minimal` 等无对应档的值跳过。
 - `model` 末尾带 pi 的 `:thinking` 档位后缀（如 `:high`）时跳过整个 `model`（用 Freehand 自身默认模型）；普通模型串原样传 `--model`，未传时不回落父 pi 的会话模型。
 
@@ -600,7 +599,7 @@ Freehand 智能体进程：用自己的配置、默认模型、登录态和工�
 - `/freehand undo <taskId> [confirm]`：先给预览——列出将恢复（`write`）与将移除（`delete`）的文件清单（最多列 20 条，其余计数），并附三条诚实边界。带 `confirm`（或 `--yes`）直接执行；不带 `confirm` 时交互 UI 弹选择菜单（`确认恢复这些文件` / `取消`），非交互环境**不擅自执行**，只输出预览与加 `confirm` 的提示。成功后写入 `undone` 回执（`source: "human"`，记录回滚时刻与恢复/移除文件列表）并在 `dispatch_list` 条件展示；**不改写**历史 `deliverable` / `acceptance` 判词。同一任务第二次 Undo 会因 `already-undone` 拒绝（幂等防连点撤两轮）。
   - 执行安全策略：保守整文件一致（回合后目标文件被用户改过、类型变成目录/软链、或本回合删除的文件在磁盘上重现 → 整单拒绝、**0 文件改动**）；左清单 `left out`（如原本被 `.gitignore` 忽略的 `secret.env` 中途出现在 diff 新增里）绝不按新增文件删除；检查点锚 `expectedCommit/End/EntryCount` 匹配；同目录会话重叠拒绝；`inFlight` 进程内互斥与影子仓锁；临时备份 + 写后哈希复核 + `snapshots.json` 原文 CAS 比对 + 失败补偿回滚；永不 `force`、永不执行 `git checkout/reset/clean` 等写仓库命令。
   - 回滚边界：**只恢复工作区文件到回合前，不回滚项目 Git 分支已存在的 commit**；`worktree` 任务若已把分支合并进主仓，主仓提交不会被撤回。`.gitignore` 忽略项、`node_modules`、大文件或快照超时未入库的文件不在恢复范围内（Freehand 默认跳过 >10MB 文件）；检查点受 Freehand 30 天 / 100 条保留与 `freehand gc` 限制。
-- **展示与 `auditOnComplete` 边界**：回查/回滚结果以持久自定义消息（`customType: "freehand-review"`，`triggerTurn: false`，不唤醒模型回合）展示，并给一行简短 notify；不支持 `sendMessage` 时回退到短 widget。`auditOnComplete` 目前对 Freehand **仍然跳过**（上面 8 项跳过参数一个没少），快照回查靠人手动跑 `/freehand review` 或 `/freehand diff` 触发，不是 `auditOnComplete` 自动触发。模型想看完整 diff 可读取回查卡给出的 `.patch` 文件路径，想知道是否回过滚可查 `dispatch_list` 里的 `undone`。
+- **展示与 `auditOnComplete` 边界**：回查/回滚结果以持久自定义消息（`customType: "freehand-review"`，`triggerTurn: false`，不唤醒模型回合）展示，并给一行简短 notify；不支持 `sendMessage` 时回退到短 widget。`auditOnComplete: true` 在 Freehand 上**不再跳过**，而是触发快照审查：`succeeded`/`failed` 终态在 TUI / 非 Orca 完成通知正文附快照审查摘要，Orca 原生会话生成快照审查卡页并附 `::orca-visual`（`canceled`/`lost` 跳过；已 `undone` 的任务标注「该单文件已被 Undo」）；降级 pi 的任务仍走 pi 原生日志审计卡；手动仍可用 `/freehand review` 与 `/freehand diff`。`auditOnComplete` 授权仍只在当前会话内存、不落 `TaskRecord`。模型想看完整 diff 可读取回查卡给出的 `.patch` 文件路径，想知道是否回过滚可查 `dispatch_list` 里的 `undone`。
 
 **能力边界与收据诚实（Freehand 与 pi 子代理的差异）。**
 
