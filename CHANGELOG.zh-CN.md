@@ -5,6 +5,22 @@
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.18.0] - 2026-12-31
+
+#### 新增
+
+- 现在可以把派发改派给外部 Freehand 运行时（`freehand -p - --json`）的 beta 后端，替代 pi 子代理。开关默认关闭，模型工具不能拨动开关。运行 `/freehand on`、`/freehand off` 或 `/freehand status`（不带参数等同 `/freehand`）可切换当前会话覆盖，不改写配置；`/new`、`/resume`、`/fork` 新会话回到配置默认值。要设持久默认，运行 `pi-dispatch-config set freehand.enabled true` 并用 `pi-dispatch-config validate` 校验。
+- 开关打开且预检通过时，Freehand 以独立进程运行，使用自己的配置、模型、登录态与工具循环，排队、座位、worktree、超时、停止和收据核对仍由 pi-dispatch 负责。预检在 4 秒内检查 Freehand 二进制、配置模型与本地回环端口；若 Freehand 本体不可用或异常，任务降级给 pi 并原样保留全部原始参数，strict 只读和预算等保护仍由 pi 原生执行。Freehand 并发槽满时正常排队，不触发降级。Freehand 启动后失败则任务如实判失败，不会重派给 pi，避免重复改文件。
+- Freehand 路径会跳过七个不支持的修饰参数，而不是改派 pi：strict `readOnly`、设为 `none` 的 `projectContext`、`allowScripts`、`blackboard`、合法的 `usageBudget`、没有对应档位的 `thinkingLevel`（如 `minimal`），以及末尾带 pi 思考后缀（如 `:high`）的 `model`。跳过 strict 只读后 Freehand 可以写文件，跳过预算后不再受 token 与 USD 上限约束，因此黄色提示会保留这两条风险提醒并控制在 160 字符内。被跳过的名字记进 `skippedParams`，在工具返回给模型的一行短说明里写明，并在一条提示里告诉你；预算值域畸形等非法输入仍然拒单，不靠跳过放行。
+- Freehand 任务不支持运行中转向（调用 `dispatch_steer` 会明确失败，也不出现在 `/steer` 候选里），验收失败也不会自动返工（`maxRounds` 恒为 0）。进程退出码 0 本身不代表完成：只有 `done` 结果状态才算正常成功，`stopped_max_cost`、`stopped_max_turns` 或 `stopped_refusal` 都不会被判成完成。开关打开时 TUI 底部显示 `freehand（beta）`，降级到 pi 期间也保留这个标识。
+- 新增两条只供人使用的斜杠命令读取 Freehand 的回合快照，模型没有调用它们的工具。`/freehand diff <taskId>` 查看该回合的快照内 diff 而不是当前目录，支持可选相对路径过滤，并把完整 patch 写到私有 `.patch` 文件后在输出里给出路径。加 `--now`（即 `/freehand diff <taskId> --now`）则比回合结束快照与当前目录的实时状态，并在输出首行标注为实时对比；`.gitignore` 忽略项与 Freehand 未纳入快照的路径仍排除在外。`/freehand review [taskId]` 出快照审查卡，分三种状态：快照内 N 个文件有改动、快照覆盖范围内 0 改动，或附清洗后原因的不可用。索引或快照缺失、损坏绝不会报成 0 改动，卡片也不给 `verified` 判词。
+- `/freehand undo <taskId>` 先预览要恢复或移除的快照内文件，只有传了 `confirm`（或 `--yes`）、在确认菜单里确认，或在非交互环境补 `confirm` 才执行，绝不擅自运行。它只恢复工作区文件，不回滚 Git 提交、不改写之前的验收判词；gitignore 忽略项、Freehand 默认跳过的超过 10 MB 大文件，以及 Freehand 未纳入快照的路径都不在恢复范围。若目标文件在回合后被改过、类型改变，或回合里删掉的文件又出现，整单拒绝且 0 文件改动。成功后写入 `undone` 回执（来源为 human）并在 `dispatch_list` 展示，同一任务第二次 Undo 会被拒绝。Undo 触及不到超出 Freehand 30 天或 100 条保留期的快照，已合入主仓的 worktree 分支提交也不会撤回。
+- Freehand 任务传 `auditOnComplete: true` 现在触发快照审查，不再跳过。对 `succeeded` 和 `failed` 任务，TUI 与非 Orca 的完成通知会附上紧凑快照摘要，Orca 原生会话会生成静态卡页，失败任务的半成品改动也能看到，已 Undo 的任务会标注已回滚。`canceled` 和 `lost` 任务跳过并给简短原因。降级给 pi 的任务仍走 pi 原生日志审计卡，授权仍只留在当前会话内存。
+
+#### 修复
+
+- Freehand 预检预算超时和停止宽限计时器现在会保持活动直到触发或正常结束，不再被运行时提前放掉，因此卡住的预检会按预算超时返回，剩余子进程在强制清理前也能走完完整宽限期。
+
 ## [0.17.0] - 2026-12-30
 
 #### 修复
