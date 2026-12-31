@@ -591,9 +591,21 @@ Freehand 智能体进程：用自己的配置、默认模型、登录态和工�
 - 发生参数跳过或本体异常降级时，用宿主 `warning` 通知在 TUI 聊天区画一句主题黄色提示（`Warning: ...` 行持久保留可回看，同签名 5 秒内合并节流），同时在在飞 widget 里画一行同样用 `theme` 警告色染黄的提示行（严格计入 10 行预算，跑完后 widget 照常清掉）。
 - 参数跳过的黄字一句话不超过 160 字符，且始终保留风险词「可写模式」（跳了 strict）与「无 token/USD 预算上限」（跳了预算）。
 
+### /freehand 回查与回滚命令（快照 Diff / Review / Undo）
+
+任务在 Freehand 运行期间，Freehand 会把回合前后的文件快照写进自己的影子 Git 仓；终态时解析器接住 `session` 事件的 `path`（会话目录），引擎在终态把当时的检查点锚 `freehandSnapshot`（`sessionDir` / `commit` / `end` / `entryCount`）钉进记录并落盘（没有有效检查点或只读零检查点未钉锚时不编造）。以下命令全部只由**人**在斜杠命令层触发，模型没有调 Undo 的工具或参数：
+
+- `/freehand diff <taskId> [path]`：查看该任务**当时回合 `commit→end`** 的快照内 diff（默认**不是**比当前工作目录）；支持可选相对路径过滤。完整 patch 写到系统临时目录下权限 `0700` 的私有目录里的 `.patch` 文件（文件权限 `0600`），回查文本给出该文件路径。
+- `/freehand review [taskId]`：出**快照审查**卡，三态分明：`快照内改动 N 个文件`、`快照覆盖范围内 0 文件改动（只读或未改快照内文件）`、`快照回查不可用：<原因>`（如索引缺失/损坏、检查点失效；缺检查点/坏索引绝不误报成「0 文件改动」）。卡片说明是「基于 Freehand 快照的文件变更对账」，不给 `verified` 式自述判词；原因里的绝对路径与控制/双向字符会被清洗。带 `taskId`（支持 ≥4 位唯一前缀）直接查；不带 `taskId` 且宿主支持选择（`hasUI` 且有 `ui.select`）时弹出最近终态 Freehand 任务列表，非交互环境提示显式传 `taskId`。
+- `/freehand undo <taskId> [confirm]`：先给预览——列出将恢复（`write`）与将移除（`delete`）的文件清单（最多列 20 条，其余计数），并附三条诚实边界。带 `confirm`（或 `--yes`）直接执行；不带 `confirm` 时交互 UI 弹选择菜单（`确认恢复这些文件` / `取消`），非交互环境**不擅自执行**，只输出预览与加 `confirm` 的提示。成功后写入 `undone` 回执（`source: "human"`，记录回滚时刻与恢复/移除文件列表）并在 `dispatch_list` 条件展示；**不改写**历史 `deliverable` / `acceptance` 判词。同一任务第二次 Undo 会因 `already-undone` 拒绝（幂等防连点撤两轮）。
+  - 执行安全策略：保守整文件一致（回合后目标文件被用户改过、类型变成目录/软链、或本回合删除的文件在磁盘上重现 → 整单拒绝、**0 文件改动**）；左清单 `left out`（如原本被 `.gitignore` 忽略的 `secret.env` 中途出现在 diff 新增里）绝不按新增文件删除；检查点锚 `expectedCommit/End/EntryCount` 匹配；同目录会话重叠拒绝；`inFlight` 进程内互斥与影子仓锁；临时备份 + 写后哈希复核 + `snapshots.json` 原文 CAS 比对 + 失败补偿回滚；永不 `force`、永不执行 `git checkout/reset/clean` 等写仓库命令。
+  - 回滚边界：**只恢复工作区文件到回合前，不回滚项目 Git 分支已存在的 commit**；`worktree` 任务若已把分支合并进主仓，主仓提交不会被撤回。`.gitignore` 忽略项、`node_modules`、大文件或快照超时未入库的文件不在恢复范围内（Freehand 默认跳过 >10MB 文件）；检查点受 Freehand 30 天 / 100 条保留与 `freehand gc` 限制。
+- **展示与 `auditOnComplete` 边界**：回查/回滚结果以持久自定义消息（`customType: "freehand-review"`，`triggerTurn: false`，不唤醒模型回合）展示，并给一行简短 notify；不支持 `sendMessage` 时回退到短 widget。`auditOnComplete` 目前对 Freehand **仍然跳过**（上面 8 项跳过参数一个没少），快照回查靠人手动跑 `/freehand review` 或 `/freehand diff` 触发，不是 `auditOnComplete` 自动触发。模型想看完整 diff 可读取回查卡给出的 `.patch` 文件路径，想知道是否回过滚可查 `dispatch_list` 里的 `undone`。
+
 **能力边界与收据诚实（Freehand 与 pi 子代理的差异）。**
 
 - **不支持运行中转向**：一次性进程读完 stdin 就关输入流，对它调 `dispatch_steer` 会明确失败（`/steer` 候选列表也不含它）；转向只适用于 pi 目标。
+- **文件回滚走人类 `/freehand undo`**：模型不能调 Undo；但人可以用 `/freehand undo <taskId>` 把 Freehand 快照覆盖范围内的工作区文件回滚到回合前（不回滚 git commit、不改历史判词，详见上一小节）。
 - **不收窄只读**：`strict` 被跳过意味着 Freehand 可以写文件，敏感任务请用 `isolation: "worktree"` 隔离并由父方 review。
 - **不支持自动返工**：父方 verify 验收与 `doneWhen` 收据核对照常跑并写 `acceptance`，但验收失败不自动返工（`maxRounds` 恒为 0）；playbook 默认不注入（显式 `playbook: true` 才注入）。
 - **退出码 0 不等于完成**：Freehand 的 `stopped_max_cost`、`stopped_max_turns`、`stopped_refusal` 进程退出码也是 0；pi-dispatch 以 `result.status` 为准，只有 `done` 才走正常成功路径。

@@ -4139,6 +4139,82 @@
           </li>
         </ul>
       </div>
+
+      <h3>快照回查与 Undo（人类命令层，beta）</h3>
+      <div class="card">
+        <ul>
+          <li>
+            <b>会话目录与快照锚</b>：解析器从 Freehand <code>session</code> 事件读取绝对路径
+            <code>path</code> 存入 <code>externalRef.sessionDir</code>（无该字段的旧样本仍只含
+            <code>externalId</code>）。Freehand 任务终态在 <code>resolve-exit</code> 前调用注入的
+            <code>freehandSnapshotInspector</code>（host 实现，core 不 import
+            host），从保留规则过滤后的 <code>entries</code> 中挑出 <code>end</code> 为合法 40 位 hex
+            且结束时间落在任务时间窗
+            <code>[startedAt/1000-15, finishedAt/1000+15]</code> 内的最后一条，把
+            <code>freehandSnapshot</code
+            >（<code>sessionDir</code>、<code>commit</code>、<code>end</code>、<code>entryCount</code>）经
+            <code>attach-runtime</code> 一并写入记录并随记录原子落盘。inspector
+            抛错视为无锚，不影响任务终态；记录恢复结构闸校验 <code>freehandSnapshot</code> 各字段。
+          </li>
+          <li>
+            <b>三态快照审查模型</b>：core 纯函数 <code>buildFreehandReview</code> 把真实
+            <code>snapshotDiff</code>（固定 <code>commit→end</code>，非当前磁盘对比）映射为
+            <code>changes</code> / <code>no-changes</code> / <code>unavailable</code> 三态卡。
+            仅当 diff 真正成功且文件非空时判 <code>changes</code>，成功且为空才判
+            <code>no-changes</code>；索引缺失/损坏、检查点不完整或无效、
+            <code>left out</code> 解析失败一律判 <code>unavailable</code> 并给出经
+            <code>sanitizeReviewReason</code> 脱敏（去控制/双向符、绝对路径替换为占位符、限长
+            200）的原因。统计值由 <code>files</code> 求和，不信任外部传入合计；卡片不带自述判词。
+          </li>
+          <li>
+            <b>人类命令 /freehand diff 与 review</b>：<code
+              >/freehand diff &lt;taskId&gt; [path]</code
+            >
+            展示指定回合 diff，完整 patch 通过独占创建写入临时私有目录（目录 0700、文件 0600）的
+            <code>.patch</code> 并在文本中附路径；<code>/freehand review [taskId]</code>
+            输出审查文本，无 <code>taskId</code> 时在支持
+            <code>ui.select</code> 的宿主弹选择列表，否则要求显式给 <code>taskId</code>。结果用
+            <code
+              >sendMessage({ customType: "freehand-review", display: true }, { triggerTurn: false
+              })</code
+            >
+            持久展示（不触发模型回合），失败回退短 widget。pi 执行任务、降级 pi
+            的任务和无快照锚的任务均明确拒绝回查。
+          </li>
+          <li>
+            <b>人类命令 /freehand undo 与 undone 回执</b>：<code
+              >/freehand undo &lt;taskId&gt; [confirm]</code
+            >
+            经 <code>executeFreehandUndoCommand</code> 编排：先做资格检查（非 Freehand、降级
+            pi、未终态、已有 <code>undone</code>、无快照锚、同 session/workdir 有在飞 Freehand
+            兄弟一律拒绝）与共享 <code>inFlight</code> 集合互斥，再调 host
+            <code>previewUndo</code> 给文件恢复/移除清单与三条边界提示。带 <code>confirm</code>（或
+            <code>--yes</code>）直接执行；无
+            <code>confirm</code>
+            时交互宿主弹选择框确认，非交互环境只给预览不执行。真正执行后二次核对资格并调 host
+            <code>undo</code>：pre/undo 两侧统一使用保留后的 <code>entries</code> 口径比对
+            <code>expectedCommit/End/EntryCount</code>。 Undo 内核采用保守整文件一致与
+            <code>left out</code> 过滤、<code>inFlight</code>+影子仓锁、临时私有备份、写后 git blob
+            哈希复核与 <code>snapshots.json</code> 原文 CAS，异常时补偿恢复；成功才写
+            <code>TaskRecord.undone</code>（<code>source: "human"</code
+            >，含时间与恢复/移除文件列表，<code>registry</code> 的
+            <code>attach-undone</code> 幂等不覆盖首次时间戳），并在
+            <code>dispatch_list</code> 条件回显。历史 <code>deliverable</code> /
+            <code>acceptance</code>
+            不改写，二次回滚被拒。文件落盘成功但回执写入失败时明确提示落账失败而不谎报全成。
+          </li>
+          <li>
+            <b>Undo 边界与 auditOnComplete 现状</b>：只恢复工作区文件到回合前，不回滚项目 Git
+            分支中已存在的 commit；worktree 已合入主仓的提交不会被撤回；<code>.gitignore</code>
+            忽略项、<code>node_modules</code>、&gt;10MB
+            大文件或快照超时未入库文件不在恢复范围；检查点受 Freehand 30 天 / 100 条保留与
+            <code>freehand gc</code> 约束。<strong
+              ><code>auditOnComplete</code> 在本阶段仍属参数跳过项</strong
+            >，快照回查由人类 <code>/freehand review</code> 或
+            <code>/freehand diff</code> 手动触发，模型无调用 Undo 的工具或参数。
+          </li>
+        </ul>
+      </div>
     </div>
 
     <script>
