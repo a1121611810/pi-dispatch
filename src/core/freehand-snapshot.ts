@@ -401,3 +401,196 @@ export function isUndoDisabledPath(
   if (path.dirname(workdirReal) === workdirReal) return "workdir is the filesystem root";
   return null;
 }
+
+const DEFAULT_TREE_PATCH_MAX_CHARS = 200_000;
+const MAX_LCS_CELLS = 4_000_000;
+
+interface LineOp {
+  tag: "+" | "-" | " ";
+  line: string;
+}
+
+function splitLinesKeepEnd(text: string): string[] {
+  if (text === "") return [];
+  const lines: string[] = [];
+  let start = 0;
+  while (start < text.length) {
+    const nl = text.indexOf("\n", start);
+    if (nl === -1) {
+      lines.push(text.slice(start));
+      break;
+    }
+    lines.push(text.slice(start, nl + 1));
+    start = nl + 1;
+  }
+  return lines;
+}
+
+function computeLineOps(oldLines: string[], newLines: string[]): LineOp[] {
+  const n = oldLines.length;
+  const m = newLines.length;
+  if (n * m > MAX_LCS_CELLS) {
+    return [
+      ...oldLines.map((line) => ({ tag: "-" as const, line })),
+      ...newLines.map((line) => ({ tag: "+" as const, line })),
+    ];
+  }
+  const width = m + 1;
+  const dp = new Uint32Array((n + 1) * width);
+  for (const [rIdx, oldLine] of oldLines.entries()) {
+    for (let c = 1; c <= m; c++) {
+      const here = (rIdx + 1) * width + c;
+      if (oldLine === newLines[c - 1]) {
+        dp[here] = dp[here - width - 1]! + 1;
+      } else {
+        dp[here] = Math.max(dp[here - width]!, dp[here - 1]!);
+      }
+    }
+  }
+  const state = Array.from({ length: n + m }).reduce<{ r: number; c: number; rev: LineOp[] }>(
+    (acc) => {
+      if (acc.r === 0 || acc.c === 0) return acc;
+      const oldLine = oldLines[acc.r - 1]!;
+      const newLine = newLines[acc.c - 1]!;
+      if (oldLine === newLine) {
+        acc.rev.push({ tag: " ", line: oldLine });
+        acc.r -= 1;
+        acc.c -= 1;
+      } else if (dp[(acc.r - 1) * width + acc.c]! > dp[acc.r * width + (acc.c - 1)]!) {
+        acc.rev.push({ tag: "-", line: oldLine });
+        acc.r -= 1;
+      } else {
+        acc.rev.push({ tag: "+", line: newLine });
+        acc.c -= 1;
+      }
+      return acc;
+    },
+    { r: n, c: m, rev: [] },
+  );
+  const tailOld = oldLines.slice(0, state.r).map((line) => ({ tag: "-" as const, line }));
+  const tailNew = newLines.slice(0, state.c).map((line) => ({ tag: "+" as const, line }));
+  return [...tailOld, ...tailNew, ...state.rev.slice().reverse()];
+}
+
+function lineWithPrefix(tag: string, line: string): string {
+  return tag + line + (line.endsWith("\n") ? "" : "\n\\ No newline at end of file\n");
+}
+
+export function buildTreeToDiskDiff(
+  items: ReadonlyArray<{ path: string; before: Buffer | null; after: Buffer | null }>,
+  opts?: { maxPatchChars?: number },
+): {
+  files: DiffFile[];
+  patch: string;
+  cut: boolean;
+  totalFiles: number;
+  totalAdded: number;
+  totalDeleted: number;
+} {
+  const maxChars = opts?.maxPatchChars ?? DEFAULT_TREE_PATCH_MAX_CHARS;
+  const changed = items
+    .slice()
+    .filter((item) => {
+      if (item.before === null && item.after === null) return false;
+      if (item.before !== null && item.after !== null && item.before.equals(item.after))
+        return false;
+      return true;
+    })
+    .sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
+
+  const files: DiffFile[] = [];
+  const segments: string[] = [];
+  for (const item of changed) {
+    const before = item.before;
+    const after = item.after;
+    const status = before === null ? "A" : after === null ? "D" : "M";
+    const binary = (before !== null && before.includes(0)) || (after !== null && after.includes(0));
+    if (binary) {
+      files.push({ path: item.path, status, binary: true, added: 0, deleted: 0 });
+      segments.push("Binary files " + item.path + " differ\n");
+      continue;
+    }
+    const oldLines = before === null ? [] : splitLinesKeepEnd(before.toString("utf8"));
+    const newLines = after === null ? [] : splitLinesKeepEnd(after.toString("utf8"));
+    const ops = computeLineOps(oldLines, newLines);
+    let added = 0;
+    let deleted = 0;
+    for (const op of ops) {
+      if (op.tag === "+") added++;
+      else if (op.tag === "-") deleted++;
+    }
+    files.push({ path: item.path, status, binary: false, added, deleted });
+
+    const headOld = before === null ? "--- /dev/null" : "--- a/" + item.path;
+    const headNew = after === null ? "+++ /dev/null" : "+++ b/" + item.path;
+    type Hunk = {
+      startOld: number;
+      startNew: number;
+      oldCount: number;
+      newCount: number;
+      lines: string[];
+    };
+    const hunks: Hunk[] = [];
+    let current: Hunk | null = null;
+    let oldCursor = 0;
+    let newCursor = 0;
+    for (const op of ops) {
+      if (op.tag === " ") {
+        current = null;
+        oldCursor += 1;
+        newCursor += 1;
+        continue;
+      }
+      if (current === null) {
+        current = { startOld: oldCursor, startNew: newCursor, oldCount: 0, newCount: 0, lines: [] };
+        hunks.push(current);
+      }
+      current.lines.push(lineWithPrefix(op.tag, op.line));
+      if (op.tag === "-") {
+        current.oldCount += 1;
+        oldCursor += 1;
+      } else {
+        current.newCount += 1;
+        newCursor += 1;
+      }
+    }
+    const body = hunks
+      .map((h) => {
+        const hOldStart = h.oldCount === 0 ? h.startOld : h.startOld + 1;
+        const hNewStart = h.newCount === 0 ? h.startNew : h.startNew + 1;
+        return (
+          "@@ -" +
+          hOldStart +
+          "," +
+          h.oldCount +
+          " +" +
+          hNewStart +
+          "," +
+          h.newCount +
+          " @@\n" +
+          h.lines.join("")
+        );
+      })
+      .join("");
+    segments.push(headOld + "\n" + headNew + "\n" + body);
+  }
+
+  const fullPatch = segments.join("");
+  const codePoints = Array.from(fullPatch);
+  const cut = codePoints.length > maxChars;
+  const patch = cut ? codePoints.slice(0, maxChars).join("") : fullPatch;
+  let totalAdded = 0;
+  let totalDeleted = 0;
+  for (const f of files) {
+    totalAdded += f.added;
+    totalDeleted += f.deleted;
+  }
+  return {
+    files,
+    patch,
+    cut,
+    totalFiles: files.length,
+    totalAdded,
+    totalDeleted,
+  };
+}

@@ -930,3 +930,71 @@ test("补充锋利断言：runDiff ok:false 有 reason 用 reason、无 reason �
   });
   assert.equal(r2.card !== undefined && "skippedParams" in r2.card, false);
 });
+test("parseFreehandReviewArgs --now 位置灵活、精确键集合与非法参数拒绝", () => {
+  assert.deepEqual(parseFreehandReviewArgs("diff abcd --now"), {
+    kind: "diff",
+    taskId: "abcd",
+    now: true,
+  });
+  const p1 = parseFreehandReviewArgs("diff abcd path/a.ts --now");
+  const p2 = parseFreehandReviewArgs("diff abcd --now path/a.ts");
+  assert.deepEqual(p1, { kind: "diff", taskId: "abcd", path: "path/a.ts", now: true });
+  assert.deepEqual(p2, p1);
+  const noNow = parseFreehandReviewArgs("diff abcd");
+  assert.deepEqual(noNow, { kind: "diff", taskId: "abcd" });
+  assert.equal("now" in noNow, false);
+  const newUsage = "用法：/freehand diff <taskId> [相对路径] [--now]";
+  for (const raw of [
+    "diff abcd --now --now",
+    "diff abcd --foo",
+    "diff abcd -x",
+    "diff abcd a.ts b.ts",
+    "diff abcd a.ts --now b.ts",
+    "diff abcd --now a b",
+    "diff abcd --now ../escape",
+    "diff abcd -",
+  ]) {
+    assert.deepEqual(parseFreehandReviewArgs(raw), { kind: "error", message: newUsage }, raw);
+  }
+});
+
+test("executeFreehandReviewCommand --now 透传 runDiff now:true 并在文本首行标注实时口径；不带 --now 时不传 now 键", async () => {
+  const runArgs: unknown[] = [];
+  const rec = mkTask("fh-now-task-01", {
+    backend: "freehand",
+    workCwd: "/tmp/now-wd",
+    freehandSnapshot: mkAnchor(),
+  });
+  const { deps } = depsWithSpies({
+    runDiff: (input) => {
+      runArgs.push(input);
+      return Promise.resolve({
+        ok: true as const,
+        files: [{ path: "real.ts", status: "M", added: 1, deleted: 0, binary: false }],
+        cut: false,
+        patch: "--- a/real.ts\n+++ b/real.ts\n",
+      });
+    },
+  });
+  const withNow = await executeFreehandReviewCommand({
+    parsed: { kind: "diff", taskId: rec.id, now: true },
+    records: [rec],
+    nowMs: 1,
+    deps,
+  });
+  assert.equal(runArgs.length, 1);
+  assert.equal((runArgs[0] as Record<string, unknown>).now, true);
+  assert.equal(
+    withNow.text.split("\n")[0],
+    "【实时对比：回合结束快照 end → 当前工作目录（含回合结束后的改动，非回合纯净 diff）】",
+  );
+  assert.ok(withNow.text.includes("【快照审查】任务 fh-now-t"));
+  const withoutNow = await executeFreehandReviewCommand({
+    parsed: { kind: "diff", taskId: rec.id },
+    records: [rec],
+    nowMs: 1,
+    deps,
+  });
+  assert.equal("now" in (runArgs[1] as Record<string, unknown>), false);
+  assert.ok(withoutNow.text.startsWith("【快照审查】任务 fh-now-t"));
+});

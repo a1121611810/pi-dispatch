@@ -24,6 +24,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 
 import {
+  buildTreeToDiskDiff,
   checkUndoPreconditions,
   computeDiffFiles,
   computeUndoOwned,
@@ -328,6 +329,7 @@ export type SnapshotDiffResult =
       ok: true;
       commit: string;
       to: string;
+      now?: boolean;
       files: DiffFile[];
       patch: string;
       cut: boolean;
@@ -345,6 +347,7 @@ export async function snapshotDiff(params: {
   to?: string;
   path?: string;
   maxChars?: number;
+  now?: boolean;
   nowSeconds?: number;
   ignoreCase?: boolean;
   runGit?: ShadowGitRunner;
@@ -386,6 +389,10 @@ export async function snapshotDiff(params: {
     await assertCommitExists(ctx, to);
   } catch {
     return { ok: false, code: "invalid-checkpoint" };
+  }
+
+  if (params.now === true) {
+    return snapshotDiffNow(ctx, params.commit, to, params.path, maxChars);
   }
 
   try {
@@ -737,6 +744,75 @@ export type PreviewUndoResult =
       code: string;
       conflicts?: Array<{ path: string; reason: string }>;
     };
+
+function readDiskRegularFileNoFollow(workdirReal: string, relPath: string): Buffer | null {
+  const abs = path.resolve(workdirReal, relPath);
+  if (abs !== workdirReal && !abs.startsWith(workdirReal + path.sep)) return null;
+  try {
+    const st = lstatSync(abs);
+    if (!st.isFile()) return null;
+    return readFileSync(abs);
+  } catch {
+    return null;
+  }
+}
+
+async function snapshotDiffNow(
+  ctx: GitContext,
+  commit: string,
+  to: string,
+  pathFilter: string | undefined,
+  maxChars: number,
+): Promise<SnapshotDiffResult> {
+  try {
+    const leftLeftOut = await readLeftOut(ctx, to);
+    if (!leftLeftOut.ok) return { ok: false, code: "invalid-left-out" };
+    const leftTree = parseLsTreeZ(
+      (await runShadow(ctx, ["ls-tree", "-r", "-z", to])).toString("utf8"),
+    );
+    const untrackedRaw = (
+      await runShadow(ctx, ["ls-files", "--others", "--exclude-standard", "-z", "--", "."])
+    ).toString("utf8");
+    const candidates = new Set<string>();
+    for (const [p, entry] of leftTree) {
+      if (entry.type !== "blob") continue;
+      if (isLeftOutPath(leftLeftOut.leftOut, p)) continue;
+      candidates.add(p);
+    }
+    for (const p of untrackedRaw.split("\0")) {
+      if (p === "" || !isSafeRelativePath(p)) continue;
+      if (candidates.has(p)) continue;
+      if (isLeftOutPath(leftLeftOut.leftOut, p)) continue;
+      candidates.add(p);
+    }
+    const list = [...candidates].filter((p) =>
+      pathFilter === undefined ? true : p === pathFilter || p.startsWith(pathFilter + "/"),
+    );
+    const items: Array<{ path: string; before: Buffer | null; after: Buffer | null }> = [];
+    for (const p of list) {
+      const entry = leftTree.get(p);
+      const before =
+        entry !== undefined ? await runShadow(ctx, ["cat-file", "blob", entry.oid]) : null;
+      const after = readDiskRegularFileNoFollow(ctx.workdirReal, p);
+      items.push({ path: p, before, after });
+    }
+    const result = buildTreeToDiskDiff(items, { maxPatchChars: maxChars });
+    return {
+      ok: true,
+      commit,
+      to,
+      now: true,
+      files: result.files,
+      patch: result.patch,
+      cut: result.cut,
+      totalFiles: result.totalFiles,
+      totalAdded: result.totalAdded,
+      totalDeleted: result.totalDeleted,
+    };
+  } catch {
+    return { ok: false, code: "diff-failed" };
+  }
+}
 
 export async function previewUndo(params: {
   sessionDir: string;

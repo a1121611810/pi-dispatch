@@ -4170,7 +4170,19 @@
             <b>人类命令 /freehand diff 与 review</b>：<code
               >/freehand diff &lt;taskId&gt; [path]</code
             >
-            展示指定回合 diff，完整 patch 通过独占创建写入临时私有目录（目录 0700、文件 0600）的
+            默认展示 <code>commit→end</code> 回合纯净 diff；加
+            <code>--now</code>（可在路径前/后，重复或未知旗标报用法错）改由
+            <code>buildTreeToDiskDiff</code> 比 <code>end</code> 树与当前工作目录：候选集为
+            <code>end</code> 树 blob ∪ 只读
+            <code>git ls-files --others --exclude-standard</code> 的未跟踪常规文件（排除
+            <code>left_out</code> 与 gitignore 忽略项；<code>path</code> 按精确名或
+            <code>path/</code> 字面前缀过滤），磁盘侧只读 <code>lstat</code> 普通文件（软链/目录按
+            <code>null</code> 处理不跟随越界），LCS 行级 diff 生成 hunk（行数积 &gt;4,000,000
+            退化整文件替换），含 NUL 标 binary，返回带 <code>now: true</code> 与实时口径首行并按
+            <code>maxChars</code> 码点截断；影子 git 只用
+            <code>ls-tree</code>/<code>ls-files</code>/<code>cat-file</code>/<code>show</code>
+            等只读子命令，禁 <code>--no-index</code> 与任何写 index / 写对象命令。完整 patch
+            通过独占创建写入临时私有目录（目录 0700、文件 0600）的
             <code>.patch</code> 并在文本中附路径；<code>/freehand review [taskId]</code>
             输出审查文本，无 <code>taskId</code> 时在支持
             <code>ui.select</code> 的宿主弹选择列表，否则要求显式给 <code>taskId</code>。结果用

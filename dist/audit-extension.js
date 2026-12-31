@@ -5350,6 +5350,193 @@ function computeDiffFiles(nameStatusZ, numstatZ, isOmitted) {
 	}
 	return files;
 }
+function parseLsTreeZ(text) {
+	const map = /* @__PURE__ */ new Map();
+	for (const record of text.split("\0")) record.replace(/^(\S+) (\S+) (\S+)\t([\s\S]+)$/, (_whole, mode, type, oid, filePath) => {
+		map.set(filePath, {
+			mode,
+			type,
+			oid
+		});
+		return "";
+	});
+	return map;
+}
+const DEFAULT_TREE_PATCH_MAX_CHARS = 2e5;
+const MAX_LCS_CELLS = 4e6;
+function splitLinesKeepEnd(text) {
+	if (text === "") return [];
+	const lines = [];
+	let start = 0;
+	while (start < text.length) {
+		const nl = text.indexOf("\n", start);
+		if (nl === -1) {
+			lines.push(text.slice(start));
+			break;
+		}
+		lines.push(text.slice(start, nl + 1));
+		start = nl + 1;
+	}
+	return lines;
+}
+function computeLineOps(oldLines, newLines) {
+	const n = oldLines.length;
+	const m = newLines.length;
+	if (n * m > MAX_LCS_CELLS) return [...oldLines.map((line) => ({
+		tag: "-",
+		line
+	})), ...newLines.map((line) => ({
+		tag: "+",
+		line
+	}))];
+	const width = m + 1;
+	const dp = new Uint32Array((n + 1) * width);
+	for (const [rIdx, oldLine] of oldLines.entries()) for (let c = 1; c <= m; c++) {
+		const here = (rIdx + 1) * width + c;
+		if (oldLine === newLines[c - 1]) dp[here] = dp[here - width - 1] + 1;
+		else dp[here] = Math.max(dp[here - width], dp[here - 1]);
+	}
+	const state = Array.from({ length: n + m }).reduce((acc) => {
+		if (acc.r === 0 || acc.c === 0) return acc;
+		const oldLine = oldLines[acc.r - 1];
+		const newLine = newLines[acc.c - 1];
+		if (oldLine === newLine) {
+			acc.rev.push({
+				tag: " ",
+				line: oldLine
+			});
+			acc.r -= 1;
+			acc.c -= 1;
+		} else if (dp[(acc.r - 1) * width + acc.c] > dp[acc.r * width + (acc.c - 1)]) {
+			acc.rev.push({
+				tag: "-",
+				line: oldLine
+			});
+			acc.r -= 1;
+		} else {
+			acc.rev.push({
+				tag: "+",
+				line: newLine
+			});
+			acc.c -= 1;
+		}
+		return acc;
+	}, {
+		r: n,
+		c: m,
+		rev: []
+	});
+	const tailOld = oldLines.slice(0, state.r).map((line) => ({
+		tag: "-",
+		line
+	}));
+	const tailNew = newLines.slice(0, state.c).map((line) => ({
+		tag: "+",
+		line
+	}));
+	return [
+		...tailOld,
+		...tailNew,
+		...state.rev.slice().reverse()
+	];
+}
+function lineWithPrefix(tag, line) {
+	return tag + line + (line.endsWith("\n") ? "" : "\n\\ No newline at end of file\n");
+}
+function buildTreeToDiskDiff(items, opts) {
+	const maxChars = opts?.maxPatchChars ?? DEFAULT_TREE_PATCH_MAX_CHARS;
+	const changed = items.slice().filter((item) => {
+		if (item.before === null && item.after === null) return false;
+		if (item.before !== null && item.after !== null && item.before.equals(item.after)) return false;
+		return true;
+	}).sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
+	const files = [];
+	const segments = [];
+	for (const item of changed) {
+		const before = item.before;
+		const after = item.after;
+		const status = before === null ? "A" : after === null ? "D" : "M";
+		if (before !== null && before.includes(0) || after !== null && after.includes(0)) {
+			files.push({
+				path: item.path,
+				status,
+				binary: true,
+				added: 0,
+				deleted: 0
+			});
+			segments.push("Binary files " + item.path + " differ\n");
+			continue;
+		}
+		const ops = computeLineOps(before === null ? [] : splitLinesKeepEnd(before.toString("utf8")), after === null ? [] : splitLinesKeepEnd(after.toString("utf8")));
+		let added = 0;
+		let deleted = 0;
+		for (const op of ops) if (op.tag === "+") added++;
+		else if (op.tag === "-") deleted++;
+		files.push({
+			path: item.path,
+			status,
+			binary: false,
+			added,
+			deleted
+		});
+		const headOld = before === null ? "--- /dev/null" : "--- a/" + item.path;
+		const headNew = after === null ? "+++ /dev/null" : "+++ b/" + item.path;
+		const hunks = [];
+		let current = null;
+		let oldCursor = 0;
+		let newCursor = 0;
+		for (const op of ops) {
+			if (op.tag === " ") {
+				current = null;
+				oldCursor += 1;
+				newCursor += 1;
+				continue;
+			}
+			if (current === null) {
+				current = {
+					startOld: oldCursor,
+					startNew: newCursor,
+					oldCount: 0,
+					newCount: 0,
+					lines: []
+				};
+				hunks.push(current);
+			}
+			current.lines.push(lineWithPrefix(op.tag, op.line));
+			if (op.tag === "-") {
+				current.oldCount += 1;
+				oldCursor += 1;
+			} else {
+				current.newCount += 1;
+				newCursor += 1;
+			}
+		}
+		const body = hunks.map((h) => {
+			const hOldStart = h.oldCount === 0 ? h.startOld : h.startOld + 1;
+			const hNewStart = h.newCount === 0 ? h.startNew : h.startNew + 1;
+			return "@@ -" + hOldStart + "," + h.oldCount + " +" + hNewStart + "," + h.newCount + " @@\n" + h.lines.join("");
+		}).join("");
+		segments.push(headOld + "\n" + headNew + "\n" + body);
+	}
+	const fullPatch = segments.join("");
+	const codePoints = Array.from(fullPatch);
+	const cut = codePoints.length > maxChars;
+	const patch = cut ? codePoints.slice(0, maxChars).join("") : fullPatch;
+	let totalAdded = 0;
+	let totalDeleted = 0;
+	for (const f of files) {
+		totalAdded += f.added;
+		totalDeleted += f.deleted;
+	}
+	return {
+		files,
+		patch,
+		cut,
+		totalFiles: files.length,
+		totalAdded,
+		totalDeleted
+	};
+}
 // src/core/freehand-review.ts
 const BASE_REVIEW_NOTE = "基于 Freehand 快照的文件变更对账（快照覆盖范围外的 .gitignore/大文件改动不在内，非模型自述判词）";
 const ABSOLUTE_PATH_RE = /(^|[\s(（:：，,])\/[^\s/，。；:：,;:'"()（）[\]<>]+(?:\/[^\s/，。；:：,;:'"()（）[\]<>]+)*\/?/g;
@@ -5717,6 +5904,7 @@ async function snapshotDiff(params) {
 			code: "invalid-checkpoint"
 		};
 	}
+	if (params.now === true) return snapshotDiffNow(ctx, params.commit, to, params.path, maxChars);
 	try {
 		const beforeLeft = await readLeftOut(ctx, params.commit);
 		const endLeft = await readLeftOut(ctx, to);
@@ -5783,6 +5971,85 @@ async function snapshotDiff(params) {
 			totalFiles: files.length,
 			totalAdded,
 			totalDeleted
+		};
+	} catch {
+		return {
+			ok: false,
+			code: "diff-failed"
+		};
+	}
+}
+function readDiskRegularFileNoFollow(workdirReal, relPath) {
+	const abs = path.resolve(workdirReal, relPath);
+	if (abs !== workdirReal && !abs.startsWith(workdirReal + path.sep)) return null;
+	try {
+		if (!lstatSync(abs).isFile()) return null;
+		return readFileSync(abs);
+	} catch {
+		return null;
+	}
+}
+async function snapshotDiffNow(ctx, commit, to, pathFilter, maxChars) {
+	try {
+		const leftLeftOut = await readLeftOut(ctx, to);
+		if (!leftLeftOut.ok) return {
+			ok: false,
+			code: "invalid-left-out"
+		};
+		const leftTree = parseLsTreeZ((await runShadow(ctx, [
+			"ls-tree",
+			"-r",
+			"-z",
+			to
+		])).toString("utf8"));
+		const untrackedRaw = (await runShadow(ctx, [
+			"ls-files",
+			"--others",
+			"--exclude-standard",
+			"-z",
+			"--",
+			"."
+		])).toString("utf8");
+		const candidates = /* @__PURE__ */ new Set();
+		for (const [p, entry] of leftTree) {
+			if (entry.type !== "blob") continue;
+			if (isLeftOutPath(leftLeftOut.leftOut, p)) continue;
+			candidates.add(p);
+		}
+		for (const p of untrackedRaw.split("\0")) {
+			if (p === "" || !isSafeRelativePath(p)) continue;
+			if (candidates.has(p)) continue;
+			if (isLeftOutPath(leftLeftOut.leftOut, p)) continue;
+			candidates.add(p);
+		}
+		const list = [...candidates].filter((p) => pathFilter === void 0 ? true : p === pathFilter || p.startsWith(pathFilter + "/"));
+		const items = [];
+		for (const p of list) {
+			const entry = leftTree.get(p);
+			const before = entry !== void 0 ? await runShadow(ctx, [
+				"cat-file",
+				"blob",
+				entry.oid
+			]) : null;
+			const after = readDiskRegularFileNoFollow(ctx.workdirReal, p);
+			items.push({
+				path: p,
+				before,
+				after
+			});
+		}
+		const result = buildTreeToDiskDiff(items, { maxPatchChars: maxChars });
+		return {
+			ok: true,
+			commit,
+			to,
+			now: true,
+			files: result.files,
+			patch: result.patch,
+			cut: result.cut,
+			totalFiles: result.totalFiles,
+			totalAdded: result.totalAdded,
+			totalDeleted: result.totalDeleted
 		};
 	} catch {
 		return {

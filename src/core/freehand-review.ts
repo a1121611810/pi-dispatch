@@ -177,11 +177,11 @@ export function formatFreehandReviewText(
 
 export type ParsedFreehandReviewArgs =
   | { kind: "switch" }
-  | { kind: "diff"; taskId: string; path?: string }
+  | { kind: "diff"; taskId: string; path?: string; now?: boolean }
   | { kind: "review"; taskId?: string }
   | { kind: "error"; message: string };
 
-const USAGE_DIFF = "用法：/freehand diff <taskId> [相对路径]";
+const USAGE_DIFF = "用法：/freehand diff <taskId> [相对路径] [--now]";
 const USAGE_REVIEW = "用法：/freehand review [taskId]";
 const SAFE_TASK_ID_RE = /^[A-Za-z0-9_-]{4,}$/;
 
@@ -197,13 +197,26 @@ export function parseFreehandReviewArgs(raw: string): ParsedFreehandReviewArgs {
     if (taskId === undefined || !SAFE_TASK_ID_RE.test(taskId)) {
       return { kind: "error", message: USAGE_DIFF };
     }
-    if (tokens.length > 3) return { kind: "error", message: USAGE_DIFF };
-    const filePath = tokens[2];
-    if (filePath !== undefined) {
-      if (!isSafeRelativePath(filePath)) return { kind: "error", message: USAGE_DIFF };
-      return { kind: "diff", taskId, path: filePath };
+    let filePath: string | undefined;
+    let now = false;
+    for (const token of tokens.slice(2)) {
+      if (token === "--now") {
+        if (now) return { kind: "error", message: USAGE_DIFF };
+        now = true;
+        continue;
+      }
+      if (token.startsWith("-")) return { kind: "error", message: USAGE_DIFF };
+      if (filePath !== undefined || !isSafeRelativePath(token)) {
+        return { kind: "error", message: USAGE_DIFF };
+      }
+      filePath = token;
     }
-    return { kind: "diff", taskId };
+    return {
+      kind: "diff",
+      taskId,
+      ...(filePath !== undefined ? { path: filePath } : {}),
+      ...(now ? { now: true } : {}),
+    };
   }
   if (first === "review") {
     if (tokens.length > 2) return { kind: "error", message: USAGE_REVIEW };
@@ -262,6 +275,7 @@ export interface FreehandReviewRunnerDeps {
     freehandHome?: string;
     path?: string;
     maxChars?: number;
+    now?: boolean;
   }) => Promise<
     | { ok: true; files: DiffFile[]; cut: boolean; patch: string }
     | { ok: false; code: string; reason?: string }
@@ -289,7 +303,9 @@ function finishSortKey(r: TaskRecord): number {
 }
 
 export async function executeFreehandReviewCommand(input: {
-  parsed: { kind: "diff"; taskId: string; path?: string } | { kind: "review"; taskId?: string };
+  parsed:
+    | { kind: "diff"; taskId: string; path?: string; now?: boolean }
+    | { kind: "review"; taskId?: string };
   records: TaskRecord[];
   nowMs: number;
   deps: FreehandReviewRunnerDeps;
@@ -344,6 +360,7 @@ export async function executeFreehandReviewCommand(input: {
 
   const anchor = record.freehandSnapshot;
   const pathFilter = input.parsed.kind === "diff" ? input.parsed.path : undefined;
+  const nowDiff = input.parsed.kind === "diff" && input.parsed.now === true;
   let outcome: ReviewDiffOutcome;
   let patchText = "";
   try {
@@ -354,6 +371,7 @@ export async function executeFreehandReviewCommand(input: {
       to: anchor.end,
       ...(input.freehandHome !== undefined ? { freehandHome: input.freehandHome } : {}),
       ...(pathFilter !== undefined ? { path: pathFilter } : {}),
+      ...(nowDiff ? { now: true } : {}),
     });
     if (raw.ok) {
       outcome = { ok: true, files: raw.files, cut: raw.cut };
@@ -390,8 +408,11 @@ export async function executeFreehandReviewCommand(input: {
     }
   }
 
+  const formatted = formatFreehandReviewText(card, { maxFiles: 20 });
   return {
-    text: formatFreehandReviewText(card, { maxFiles: 20 }),
+    text: nowDiff
+      ? `【实时对比：回合结束快照 end → 当前工作目录（含回合结束后的改动，非回合纯净 diff）】\n${formatted}`
+      : formatted,
     persisted: true,
     card,
   };

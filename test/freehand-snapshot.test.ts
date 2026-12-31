@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { test } from "node:test";
 
 import {
+  buildTreeToDiskDiff,
   checkUndoPreconditions,
   computeDiffFiles,
   computeUndoOwned,
@@ -692,4 +693,409 @@ test("computeDiffFiles 多位数字 numstat 统计与 omitted 回调收到的状
   assert.deepEqual(files, [
     { path: "p.txt", status: "M", binary: false, added: 123, deleted: 456 },
   ]);
+});
+
+test("buildTreeToDiskDiff 新增/删除/修改/相等跳过/双 null 跳过与排序、统一 hunk 与计数", () => {
+  const res = buildTreeToDiskDiff([
+    { path: "z-del.txt", before: Buffer.from("one\ntwo\n"), after: null },
+    { path: "a-new.txt", before: null, after: Buffer.from("n1\nn2\nn3\n") },
+    {
+      path: "m-mod.txt",
+      before: Buffer.from("same\nold\ntail\n"),
+      after: Buffer.from("same\nnew\ntail\n"),
+    },
+    { path: "same.txt", before: Buffer.from("identical\n"), after: Buffer.from("identical\n") },
+    { path: "both-null.txt", before: null, after: null },
+  ]);
+  assert.deepEqual(res.files, [
+    { path: "a-new.txt", status: "A", binary: false, added: 3, deleted: 0 },
+    { path: "m-mod.txt", status: "M", binary: false, added: 1, deleted: 1 },
+    { path: "z-del.txt", status: "D", binary: false, added: 0, deleted: 2 },
+  ]);
+  assert.equal(res.totalFiles, 3);
+  assert.equal(res.totalAdded, 4);
+  assert.equal(res.totalDeleted, 3);
+  assert.equal(res.cut, false);
+  assert.ok(res.patch.includes("--- /dev/null\n+++ b/a-new.txt\n@@ -0,0 +1,3 @@\n+n1\n+n2\n+n3\n"));
+  assert.ok(res.patch.includes("--- a/m-mod.txt\n+++ b/m-mod.txt\n@@ -2,1 +2,1 @@\n-old\n+new\n"));
+  assert.ok(res.patch.includes("--- a/z-del.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n"));
+  assert.ok(!res.patch.includes("same.txt") && !res.patch.includes("both-null.txt"));
+
+  const reversed = buildTreeToDiskDiff([
+    { path: "z-del.txt", before: Buffer.from("one\ntwo\n"), after: null },
+    {
+      path: "m-mod.txt",
+      before: Buffer.from("same\nold\ntail\n"),
+      after: Buffer.from("same\nnew\ntail\n"),
+    },
+    { path: "a-new.txt", before: null, after: Buffer.from("n1\nn2\nn3\n") },
+  ]);
+  assert.deepEqual(reversed, res);
+});
+
+test("buildTreeToDiskDiff 多 hunk 偏移行号精确、无尾换行处理与二进制 NUL 处理", () => {
+  const before = Buffer.from("l1\nl2\nl3\nl4\nl5\nl6\n");
+  const after = Buffer.from("l1\nX2\nl3\nl4\nX5\nl6\n");
+  const multi = buildTreeToDiskDiff([{ path: "multi.txt", before, after }]);
+  assert.equal(multi.files[0]?.added, 2);
+  assert.equal(multi.files[0]?.deleted, 2);
+  assert.ok(multi.patch.includes("@@ -2,1 +2,1 @@\n-l2\n+X2\n"), multi.patch);
+  assert.ok(multi.patch.includes("@@ -5,1 +5,1 @@\n-l5\n+X5\n"), multi.patch);
+
+  const noNl = buildTreeToDiskDiff([
+    { path: "nl.txt", before: Buffer.from("abc"), after: Buffer.from("abd") },
+  ]);
+  assert.equal(noNl.files[0]?.added, 1);
+  assert.equal(noNl.files[0]?.deleted, 1);
+  assert.ok(
+    noNl.patch.includes("-abc\n\\ No newline at end of file\n+abd\n\\ No newline at end of file\n"),
+    JSON.stringify(noNl.patch),
+  );
+
+  const bin1 = buildTreeToDiskDiff([
+    { path: "bin.dat", before: Buffer.from([0, 1, 2]), after: Buffer.from([3, 4]) },
+  ]);
+  assert.deepEqual(bin1.files, [
+    { path: "bin.dat", status: "M", binary: true, added: 0, deleted: 0 },
+  ]);
+  assert.ok(bin1.patch.includes("Binary files bin.dat differ\n"));
+  assert.ok(!bin1.patch.includes("@@"));
+
+  const binNew = buildTreeToDiskDiff([
+    { path: "b2.dat", before: null, after: Buffer.from([65, 0]) },
+  ]);
+  assert.equal(binNew.files[0]?.binary, true);
+  const binDel = buildTreeToDiskDiff([{ path: "b3.dat", before: Buffer.from([0]), after: null }]);
+  assert.equal(binDel.files[0]?.binary, true);
+  assert.equal(binDel.files[0]?.status, "D");
+});
+
+test("buildTreeToDiskDiff 大输入退化整文件替换两侧阈值边界与 maxPatchChars 码点截断", () => {
+  const bigOld = "x\n".repeat(2001);
+  const bigNew = "y\n".repeat(2001);
+  const bigRes = buildTreeToDiskDiff([
+    { path: "big.txt", before: Buffer.from(bigOld), after: Buffer.from(bigNew) },
+  ]);
+  assert.equal(bigRes.files[0]?.added, 2001);
+  assert.equal(bigRes.files[0]?.deleted, 2001);
+  assert.ok(bigRes.patch.includes("@@ -1,2001 +1,2001 @@\n"));
+
+  const smallOld = "x\n".repeat(1999);
+  const smallNew = "y\n".repeat(1999);
+  const smallRes = buildTreeToDiskDiff([
+    { path: "small.txt", before: Buffer.from(smallOld), after: Buffer.from(smallNew) },
+  ]);
+  assert.equal(smallRes.files[0]?.added, 1999);
+  assert.equal(smallRes.files[0]?.deleted, 1999);
+  assert.ok(smallRes.patch.includes("@@ -1,1999 +1,1999 @@\n"));
+
+  const ins = buildTreeToDiskDiff([
+    { path: "ins.txt", before: Buffer.from("a\nb\n"), after: Buffer.from("a\nINS\nb\n") },
+  ]);
+  assert.equal(ins.files[0]?.added, 1);
+  assert.equal(ins.files[0]?.deleted, 0);
+  assert.ok(ins.patch.includes("@@ -1,0 +2,1 @@\n+INS\n"), ins.patch);
+
+  const emojiItem = [{ path: "e.txt", before: null, after: Buffer.from("😀中文\n") }];
+  const fullEmoji = buildTreeToDiskDiff(emojiItem);
+  const totalCp = Array.from(fullEmoji.patch).length;
+  const exact = buildTreeToDiskDiff(emojiItem, { maxPatchChars: totalCp });
+  assert.equal(exact.cut, false);
+  assert.equal(exact.patch, fullEmoji.patch);
+
+  const minusOne = buildTreeToDiskDiff(emojiItem, { maxPatchChars: totalCp - 1 });
+  assert.equal(minusOne.cut, true);
+  assert.equal(Array.from(minusOne.patch).length, totalCp - 1);
+  assert.equal(Buffer.from(minusOne.patch, "utf8").toString("utf8"), minusOne.patch);
+  assert.ok(!minusOne.patch.includes("\uFFFD"));
+
+  const largeText = buildTreeToDiskDiff([
+    { path: "big-default.txt", before: null, after: Buffer.from("l\n".repeat(40000)) },
+  ]);
+  assert.equal(largeText.cut, false);
+});
+
+test("buildTreeToDiskDiff LCS 单元阈值恰等 4M 走 DP 而乘积超阈值退化为整文件替换", () => {
+  const exactRes = buildTreeToDiskDiff([
+    {
+      path: "eq.txt",
+      before: Buffer.from("x\n".repeat(2000)),
+      after: Buffer.from("y\n" + "x\n".repeat(1999)),
+    },
+  ]);
+  assert.deepEqual(exactRes, {
+    files: [{ path: "eq.txt", status: "M", binary: false, added: 1, deleted: 1 }],
+    patch: "--- a/eq.txt\n+++ b/eq.txt\n@@ -1,1 +1,1 @@\n-x\n+y\n",
+    cut: false,
+    totalFiles: 1,
+    totalAdded: 1,
+    totalDeleted: 1,
+  });
+
+  const overRes = buildTreeToDiskDiff([
+    {
+      path: "deg.txt",
+      before: Buffer.from("x\n".repeat(2000)),
+      after: Buffer.from("y\n" + "x\n".repeat(2000)),
+    },
+  ]);
+  assert.deepEqual(overRes, {
+    files: [{ path: "deg.txt", status: "M", binary: false, added: 2001, deleted: 2000 }],
+    patch:
+      "--- a/deg.txt\n+++ b/deg.txt\n@@ -1,2000 +1,2001 @@\n" +
+      "-x\n".repeat(2000) +
+      "+y\n" +
+      "+x\n".repeat(2000),
+    cut: false,
+    totalFiles: 1,
+    totalAdded: 2001,
+    totalDeleted: 2000,
+  });
+});
+
+test("buildTreeToDiskDiff 非对称交错序列与 DP 平局回溯的完整 patch 精确", () => {
+  const asym1 = buildTreeToDiskDiff([
+    {
+      path: "asym1.txt",
+      before: Buffer.from("a\nb\nc\nd\n"),
+      after: Buffer.from("x\nb\nc\ny\nd\n"),
+    },
+  ]);
+  assert.deepEqual(asym1, {
+    files: [{ path: "asym1.txt", status: "M", binary: false, added: 2, deleted: 1 }],
+    patch: "--- a/asym1.txt\n+++ b/asym1.txt\n@@ -1,1 +1,1 @@\n-a\n+x\n@@ -3,0 +4,1 @@\n+y\n",
+    cut: false,
+    totalFiles: 1,
+    totalAdded: 2,
+    totalDeleted: 1,
+  });
+
+  const asym2 = buildTreeToDiskDiff([
+    {
+      path: "asym2.txt",
+      before: Buffer.from("x\nb\nc\ny\nd\n"),
+      after: Buffer.from("a\nb\nc\nd\n"),
+    },
+  ]);
+  assert.deepEqual(asym2, {
+    files: [{ path: "asym2.txt", status: "M", binary: false, added: 1, deleted: 2 }],
+    patch: "--- a/asym2.txt\n+++ b/asym2.txt\n@@ -1,1 +1,1 @@\n-x\n+a\n@@ -4,1 +3,0 @@\n-y\n",
+    cut: false,
+    totalFiles: 1,
+    totalAdded: 1,
+    totalDeleted: 2,
+  });
+
+  const tie4 = buildTreeToDiskDiff([
+    { path: "tie.txt", before: Buffer.from("a\nb\nc\nd\n"), after: Buffer.from("b\na\nd\nc\n") },
+  ]);
+  assert.deepEqual(tie4, {
+    files: [{ path: "tie.txt", status: "M", binary: false, added: 2, deleted: 2 }],
+    patch:
+      "--- a/tie.txt\n+++ b/tie.txt\n" +
+      "@@ -1,1 +0,0 @@\n-a\n" +
+      "@@ -3,1 +2,1 @@\n-c\n+a\n" +
+      "@@ -4,0 +4,1 @@\n+c\n",
+    cut: false,
+    totalFiles: 1,
+    totalAdded: 2,
+    totalDeleted: 2,
+  });
+
+  const tie2 = buildTreeToDiskDiff([
+    { path: "ab.txt", before: Buffer.from("a\nb\n"), after: Buffer.from("b\na\n") },
+  ]);
+  assert.deepEqual(tie2, {
+    files: [{ path: "ab.txt", status: "M", binary: false, added: 1, deleted: 1 }],
+    patch: "--- a/ab.txt\n+++ b/ab.txt\n@@ -1,1 +0,0 @@\n-a\n@@ -2,0 +2,1 @@\n+a\n",
+    cut: false,
+    totalFiles: 1,
+    totalAdded: 1,
+    totalDeleted: 1,
+  });
+});
+
+test("buildTreeToDiskDiff 回溯尾段纯删除剩余行全部按序进入 patch 与计数", () => {
+  const res = buildTreeToDiskDiff([
+    {
+      path: "taildel.txt",
+      before: Buffer.from("a\nb\nt1\nt2\nt3\n"),
+      after: Buffer.from("a\nb\n"),
+    },
+  ]);
+  assert.deepEqual(res, {
+    files: [{ path: "taildel.txt", status: "M", binary: false, added: 0, deleted: 3 }],
+    patch: "--- a/taildel.txt\n+++ b/taildel.txt\n@@ -3,3 +2,0 @@\n-t1\n-t2\n-t3\n",
+    cut: false,
+    totalFiles: 1,
+    totalAdded: 0,
+    totalDeleted: 3,
+  });
+});
+
+test("buildTreeToDiskDiff 相等行后多段 hunk 起点与纯新增纯删除块头精确", () => {
+  const multi = buildTreeToDiskDiff([
+    {
+      path: "hunk.txt",
+      before: Buffer.from("c1\nc2\nc3\nold1\nm1\nm2\nold2\nc4\n"),
+      after: Buffer.from("c1\nc2\nc3\nnew1\nm1\nm2\nc4\n"),
+    },
+  ]);
+  assert.deepEqual(multi, {
+    files: [{ path: "hunk.txt", status: "M", binary: false, added: 1, deleted: 2 }],
+    patch:
+      "--- a/hunk.txt\n+++ b/hunk.txt\n" +
+      "@@ -4,1 +4,1 @@\n-old1\n+new1\n" +
+      "@@ -7,1 +6,0 @@\n-old2\n",
+    cut: false,
+    totalFiles: 1,
+    totalAdded: 1,
+    totalDeleted: 2,
+  });
+
+  const pureIns = buildTreeToDiskDiff([
+    {
+      path: "ins.txt",
+      before: Buffer.from("k1\nk2\nk3\nk4\n"),
+      after: Buffer.from("k1\nk2\nINS\nk3\nk4\n"),
+    },
+  ]);
+  assert.deepEqual(pureIns, {
+    files: [{ path: "ins.txt", status: "M", binary: false, added: 1, deleted: 0 }],
+    patch: "--- a/ins.txt\n+++ b/ins.txt\n@@ -2,0 +3,1 @@\n+INS\n",
+    cut: false,
+    totalFiles: 1,
+    totalAdded: 1,
+    totalDeleted: 0,
+  });
+});
+
+test("buildTreeToDiskDiff maxPatchChars 为 0 时非空变更 cut 且 patch 为空而空变更不 cut", () => {
+  const cutRes = buildTreeToDiskDiff(
+    [{ path: "z.txt", before: Buffer.from("a\n"), after: Buffer.from("b\n") }],
+    { maxPatchChars: 0 },
+  );
+  assert.deepEqual(cutRes, {
+    files: [{ path: "z.txt", status: "M", binary: false, added: 1, deleted: 1 }],
+    patch: "",
+    cut: true,
+    totalFiles: 1,
+    totalAdded: 1,
+    totalDeleted: 1,
+  });
+
+  const emptyRes = buildTreeToDiskDiff([], { maxPatchChars: 0 });
+  assert.deepEqual(emptyRes, {
+    files: [],
+    patch: "",
+    cut: false,
+    totalFiles: 0,
+    totalAdded: 0,
+    totalDeleted: 0,
+  });
+});
+
+function replayTreePatchForTest(oldSeq: readonly string[], patch: string): string {
+  if (patch === "") return oldSeq.join("");
+  const out: string[] = [];
+  let oi = 0;
+  const parts = patch
+    .split("\n")
+    .filter((l) => l !== "" && !l.startsWith("---") && !l.startsWith("+++"));
+  for (const part of parts) {
+    if (part.startsWith("@@")) {
+      const m = /^@@ -(\d+),(\d+) \+\d+,\d+ @@$/.exec(part);
+      if (!m) return "<bad-hunk-header>";
+      const target = Number(m[2]) === 0 ? Number(m[1]) : Number(m[1]) - 1;
+      while (oi < target && oi < oldSeq.length) {
+        out.push(oldSeq[oi]!);
+        oi += 1;
+      }
+      continue;
+    }
+    if (part.startsWith("-")) {
+      oi += 1;
+    } else if (part.startsWith("+")) {
+      out.push(`${part.slice(1)}\n`);
+    } else {
+      out.push(oldSeq[oi] ?? "<oob>");
+      oi += 1;
+    }
+  }
+  while (oi < oldSeq.length) {
+    out.push(oldSeq[oi]!);
+    oi += 1;
+  }
+  return out.join("");
+}
+
+test("buildTreeToDiskDiff 全枚举小序列 LCS 长度与补丁回放真值核对", () => {
+  const seqs: string[][] = [[]];
+  let layer: string[][] = [[]];
+  for (let len = 1; len <= 5; len++) {
+    const next: string[][] = [];
+    for (const s of layer) {
+      for (const tok of ["a\n", "b\n"]) next.push([...s, tok]);
+    }
+    seqs.push(...next);
+    layer = next;
+  }
+  assert.equal(seqs.length, 63);
+
+  const lcsLength = (a: readonly string[], b: readonly string[]): number => {
+    const table: number[][] = Array.from({ length: a.length + 1 }, () =>
+      Array.from({ length: b.length + 1 }, () => 0),
+    );
+    for (let i = 1; i <= a.length; i++) {
+      for (let j = 1; j <= b.length; j++) {
+        table[i]![j] =
+          a[i - 1] === b[j - 1]
+            ? table[i - 1]![j - 1]! + 1
+            : Math.max(table[i - 1]![j]!, table[i]![j - 1]!);
+      }
+    }
+    return table[a.length]![b.length]!;
+  };
+
+  let checked = 0;
+  for (const a of seqs) {
+    for (const b of seqs) {
+      const r = buildTreeToDiskDiff([
+        { path: "e.txt", before: Buffer.from(a.join("")), after: Buffer.from(b.join("")) },
+      ]);
+      const common = lcsLength(a, b);
+      const expectedDeleted = a.length - common;
+      const expectedAdded = b.length - common;
+      assert.equal(
+        r.totalDeleted,
+        expectedDeleted,
+        `deleted mismatch a=${a.join("")} b=${b.join("")}`,
+      );
+      assert.equal(r.totalAdded, expectedAdded, `added mismatch a=${a.join("")} b=${b.join("")}`);
+      assert.equal(replayTreePatchForTest(a, r.patch), b.join(""), `patch replay mismatch`);
+      if (expectedDeleted === 0 && expectedAdded === 0) {
+        assert.equal(r.files.length, 0);
+      } else {
+        assert.equal(r.files.length, 1);
+        assert.equal(r.files[0]!.added, expectedAdded);
+        assert.equal(r.files[0]!.deleted, expectedDeleted);
+      }
+      checked += 1;
+    }
+  }
+  assert.equal(checked, 3969);
+});
+
+test("buildTreeToDiskDiff 非平局 LCS 对齐固定先删后加的精确 hunk", () => {
+  const r = buildTreeToDiskDiff([
+    { path: "pin.txt", before: Buffer.from("a\nb\n"), after: Buffer.from("a\na\n") },
+  ]);
+  assert.deepEqual(r, {
+    files: [{ path: "pin.txt", status: "M", binary: false, added: 1, deleted: 1 }],
+    patch: "--- a/pin.txt\n+++ b/pin.txt\n@@ -2,1 +2,1 @@\n-b\n+a\n",
+    cut: false,
+    totalFiles: 1,
+    totalAdded: 1,
+    totalDeleted: 1,
+  });
 });

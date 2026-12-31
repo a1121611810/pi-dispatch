@@ -29,6 +29,7 @@ import {
 } from "../src/host/freehand-protocol.ts";
 import {
   inspectFreehandSnapshot,
+  snapshotDiff,
   writeFreehandReviewPatch,
 } from "../src/host/freehand-snapshot-store.ts";
 import { buildPiArgv, createStreamParser } from "../src/host/pi-protocol.ts";
@@ -642,4 +643,96 @@ test("真实命令控制器 /freehand diff 与 review 发持久卡、写 patch�
 test("writeFreehandReviewPatch 文件名超长失败返回 ok:false 且不泄露异常", async () => {
   const r = await writeFreehandReviewPatch({ taskId: "a".repeat(300), patch: "x" });
   assert.deepEqual(r, { ok: false });
+});
+test("真实命令控制器 /freehand diff --now 比回合结束快照与当前目录而非回合纯净 diff", async () => {
+  const f = setupGitSnapshotFixture("fh-now-cmd-");
+  try {
+    const t0 = makeTree(f.storeDir, { "base.txt": "base0\n", "turnOnly.txt": "stay-same\n" });
+    const c0 = makeCommit(f.storeDir, t0, "before\n");
+    const tEnd = makeTree(f.storeDir, {
+      "base.txt": "base0\n",
+      "turnOnly.txt": "stay-same\n",
+      "in-turn.txt": "in-turn-v2\n",
+    });
+    const cEnd = makeCommit(f.storeDir, tEnd, "turn end\n", c0);
+    writeFileSync(
+      path.join(f.sessionDir, "snapshots.json"),
+      JSON.stringify([
+        {
+          commit: c0,
+          end: cEnd,
+          time: Math.floor(Date.now() / 1000) - 30,
+          end_time: Math.floor(Date.now() / 1000) - 10,
+        },
+      ]),
+    );
+    writeFileSync(path.join(f.workdir, "base.txt"), "base0\n");
+    writeFileSync(path.join(f.workdir, "turnOnly.txt"), "stay-same\n");
+    writeFileSync(path.join(f.workdir, "in-turn.txt"), "in-turn-v2\n");
+    writeFileSync(path.join(f.workdir, "post-turn-only.txt"), "ONLY_AFTER_TURN_CONTENT\n");
+    const rec = {
+      id: "task-now-integ-01",
+      status: "succeeded",
+      task: "t",
+      backend: "freehand",
+      workCwd: f.workdir,
+      freehandSnapshot: { sessionDir: f.sessionDir, commit: c0, end: cEnd, entryCount: 1 },
+    } as const;
+    const { executeFreehandReviewCommand } = await import("../src/core/freehand-review.ts");
+    const execDeps = {
+      runDiff: async (input: {
+        sessionDir: string;
+        workdir: string;
+        commit: string;
+        to: string;
+        now?: boolean;
+      }) => {
+        const d = await snapshotDiff({
+          sessionDir: input.sessionDir,
+          workdir: input.workdir,
+          freehandHome: f.freehandHome,
+          commit: input.commit,
+          to: input.to,
+          ...(input.now === true ? { now: true } : {}),
+        });
+        if (!d.ok) return { ok: false as const, code: d.code };
+        return { ok: true as const, files: d.files, cut: d.cut, patch: d.patch };
+      },
+      writePatch: (p: { taskId: string; patch: string }) => writeFreehandReviewPatch(p),
+    };
+    const outLive = await executeFreehandReviewCommand({
+      parsed: { kind: "diff", taskId: rec.id, now: true },
+      records: [rec],
+      nowMs: 1,
+      deps: execDeps,
+    });
+    assert.equal(outLive.persisted, true);
+    assert.ok(outLive.text.startsWith("【实时对比：回合结束快照 end → 当前工作目录"));
+    assert.ok(outLive.text.includes("post-turn-only.txt"));
+    assert.ok(
+      outLive.text.includes("in-turn.txt") === false,
+      "in-turn.txt 回合后未变，不在 end→now 列表",
+    );
+    const outPure = await executeFreehandReviewCommand({
+      parsed: { kind: "diff", taskId: rec.id },
+      records: [rec],
+      nowMs: 1,
+      deps: execDeps,
+    });
+    assert.equal(outPure.persisted, true);
+    assert.ok(!outPure.text.startsWith("【实时对比"));
+    assert.ok(
+      outPure.text.includes("in-turn.txt"),
+      "不带 --now 显示回合纯净 diff 里的 in-turn.txt",
+    );
+    assert.ok(!outPure.text.includes("post-turn-only.txt"));
+    for (const patchPath of [outLive.card?.patchPath, outPure.card?.patchPath]) {
+      if (patchPath && existsSync(patchPath)) {
+        assert.ok(readFileSync(patchPath, "utf8").length > 0);
+        rmSync(path.dirname(patchPath), { recursive: true, force: true });
+      }
+    }
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
 });

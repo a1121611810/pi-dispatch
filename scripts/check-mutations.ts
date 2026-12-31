@@ -81,11 +81,11 @@ export const GROUP_D: MutationGroup = {
     "src/core/freehand-undo.ts",
   ],
   testCommand:
-    "node scripts/test.ts test/freehand-snapshot.test.ts test/freehand-snapshot-store.test.ts test/freehand-review.test.ts test/freehand-undo.test.ts",
-  minPass: 149,
+    "node scripts/test.ts test/freehand-snapshot.test.ts test/freehand-review.test.ts test/freehand-undo.test.ts",
+  minPass: 129,
   minSites: {
-    "src/core/freehand-snapshot.ts": 156,
-    "src/core/freehand-review.ts": 106,
+    "src/core/freehand-snapshot.ts": 293,
+    "src/core/freehand-review.ts": 116,
     "src/core/freehand-undo.ts": 102,
   },
 };

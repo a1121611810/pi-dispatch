@@ -838,6 +838,7 @@ export function startSession(
               commit: input.commit,
               to: input.to,
               ...(input.path !== undefined ? { path: input.path } : {}),
+              ...(input.now === true ? { now: true } : {}),
             });
             if (!diff.ok) return { ok: false, code: diff.code };
             return { ok: true, files: diff.files, cut: diff.cut, patch: diff.patch };

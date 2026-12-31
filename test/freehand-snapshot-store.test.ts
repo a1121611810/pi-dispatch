@@ -1344,7 +1344,7 @@ test("git argv 安全契约：固定前缀、白名单只读子命令、无外�
       "rm",
       "mv",
     ]);
-    const allowed = new Set(["diff", "ls-tree", "cat-file", "show"]);
+    const allowed = new Set(["diff", "ls-tree", "cat-file", "show", "ls-files"]);
 
     const d = await snapshotDiff({
       ...f.lastParams,
@@ -1385,6 +1385,26 @@ test("git argv 安全契约：固定前缀、白名单只读子命令、无外�
     assert.ok(diffPatchCall);
     const dd = diffPatchCall.indexOf("--");
     assert.ok(dd !== -1 && diffPatchCall.slice(dd + 1).every((p) => p.startsWith(":(literal)")));
+
+    const beforeNowCount = recorded.length;
+    const nowRes = await snapshotDiff({
+      ...f.lastParams,
+      commit: f.c1,
+      to: f.c2,
+      now: true,
+      runGit: recorder,
+    });
+    assert.equal(nowRes.ok, true, JSON.stringify(nowRes));
+    if (nowRes.ok) assert.equal(nowRes.now, true);
+    const newCalls = recorded.slice(beforeNowCount);
+    assert.ok(newCalls.length >= 3);
+    for (const argv of newCalls) {
+      assert.ok(argv.includes(`--git-dir=${f.storeDir}`));
+      assert.ok(argv.includes(`--work-tree=${f.workdirReal}`));
+      assert.ok(!argv.includes("--no-index"));
+      const sub = argv.find((a) => allowed.has(a) || forbidden.has(a));
+      assert.ok(sub !== undefined && allowed.has(sub) && !forbidden.has(sub), argv.join(" "));
+    }
   });
 });
 
@@ -1560,5 +1580,186 @@ test("readSnapshotIndex 默认 nowSeconds 使用当前时间且非过期索引�
     const idx = readSnapshotIndex({ sessionDir: f.sessionDir });
     assert.equal(idx.status, "ok");
     if (idx.status === "ok") assert.equal(idx.entries.length, 1);
+  });
+});
+test("snapshotDiff now:true 对比 end→当前工作目录（新增/修改/删除、gitignore 与 left_out 排除、path 过滤与截断）", async () => {
+  await withBaseFixture(async (f) => {
+    const tBefore = writeTree(f.storeDir, { "base.txt": "b0\n", "turnOnly.txt": "t0\n" });
+    const c0 = writeCommit(f.storeDir, tBefore, "before\n");
+    const tEnd = writeTree(f.storeDir, {
+      "base.txt": "b0\n",
+      "turnOnly.txt": "turn-added-unchanged-on-disk\n",
+      "mod.txt": "m1\nm2\n",
+      "gone.txt": "will-be-deleted\n",
+    });
+    const cEnd = writeCommit(f.storeDir, tEnd, 'end\nleft out: ["ignored-left/"]\n', c0);
+    const nowSec = f.nowSeconds;
+    writeFileSync(
+      path.join(f.sessionDir, "snapshots.json"),
+      JSON.stringify([{ commit: c0, end: cEnd, time: nowSec - 60, end_time: nowSec - 10 }]),
+    );
+    writeWorkFiles(f.workdir, {
+      "base.txt": "b0\n",
+      "turnOnly.txt": "turn-added-unchanged-on-disk\n",
+      "mod.txt": "m1\nMOD-USER\nm2\n",
+      "userNew.txt": "u1\nu2\n",
+      "a.txt": "x\n",
+      "a.txt.bak": "should-not-match-a-txt\n",
+      "ignored-left/secret.txt": "LEFT_OUT_SECRET\n",
+      "normal-ignore.log": "IGNORED_LOG\n",
+    });
+    writeFileSync(path.join(f.workdir, ".gitignore"), "*.log\nignored-left/\n");
+    const r = await snapshotDiff({
+      sessionDir: f.sessionDir,
+      workdir: f.workdir,
+      freehandHome: f.freehandHome,
+      commit: c0,
+      now: true,
+    });
+    assert.equal(r.ok, true);
+    if (!r.ok) return;
+    assert.equal(r.now, true);
+    assert.equal(r.commit, c0);
+    assert.equal(r.to, cEnd);
+    assert.equal(r.cut, false);
+    const byPath = new Map(r.files.map((file) => [file.path, file]));
+    assert.equal(byPath.has("turnOnly.txt"), false);
+    assert.deepEqual(byPath.get("mod.txt"), {
+      path: "mod.txt",
+      status: "M",
+      binary: false,
+      added: 1,
+      deleted: 0,
+    });
+    assert.deepEqual(byPath.get("gone.txt"), {
+      path: "gone.txt",
+      status: "D",
+      binary: false,
+      added: 0,
+      deleted: 1,
+    });
+    assert.deepEqual(byPath.get("userNew.txt"), {
+      path: "userNew.txt",
+      status: "A",
+      binary: false,
+      added: 2,
+      deleted: 0,
+    });
+    assert.equal(byPath.has("normal-ignore.log"), false);
+    assert.equal(byPath.has("ignored-left/secret.txt"), false);
+    assert.ok(r.patch.includes("MOD-USER"));
+    assert.ok(!r.patch.includes("IGNORED_LOG") && !r.patch.includes("LEFT_OUT_SECRET"));
+    const filtered = await snapshotDiff({
+      sessionDir: f.sessionDir,
+      workdir: f.workdir,
+      freehandHome: f.freehandHome,
+      commit: c0,
+      now: true,
+      path: "a.txt",
+    });
+    assert.equal(filtered.ok, true);
+    if (filtered.ok)
+      assert.deepEqual(
+        filtered.files.map((x) => x.path),
+        ["a.txt"],
+      );
+    mkdirSync(path.join(f.workdir, "src"), { recursive: true });
+    writeFileSync(path.join(f.workdir, "src", "child.txt"), "child\n");
+    const dirPrefix = await snapshotDiff({
+      sessionDir: f.sessionDir,
+      workdir: f.workdir,
+      freehandHome: f.freehandHome,
+      commit: c0,
+      now: true,
+      path: "src",
+    });
+    assert.equal(dirPrefix.ok, true);
+    if (dirPrefix.ok)
+      assert.deepEqual(
+        dirPrefix.files.map((x) => x.path),
+        ["src/child.txt"],
+      );
+    const cutRes = await snapshotDiff({
+      sessionDir: f.sessionDir,
+      workdir: f.workdir,
+      freehandHome: f.freehandHome,
+      commit: c0,
+      now: true,
+      maxChars: 10,
+    });
+    assert.equal(cutRes.ok, true);
+    if (cutRes.ok) {
+      assert.equal(cutRes.cut, true);
+      assert.equal(Array.from(cutRes.patch).length, 10);
+    }
+    const normal = await snapshotDiff({
+      sessionDir: f.sessionDir,
+      workdir: f.workdir,
+      freehandHome: f.freehandHome,
+      commit: c0,
+    });
+    assert.equal(normal.ok, true);
+    if (normal.ok) assert.equal("now" in normal, false);
+    assert.equal(existsSync(path.join(f.storeDir, "index")), false);
+  });
+});
+
+test("snapshotDiff now:true 安全边界：磁盘符号链接/目录不当普通文件跟随读取且不泄露外部文件内容", async () => {
+  await withBaseFixture(async (fx) => {
+    const externalSecret = path.join(fx.root, "outside-secret.txt");
+    const externalToken = "EXTERNAL_SYMLINK_TARGET_SECRET_987654";
+    writeFileSync(externalSecret, externalToken, "utf8");
+    const tEnd = writeTree(fx.storeDir, {
+      "linkme.txt": "original-link-target\n",
+      "dir-as-file.txt": "orig-dir\n",
+    });
+    const cEnd = writeCommit(fx.storeDir, tEnd, "end\n");
+    writeFileSync(
+      path.join(fx.sessionDir, "snapshots.json"),
+      JSON.stringify([
+        { commit: cEnd, end: cEnd, time: fx.nowSeconds - 10, end_time: fx.nowSeconds - 2 },
+      ]),
+    );
+    symlinkSync(externalSecret, path.join(fx.workdir, "linkme.txt"));
+    mkdirSync(path.join(fx.workdir, "dir-as-file.txt"), { recursive: true });
+    writeFileSync(
+      path.join(fx.workdir, "dir-as-file.txt", "inside.txt"),
+      "INSIDE_DIR_CONTENT",
+      "utf8",
+    );
+    const r = await snapshotDiff({
+      sessionDir: fx.sessionDir,
+      workdir: fx.workdir,
+      freehandHome: fx.freehandHome,
+      commit: cEnd,
+      now: true,
+      to: cEnd,
+    });
+    assert.equal(r.ok, true);
+    if (!r.ok) return;
+    assert.ok(!r.patch.includes(externalToken));
+    assert.ok(!r.files.some((item) => item.path === "dir-as-file.txt" && item.status === "A"));
+    assert.deepEqual(
+      r.files.find((item) => item.path === "dir-as-file.txt"),
+      {
+        path: "dir-as-file.txt",
+        status: "D",
+        binary: false,
+        added: 0,
+        deleted: 1,
+      },
+    );
+    assert.deepEqual(
+      r.files.find((item) => item.path === "linkme.txt"),
+      {
+        path: "linkme.txt",
+        status: "D",
+        binary: false,
+        added: 0,
+        deleted: 1,
+      },
+    );
+    assert.equal(readFileSync(externalSecret, "utf8"), externalToken);
+    assert.equal(existsSync(path.join(fx.storeDir, "index")), false);
   });
 });
