@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// 预设配置与扫描工具库：日常变异统一走 scripts/mutate-scoped.ts 与共享核心 evaluateMutationCore。
 // 入口层与 init 的变异测试对账门禁（四道反假绿闸）：
 //   闸 1 测试文件存在 + 基线测试退 0 且 TAP pass 数 ≥ MIN_PASS（防删用例假绿）；
 //   闸 2 mutator --scan --no-coverage 每个目标文件位点数 > 0 且 ≥ MIN_SITES（堵 nothing to run 退 0）；
@@ -22,6 +23,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildWrapperTestCommand } from "./mutation-audit.ts";
+import { EQUIVALENT_MUTANTS } from "./mutation-exemptions.ts";
 import { auditWrapperLog } from "./test-wrapper.ts";
 import { isDirectInvocation, passedCount } from "./test.ts";
 
@@ -48,14 +50,13 @@ export const GROUP_A: MutationGroup = {
 
 export const GROUP_B: MutationGroup = {
   id: "b",
-  files: ["src/bin/init.ts", "src/bin/mcp.ts", "scripts/check-mutations.ts"],
+  files: ["src/bin/init.ts", "src/bin/mcp.ts"],
   testCommand:
     "node scripts/test.ts test/init-cli.test.ts test/mcp-server.test.ts test/check-mutations.test.ts",
   minPass: 30,
   minSites: {
     "src/bin/init.ts": 185,
     "src/bin/mcp.ts": 3,
-    "scripts/check-mutations.ts": 100,
   },
 };
 
@@ -101,10 +102,7 @@ export const GROUP_D: MutationGroup = {
 
 export const MUTATION_GROUPS: readonly MutationGroup[] = [GROUP_A, GROUP_B, GROUP_C, GROUP_D];
 
-/** 真等价幸存白名单：match 用稳定的 old -> new 片段（不含行号），证明文字写在 docs/audit-mutation.md 同编号下。 */
-export const EQUIVALENT_MUTANTS: Array<{ id: string; file: string; match: string }> = [
-  { id: "M-ENTRY-1", file: "src/bin/discover-session.ts", match: "?? -> ||" },
-];
+export { EQUIVALENT_MUTANTS };
 
 export interface MutantSurvivor {
   file: string;

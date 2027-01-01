@@ -14,6 +14,7 @@ import {
   parseFunctionScan,
   parseLcovForFile,
   parseT0RunOutput,
+  verifyByteProofShape,
   runByteExactEquivalenceProofs,
   runT0MutationGate,
   resolveAnchorLine,
@@ -599,4 +600,39 @@ test("去行号锚点边界矩阵：resolveAnchorLine 首字符/非行首/行号
   });
   assert.equal(noFromOnly.ok, false, "仅 needle 不含 from 必须单独判错（卡 || vs &&）");
   assert.ok(noFromOnly.problems.some((p) => p.includes("等价 needle")));
+});
+
+test("统一等价主表：33 条唯一数据源无 line、带 proof 且字节逆还原自检全过，删等价登记立即判未登记幸存", async () => {
+  const ex = await import("../scripts/mutation-exemptions.ts");
+  assert.equal(ex.ALL_EQUIVALENT_SITES.length, 33);
+  assert.equal(ex.EQUIVALENT_MUTANTS.length, 1);
+  assert.deepEqual(ex.EQUIVALENT_MUTANTS[0], {
+    id: "M-ENTRY-1",
+    file: "src/bin/discover-session.ts",
+    match: "?? -> ||",
+  });
+  for (const eq of ex.ALL_EQUIVALENT_SITES) {
+    assert.equal("line" in eq, false);
+    assert.equal(eq.proof?.kind, "byte-exact");
+    const text = readFileSync(eq.file, "utf8");
+    const ln = resolveAnchorLine(text, eq.anchor);
+    assert.notEqual(ln, undefined, "锚点须唯一解析: " + eq.file + " " + eq.mutation);
+    const srcLine = text.split("\n")[ln! - 1]!;
+    assert.equal(verifyByteProofShape(srcLine, eq.mutation, eq.needle), undefined);
+  }
+
+  const dropped = evaluateT0MutationRun(validInput({ equivalent: [] }));
+  assert.equal(dropped.ok, false);
+  assert.equal(dropped.unregistered.length, 1);
+  assert.ok(dropped.problems.some((p) => p.includes("未登记幸存")));
+
+  const missingProof = evaluateT0MutationRun(
+    validInput({ equivalent: [{ ...EQ0, proof: undefined }] }),
+  );
+  assert.equal(missingProof.ok, false);
+  assert.ok(missingProof.problems.some((p) => p.includes("proof")));
+
+  assert.ok(verifyByteProofShape("abc 1 def", "1 -> 1", "1") !== undefined);
+  assert.ok(verifyByteProofShape("abc 1 def", "0 -> 2", "1") !== undefined);
+  assert.equal(verifyByteProofShape("abc 1 def", "1 -> 2", "1"), undefined);
 });

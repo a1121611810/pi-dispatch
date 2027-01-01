@@ -18,6 +18,8 @@ import { testTitlesOf, type Uncovered } from "./discipline.ts";
 import { scrubbedEnv } from "./test-env.ts";
 import { isDirectInvocation } from "./test.ts";
 
+// CASES 新增条目准入约定：只收指名用例必须因特定原因变红（配 redKeyword）或顺序/缺席/特定反假绿等窄变异难表达的场景；
+// 普通算子缺陷优先交给窄变异覆盖，不为每个算子硬写 from→to 锚点。
 export type Breakpoint = {
   /** 功能点（一句话） */
   feature: string;
@@ -2555,7 +2557,7 @@ export const CASES: Breakpoint[] = [
   {
     feature: "测试门禁：0 用例不许退出 0",
     file: "scripts/test.ts",
-    from: "  if (passed === undefined || passed === 0) {",
+    from: "  if (pass === undefined || pass === 0 || tests === undefined) {",
     to: "  if (false) {",
     test: "test/test-runner.test.ts",
     red: "测试门禁：0 用例不许退出 0（glob 写错不许假绿）",
@@ -11526,6 +11528,14 @@ export function check(bp: Breakpoint): { outcome: Outcome; note: string } {
   }
 }
 
+export const DEFAULT_BREAKPOINT_INFRA_FILES: readonly string[] = [
+  "scripts/breakpoints.ts",
+  "scripts/test.ts",
+  "scripts/macos-sandbox.ts",
+  "scripts/test-tiers.ts",
+  "scripts/test-env.ts",
+];
+
 function main(): void {
   let lock: ReturnType<typeof acquire>;
   try {
@@ -11669,14 +11679,6 @@ export function parseBreakpointFilterArgs(
   if (base !== undefined) out.base = base;
   return out;
 }
-
-export const DEFAULT_BREAKPOINT_INFRA_FILES: readonly string[] = [
-  "scripts/breakpoints.ts",
-  "scripts/test.ts",
-  "scripts/macos-sandbox.ts",
-  "scripts/test-tiers.ts",
-  "scripts/test-env.ts",
-];
 
 export function changedScopeFallbackReason(
   changedFiles: readonly string[],

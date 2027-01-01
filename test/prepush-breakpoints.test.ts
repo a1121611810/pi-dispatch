@@ -168,3 +168,12 @@ test("--changed 的 --base 参数解析与测试基建/0 命中全量回落判�
   assert.ok(fallback(["scripts/breakpoints.ts"], 10) !== undefined);
   assert.equal(fallback(["src/core/budget.ts"], 5), undefined);
 });
+
+test("静态顺序回归：DEFAULT_BREAKPOINT_INFRA_FILES 必须在顶层 main() 调用前初始化（防子进程 --changed TDZ）", () => {
+  const src = readFileSync(new URL("../scripts/breakpoints.ts", import.meta.url), "utf8");
+  assert.ok(src.indexOf("export const DEFAULT_BREAKPOINT_INFRA_FILES") >= 0);
+  assert.ok(
+    src.indexOf("export const DEFAULT_BREAKPOINT_INFRA_FILES") <
+      src.indexOf("if (isDirectInvocation(process.argv[1]"),
+  );
+});

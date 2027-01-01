@@ -800,3 +800,38 @@ test("T0 #14 补测：failureBlock 块标量延续到目标块末尾（无 ... �
   assert.equal(isRed("not ok 1 - abc\nnot ok 2 - ab", "ab"), true);
   assert.equal(isGreen("ok 1 - abc\nnot ok 2 - ab\n", "ab"), false);
 });
+
+test("离线判绿 E2E（子进程真跑 scripts/test.ts）：默认 skip 判非零，--test-name-pattern 显式放行 skip 但仍拒 fail", (t) => {
+  const dir = tempRoot(t, "pd-test-gate-e2e-");
+  const skipFile = join(dir, "skip-probe.test.mjs");
+  writeFileSync(
+    skipFile,
+    'import { test } from "node:test"; import assert from "node:assert/strict"; test("pass A", () => assert.equal(1, 1)); test("skip B", { skip: true }, () => {});\n',
+  );
+  const passFile = join(dir, "pass-probe.test.mjs");
+  writeFileSync(passFile, 'import { test } from "node:test"; test("ok", () => {});\n');
+  const failFile = join(dir, "fail-probe.test.mjs");
+  writeFileSync(
+    failFile,
+    'import { test } from "node:test"; test("boom", () => { throw new Error("x"); }); test("skip C", { skip: true }, () => {});\n',
+  );
+
+  const runScript = (args: string[]) =>
+    spawnSync(process.execPath, [RUNNER, ...args], {
+      encoding: "utf8",
+      env: process.env,
+      timeout: 30_000,
+    });
+
+  const rSkip = runScript([skipFile]);
+  assert.notEqual(rSkip.status, 0, "含 skipped 用例默认必须判红");
+  assert.ok((rSkip.stdout + rSkip.stderr).includes("防假绿判红"), rSkip.stderr);
+
+  assert.equal(runScript([passFile]).status, 0);
+
+  const rPattern = runScript(["--test-name-pattern", "pass A", skipFile]);
+  assert.equal(rPattern.status, 0, "显式按名调试时允许 skip: " + rPattern.stderr);
+
+  const rFail = runScript(["--test-name-pattern", "boom", failFile]);
+  assert.notEqual(rFail.status, 0, "按名调试匹配到失败用例时仍须判红");
+});

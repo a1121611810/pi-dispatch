@@ -357,3 +357,42 @@ test("--suite 预设：复用分组文件与测试表，受总时间预算约束
   assert.equal(seen[0]!.target, cm.GROUP_B.files[0]);
   assert.ok(seen[0]!.tests.includes("test/init-cli.test.ts"));
 });
+
+test("--suite t0-discipline / t0-breakpoint：按 T0 目标函数归属生成 lines 位点切片并传给执行器", async () => {
+  const cm = await import("../scripts/mutation-analysis.ts");
+  const { runMutateScoped: run, parseMutateScopedArgs: parse } =
+    await import("../scripts/mutate-scoped.ts");
+  assert.ok(!("error" in parse(["--suite", "t0-discipline"])));
+  assert.ok(!("error" in parse(["--suite", "t0-breakpoint"])));
+
+  const g = cm.T0_MUTATION_GROUPS[0]!;
+  const goodFn = g.targetFunctions[0]!;
+  const calls: Array<{ lines?: string; expectedSites: number; tests: readonly string[] }> = [];
+  const linesOut =
+    [
+      "  scripts/discipline.ts:10 a -> b  [defn/" + goodFn + "]",
+      "  scripts/discipline.ts:12 a -> b  [defn/" + goodFn + "]",
+      "  scripts/discipline.ts:99 a -> b  [defn/notInT0Target]",
+    ].join("\n") + "\n";
+  const code = run(["--suite", "t0-discipline"], {
+    exists: () => true,
+    findMutator: () => "/fake-mutator",
+    scan: () => ({ status: 0, stdout: linesOut }),
+    audit: (opts: {
+      target: string;
+      tests: readonly string[];
+      expectedSites: number;
+      plan: { lines?: string };
+    }) => {
+      calls.push({ lines: opts.plan.lines, expectedSites: opts.expectedSites, tests: opts.tests });
+      return { ok: true, killed: opts.expectedSites, survived: 0, problems: [], detail: "ok" };
+    },
+    out: () => {},
+    err: () => {},
+  });
+  assert.equal(code, 0);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.expectedSites, 2);
+  assert.equal(calls[0]!.lines, "10,12");
+  assert.deepEqual([...calls[0]!.tests], [...g.testFiles]);
+});

@@ -148,3 +148,42 @@ test("isDirectInvocation 参数顺序防回归：脚本路径作参数 1/2 返�
   const src = readFileSync(scriptAbsPath, "utf8");
   assert.ok(src.includes("isDirectInvocation(process.argv[1], fileURLToPath(import.meta.url))"));
 });
+
+test("盲测报告扩展与负控：Wilson 区间/配对完整数计算、缺密封计划抛错、产物含模拟 token 被隐私规则拦截", async () => {
+  const { summarizeBlindAbExtra, wilson95Interval } =
+    await import("../scripts/blind-ab-summary.ts");
+  const { unblindAndJudgeBlindBackend } = await import("../scripts/blind-backend-check.ts");
+  const { scanText } = await import("../scripts/privacy.ts");
+
+  assert.deepEqual(wilson95Interval(5, 5), [0.5655, 1]); // 5/5 全过上界为 1、下界 < 1 不虚报 100% 确定
+  const s = summarizeBlindAbExtra({
+    pairsTotal: 20,
+    completePairs: 18,
+    infraFailedTotal: 2,
+    piAssigned: 20,
+    piSucceeded: 15,
+    freehandAssigned: 20,
+    freehandSucceeded: 10,
+  });
+  assert.equal(s.completePairs, 18);
+  assert.equal(s.infraFailedTotal, 2);
+  assert.ok(s.wilson95.pi[0] < 0.75 && s.wilson95.pi[1] > 0.75);
+  assert.ok(s.wilson95.freehand[0] < s.wilson95.pi[0]);
+
+  assert.throws(() =>
+    unblindAndJudgeBlindBackend("/nonexistent-sealed-plan-does-not-exist.json", {}, 0),
+  );
+
+  const fakeTokenText = JSON.stringify({
+    answer: `token is ${"sk-" + "1234567890abcdef"} inside report`,
+  });
+  const hits = scanText(fakeTokenText, "fake-blind-report.json");
+  assert.ok(
+    hits.some((h) => h.kind.startsWith("secret")),
+    "模拟 openai token 必须被 scanText 抓到",
+  );
+  assert.deepEqual(
+    scanText(JSON.stringify({ answer: "clean report without secrets" }), "clean.json"),
+    [],
+  );
+});

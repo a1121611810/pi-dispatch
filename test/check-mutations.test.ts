@@ -280,11 +280,7 @@ test("check-mutations 固定分组与卫生契约：A/B 文件与测试命令精
     GROUP_A.testCommand,
     "node scripts/test.ts test/audit-runner.test.ts test/discover-session.test.ts test/audit-extension.test.ts test/session-audit-cli.test.ts",
   );
-  assert.deepEqual(GROUP_B.files, [
-    "src/bin/init.ts",
-    "src/bin/mcp.ts",
-    "scripts/check-mutations.ts",
-  ]);
+  assert.deepEqual(GROUP_B.files, ["src/bin/init.ts", "src/bin/mcp.ts"]);
   assert.equal(
     GROUP_B.testCommand,
     "node scripts/test.ts test/init-cli.test.ts test/mcp-server.test.ts test/check-mutations.test.ts",

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import { CASES } from "./breakpoints.ts";
 import { MUTATION_GROUPS, findMutatorExecutable } from "./check-mutations.ts";
-import { parseFunctionScan } from "./mutation-analysis.ts";
+import { T0_MUTATION_GROUPS, parseFunctionScan } from "./mutation-analysis.ts";
 import { runAuditedMutator } from "./mutation-audit.ts";
 import type { AuditRunResult } from "./mutation-audit.ts";
 import { scrubbedEnv } from "./test-env.ts";
@@ -47,7 +47,7 @@ export const AUDIT_PRESET_TEST_FILES: readonly string[] = [
   "test/session-audit-omp-malformed.test.ts",
   "test/session-audit-opencode.test.ts",
 ];
-const SUITE_NAMES = new Set(["a", "b", "c", "d", "audit"]);
+const SUITE_NAMES = new Set(["a", "b", "c", "d", "audit", "t0-discipline", "t0-breakpoint"]);
 
 export function remainingTargetMinutes(
   remainingMs: number,
@@ -161,7 +161,9 @@ export function parseMutateScopedArgs(argv: readonly string[]): ScopedPlan | { e
       dir = raw.replace(/\/$/, "");
     } else if (flag === "--suite") {
       if (suite !== undefined || !SUITE_NAMES.has(raw)) {
-        return { error: `--suite 只接受 a、b、c、d 或 audit（只能指定一次），收到 ${raw}` };
+        return {
+          error: `--suite 只接受 a、b、c、d、audit、t0-discipline 或 t0-breakpoint（只能指定一次），收到 ${raw}`,
+        };
       }
       suite = raw;
     } else if (flag === "--timeout-factor") {
@@ -401,6 +403,8 @@ export function runMutateScoped(argv: readonly string[], deps: MutateScopedDeps 
 
   let targets: string[] = [];
   let testsByTarget: Record<string, string[]> = {};
+  let t0TargetFunctions: string[] | undefined;
+  const linesByTarget: Record<string, string> = {};
 
   const listBase = deps.listBase ?? defaultListBase;
   const targetDeps = { exists, listBase };
@@ -416,6 +420,17 @@ export function runMutateScoped(argv: readonly string[], deps: MutateScopedDeps 
     }
     targets = auditPick.files;
     for (const t of targets) testsByTarget[t] = [...AUDIT_PRESET_TEST_FILES];
+  } else if (parsed.suite === "t0-discipline" || parsed.suite === "t0-breakpoint") {
+    const wantFile =
+      parsed.suite === "t0-discipline" ? "scripts/discipline.ts" : "scripts/breakpoints.ts";
+    const g = T0_MUTATION_GROUPS.find((x) => x.file === wantFile);
+    if (!g || !exists(g.file)) {
+      err("mutate-scoped T0 预设目标不存在: " + parsed.suite);
+      return 2;
+    }
+    targets = [g.file];
+    testsByTarget[g.file] = [...g.testFiles];
+    t0TargetFunctions = [...g.targetFunctions];
   } else if (parsed.suite !== undefined) {
     const group = MUTATION_GROUPS.find((g) => g.id === parsed.suite);
     if (!group) {
@@ -493,7 +508,15 @@ export function runMutateScoped(argv: readonly string[], deps: MutateScopedDeps 
         scanError = `mutator --scan ${target} 退出码 ${String(r.status)}：${(r.stderr ?? "").slice(-300)}`;
       } else {
         const sites = parseFunctionScan(r.stdout).filter((s) => s.file === target);
-        const selected = parsed.lineSet ? sites.filter((s) => parsed.lineSet!.has(s.line)) : sites;
+        const t0Fns = t0TargetFunctions;
+        let selected = sites;
+        if (t0Fns !== undefined) {
+          selected = sites.filter((s) => t0Fns.includes(s.defn ?? ""));
+          const uniqueLines = [...new Set(selected.map((s) => s.line))].sort((a, b) => a - b);
+          linesByTarget[target] = uniqueLines.join(",");
+        } else if (parsed.lineSet) {
+          selected = sites.filter((s) => parsed.lineSet!.has(s.line));
+        }
         count = selected.length;
       }
     } catch (error) {
@@ -560,7 +583,11 @@ export function runMutateScoped(argv: readonly string[], deps: MutateScopedDeps 
         timeoutFactor: parsed.timeoutFactor,
         maxWorkers: parsed.maxWorkers,
         maxMinutes: allocMin,
-        ...(parsed.lines !== undefined ? { lines: parsed.lines } : {}),
+        ...(linesByTarget[target] !== undefined
+          ? { lines: linesByTarget[target] }
+          : parsed.lines !== undefined
+            ? { lines: parsed.lines }
+            : {}),
       },
       mutatorBin,
     });

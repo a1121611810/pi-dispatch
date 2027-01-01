@@ -35,6 +35,7 @@ import { TaskRegistry } from "../src/core/registry.ts";
 import { Storage } from "../src/core/storage.ts";
 import { buildFreehandHost } from "../src/host/freehand-protocol.ts";
 import { piChildHost } from "../src/host/pi-host.ts";
+import { summarizeBlindAbExtra } from "./blind-ab-summary.ts";
 import { isDirectInvocation } from "./test.ts";
 
 interface ArmRun {
@@ -388,7 +389,22 @@ async function main(): Promise<number> {
     }
   }
   const ittSummary = summarizeBlindAb({ assigned, results });
+  const completePairs = [...mappings.keys()].filter((pid) => {
+    const a = armRuns.get(`${pid}:pi`);
+    const b = armRuns.get(`${pid}:freehand`);
+    return a !== undefined && b !== undefined && !a.infraFailed && !b.infraFailed;
+  }).length;
+  const infraFailedTotal = Object.values(blindScores).filter((s) => s.infraFailed).length;
   const report = {
+    qualitySummary: summarizeBlindAbExtra({
+      pairsTotal: pairs,
+      completePairs,
+      infraFailedTotal,
+      piAssigned: ittSummary.pi.assigned,
+      piSucceeded: ittSummary.pi.succeeded,
+      freehandAssigned: ittSummary.freehand.assigned,
+      freehandSucceeded: ittSummary.freehand.succeeded,
+    }),
     pairs,
     concurrency,
     taskTimeoutMs,
