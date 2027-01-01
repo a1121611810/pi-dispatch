@@ -3,7 +3,7 @@
 // 规矩写在文档里没人看，规矩写成检查才会拦人——这里守的就是那个检查自己。
 //
 // 等价变异（变异器杀不掉，也不该杀）：
-//   由 scripts/t0-mutation-gate.ts 的逐位点等价清单与域证明逐条登记（不写散文豁免）。
+//   由 scripts/mutation-analysis.ts 的逐位点等价清单与域证明逐条登记。
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";

@@ -42,7 +42,7 @@ export const INTEGRATION_TESTS: readonly string[] = [
   "test/steer-feedback.test.ts",
   "test/storage.test.ts",
   "test/strict-ast-edit-guard.test.ts",
-  "test/t0-mutation-gate.test.ts",
+  "test/mutation-analysis.test.ts",
   "test/test-runner.test.ts",
   "test/verdict-card.test.ts",
   "test/verdict-core-exitcode-trust.test.ts",

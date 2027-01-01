@@ -8,16 +8,19 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+import { parseT0RunOutput } from "./mutation-analysis.ts";
+import { evaluateMutationCore } from "./mutation-analysis.ts";
+import type { T0RunParsed } from "./mutation-analysis.ts";
 import { darwinUserTempDir } from "./prepush-breakpoints.ts";
-import { auditWrapperLog, parseT0RunOutput } from "./t0-mutation-gate.ts";
-import type { T0RunParsed, WrapperAudit } from "./t0-mutation-gate.ts";
 import { scrubbedEnv } from "./test-env.ts";
+import { auditWrapperLog } from "./test-wrapper.ts";
+import type { WrapperAudit } from "./test-wrapper.ts";
 
 function shellQuote(s: string): string {
   return `'${s.replaceAll("'", "'\\''")}'`;
 }
 
-/** 生成经 t0-mutation-gate --test-wrapper 跑指定测试文件的 shell 命令。 */
+/** 生成经 scripts/test-wrapper.ts（--test-wrapper）跑指定测试文件的 shell 命令。 */
 export function buildWrapperTestCommand(
   tests: readonly string[],
   wrapperLog: string,
@@ -25,7 +28,7 @@ export function buildWrapperTestCommand(
 ): string {
   const wrapperTimeoutMs = opts.wrapperTimeoutMs ?? 30_000;
   const testTimeoutMs = opts.testTimeoutMs ?? 20_000;
-  const gatePath = join(process.cwd(), "scripts", "t0-mutation-gate.ts");
+  const gatePath = join(process.cwd(), "scripts", "test-wrapper.ts");
   const files = tests.map(shellQuote).join(" ");
   return `${shellQuote(process.execPath)} ${shellQuote(gatePath)} --test-wrapper --log ${shellQuote(resolve(wrapperLog))} --timeout-ms ${wrapperTimeoutMs} --test-timeout-ms ${testTimeoutMs} -- ${files}`;
 }
@@ -52,7 +55,7 @@ export function buildMutatorArgs(opts: {
   return args;
 }
 
-/** 纯函数：对账一次 mutator 运行。任何一项不满足都写进 problems 并判 ok=false。 */
+/** 纯函数：窄/组运行审计直接委托共享核心判定（与定向门禁 evaluateT0MutationRun 同一套核心规则）。 */
 export function evaluateAuditedRun(input: {
   exitCode: number | null;
   signal: string | null;
@@ -60,57 +63,7 @@ export function evaluateAuditedRun(input: {
   wrapper: WrapperAudit;
   expectedSites: number;
 }): { ok: boolean; problems: string[] } {
-  const { exitCode, signal, parsed, wrapper, expectedSites } = input;
-  const problems: string[] = [];
-  const survived = parsed.survivors.length;
-
-  if (exitCode !== 0 && exitCode !== 3) {
-    problems.push(`mutator 退出码 ${String(exitCode)} 非法（只允许 0 或 3）`);
-  } else if ((exitCode === 3) !== survived > 0) {
-    problems.push(
-      `mutator 退出码 ${exitCode} 与幸存数 ${survived} 不一致（幸存>0 须退 3，全杀须退 0）`,
-    );
-  }
-  if (signal !== null) {
-    problems.push(`mutator 被信号 ${signal} 终止（疑外层预算超时被强杀）`);
-  }
-
-  const counted = parsed.killedLines + survived + parsed.timeoutLines;
-  if (expectedSites <= 0 || counted !== expectedSites) {
-    problems.push(
-      `位点账不平：killed(${parsed.killedLines}) + survived(${survived}) + timeout(${parsed.timeoutLines}) = ${counted}，预期位点 ${expectedSites}`,
-    );
-  }
-  if (parsed.totalRowKilled !== parsed.killedLines || parsed.totalRowSurvived !== survived) {
-    problems.push(
-      `Total 行与明细不符：Total(K=${parsed.totalRowKilled},S=${parsed.totalRowSurvived}) vs 明细(K=${parsed.killedLines},S=${survived})`,
-    );
-  }
-  if (parsed.uncoveredLines !== 0 || parsed.totalRowUncovered !== 0) {
-    problems.push(
-      `存在未覆盖位点：明细 ${parsed.uncoveredLines}，Total ${parsed.totalRowUncovered}`,
-    );
-  }
-
-  const timeoutTotal =
-    parsed.timeoutLines + wrapper.selfTimeouts + wrapper.testTimeouts + wrapper.unterminated;
-  if (timeoutTotal !== 0) {
-    problems.push(
-      `存在超时/未闭合测试运行，不得算作正常 KILLED：mutator TIMEOUT=${parsed.timeoutLines} 包装器自超时=${wrapper.selfTimeouts} node testTimeout=${wrapper.testTimeouts} 未闭合=${wrapper.unterminated}`,
-    );
-  }
-
-  if (wrapper.starts !== expectedSites + 1 || wrapper.ends !== expectedSites + 1) {
-    problems.push(
-      `包装器执行次数不符：starts=${wrapper.starts} ends=${wrapper.ends}，预期各 ${expectedSites + 1}（1 次基线 + ${expectedSites} 位点）`,
-    );
-  }
-  if (wrapper.baselineOk !== true) {
-    problems.push(
-      `基线运行不通过：baselineOk=${wrapper.baselineOk}（首次 pass=${wrapper.firstPass} fail=${wrapper.firstFail}）`,
-    );
-  }
-  return { ok: problems.length === 0, problems };
+  return evaluateMutationCore(input);
 }
 
 export interface AuditRunResult {

@@ -1,32 +1,10 @@
 #!/usr/bin/env node
-// T0 #14 / #31 定向变异门禁（按冻结候选 99371ee 的真实文件布局编写）。
-//
-// 候选真实布局：
-//   - #14 破坏点分类纯函数仍在 scripts/breakpoints.ts 尾部（候选没有旧 T0 拆出的 breakpoint-outcome.ts）。
-//   - #31 纪律规则在 scripts/discipline.ts（纯规则函数，不含 oxfmtNormalizer / readFileOrEmpty 外部 IO 适配）。
-//
-// 选位点方式：先整文件 `mutator --scan --no-coverage`，按 mutator/crapper 自己给出的 `[defn/<fn>]` 归属
-// 筛出目标函数集合的全部位点，取其实际行号集合传 `--lines`（不硬编码行号或旧位点账）；
-// 再跑 `mutator --scan --no-coverage --lines ...` 核对切片扫描与整文件筛选的位点多重集完全一致。
-//
-// 为什么位点账与 Total Sites 列分开：
-//   mutator 在 `--lines` 下 Total 行 Sites 列仍是整文件（函数 owned sites 合计），而 Killed/Survived 只计本次选中位点。
-//   本门禁以实际明细与执行包装器回执核对 countedSites = killed + survived（+timeout），强制等于切片 scan 位点数，
-//   同时记录 totalRowSitesColumn（整文件列）供审计，绝不混称两者相等。
-//
-// 超时与失败语义：
-//   mutator 的 worker 把「测试超时/挂死被 SIGKILL」与普通非零退出一样记成 KILLED（见 mutator workers.py）。
-//   因此测试命令必须经本脚本的 `--test-wrapper` 跑：
-//     1) 每次调用先写 start、结束写 end（带 status/fail/pass/selfTimedOut/testTimeout）到外部 JSONL；
-//     2) 用 node --test-timeout 捕获单测超时（输出 failureType: testTimeoutFailure），并设更短的包装器超时兜底；
-//     3) mutator 整组 SIGKILL 掉包装器时只剩 start 没有 end ⇒ unterminated > 0 ⇒ 门禁判红；
-//     4) mutator 内部基线 + 每个选中位点各跑一次 ⇒ start/end 计数必须恰好等于 expectedSites + 1。
+// 变异位点解析、输出解析、回执审计判定与定向变异门禁执行（原 t0-mutation-gate.ts 的分析/门禁主体迁入本文件）。
+// 测试包装器与回执审计逻辑在 ./test-wrapper.ts，本模块单向依赖它。
 
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import {
   accessSync,
-  appendFileSync,
   constants,
   cpSync,
   existsSync,
@@ -39,21 +17,33 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { findMutatorExecutable } from "./check-mutations.ts";
 import { scrubbedEnv } from "./test-env.ts";
+import { auditWrapperLog, summaryCount, TEST_WRAPPER_PATH } from "./test-wrapper.ts";
+import type { WrapperAudit } from "./test-wrapper.ts";
 import { isDirectInvocation, passedCount } from "./test.ts";
 
 const SELF_PATH = fileURLToPath(import.meta.url);
 const MIN_REASON_CHARS = 30;
 
+/** 用全文件唯一且行首对齐的上下文锚点解析当前行号；锚点缺失、非行首对齐或不唯一时返回 undefined。 */
+export function resolveAnchorLine(text: string, anchor: string): number | undefined {
+  const idx = text.indexOf(anchor);
+  if (idx < 0) return undefined;
+  if (idx !== 0 && text[idx - 1] !== "\n") return undefined;
+  if (text.indexOf(anchor, idx + 1) !== -1) return undefined;
+  return text.slice(0, idx).split("\n").length;
+}
+
 export interface T0EquivalentSite {
   file: string;
-  line: number;
   mutation: string;
-  /** 该源码行上唯一的子串，且包含 from token；用于定位精确字节位点与防行漂移。 */
+  /** 从目标行行首开始的最短上下文文本块（全文件唯一、行首对齐）：运行时解析当前行号，不存行号、不怕上方插行。 */
+  anchor: string;
+  /** 锚点行内唯一的子串，且包含 from token；用于在该行做精确字节替换。 */
   needle: string;
   reason: string;
   /** 同一行上描述串相同但语义不同的兄弟 token：证明它会被杀（防把邻位点的杀死算到自己头上）。 */
@@ -75,7 +65,7 @@ export interface T0MutationGroup {
 const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   {
     file: "scripts/discipline.ts",
-    line: 118,
+    anchor: "  if (open < 0) return null;",
     mutation: "0 -> 1",
     needle: "open < 0",
     reason:
@@ -83,7 +73,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 118,
+    anchor: "  if (open < 0) return null;",
     mutation: "< -> <=",
     needle: "open < 0",
     reason:
@@ -91,7 +81,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 121,
+    anchor: "  for (let i = open; i < text.length; i++) {",
     mutation: "< -> <=",
     needle: "i < text.length",
     reason:
@@ -99,7 +89,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 139,
+    anchor: "      if (depth === 0) return { start: open, end: i + 1 };",
     mutation: "1 -> 0",
     needle: "i + 1",
     reason:
@@ -107,7 +97,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 148,
+    anchor: "  let start = -1;",
     mutation: "1 -> 0",
     needle: "start = -1",
     reason:
@@ -115,7 +105,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 148,
+    anchor: "  let start = -1;",
     mutation: "delete -",
     needle: "start = -1",
     reason:
@@ -123,7 +113,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 151,
+    anchor: "  for (let i = 0; i < arrayBody.length; i++) {",
     mutation: "0 -> 1",
     needle: "i = 0",
     reason:
@@ -131,7 +121,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 151,
+    anchor: "  for (let i = 0; i < arrayBody.length; i++) {",
     mutation: "< -> <=",
     needle: "i < arrayBody.length",
     reason:
@@ -139,7 +129,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 171,
+    anchor: "      if (depth === 0 && start >= 0) {",
     mutation: "0 -> 1",
     needle: "start >= 0",
     reason:
@@ -147,7 +137,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 171,
+    anchor: "      if (depth === 0 && start >= 0) {",
     mutation: ">= -> >",
     needle: "start >= 0",
     reason:
@@ -155,7 +145,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 172,
+    anchor: "        out.push(arrayBody.slice(start, i + 1));",
     mutation: "1 -> 0",
     needle: "i + 1",
     reason:
@@ -163,7 +153,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 173,
+    anchor: "        start = -1;",
     mutation: "1 -> 0",
     needle: "start = -1",
     reason:
@@ -171,7 +161,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 173,
+    anchor: "        start = -1;",
     mutation: "delete -",
     needle: "start = -1",
     reason:
@@ -179,7 +169,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 231,
+    anchor: "  return (body.match(/\\bfeature\\s*:/g) ?? []).length;",
     mutation: "?? -> ||",
     needle: "?? []",
     reason:
@@ -187,7 +177,8 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 246,
+    anchor:
+      '      ? [...fm[1]!.matchAll(/"((?:[^"\\\\]|\\\\.)*)"/g)].map((m) => unescapeQuoted(m[1]!))',
     mutation: "1 -> 0",
     needle: "fm[1]",
     reason:
@@ -195,7 +186,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 286,
+    anchor: "    return titlesCache.get(file) ?? null;",
     mutation: "?? -> ||",
     needle: "?? null",
     reason:
@@ -203,7 +194,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 316,
+    anchor: "  return (countText.match(/\\b(?:test|it)\\s*\\(/g) ?? []).length;",
     mutation: "?? -> ||",
     needle: "?? []",
     reason:
@@ -211,7 +202,7 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 341,
+    anchor: "  const normalize = opts.normalizer ?? oxfmtNormalizer;",
     mutation: "?? -> ||",
     needle: "?? oxfmtNormalizer",
     reason:
@@ -219,7 +210,8 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    line: 375,
+    anchor:
+      "    const exempt = covered.length > 0 && changedSrcFiles.every((f) => covered.includes(f.path));",
     mutation: "> -> >=",
     needle: "> 0",
     reason:
@@ -230,7 +222,8 @@ const DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
 const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   {
     file: "scripts/breakpoints.ts",
-    line: 11321,
+    anchor:
+      '  const end = lines.findIndex((line, index) => index > start && line.trimEnd() === "  ...");',
     mutation: "> -> >=",
     needle: 'index > start && line.trimEnd() === "  ..."',
     reason:
@@ -238,7 +231,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11322,
+    anchor: "  return lines.slice(start, end > start ? end : lines.length);",
     mutation: "> -> >=",
     needle: "end > start",
     reason:
@@ -246,7 +239,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11326,
+    anchor: "  return /^ */.exec(line)?.[0].length ?? 0;",
     mutation: "delete ?.",
     needle: "exec(line)?.[0]",
     reason:
@@ -254,7 +247,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11326,
+    anchor: "  return /^ */.exec(line)?.[0].length ?? 0;",
     mutation: "?? -> ||",
     needle: "length ?? 0",
     reason:
@@ -262,7 +255,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11326,
+    anchor: "  return /^ */.exec(line)?.[0].length ?? 0;",
     mutation: "0 -> 1",
     needle: "length ?? 0",
     siblingNeedle: "[0]",
@@ -271,7 +264,8 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11341,
+    anchor:
+      "  for (let i = 0; i < lines.length; i++) {\n    const line = lines[i]!;\n    const m =",
     mutation: "0 -> 1",
     needle: "let i = 0",
     reason:
@@ -279,7 +273,8 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11341,
+    anchor:
+      "  for (let i = 0; i < lines.length; i++) {\n    const line = lines[i]!;\n    const m =",
     mutation: "< -> <=",
     needle: "i < lines.length",
     reason:
@@ -287,7 +282,8 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11344,
+    anchor:
+      "      /^( *)error:(?:[ \\t]+(.*))?$/.exec(line) ?? /^( *)message:(?:[ \\t]+(.*))?$/.exec(line);",
     mutation: "?? -> ||",
     needle: "?? /^( *)message:",
     reason:
@@ -295,7 +291,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11347,
+    anchor: '    if (isBlockHeader(m[2] ?? "")) {',
     mutation: "?? -> ||",
     needle: 'm[2] ?? ""',
     reason:
@@ -303,7 +299,8 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11364,
+    anchor:
+      "  for (let i = 0; i < lines.length; i++) {\n    const line = lines[i]!;\n    const sm = /^( *)stack:/.exec(line);",
     mutation: "0 -> 1",
     needle: "let i = 0",
     reason:
@@ -311,7 +308,8 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11364,
+    anchor:
+      "  for (let i = 0; i < lines.length; i++) {\n    const line = lines[i]!;\n    const sm = /^( *)stack:/.exec(line);",
     mutation: "< -> <=",
     needle: "i < lines.length",
     reason:
@@ -319,7 +317,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11455,
+    anchor: '    const keywordHit = keywordAllowed && block.includes(bp.redKeyword ?? "");',
     mutation: "?? -> ||",
     needle: 'keywordAllowed && block.includes(bp.redKeyword ?? "")',
     reason:
@@ -327,7 +325,7 @@ const BREAKPOINT_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/breakpoints.ts",
-    line: 11490,
+    anchor: "    const titles = titlesCache.get(bp.test) ?? null;",
     mutation: "?? -> ||",
     needle: "titlesCache.get(bp.test) ?? null",
     reason:
@@ -481,69 +479,6 @@ export function parseT0RunOutput(output: string): T0RunParsed {
   return parsed;
 }
 
-export interface WrapperAudit {
-  starts: number;
-  ends: number;
-  unterminated: number;
-  selfTimeouts: number;
-  testTimeouts: number;
-  baselineOk: boolean;
-  firstPass: number;
-  firstFail: number;
-}
-
-export function auditWrapperLog(
-  text: string,
-  opts: { expectFirstBaseline?: boolean; minPass?: number } = {},
-): WrapperAudit {
-  const starts = new Map<string, { startedAt: number }>();
-  const ends = new Map<string, Record<string, unknown>>();
-  let malformed = 0;
-  for (const line of text.split("\n")) {
-    if (line.trim() === "") continue;
-    try {
-      const r = JSON.parse(line) as Record<string, unknown>;
-      if (r.type === "start" && typeof r.id === "string")
-        starts.set(r.id, { startedAt: Number(r.startedAt) });
-      else if (r.type === "end" && typeof r.id === "string") ends.set(r.id, r);
-      else malformed++;
-    } catch {
-      malformed++;
-    }
-  }
-  let unterminated = malformed;
-  for (const id of starts.keys()) if (!ends.has(id)) unterminated++;
-  for (const id of ends.keys()) if (!starts.has(id)) unterminated++;
-  let selfTimeouts = 0;
-  let testTimeouts = 0;
-  for (const e of ends.values()) {
-    if (e.selfTimedOut === true) selfTimeouts++;
-    if (e.testTimeout === true) testTimeouts++;
-  }
-  const firstId = [...starts.entries()].sort((a, b) => a[1].startedAt - b[1].startedAt)[0]?.[0];
-  const first = firstId !== undefined ? ends.get(firstId) : undefined;
-  const firstPass = first && typeof first.pass === "number" ? first.pass : 0;
-  const firstFail = first && typeof first.fail === "number" ? first.fail : 0;
-  const baselineOk =
-    !opts.expectFirstBaseline ||
-    (first !== undefined &&
-      first.status === 0 &&
-      firstFail === 0 &&
-      first.selfTimedOut === false &&
-      first.testTimeout === false &&
-      firstPass >= (opts.minPass ?? 1));
-  return {
-    starts: starts.size,
-    ends: ends.size,
-    unterminated,
-    selfTimeouts,
-    testTimeouts,
-    baselineOk,
-    firstPass,
-    firstFail,
-  };
-}
-
 export function mutationParts(mutation: string): { from: string; to: string } {
   if (mutation.startsWith("delete ")) return { from: mutation.slice("delete ".length), to: "" };
   const idx = mutation.indexOf(" -> ");
@@ -556,7 +491,7 @@ export interface T0MutationEvalInput {
   parsed: T0RunParsed;
   expectedSites: number;
   equivalent: readonly T0EquivalentSite[];
-  readSourceLine: (file: string, line: number) => string | undefined;
+  readFileText: (file: string) => string | undefined;
   wrapper: WrapperAudit;
 }
 
@@ -568,86 +503,109 @@ export interface T0MutationEvalResult {
   countedSites: number;
 }
 
-/** 逐位点精确等价集 + 账平 + scan/执行计数相等 + 超时/未覆盖 0 + 包装器执行回执核对。 */
-export function evaluateT0MutationRun(input: T0MutationEvalInput): T0MutationEvalResult {
-  const { parsed, wrapper, equivalent, expectedSites, exitCode } = input;
+/** 共享变异审计核心判定：退出码/幸存一致、信号终止、位点账平、Total 行一致、未覆盖 0、超时/未闭合 0、执行次数与基线核对。 */
+export function evaluateMutationCore(input: {
+  exitCode: number | null;
+  signal?: string | null;
+  parsed: T0RunParsed;
+  wrapper: WrapperAudit;
+  expectedSites: number;
+}): { ok: boolean; problems: string[] } {
+  const { exitCode, signal, parsed, wrapper, expectedSites } = input;
   const problems: string[] = [];
   const survived = parsed.survivors.length;
-  const countedSites = parsed.killedLines + survived + parsed.timeoutLines;
 
-  if (exitCode !== 0 && exitCode !== 3)
-    problems.push(`mutator 退出码 ${exitCode} 非法（仅 0 或 3）`);
-  else if ((exitCode === 3) !== survived > 0) {
+  if (exitCode !== 0 && exitCode !== 3) {
+    problems.push(`mutator 退出码 ${String(exitCode)} 非法（只允许 0 或 3）`);
+  } else if ((exitCode === 3) !== survived > 0) {
     problems.push(
-      `mutator 退出码 ${exitCode} 与幸存数 ${survived} 语义矛盾（有幸存须 3、全杀须 0）`,
+      `mutator 退出码 ${exitCode} 与幸存数 ${survived} 不一致（幸存>0 须退 3，全杀须退 0）`,
     );
   }
-  if (expectedSites <= 0 || countedSites <= 0) {
-    problems.push(`选中位点总数必须 > 0：expected=${expectedSites} counted=${countedSites}`);
+  if (signal !== null && signal !== undefined) {
+    problems.push(`mutator 被信号 ${signal} 终止（疑外层预算超时被强杀）`);
   }
-  if (countedSites !== expectedSites) {
+
+  const counted = parsed.killedLines + survived + parsed.timeoutLines;
+  if (expectedSites <= 0 || counted !== expectedSites) {
     problems.push(
-      `执行位点账不平：killed(${parsed.killedLines}) + survived(${survived}) + timeoutLines(${parsed.timeoutLines}) = ${countedSites}，切片 scan=${expectedSites}`,
+      `位点账不平：killed(${parsed.killedLines}) + survived(${survived}) + timeout(${parsed.timeoutLines}) = ${counted}，预期位点 ${expectedSites}`,
     );
   }
   if (parsed.totalRowKilled !== parsed.killedLines || parsed.totalRowSurvived !== survived) {
     problems.push(
-      `Total 行计数与明细不符：Total(K=${parsed.totalRowKilled},S=${parsed.totalRowSurvived}) vs 明细(K=${parsed.killedLines},S=${survived})（疑历史结转或漏跑）`,
-    );
-  }
-  const timeoutTotal =
-    parsed.timeoutLines + wrapper.selfTimeouts + wrapper.testTimeouts + wrapper.unterminated;
-  if (timeoutTotal !== 0) {
-    problems.push(
-      `timeout 必须为 0：mutatorTimeout=${parsed.timeoutLines} wrapperSelf=${wrapper.selfTimeouts} testTimeout=${wrapper.testTimeouts} unterminated=${wrapper.unterminated}`,
+      `Total 行与明细不符：Total(K=${parsed.totalRowKilled},S=${parsed.totalRowSurvived}) vs 明细(K=${parsed.killedLines},S=${survived})`,
     );
   }
   if (parsed.uncoveredLines !== 0 || parsed.totalRowUncovered !== 0) {
     problems.push(
-      `uncovered 必须为 0：明细=${parsed.uncoveredLines} Total列=${parsed.totalRowUncovered}`,
+      `存在未覆盖位点：明细 ${parsed.uncoveredLines}，Total ${parsed.totalRowUncovered}`,
     );
   }
-  const expectedRuns = expectedSites + 1; // mutator 内部基线 1 次 + 每个选中位点各 1 次
-  if (
-    wrapper.starts !== expectedRuns ||
-    wrapper.ends !== expectedRuns ||
-    wrapper.unterminated !== 0
-  ) {
+
+  const timeoutTotal =
+    parsed.timeoutLines + wrapper.selfTimeouts + wrapper.testTimeouts + wrapper.unterminated;
+  if (timeoutTotal !== 0) {
     problems.push(
-      `测试进程执行计数不符：start=${wrapper.starts} end=${wrapper.ends} 预期各 ${expectedRuns}（基线1 + 位点${expectedSites}），未闭合=${wrapper.unterminated}`,
+      `存在超时/未闭合测试运行（timeout），不得算作正常 KILLED：mutator TIMEOUT=${parsed.timeoutLines} 包装器自超时=${wrapper.selfTimeouts} node testTimeout=${wrapper.testTimeouts} 未闭合=${wrapper.unterminated}`,
     );
   }
-  if (!wrapper.baselineOk) {
+
+  if (wrapper.starts !== expectedSites + 1 || wrapper.ends !== expectedSites + 1) {
     problems.push(
-      `mutator 内部基线未达标：pass=${wrapper.firstPass} fail=${wrapper.firstFail}（包装器首跑须 exit 0 且 pass≥下界）`,
+      `包装器执行次数不符：starts=${wrapper.starts} ends=${wrapper.ends}，预期各 ${expectedSites + 1}（1 次基线 + ${expectedSites} 位点）`,
     );
   }
+  if (wrapper.baselineOk !== true) {
+    problems.push(
+      `基线运行不通过：baselineOk=${wrapper.baselineOk}（首次 pass=${wrapper.firstPass} fail=${wrapper.firstFail}）`,
+    );
+  }
+  return { ok: problems.length === 0, problems };
+}
+
+/** 精确等价集核对（在共享判定核心之上追加等价登记、源码 needle 与未用条目检查）。 */
+export function evaluateT0MutationRun(input: T0MutationEvalInput): T0MutationEvalResult {
+  const { parsed, equivalent } = input;
+  const core = evaluateMutationCore({
+    exitCode: input.exitCode,
+    parsed: input.parsed,
+    wrapper: input.wrapper,
+    expectedSites: input.expectedSites,
+  });
+  const problems: string[] = [...core.problems];
+  const survived = parsed.survivors.length;
+  const countedSites = parsed.killedLines + survived + parsed.timeoutLines;
 
   const keyOf = (s: { file: string; line: number; mutation: string }) =>
     `${s.file}\u0000${s.line}\u0000${s.mutation}`;
   const eqKeys = new Map<string, T0EquivalentSite>();
+  const resolvedKeys = new Map<T0EquivalentSite, string>();
   equivalent.forEach((eq, i) => {
-    const k = keyOf(eq);
+    const reasonLabel = `${eq.file}#${i + 1}`;
     if (eq.reason.trim().length < MIN_REASON_CHARS) {
-      problems.push(`等价第 ${i + 1} 条理由过短（<${MIN_REASON_CHARS} 字）：${k}`);
+      problems.push(`等价第 ${i + 1} 条理由过短（<${MIN_REASON_CHARS} 字）：${reasonLabel}`);
     }
-    if (eqKeys.has(k)) problems.push(`等价键重复登记：${eq.file}:${eq.line} ${eq.mutation}`);
+    const text = input.readFileText(eq.file);
+    const lineNo = text === undefined ? undefined : resolveAnchorLine(text, eq.anchor);
+    if (text === undefined || lineNo === undefined) {
+      problems.push(`等价锚点不存在或不唯一：${reasonLabel}`);
+      return;
+    }
+    const srcLine = text.split("\n")[lineNo - 1]!;
+    const parts = mutationParts(eq.mutation);
+    if (
+      eq.needle.trim() === "" ||
+      srcLine.split(eq.needle).length - 1 !== 1 ||
+      !eq.needle.includes(parts.from)
+    ) {
+      problems.push(`等价 needle 在锚点行不唯一或不包含 from：${reasonLabel} ${eq.needle}`);
+      return;
+    }
+    const k = keyOf({ file: eq.file, line: lineNo, mutation: eq.mutation });
+    if (eqKeys.has(k)) problems.push(`等价键重复登记：${reasonLabel}`);
     eqKeys.set(k, eq);
-    const srcLine = input.readSourceLine(eq.file, eq.line);
-    if (srcLine === undefined || srcLine.trim() === "") {
-      problems.push(`等价源码行不存在：${eq.file}:${eq.line}`);
-    } else {
-      const parts = mutationParts(eq.mutation);
-      if (
-        eq.needle.trim() === "" ||
-        srcLine.split(eq.needle).length - 1 !== 1 ||
-        !eq.needle.includes(parts.from)
-      ) {
-        problems.push(
-          `等价 needle 在源码行不唯一或不包含 from：${eq.file}:${eq.line} ${eq.needle}`,
-        );
-      }
-    }
+    resolvedKeys.set(eq, k);
   });
 
   const survivorKeys = new Set<string>();
@@ -657,7 +615,10 @@ export function evaluateT0MutationRun(input: T0MutationEvalInput): T0MutationEva
     survivorKeys.add(k);
     if (!eqKeys.has(k)) unregistered.push(s);
   }
-  const unusedEquivalent = equivalent.filter((eq) => !survivorKeys.has(keyOf(eq)));
+  const unusedEquivalent = equivalent.filter((eq) => {
+    const k = resolvedKeys.get(eq);
+    return k === undefined || !survivorKeys.has(k);
+  });
   if (unregistered.length > 0) problems.push(`未登记幸存 ${unregistered.length} 条`);
   if (unusedEquivalent.length > 0)
     problems.push(
@@ -700,91 +661,13 @@ export function parseLcovForFile(
   return { da, fnda };
 }
 
-function summaryCount(output: string, word: string): number {
-  const m = new RegExp(`(?:#|ℹ)\\s*${word} (\\d+)`).exec(output);
-  return m ? Number(m[1]) : 0;
-}
-
-/** 测试命令包装器 CLI：写 start/end 回执、透传 node --test-timeout 并保留子进程真实退出码。 */
-export function runTestWrapperCli(argv: string[]): number {
-  let logPath = "";
-  let timeoutMs = 45_000;
-  let testTimeoutMs = 30_000;
-  let i = 0;
-  for (; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--log" && argv[i + 1]) logPath = argv[++i]!;
-    else if (a === "--timeout-ms" && argv[i + 1]) timeoutMs = Number(argv[++i]);
-    else if (a === "--test-timeout-ms" && argv[i + 1]) testTimeoutMs = Number(argv[++i]);
-    else if (a === "--") {
-      i++;
-      break;
-    } else {
-      console.error(`test-wrapper 不认识的参数：${a}`);
-      return 2;
-    }
-  }
-  const testFiles = argv.slice(i);
-  if (!logPath || testFiles.length === 0 || !(timeoutMs > 0) || !(testTimeoutMs > 0)) {
-    console.error("test-wrapper 需要 --log、正数超时与至少一个测试文件");
-    return 2;
-  }
-  mkdirSync(dirname(logPath), { recursive: true });
-  const id = randomUUID();
-  const startedAt = Date.now();
-  appendFileSync(
-    logPath,
-    JSON.stringify({ type: "start", id, startedAt, cwd: process.cwd(), testFiles }) + "\n",
-  );
-  const child = spawnSync(
-    process.execPath,
-    ["scripts/test.ts", `--test-timeout=${testTimeoutMs}`, ...testFiles],
-    {
-      cwd: process.cwd(),
-      encoding: "utf8",
-      timeout: timeoutMs,
-      killSignal: "SIGKILL",
-      maxBuffer: 128 * 1024 * 1024,
-      env: scrubbedEnv({ ...process.env }),
-    },
-  );
-  const durationMs = Date.now() - startedAt;
-  const stdout = child.stdout || "";
-  const stderr = child.stderr || "";
-  const combined = `${stdout}\n${stderr}`;
-  const errCode = (child.error as (Error & { code?: string }) | undefined)?.code;
-  const selfTimedOut =
-    errCode === "ETIMEDOUT" || (child.signal === "SIGKILL" && durationMs >= timeoutMs * 0.9);
-  const testTimeout =
-    /testTimeoutFailure|test timed out after/i.test(combined) ||
-    summaryCount(combined, "cancelled") > 0;
-  appendFileSync(
-    logPath,
-    JSON.stringify({
-      type: "end",
-      id,
-      status: child.status,
-      signal: child.signal,
-      durationMs,
-      selfTimedOut,
-      testTimeout,
-      pass: passedCount(combined) ?? 0,
-      fail: summaryCount(combined, "fail"),
-      cancelled: summaryCount(combined, "cancelled"),
-    }) + "\n",
-  );
-  if (stdout) process.stdout.write(stdout);
-  if (stderr) process.stderr.write(stderr);
-  return child.status ?? 1;
-}
-
 function shellQuote(s: string): string {
   return `'${s.replaceAll("'", "'\\''")}'`;
 }
 
 function testCommandFor(group: T0MutationGroup, wrapperLog: string): string {
   const files = group.testFiles.map(shellQuote).join(" ");
-  return `${shellQuote(process.execPath)} ${shellQuote(SELF_PATH)} --test-wrapper --log ${shellQuote(wrapperLog)} --timeout-ms 45000 --test-timeout-ms 30000 -- ${files}`;
+  return `${shellQuote(process.execPath)} ${shellQuote(TEST_WRAPPER_PATH)} --test-wrapper --log ${shellQuote(wrapperLog)} --timeout-ms 45000 --test-timeout-ms 30000 -- ${files}`;
 }
 
 export interface T0GateDeps {
@@ -882,7 +765,7 @@ export function runT0SelfCheck(deps: T0GateDeps = {}): {
     const r = runSpawn(
       process.execPath,
       [
-        SELF_PATH,
+        TEST_WRAPPER_PATH,
         "--test-wrapper",
         "--log",
         log,
@@ -942,7 +825,7 @@ export function runT0SelfCheck(deps: T0GateDeps = {}): {
       parsed: fakeOkParsed,
       expectedSites: 2,
       equivalent: [],
-      readSourceLine: () => "x",
+      readFileText: () => "x",
       wrapper: {
         ...hang.audit,
         starts: 3,
@@ -1081,7 +964,6 @@ function runOneGroup(
   };
 
   const sourceText = readFileSync(join(cwd, group.file), "utf8");
-  const srcLines = sourceText.split("\n");
   for (const fn of group.targetFunctions) {
     if (!new RegExp(`(?:\\bfunction\\s+${fn}\\s*\\(|\\bconst\\s+${fn}\\b)`).test(sourceText)) {
       return failFast(`目标函数在候选文件中不存在：${group.file}#${fn}`);
@@ -1099,7 +981,7 @@ function runOneGroup(
   const baseRun = runSpawn(
     process.execPath,
     [
-      SELF_PATH,
+      TEST_WRAPPER_PATH,
       "--test-wrapper",
       "--log",
       baseWrapLog,
@@ -1248,7 +1130,7 @@ function runOneGroup(
     parsed,
     expectedSites: selected.length,
     equivalent: group.equivalent,
-    readSourceLine: (f, ln) => srcLines[ln - 1],
+    readFileText: (f) => readFileSync(f, "utf8"),
     wrapper,
   });
   const timeout =
@@ -1355,13 +1237,15 @@ export function runByteExactEquivalenceProofs(
       };
 
       for (const eq of group.equivalent) {
-        applyNeedle(eq.line, eq.needle, eq.mutation);
+        const lineNo = resolveAnchorLine(original, eq.anchor);
+        if (lineNo === undefined) throw new Error("等价锚点无法唯一解析: " + eq.mutation);
+        applyNeedle(lineNo, eq.needle, eq.mutation);
         const main = runTests();
         writeFileSync(targetPath, original);
         let sibling: EquivalentProofRecord["sibling"];
         let siblingOk = true;
         if (eq.siblingNeedle) {
-          applyNeedle(eq.line, eq.siblingNeedle, eq.mutation);
+          applyNeedle(lineNo, eq.siblingNeedle, eq.mutation);
           const sib = runTests();
           writeFileSync(targetPath, original);
           sibling = {
@@ -1375,7 +1259,7 @@ export function runByteExactEquivalenceProofs(
         const ok = main.status === 0 && main.pass === base.pass && main.fail === 0 && siblingOk;
         records.push({
           file: eq.file,
-          line: eq.line,
+          line: lineNo,
           mutation: eq.mutation,
           needle: eq.needle,
           exitCode: main.status,
@@ -1514,9 +1398,5 @@ export function runT0MutationGate(argv: string[], deps: T0GateDeps = {}): number
 }
 
 if (isDirectInvocation(process.argv[1], SELF_PATH)) {
-  if (process.argv[2] === "--test-wrapper") {
-    process.exitCode = runTestWrapperCli(process.argv.slice(3));
-  } else {
-    process.exitCode = runT0MutationGate(process.argv.slice(2));
-  }
+  process.exitCode = runT0MutationGate(process.argv.slice(2));
 }

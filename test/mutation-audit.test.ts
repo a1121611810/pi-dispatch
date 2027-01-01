@@ -4,13 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import type { T0RunParsed } from "../scripts/mutation-analysis.ts";
 import {
   buildMutatorArgs,
   buildWrapperTestCommand,
   evaluateAuditedRun,
   runAuditedMutator,
 } from "../scripts/mutation-audit.ts";
-import type { T0RunParsed, WrapperAudit } from "../scripts/t0-mutation-gate.ts";
+import type { WrapperAudit } from "../scripts/test-wrapper.ts";
 
 function baseParsed(over: Partial<T0RunParsed> = {}): T0RunParsed {
   return {
@@ -46,7 +47,7 @@ test("buildWrapperTestCommand：单引号包裹与转义、process.execPath、�
     "/tmp/x/wrapper.jsonl",
   );
   assert.ok(cmd.startsWith(`'${process.execPath}' `));
-  assert.ok(cmd.includes(`'${join(process.cwd(), "scripts", "t0-mutation-gate.ts")}'`));
+  assert.ok(cmd.includes(`'${join(process.cwd(), "scripts", "test-wrapper.ts")}'`));
   assert.ok(cmd.includes("--log '/tmp/x/wrapper.jsonl'"));
   assert.ok(cmd.includes("--timeout-ms 30000 --test-timeout-ms 20000 -- "));
   assert.ok(cmd.endsWith("'test/a.test.ts' 'test/it'\\''s.test.ts'"));
@@ -144,7 +145,7 @@ function scenario(s: ScenarioSpec): Parameters<typeof evaluateAuditedRun>[0] {
 }
 
 function timeoutProblem(t: number, selfT: number, testT: number, unterm: number): string {
-  return `存在超时/未闭合测试运行，不得算作正常 KILLED：mutator TIMEOUT=${t} 包装器自超时=${selfT} node testTimeout=${testT} 未闭合=${unterm}`;
+  return `存在超时/未闭合测试运行（timeout），不得算作正常 KILLED：mutator TIMEOUT=${t} 包装器自超时=${selfT} node testTimeout=${testT} 未闭合=${unterm}`;
 }
 
 test("evaluateAuditedRun 精确对账：全杀/幸存/最小位点合法输入返回 ok=true", () => {
@@ -310,5 +311,21 @@ test("runAuditedMutator：假 spawn 全杀时对账通过并清理 logDir；超�
     if (throwRes.logDir) dirsToClean.push(throwRes.logDir);
   } finally {
     for (const d of dirsToClean) rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test("判定单源契约：窄审计入口与共享核心 evaluateMutationCore 结果逐项一致", async () => {
+  const { evaluateMutationCore } = await import("../scripts/mutation-analysis.ts");
+  const samples = [
+    scenario({ sites: 2 }),
+    scenario({ sites: 1, exitCode: 1 }),
+    scenario({ sites: 2, signal: "SIGKILL" }),
+    scenario({ sites: 3, k: 2 }),
+    scenario({ sites: 2, t: 1, k: 1 }),
+    scenario({ sites: 2, unterminated: 1 }),
+    scenario({ sites: 2, baselineOk: false }),
+  ];
+  for (const input of samples) {
+    assert.deepEqual(evaluateAuditedRun(input), evaluateMutationCore(input));
   }
 });

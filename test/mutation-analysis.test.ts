@@ -1,4 +1,4 @@
-// scripts/t0-mutation-gate.ts 的纯判定、位点选择、包装器回执与 CLI 门禁单测。
+// scripts/mutation-analysis.ts 与 scripts/test-wrapper.ts 的纯判定、位点选择、包装器回执与门禁单测。
 // 除一条真机失败语义自检外，均用注入 spawn 模拟 mutator 输出，不真跑 mutator。
 
 import assert from "node:assert/strict";
@@ -9,7 +9,6 @@ import { test } from "node:test";
 
 import {
   T0_MUTATION_GROUPS,
-  auditWrapperLog,
   evaluateT0MutationRun,
   mutationParts,
   parseFunctionScan,
@@ -17,19 +16,24 @@ import {
   parseT0RunOutput,
   runByteExactEquivalenceProofs,
   runT0MutationGate,
+  resolveAnchorLine,
   runT0SelfCheck,
   sameSiteMultiset,
   selectTargetSites,
   type T0MutationGroup,
-  type WrapperAudit,
-} from "../scripts/t0-mutation-gate.ts";
+} from "../scripts/mutation-analysis.ts";
+import { auditWrapperLog } from "../scripts/test-wrapper.ts";
+import type { WrapperAudit } from "../scripts/test-wrapper.ts";
 import { tempRoot } from "./helpers/temp-root.ts";
 
 const G0 = T0_MUTATION_GROUPS[0]!;
 const EQ0 = G0.equivalent[0]!;
+const OTHER_EQ = G0.equivalent[1]!;
 
-function readProjectLine(file: string, line: number): string | undefined {
-  return readFileSync(file, "utf8").split("\n")[line - 1];
+function currentLineOf(eq: { file: string; anchor: string }): number {
+  const n = resolveAnchorLine(readFileSync(eq.file, "utf8"), eq.anchor);
+  if (n === undefined) throw new Error("测试锚点无法解析: " + eq.file);
+  return n;
 }
 
 function wrapperOk(runs: number, pass = 39): WrapperAudit {
@@ -52,7 +56,7 @@ function validInput(overrides: Record<string, unknown> = {}) {
     totalRowUncovered: 0,
     totalRowSites: 50, // 切片 Total Sites 列可以是整文件位点数，执行账看 countedSites
     killedLines: 2,
-    survivors: [{ file: EQ0.file, line: EQ0.line, mutation: EQ0.mutation }],
+    survivors: [{ file: EQ0.file, line: currentLineOf(EQ0), mutation: EQ0.mutation }],
     timeoutLines: 0,
     uncoveredLines: 0,
   };
@@ -61,7 +65,7 @@ function validInput(overrides: Record<string, unknown> = {}) {
     parsed: { ...parsed, ...(overrides.parsed as object | undefined) },
     expectedSites: 3,
     equivalent: [EQ0],
-    readSourceLine: readProjectLine,
+    readFileText: (file: string) => readFileSync(file, "utf8"),
     wrapper: { ...wrapperOk(4), ...(overrides.wrapper as object | undefined) },
     ...Object.fromEntries(
       Object.entries(overrides).filter(([k]) => k !== "parsed" && k !== "wrapper"),
@@ -94,12 +98,14 @@ test("t0 配置自检：按候选真实文件布局、目标函数存在、等�
     const seen = new Set<string>();
     for (const eq of g.equivalent) {
       assert.ok(g.targetFunctions.length > 0 && eq.file === g.file);
-      assert.ok(eq.reason.trim().length >= 30, `${eq.file}:${eq.line} 理由过短`);
-      const srcLine = lines[eq.line - 1]!;
+      assert.ok(!("line" in eq), `等价表禁止存行号字段：${eq.file}`);
+      assert.ok(eq.reason.trim().length >= 30, `理由过短：${eq.file}`);
+      const curLine = currentLineOf(eq);
+      const srcLine = lines[curLine - 1]!;
       const { from } = mutationParts(eq.mutation);
       assert.equal(srcLine.split(eq.needle).length - 1, 1, `needle 唯一：${srcLine}`);
       assert.ok(eq.needle.includes(from));
-      const key = `${eq.file}:${eq.line}:${eq.mutation}`;
+      const key = `${eq.file}:${curLine}:${eq.mutation}`;
       assert.ok(!seen.has(key), `等价键不重复：${key}`);
       seen.add(key);
     }
@@ -185,7 +191,7 @@ test("evaluateT0MutationRun：精确等价集与全杀放行（含 exitCode 与�
 test("evaluateT0MutationRun 反假绿矩阵：账不平/漏跑/未登记/陈旧/退出码矛盾/超时/未覆盖全拒", () => {
   const cases: Array<[string, Record<string, unknown>]> = [
     ["未登记幸存", { parsed: { survivors: [{ file: G0.file, line: 9999, mutation: "0 -> 1" }] } }],
-    ["陈旧等价", { equivalent: [EQ0, { ...EQ0, line: EQ0.line + 1 }] }],
+    ["陈旧等价", { equivalent: [EQ0, OTHER_EQ] }],
     ["位点账不平", { expectedSites: 4 }],
     [
       "countedSites 为 0",
@@ -222,7 +228,7 @@ test("evaluateT0MutationRun 反假绿矩阵：账不平/漏跑/未登记/陈旧/
     ["mutator 内部基线失败", { wrapper: { baselineOk: false } }],
     ["重复等价键", { equivalent: [EQ0, EQ0] }],
     ["理由过短", { equivalent: [{ ...EQ0, reason: "短" }] }],
-    ["源码行不存在", { readSourceLine: () => undefined }],
+    ["源码文件不存在", { readFileText: () => undefined }],
     ["needle 不在源码行", { equivalent: [{ ...EQ0, needle: "绝不存在的token" }] }],
   ];
   for (const [name, patch] of cases) {
@@ -376,9 +382,10 @@ test("字节精确等价证明器：用注入 spawn 验证主 needle 存活与 s
     ...bpGroup,
     equivalent: [ambigEq],
   };
+  const targetLineNo = currentLineOf(ambigEq);
   const fake = ((_cmd: string, _args: readonly string[], opts: { cwd?: string }) => {
     const src = readFileSync(join(opts.cwd!, tinyGroup.file), "utf8");
-    const line = src.split("\n")[ambigEq.line - 1]!;
+    const line = src.split("\n")[targetLineNo - 1]!;
     const isMain = line.includes("?? 1") && line.includes("[0]");
     const isSibling = line.includes("[1]") && line.includes("?? 0");
     if (isSibling) return { status: 1, stdout: "ℹ pass 15\nℹ fail 12\n", stderr: "" };
@@ -396,4 +403,200 @@ test("字节精确等价证明器：用注入 spawn 验证主 needle 存活与 s
 test("真机失败语义自检：真实包装器跑 pass / assertion fail / test-timeout，全区分正确", () => {
   const r = runT0SelfCheck({ cwd: process.cwd() });
   assert.equal(r.ok, true, r.problems.join("\n"));
+});
+
+test("去行号等价表抗漂移：目标代码上方插入 100 行后锚点自动解析新行号并精确匹配 survivor", () => {
+  assert.equal("line" in EQ0, false);
+  const baseText = readFileSync(EQ0.file, "utf8");
+  const origLine = currentLineOf(EQ0);
+  const shiftedBy = 100;
+  const r = evaluateT0MutationRun({
+    exitCode: 3,
+    parsed: {
+      totalRowKilled: 0,
+      totalRowSurvived: 1,
+      totalRowUncovered: 0,
+      totalRowSites: 1,
+      killedLines: 0,
+      survivors: [{ file: EQ0.file, line: origLine + shiftedBy, mutation: EQ0.mutation }],
+      timeoutLines: 0,
+      uncoveredLines: 0,
+    },
+    expectedSites: 1,
+    equivalent: [EQ0],
+    readFileText: (file: string) =>
+      file === EQ0.file ? "// 插入行\n".repeat(shiftedBy) + baseText : undefined,
+    wrapper: wrapperOk(2, 39),
+  });
+  assert.equal(r.ok, true, r.problems.join("\n"));
+
+  const dup = evaluateT0MutationRun({
+    exitCode: 3,
+    parsed: {
+      totalRowKilled: 0,
+      totalRowSurvived: 1,
+      totalRowUncovered: 0,
+      totalRowSites: 1,
+      killedLines: 0,
+      survivors: [{ file: EQ0.file, line: origLine + shiftedBy, mutation: EQ0.mutation }],
+      timeoutLines: 0,
+      uncoveredLines: 0,
+    },
+    expectedSites: 1,
+    equivalent: [EQ0],
+    readFileText: () => EQ0.anchor + "\n" + EQ0.anchor,
+    wrapper: wrapperOk(2, 39),
+  });
+  assert.equal(dup.ok, false);
+});
+
+test("去行号锚点边界矩阵：resolveAnchorLine 首字符/非行首/行号求和与判定逐分支临界精确覆盖", () => {
+  const A = "anchor_token_xyz";
+  assert.equal(resolveAnchorLine(A + "\nrest", A), 1); // 首字符 idx=0 必须合法且行号 1
+  assert.equal(resolveAnchorLine("\n" + A + "\nend", A), 2); // 第 2 行（idx=1 前为换行）行号须为 2
+  assert.equal(resolveAnchorLine("x" + A, A), undefined); // idx=1 非行首对齐拒绝
+  assert.equal(resolveAnchorLine("xx" + A, A), undefined); // idx=2 非行首对齐拒绝
+  assert.equal(resolveAnchorLine("line0\n" + A, A), 2); // 正常第 2 行定位
+  assert.equal(resolveAnchorLine(A + "\n" + A, A), undefined); // 重复锚点拒绝
+  assert.equal(resolveAnchorLine("other text", A), undefined); // 不存在锚点拒绝
+
+  // 精确构造等价匹配的多个独立失败维度
+  const anchorText = "alpha beta gamma";
+  const mkEval = (over: Record<string, unknown>) =>
+    evaluateT0MutationRun({
+      exitCode: 3,
+      parsed: {
+        totalRowKilled: 0,
+        totalRowSurvived: 1,
+        totalRowUncovered: 0,
+        totalRowSites: 10,
+        killedLines: 0,
+        survivors: [{ file: EQ0.file, line: 1, mutation: EQ0.mutation }],
+        timeoutLines: 0,
+        uncoveredLines: 0,
+      },
+      expectedSites: 1,
+      equivalent: [EQ0],
+      readFileText: () => anchorText,
+      wrapper: wrapperOk(2, 5),
+      ...over,
+    });
+
+  // 1) countedSites 精确求和（killed + survived + timeoutLines 三个非退化值）
+  const sumCase = mkEval({
+    exitCode: 2, // 非法退出码无所谓，只看 countedSites 返回值
+    parsed: {
+      totalRowKilled: 3,
+      totalRowSurvived: 1,
+      totalRowUncovered: 0,
+      totalRowSites: 10,
+      killedLines: 3,
+      survivors: [{ file: EQ0.file, line: 1, mutation: "m1" }],
+      timeoutLines: 2,
+      uncoveredLines: 0,
+    },
+    equivalent: [],
+  });
+  assert.equal(sumCase.countedSites, 6);
+
+  // 2) 第 2 条等价项理由恰好 30 字：不许报理由过短；若第 2 条改短则文案必须是「等价第 2 条」和 #2
+  const okAnchorEq = { ...EQ0, reason: "x".repeat(30) };
+  assert.equal("line" in okAnchorEq, false);
+  const exactLen = evaluateT0MutationRun({
+    exitCode: 3,
+    parsed: {
+      totalRowKilled: 2,
+      totalRowSurvived: 1,
+      totalRowUncovered: 0,
+      totalRowSites: 3,
+      killedLines: 2,
+      survivors: [{ file: EQ0.file, line: currentLineOf(EQ0), mutation: EQ0.mutation }],
+      timeoutLines: 0,
+      uncoveredLines: 0,
+    },
+    expectedSites: 3,
+    equivalent: [okAnchorEq],
+    readFileText: () => readFileSync(EQ0.file, "utf8"),
+    wrapper: wrapperOk(4, 39),
+  });
+  assert.equal(exactLen.ok, true, exactLen.problems.join("\n"));
+
+  const twoShort = evaluateT0MutationRun({
+    exitCode: 3,
+    parsed: {
+      totalRowKilled: 2,
+      totalRowSurvived: 2,
+      totalRowUncovered: 0,
+      totalRowSites: 4,
+      killedLines: 2,
+      survivors: [
+        { file: EQ0.file, line: currentLineOf(EQ0), mutation: EQ0.mutation },
+        { file: EQ0.file, line: currentLineOf(OTHER_EQ), mutation: OTHER_EQ.mutation },
+      ],
+      timeoutLines: 0,
+      uncoveredLines: 0,
+    },
+    expectedSites: 4,
+    equivalent: [okAnchorEq, { ...OTHER_EQ, reason: "短" }],
+    readFileText: () => readFileSync(EQ0.file, "utf8"),
+    wrapper: wrapperOk(5, 39),
+  });
+  assert.equal(twoShort.ok, false);
+  assert.ok(
+    twoShort.problems.some((p) => p.includes("等价第 2 条理由过短")),
+    twoShort.problems.join("\n"),
+  );
+  assert.ok(
+    twoShort.problems.some((p) => p.includes(`${EQ0.file}#2`)),
+    twoShort.problems.join("\n"),
+  );
+
+  // 3) needle 分支各自独立成立时必须判 needle 错误：
+  //    (a) 仅 needle.trim()==="" 成立（空格在行内恰好 1 次、from 为单个空格）
+  const spaceMut = " " + " -> " + "z";
+  assert.equal(mutationParts(spaceMut).from, " ");
+  const wsOnly = evaluateT0MutationRun({
+    exitCode: 3,
+    parsed: {
+      totalRowKilled: 1,
+      totalRowSurvived: 1,
+      totalRowUncovered: 0,
+      totalRowSites: 2,
+      killedLines: 1,
+      survivors: [{ file: EQ0.file, line: 1, mutation: spaceMut }],
+      timeoutLines: 0,
+      uncoveredLines: 0,
+    },
+    expectedSites: 2,
+    equivalent: [
+      { file: EQ0.file, anchor: "x y", needle: " ", mutation: spaceMut, reason: "x".repeat(31) },
+    ],
+    readFileText: () => "x y",
+    wrapper: wrapperOk(3, 39),
+  });
+  assert.equal(wsOnly.ok, false, "仅空格 needle 必须单独判错（卡 || vs &&）");
+  assert.ok(wsOnly.problems.some((p) => p.includes("等价 needle")));
+
+  //    (b) 仅 !needle.includes(from) 成立（needle 在行内恰好 1 次、非空、不含 from）
+  const noFromOnly = evaluateT0MutationRun({
+    exitCode: 3,
+    parsed: {
+      totalRowKilled: 1,
+      totalRowSurvived: 1,
+      totalRowUncovered: 0,
+      totalRowSites: 2,
+      killedLines: 1,
+      survivors: [{ file: EQ0.file, line: 1, mutation: "0 -> 1" }],
+      timeoutLines: 0,
+      uncoveredLines: 0,
+    },
+    expectedSites: 2,
+    equivalent: [
+      { file: EQ0.file, anchor: "ab yy", needle: "yy", mutation: "0 -> 1", reason: "x".repeat(31) },
+    ],
+    readFileText: () => "ab yy",
+    wrapper: wrapperOk(3, 39),
+  });
+  assert.equal(noFromOnly.ok, false, "仅 needle 不含 from 必须单独判错（卡 || vs &&）");
+  assert.ok(noFromOnly.problems.some((p) => p.includes("等价 needle")));
 });

@@ -10,9 +10,9 @@ import { fileURLToPath } from "node:url";
 
 import { CASES } from "./breakpoints.ts";
 import { MUTATION_GROUPS, findMutatorExecutable } from "./check-mutations.ts";
+import { parseFunctionScan } from "./mutation-analysis.ts";
 import { runAuditedMutator } from "./mutation-audit.ts";
 import type { AuditRunResult } from "./mutation-audit.ts";
-import { parseFunctionScan } from "./t0-mutation-gate.ts";
 import { scrubbedEnv } from "./test-env.ts";
 import { isDirectInvocation } from "./test.ts";
 

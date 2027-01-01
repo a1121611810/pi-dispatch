@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildWrapperTestCommand } from "./mutation-audit.ts";
-import { auditWrapperLog } from "./t0-mutation-gate.ts";
+import { auditWrapperLog } from "./test-wrapper.ts";
 import { isDirectInvocation, passedCount } from "./test.ts";
 
 export interface MutationGroup {
