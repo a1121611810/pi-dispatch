@@ -270,6 +270,8 @@ export interface SandboxDeps {
   tempParent?: string;
   spawn?: SpawnLike;
   spawnSync?: SpawnSyncLike;
+  /** 可注入探测：/usr/bin/sandbox-exec 是否可执行（默认真实检查；仅测试隔离用，生产调用勿传）。 */
+  hasSandboxExec?: () => boolean;
 }
 
 const defaultSpawn: SpawnLike = (command, args, options) =>
@@ -425,9 +427,18 @@ export async function runMacosSandbox(argv: string[], deps: SandboxDeps = {}): P
     return result.status ?? 1;
   }
 
-  try {
-    accessSync(SANDBOX_EXEC, constants.X_OK);
-  } catch {
+  const execOk =
+    deps.hasSandboxExec !== undefined
+      ? deps.hasSandboxExec()
+      : (() => {
+          try {
+            accessSync(SANDBOX_EXEC, constants.X_OK);
+            return true;
+          } catch {
+            return false;
+          }
+        })();
+  if (!execOk) {
     console.error(`找不到可执行的 ${SANDBOX_EXEC}，拒绝无沙箱运行`);
     return 2;
   }

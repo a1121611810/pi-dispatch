@@ -278,6 +278,7 @@ describe("runMacosSandbox 编排分支（注入假 deps）", () => {
       const code = await runMacosSandbox(["--test", "test/a.test.ts"], {
         platform: "darwin",
         env: {},
+        hasSandboxExec: () => true,
         hostRepo,
         tempParent,
         spawnSync: runSync,
@@ -298,6 +299,7 @@ describe("runMacosSandbox 编排分支（注入假 deps）", () => {
       const code = await runMacosSandbox([], {
         platform: "darwin",
         env: {},
+        hasSandboxExec: () => true,
         hostRepo,
         tempParent,
         spawnSync: (cmd, args) => {
@@ -333,6 +335,7 @@ describe("runMacosSandbox 编排分支（注入假 deps）", () => {
         const code = await runMacosSandbox(["--test", "test/a.test.ts"], {
           platform: "darwin",
           env: {},
+          hasSandboxExec: () => true,
           hostRepo,
           tempParent,
           spawnSync: (cmd, _args) => {
@@ -382,6 +385,7 @@ describe("runMacosSandbox 编排分支（注入假 deps）", () => {
       const code = await runMacosSandbox(["--", process.execPath, hostScript], {
         platform: "darwin",
         env: {},
+        hasSandboxExec: () => true,
         hostRepo,
         tempParent,
         spawnSync: (cmd, _args) => {
@@ -409,6 +413,30 @@ describe("runMacosSandbox 编排分支（注入假 deps）", () => {
       assert.equal(code, 0);
       assert.ok(capturedArgs.includes(join(sbRootSeen, "repo", "scripts", "check-mutations.ts")));
       assert.ok(!capturedArgs.includes(hostScript));
+    });
+  });
+  it("darwin 缺 /usr/bin/sandbox-exec（hasSandboxExec=false）时拒绝无沙箱运行返回 2 且绝不启动子进程", async () => {
+    let syncCalls = 0;
+    let asyncCalls = 0;
+    await withFixture(async ({ hostRepo, tempParent }) => {
+      const code = await runMacosSandbox(["--test", "test/a.test.ts"], {
+        platform: "darwin",
+        env: {},
+        hasSandboxExec: () => false,
+        hostRepo,
+        tempParent,
+        spawnSync: () => {
+          syncCalls++;
+          return { status: 0, stdout: "", stderr: "" };
+        },
+        spawn: () => {
+          asyncCalls++;
+          throw new Error("缺 sandbox-exec 时不应启动子进程");
+        },
+      });
+      assert.equal(code, 2);
+      assert.equal(syncCalls, 0);
+      assert.equal(asyncCalls, 0);
     });
   });
 });
