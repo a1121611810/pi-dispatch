@@ -51,7 +51,7 @@ pnpm check:discipline             # 纪律检查：src 行为变了要有测试�
 新增的本地快检与窄变异命令：
 
 - `pnpm check:static-rules`：毫秒级静态检查（4 条零豁免规则：指定 timer 禁 unref、freehand-skip 禁 while、禁裸 node --test、package.json 禁裸调 mutator 且窄变异须套沙箱）。
-- `pnpm test:fast`：Mac 沙箱内只跑 pure 快层（`--tier pure`）；分层名单在 scripts/test-tiers.ts 的 `INTEGRATION_TESTS`，其余归 pure。
+- `pnpm test:fast`：Mac 沙箱内只跑 pure 快层（`--tier pure`）；分层名单在 scripts/test-tiers.ts 的 `INTEGRATION_TESTS`，其余归 pure。离线判绿默认强制 `pass === tests` 且 0 skipped / 0 cancelled（`evaluateTapGreen`，仅显式 `--test-name-pattern` 允许 skip）；盲审状态机与判分负控已拆入 pure 快层 `test/blind-gate-rules.test.ts`，重台架留在慢层 `test/freehand-snapshot-blind.test.ts`；门禁假绿矩阵见 `test/gate-false-green.test.ts`。
 - 变异入口统一为 `pnpm mutate`（进 Mac 沙箱，带 T0 小票审计，超时不算 KILLED）：日常窄变异 `pnpm mutate <文件>`（默认基线 `HEAD`、上限 `--max-files 3` / `--max-sites 120` / 总时间 `--budget-minutes 5` 分钟；超位点预算起跑前退 2 绝不偷偷抽样，时间耗尽未跑目标按未验证退 1，`--budget-minutes` 上限 15 分钟，外层沙箱 20 分钟兜底内层先停）。预设组套件用 `pnpm mutate --suite <a|b|c|d|audit>`（复用原四组与审计测试表；未显式给位宽上限时由 5 分钟时间预算封顶，跑不完按未验证退非零）。
 - `pnpm verify:invariants`：业务底线不变量（座位不超卖、预算单调不回松、进程树不误杀自身）+ preflight TTL 状态机 1,364 条轨迹对拍与并发单飞验证，产出验证状态图；加 `--out-dir <目录>` 导出 report.json、statechart.mmd、summary.md。验证逻辑在 scripts/verify-invariants.ts。
 

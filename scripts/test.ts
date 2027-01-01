@@ -68,9 +68,50 @@ export function isDirectInvocation(argv1: string | undefined, self: string): boo
  * 从 TAP 输出里取通过条数；取不到算坏值（宁可红，别假绿）。
  * TAP 写 `# pass N`，spec 写 `ℹ pass N`——两种都认。
  */
+export function tapSummaryNumber(output: string, key: string): number | undefined {
+  const re = new RegExp("(?:^|\\n)(?:#|ℹ)\\s*" + key + " (\\d+)\\b", "g");
+  const all = [...output.matchAll(re)];
+  const last = all[all.length - 1];
+  return last ? Number(last[1]) : undefined;
+}
+
 export function passedCount(output: string): number | undefined {
-  const match = /(?:^|\n)(?:#|ℹ)\s*pass (\d+)/.exec(output);
-  return match ? Number(match[1]) : undefined;
+  return tapSummaryNumber(output, "pass");
+}
+
+/** 离线判绿闸门：必须真跑到用例且 pass === tests，fail/cancelled 为 0，默认 skipped 也必须为 0。 */
+export function evaluateTapGreen(
+  output: string,
+  opts: { allowSkipped?: boolean } = {},
+): { ok: boolean; reason?: string } {
+  const tests = tapSummaryNumber(output, "tests");
+  const pass = tapSummaryNumber(output, "pass");
+  const fail = tapSummaryNumber(output, "fail") ?? 0;
+  const skipped = tapSummaryNumber(output, "skipped") ?? 0;
+  const cancelled = tapSummaryNumber(output, "cancelled") ?? 0;
+  if (pass === undefined || pass === 0 || tests === undefined) {
+    return {
+      ok: false,
+      reason: `一条用例都没跑过或缺少 TAP 汇总（pass=${String(pass)} tests=${String(tests)}）`,
+    };
+  }
+  const effectivePass = opts.allowSkipped ? pass + skipped : pass;
+  if (effectivePass !== tests || fail !== 0) {
+    return {
+      ok: false,
+      reason: `通过数与总用例数对不上（pass=${pass} skipped=${skipped} tests=${tests} fail=${fail}）`,
+    };
+  }
+  if (cancelled !== 0) {
+    return { ok: false, reason: `存在被取消用例（cancelled=${cancelled}）` };
+  }
+  if (!opts.allowSkipped && skipped !== 0) {
+    return {
+      ok: false,
+      reason: `存在跳过用例（skipped=${skipped}，默认 0 跳过才算绿；按名调试传 --test-name-pattern）`,
+    };
+  }
+  return { ok: true };
 }
 
 /**
@@ -174,21 +215,20 @@ if (isDirectInvocation(process.argv[1], fileURLToPath(import.meta.url))) {
     { stdio: "inherit", env: scrubbedEnv() },
   );
   const status = result.status ?? 1;
-  let passed: number | undefined;
+  let tapText = "";
   try {
-    passed = passedCount(readFileSync(tapFile, "utf8"));
+    tapText = readFileSync(tapFile, "utf8");
   } catch {
-    passed = undefined; // 没有 tap 文件 = 没跑起来，按 0 处理
+    tapText = "";
   }
   rmSync(dir, { recursive: true, force: true });
-  // 顺手清上一轮遗留的临时桶：测试自己 mkdtemp、从不清理，不清会每次泄几百 MB。
   const swept = sweepLeftoverTmp(startedAt);
   if (swept > 0) console.error(`测试门禁：清掉上一轮遗留的临时桶 ${swept} 个`);
-  if (status !== 0) process.exit(status); // 红照传，先红先报
-  if (passed === undefined || passed === 0) {
-    console.error(
-      `测试门禁：这次一条用例都没跑过（pass=${passed ?? "?"}）——glob 或文件路径写错了？`,
-    );
+  if (status !== 0) process.exit(status);
+  const allowSkipped = tierOpt.rest.some((a) => a.includes("--test-name-pattern"));
+  const verdict = evaluateTapGreen(tapText, { allowSkipped });
+  if (!verdict.ok) {
+    console.error(`测试门禁：防假绿判红（${verdict.reason ?? "未知原因"}）`);
     process.exit(1);
   }
   process.exit(0);
