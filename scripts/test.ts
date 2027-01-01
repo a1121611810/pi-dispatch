@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { scrubbedEnv } from "./test-env.ts";
+import { INTEGRATION_TESTS, partitionTestFiles, selectPureTargets } from "./test-tiers.ts";
 
 /** 默认目标：整棵 test/。给了文件路径就只跑给的那些。 */
 export const DEFAULT_TARGETS = ["test/**/*.test.ts"];
@@ -23,6 +24,30 @@ export function plan(argv: string[]): string[] {
   const flags = args.filter((arg) => arg.startsWith("-"));
   const targets = args.filter((arg) => !arg.startsWith("-"));
   return ["--test", ...flags, ...(targets.length > 0 ? targets : DEFAULT_TARGETS)];
+}
+
+/** 摘出 --tier pure|integration（或 --tier=...）；不带 --tier 时 rest 原样返回。 */
+export function extractTierOption(argv: string[]): {
+  rest: string[];
+  tier?: "pure" | "integration";
+  error?: string;
+} {
+  const rest: string[] = [];
+  let tier: "pure" | "integration" | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--tier" || arg.startsWith("--tier=")) {
+      if (tier !== undefined) return { rest, error: "--tier 只能指定一次" };
+      const value = arg === "--tier" ? argv[++i] : arg.slice("--tier=".length);
+      if (value !== "pure" && value !== "integration") {
+        return { rest, error: `--tier 只接受 pure 或 integration，收到 ${String(value)}` };
+      }
+      tier = value;
+      continue;
+    }
+    rest.push(arg);
+  }
+  return tier === undefined ? { rest } : { rest, tier };
 }
 
 /**
@@ -107,7 +132,34 @@ if (isDirectInvocation(process.argv[1], fileURLToPath(import.meta.url))) {
   const startedAt = Date.now();
   const dir = mkdtempSync(join(tmpdir(), "pi-dispatch-count-"));
   const tapFile = join(dir, "tap.txt");
-  const [head, ...rest] = plan(process.argv.slice(2));
+  const tierOpt = extractTierOption(process.argv.slice(2));
+  if (tierOpt.error !== undefined) {
+    console.error(`测试门禁：${tierOpt.error}`);
+    process.exit(2);
+  }
+  let planInput = tierOpt.rest;
+  if (tierOpt.tier !== undefined) {
+    const allTestFiles = readdirSync("test")
+      .filter((name) => name.endsWith(".test.ts"))
+      .map((name) => `test/${name}`);
+    const { pure, integration } = partitionTestFiles(allTestFiles, INTEGRATION_TESTS);
+    const tierFiles = tierOpt.tier === "pure" ? pure : integration;
+    const tierSet = new Set(tierFiles);
+    const explicit = tierOpt.rest.filter((a) => a !== "--" && !a.startsWith("-"));
+    const finalTargets =
+      explicit.length > 0
+        ? tierOpt.tier === "pure"
+          ? selectPureTargets(explicit, pure)
+          : explicit.filter((t) => tierSet.has(t))
+        : tierFiles;
+    const flags = tierOpt.rest.filter((a) => a === "--" || a.startsWith("-"));
+    // finalTargets 为空时不传 DEFAULT_TARGETS 兜底：让 node 跑 0 条后由下方 pass===0 判红。
+    planInput = [
+      ...flags,
+      ...(finalTargets.length > 0 ? finalTargets : ["test/__tier_empty__.ts"]),
+    ];
+  }
+  const [head, ...rest] = plan(planInput);
   // reporter 必须排在位置参数之前（实测：放文件之后不生效，tap 文件不生成）
   const result = spawnSync(
     process.execPath,

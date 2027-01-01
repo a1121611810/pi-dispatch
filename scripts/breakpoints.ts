@@ -8,7 +8,7 @@
 //   标题写错   —— 0 命中时 node 输出 `ok 1 - <文件名>`、退出码 0（实测），看起来像通过
 //
 // 用法：pnpm check:breakpoints [功能点片段…]
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -11537,13 +11537,45 @@ function main(): void {
     }
     throw error;
   }
-  const filter = process.argv.slice(2);
+  const parsedArgs = parseBreakpointFilterArgs(process.argv.slice(2));
+  if ("error" in parsedArgs) {
+    lock.release();
+    console.error(parsedArgs.error);
+    process.exit(2);
+  }
+  let pool: readonly Breakpoint[] = CASES;
+  if (parsedArgs.changed) {
+    const tracked = spawnSync("git", ["diff", "--name-only", "HEAD"], {
+      encoding: "utf8",
+      env: scrubbedEnv(),
+    });
+    const untracked = spawnSync("git", ["ls-files", "--others", "--exclude-standard"], {
+      encoding: "utf8",
+      env: scrubbedEnv(),
+    });
+    if (tracked.status !== 0 || untracked.status !== 0) {
+      lock.release();
+      console.error("读取 git 变更文件失败，无法执行 --changed");
+      process.exit(2);
+    }
+    const changedFiles = `${tracked.stdout ?? ""}\n${untracked.stdout ?? ""}`
+      .split("\n")
+      .map((x) => x.trim())
+      .filter((x) => x !== "");
+    pool = selectBreakpointSubset(pool, { changedFiles });
+  }
+  if (parsedArgs.shard) {
+    pool = selectBreakpointSubset(pool, { shard: parsedArgs.shard });
+  }
+  const filter = parsedArgs.filters;
   const cases = filter.length
-    ? CASES.filter((c) => filter.some((f) => c.feature.includes(f)))
-    : CASES;
+    ? pool.filter((c) => filter.some((f) => c.feature.includes(f)))
+    : pool;
   if (cases.length === 0) {
     lock.release();
-    console.error("没有匹配的功能点");
+    const subsetNote =
+      parsedArgs.changed || parsedArgs.shard ? "子集模式（--changed / --shard）下" : "";
+    console.error(`${subsetNote}没有匹配的功能点`);
     process.exit(2);
   }
 
@@ -11569,3 +11601,64 @@ function main(): void {
 }
 
 if (isDirectInvocation(process.argv[1], fileURLToPath(import.meta.url))) main();
+
+/** 解析破坏点过滤参数：位置串仍做模糊匹配；--changed 按变更文件过滤；--shard i/n 按序取模分片。 */
+export function parseBreakpointFilterArgs(
+  argv: string[],
+): { filters: string[]; changed: boolean; shard?: { i: number; n: number } } | { error: string } {
+  const filters: string[] = [];
+  let changed = false;
+  let shard: { i: number; n: number } | undefined;
+
+  const parseShard = (raw: string | undefined): string | undefined => {
+    if (raw === undefined || shard !== undefined) return "shard 重复或未给值";
+    const m = /^(\d+)\/(\d+)$/.exec(raw);
+    if (!m) return `--shard 需要 i/n 形式，收到 ${raw}`;
+    const i = Number(m[1]);
+    const n = Number(m[2]);
+    if (!Number.isSafeInteger(i) || !Number.isSafeInteger(n) || n < 1 || i < 1 || i > n) {
+      return `--shard 要求 1 <= i <= n，收到 ${raw}`;
+    }
+    shard = { i, n };
+    return undefined;
+  };
+
+  for (let k = 0; k < argv.length; k++) {
+    const arg = argv[k]!;
+    if (arg === "--changed") {
+      if (changed) return { error: "--changed 只能指定一次" };
+      changed = true;
+    } else if (arg === "--shard") {
+      const err = parseShard(argv[++k]);
+      if (err) return { error: err };
+    } else if (arg.startsWith("--shard=")) {
+      const err = parseShard(arg.slice("--shard=".length));
+      if (err) return { error: err };
+    } else if (arg.startsWith("--")) {
+      return { error: `未知的破坏点过滤旗标：${arg}` };
+    } else {
+      filters.push(arg);
+    }
+  }
+  return shard === undefined ? { filters, changed } : { filters, changed, shard };
+}
+
+/**
+ * 选子集：先按 changedFiles 过滤 c.file 命中集合；再按当前顺序下标 idx % n === i - 1 分片。
+ * 两步顺序固定 ⇒ 给定相同输入与 i/n，分片结果完全确定。
+ */
+export function selectBreakpointSubset<T extends { file: string }>(
+  cases: readonly T[],
+  opts: { changedFiles?: string[]; shard?: { i: number; n: number } },
+): T[] {
+  let out = [...cases];
+  if (opts.changedFiles !== undefined) {
+    const changedSet = new Set(opts.changedFiles);
+    out = out.filter((c) => changedSet.has(c.file));
+  }
+  if (opts.shard !== undefined) {
+    const { i, n } = opts.shard;
+    out = out.filter((_, idx) => idx % n === i - 1);
+  }
+  return out;
+}

@@ -39,15 +39,21 @@ pnpm check:discipline             # 纪律检查：src 行为变了要有测试�
 
 ## 本机的坑
 
-`pnpm test` 的 worktree 腿吃 `TMPDIR`。宿主把 `TMPDIR` 指到别处时（Alma 的 Bash 就把它设成 `~/.config/alma/scratch`），「worktree：分支建在受理时钉死的 baseCommit 上」会假红，报 `fatal: not a git repository` 或 `Unable to read current working directory`。**与代码无关**——stash 掉全部改动后照样失败。
+`pnpm test` 在 macOS 上默认经 scripts/macos-sandbox.ts 在 Seatbelt 沙箱副本内执行（内层仍执行 `scripts/test.ts`，沙箱内 `PD_SEATBELT_ACTIVE=1` 时不嵌套）；跑任意内层命令用 `node scripts/macos-sandbox.ts -- <内层命令>`。
 
-跑门禁前先钉死：
+本机 macOS 上 `pnpm check:breakpoints` 和 `pnpm mutate` 默认也经 scripts/macos-sandbox.ts 进同一个 Seatbelt 沙箱副本执行（沙箱内改的是副本里的源码，`src/` 宿主源码不被就地改写）。远端 Linux CI 或沙箱内（`PD_SEATBELT_ACTIVE=1`）wrapper 直接透传内层命令，不嵌套沙箱，远端 CI 行为不变。
 
-```bash
-TMPDIR=$(getconf DARWIN_USER_TEMP_DIR) pnpm test
-```
+直接跑内层（绕过 wrapper）的边界：
 
-`pnpm check:breakpoints` 和 `pnpm mutate` 同理会跑测试，也带同一个前缀。
+- 直跑内层 `node scripts/test.ts` 仍要加 `TMPDIR=$(getconf DARWIN_USER_TEMP_DIR)`：宿主把 `TMPDIR` 指到 `~/.config/alma/scratch` 这类目录时 worktree 腿会假红（报 `fatal: not a git repository`，与代码无关）。
+- 直跑内层 `node scripts/breakpoints.ts` 是在宿主工作区就地改源码再复原：跑的时候别并发跑测试，也别 `pkill` 中途杀（中途被杀会留下未复原源码，见下条排查口径）。要隔离就跑 `pnpm check:breakpoints <过滤词>` 进沙箱。
+
+新增的本地快检与窄变异命令：
+
+- `pnpm check:static-rules`：毫秒级静态检查（4 条零豁免规则：指定 timer 禁 unref、freehand-skip 禁 while、禁裸 node --test、package.json 禁裸调 mutator 且窄变异须套沙箱）。
+- `pnpm test:fast`：Mac 沙箱内只跑 pure 快层（`--tier pure`）；分层名单在 scripts/test-tiers.ts 的 `INTEGRATION_TESTS`，其余归 pure。
+- 变异预算与入口（默认都进 Mac 沙箱，超时/未闭合小票不算 KILLED）：日常用 `pnpm mutate <文件>`（`mutate-scoped.ts`，默认基线 `HEAD`，默认上限 `--max-files 3` 文件 / `--max-sites 120` 位点 / `--budget-minutes 5` 总分钟；超位点预算在起跑前退 2 绝不偷偷抽样，时间耗尽未跑目标按未验证退 1；显式提预算须同时保证外层包装超时更宽裕）。深度组门禁 `pnpm check:mutations` 裸跑退 2 拒绝全四组 1,815 位点，须 `--group a|b|c|d`（默认 `--max-sites 600` 预算）或显式 `--full`（进沙箱并接 T0 回执审计）；`mutate:audit` 只跑 HEAD 改动的 `src/audit` 文件与固定 6 个测试。
+- `pnpm verify:invariants`：业务底线不变量（座位不超卖、预算单调不回松、进程树不误杀自身）+ preflight TTL 状态机 1,364 条轨迹对拍与并发单飞验证，产出验证状态图；加 `--out-dir <目录>` 导出 report.json、statechart.mmd、summary.md。验证逻辑在 scripts/verify-invariants.ts。
 
 - 静态分析不走 `vp check`：它带自己那份 tsrs，和仓里钉的 tsrs 是两个类型检查事实源。lint/fmt 配置在 `.oxlintrc.json` / `.oxfmtrc.json`，格式化器与类型检查器都用仓里钉的版本。
 - 提交钩子由 vite-plus 托管：clone 后跑一次 `pnpm exec vp config`。项目自有部分是 `.vite-hooks/pre-commit`。

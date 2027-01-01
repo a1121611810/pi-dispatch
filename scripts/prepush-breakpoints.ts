@@ -163,7 +163,7 @@ export function collectChangedFiles(
 }
 
 /** macOS 的坑（AGENTS.md「本机的坑」）：宿主把 TMPDIR 指到别处时 worktree 腿假红。 */
-function darwinUserTempDir(): string | undefined {
+export function darwinUserTempDir(): string | undefined {
   try {
     const out = execFileSync("getconf", ["DARWIN_USER_TEMP_DIR"], {
       encoding: "utf8",

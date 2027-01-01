@@ -21,7 +21,7 @@ pnpm test:node22       # 用 Node 22.22.1（engines floor）跑一遍
 pnpm check:breakpoints # 破坏点表：每个功能点改坏一处，指名的测试用例必须红
 pnpm check:discipline  # 纪律检查：src 改了必须有测试与破坏点
 pnpm exec vp run gate  # fmt:check + lint + 类型检查 + test + privacy（CI 同一条）
-pnpm mutate            # 广谱变异（需本机 mutator 工具）
+pnpm mutate            # 窄范围变异（默认 HEAD 改动的 src 文件，限位点/时间预算，进 Mac 沙箱，需本机 mutator）
 pnpm test:mode         # 真机验收（print/json/rpc/tui + 隔离/黑板/非 git 拒绝腿，真模型调用，慢且花钱）
 ```
 

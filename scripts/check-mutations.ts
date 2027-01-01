@@ -9,11 +9,20 @@
 // 用法：node scripts/check-mutations.ts [--group a|b|c|d]
 
 import { spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { buildWrapperTestCommand } from "./mutation-audit.ts";
+import { auditWrapperLog } from "./t0-mutation-gate.ts";
 import { isDirectInvocation, passedCount } from "./test.ts";
 
 export interface MutationGroup {
@@ -269,6 +278,8 @@ export interface CheckMutationsDeps {
   out?: (line: string) => void;
   err?: (line: string) => void;
   equivalent?: readonly { file: string; match: string }[];
+  maxSitesBudget?: number;
+  mutatorTimeoutMs?: number;
 }
 
 export function runCheckMutations(argv: string[], deps: CheckMutationsDeps = {}): number {
@@ -365,6 +376,15 @@ export function runCheckMutations(argv: string[], deps: CheckMutationsDeps = {})
     const expectedSites = Object.values(scanCounts).reduce((sum, n) => sum + n, 0);
     out(`闸 2 通过：各文件位点 ${JSON.stringify(scanCounts)}，合计 ${expectedSites}`);
 
+    if (deps.maxSitesBudget !== undefined && expectedSites > deps.maxSitesBudget) {
+      err(
+        `预算闸拦截：组 ${group.id.toUpperCase()} 位点 ${expectedSites} 超过 --max-sites=${deps.maxSitesBudget}，未启动 mutator 正式跑`,
+      );
+      return 2;
+    }
+
+    const useT0 = deps.spawn === undefined;
+    const wrapperLogPath = join(logDir, `group-${group.id}-wrapper.jsonl`);
     // 闸 3：全量正式跑
     const run = runSpawn(
       mutatorBin,
@@ -377,12 +397,12 @@ export function runCheckMutations(argv: string[], deps: CheckMutationsDeps = {})
         "6",
         ...group.files,
         "--test-command",
-        group.testCommand,
+        useT0 ? buildWrapperTestCommand(testFiles, wrapperLogPath) : group.testCommand,
       ],
       {
         encoding: "utf8",
         maxBuffer: MAX_BUFFER_LARGE,
-        timeout: MUTATOR_TIMEOUT_MS,
+        timeout: deps.mutatorTimeoutMs ?? MUTATOR_TIMEOUT_MS,
         killSignal: "SIGKILL",
       },
     );
@@ -424,11 +444,133 @@ export function runCheckMutations(argv: string[], deps: CheckMutationsDeps = {})
         err(`未登记幸存 ${s.file}:${s.line} ${s.mutation}`);
       }
     }
+
+    if (useT0) {
+      let logText = "";
+      try {
+        logText = readFileSync(wrapperLogPath, "utf8");
+      } catch {
+        logText = "";
+      }
+      const t0 = auditCheckMutationsWrapper(logText, expectedSites);
+      if (!t0.ok) {
+        allOk = false;
+        for (const p of t0.problems) err(`T0 回执审计判红：${p}`);
+      } else {
+        out("T0 回执审计通过：执行次数账平，0 超时/未闭合（超时不算 KILLED）");
+      }
+    }
   }
 
   return allOk ? 0 : 1;
 }
 
+export const DEFAULT_CHECK_MUTATIONS_MAX_SITES = 600;
+export const CHECK_MUTATIONS_SINGLE_GROUP_BUDGET_MS = 10 * 60_000;
+
+export function auditCheckMutationsWrapper(
+  logText: string,
+  expectedSites: number,
+): { ok: boolean; problems: string[] } {
+  const w = auditWrapperLog(logText, { expectFirstBaseline: true, minPass: 1 });
+  const problems: string[] = [];
+  if (w.selfTimeouts + w.testTimeouts + w.unterminated > 0) {
+    problems.push(
+      `存在超时/未闭合测试：selfTimeouts=${w.selfTimeouts} testTimeouts=${w.testTimeouts} unterminated=${w.unterminated}（超时不得算作 KILLED）`,
+    );
+  }
+  if (w.starts !== expectedSites + 1 || w.ends !== expectedSites + 1) {
+    problems.push(
+      `回执执行次数不符：starts=${w.starts} ends=${w.ends}，预期各 ${expectedSites + 1}（防超时掐死漏记）`,
+    );
+  }
+  if (!w.baselineOk) {
+    problems.push(`T0 基线运行不达标：pass=${w.firstPass} fail=${w.firstFail}`);
+  }
+  return { ok: problems.length === 0, problems };
+}
+
+export function shouldRunCheckMutationsInSandbox(
+  platform: string,
+  activeMarker: string | undefined,
+): boolean {
+  return platform === "darwin" && activeMarker !== "1";
+}
+
+export function parseCheckMutationsCli(
+  argv: readonly string[],
+): { group?: "a" | "b" | "c" | "d"; full: boolean; maxSites: number } | { error: string } {
+  let group: "a" | "b" | "c" | "d" | undefined;
+  let full = false;
+  let maxSites = DEFAULT_CHECK_MUTATIONS_MAX_SITES;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--group") {
+      const next = argv[++i];
+      if (group !== undefined || (next !== "a" && next !== "b" && next !== "c" && next !== "d")) {
+        return { error: "--group 只接受 a、b、c 或 d 且只能指定一次" };
+      }
+      group = next;
+    } else if (arg === "--full") {
+      if (full) return { error: "--full 重复" };
+      full = true;
+    } else if (arg === "--max-sites") {
+      const next = argv[++i];
+      const n = next !== undefined && /^\d+$/.test(next) ? Number(next) : NaN;
+      if (!Number.isSafeInteger(n) || n <= 0) return { error: "--max-sites 需要正整数" };
+      maxSites = n;
+    } else {
+      return { error: `不支持的参数：${arg}（支持 --group <a|b|c|d> / --full / --max-sites <N>）` };
+    }
+  }
+  if (!group && !full) {
+    return {
+      error:
+        "拒绝默认全跑 A–D 四组（约 1,815 个位点，历史几十分钟）。日常窄变异用 pnpm mutate <文件>；跑单组用 pnpm check:mutations --group a；确要全四组请显式加 --full。",
+    };
+  }
+  return group === undefined ? { full, maxSites } : { group, full, maxSites };
+}
+
+async function runCli(): Promise<number> {
+  const parsed = parseCheckMutationsCli(process.argv.slice(2));
+  if ("error" in parsed) {
+    console.error(`check-mutations：${parsed.error}`);
+    return 2;
+  }
+  const runArgs = [
+    ...(parsed.group ? ["--group", parsed.group] : []),
+    "--max-sites",
+    String(parsed.maxSites),
+    ...(parsed.full ? ["--full"] : []),
+  ];
+  const runCheckArgs = parsed.group ? ["--group", parsed.group] : [];
+  if (shouldRunCheckMutationsInSandbox(process.platform, process.env.PD_SEATBELT_ACTIVE)) {
+    const { runMacosSandbox } = await import("./macos-sandbox.ts");
+    const outerTimeoutMs = parsed.full ? 65 * 60_000 : 15 * 60_000;
+    return runMacosSandbox([
+      "--timeout-ms",
+      String(outerTimeoutMs),
+      "--",
+      process.execPath,
+      "scripts/check-mutations.ts",
+      ...runArgs,
+    ]);
+  }
+  const deps: CheckMutationsDeps = { maxSitesBudget: parsed.maxSites };
+  if (!parsed.full) deps.mutatorTimeoutMs = CHECK_MUTATIONS_SINGLE_GROUP_BUDGET_MS;
+  else deps.mutatorTimeoutMs = 15 * 60_000;
+  return runCheckMutations(runCheckArgs, deps);
+}
+
 if (isDirectInvocation(process.argv[1], fileURLToPath(import.meta.url))) {
-  process.exitCode = runCheckMutations(process.argv.slice(2));
+  runCli().then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (err) => {
+      console.error(err);
+      process.exitCode = 1;
+    },
+  );
 }
