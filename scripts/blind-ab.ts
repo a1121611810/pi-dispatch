@@ -36,6 +36,7 @@ import { Storage } from "../src/core/storage.ts";
 import { buildFreehandHost } from "../src/host/freehand-protocol.ts";
 import { piChildHost } from "../src/host/pi-host.ts";
 import { summarizeBlindAbExtra } from "./blind-ab-summary.ts";
+import { checkBlindArtifactDir } from "./blind-artifact-scan.ts";
 import { isDirectInvocation } from "./test.ts";
 
 interface ArmRun {
@@ -272,7 +273,9 @@ async function main(): Promise<number> {
   const model = resolveFreehandTestModel(argv);
   const freehandExecutable = process.env.FREEHAND_EXECUTABLE ?? "freehand";
   const root = mkdtempSync(join(tmpdir(), "blind-ab-"));
-  const reportDir = mkdtempSync(join(process.cwd(), "out", "blind-ab-report-"));
+  const outRoot = join(process.cwd(), "out");
+  mkdirSync(outRoot, { recursive: true });
+  const reportDir = mkdtempSync(join(outRoot, "blind-ab-report-"));
   const concurrency = intOption(argv, "--concurrency", 3, 1, 8);
   const taskTimeoutMs = intOption(argv, "--task-timeout-ms", 240_000, 30_000, 600_000);
   const armRuns = new Map<string, ArmRun>();
@@ -416,6 +419,11 @@ async function main(): Promise<number> {
     blindWinTieAfterReveal: { piWins, freehandWins: fhWins, ties },
   };
   writeFileSync(join(reportDir, "report.json"), JSON.stringify(report, null, 2), "utf8");
+  const artifactGate = checkBlindArtifactDir(reportDir);
+  if (artifactGate.exitCode !== 0) {
+    console.error(`盲测 B 报告脱敏扫描未通过：${artifactGate.report}`);
+    return artifactGate.exitCode;
+  }
   console.log(JSON.stringify(report, null, 2));
   return existsSync(join(reportDir, "scores.json")) ? 0 : 1;
 }

@@ -14,6 +14,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readlinkSync,
   readdirSync,
   realpathSync,
@@ -33,7 +34,9 @@ import { isDirectInvocation } from "./test.ts";
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 const DEFAULT_TIMEOUT_MS = 300000;
+const MODEL_AUTH_TIMEOUT_MS = 1200000;
 const DEFAULT_MAX_DISK_MB = 4096;
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 const DAY_MS = 24 * 3600 * 1000;
 
 const SCRIPTS_TEST_TS = fileURLToPath(new URL("./test.ts", import.meta.url));
@@ -41,6 +44,7 @@ const SCRIPTS_TEST_TS = fileURLToPath(new URL("./test.ts", import.meta.url));
 export interface ParsedSandboxArgs {
   keep: boolean;
   allowNet: boolean;
+  withModelAuth: boolean;
   timeoutMs: number;
   maxDiskMb: number;
   testMode: boolean;
@@ -60,6 +64,8 @@ export function parseSandboxArgs(argv: string[]): ParsedSandboxArgs | { error: s
   }
   let keep = false;
   let allowNet = false;
+  let withModelAuth = false;
+  let timeoutExplicit = false;
   let timeoutMs = DEFAULT_TIMEOUT_MS;
   let maxDiskMb = DEFAULT_MAX_DISK_MB;
   let testMode = false;
@@ -84,14 +90,20 @@ export function parseSandboxArgs(argv: string[]): ParsedSandboxArgs | { error: s
       allowNet = true;
       continue;
     }
+    if (arg === "--with-model-auth") {
+      withModelAuth = true;
+      continue;
+    }
     const eq = arg.indexOf("=");
     const flag = eq === -1 ? arg : arg.slice(0, eq);
     if (flag === "--timeout-ms" || flag === "--max-disk-mb") {
       const value = eq === -1 ? argv[++i] : arg.slice(eq + 1);
       const n = positiveInt(value);
       if (n === undefined) return { error: `${flag} 需要正整数，收到 ${String(value)}` };
-      if (flag === "--timeout-ms") timeoutMs = n;
-      else maxDiskMb = n;
+      if (flag === "--timeout-ms") {
+        timeoutMs = n;
+        timeoutExplicit = true;
+      } else maxDiskMb = n;
       continue;
     }
     if (testMode) {
@@ -101,10 +113,18 @@ export function parseSandboxArgs(argv: string[]): ParsedSandboxArgs | { error: s
     return { error: `通用模式只接受 wrapper 旗标与 -- <内层命令>，多余参数：${arg}` };
   }
 
+  if (withModelAuth && allowNet) {
+    return {
+      error: "--with-model-auth 与 --allow-net 不能同时使用（模型凭据沙箱只走本机 loopback）",
+    };
+  }
+  if (withModelAuth && !timeoutExplicit) timeoutMs = MODEL_AUTH_TIMEOUT_MS;
+
   if (testMode) {
     return {
       keep,
       allowNet,
+      withModelAuth,
       timeoutMs,
       maxDiskMb,
       testMode,
@@ -116,7 +136,7 @@ export function parseSandboxArgs(argv: string[]): ParsedSandboxArgs | { error: s
     innerAfterDash !== undefined && innerAfterDash.length > 0
       ? innerAfterDash
       : [process.execPath, SCRIPTS_TEST_TS];
-  return { keep, allowNet, timeoutMs, maxDiskMb, testMode, passthrough, innerCmd };
+  return { keep, allowNet, withModelAuth, timeoutMs, maxDiskMb, testMode, passthrough, innerCmd };
 }
 
 export interface SeatbeltProfileInput {
@@ -272,6 +292,7 @@ export interface SandboxDeps {
   spawnSync?: SpawnSyncLike;
   /** 可注入探测：/usr/bin/sandbox-exec 是否可执行（默认真实检查；仅测试隔离用，生产调用勿传）。 */
   hasSandboxExec?: () => boolean;
+  realHome?: string;
 }
 
 const defaultSpawn: SpawnLike = (command, args, options) =>
@@ -404,6 +425,132 @@ function copyWorkingTree(hostRepo: string, repoDir: string, runSync: SpawnSyncLi
   }
 }
 
+export interface ModelAuthPlanInput {
+  modelsJsonText: string | undefined;
+  modelArg: string | undefined;
+}
+
+export type ModelAuthPlan =
+  | {
+      ok: true;
+      provider: string;
+      modelId: string;
+      apiBase: string;
+      providers: Record<string, Record<string, unknown>>;
+    }
+  | { ok: false; reason: string };
+
+function isLoopbackBaseUrl(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  try {
+    return LOOPBACK_HOSTNAMES.has(new URL(value).hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function planModelAuth(input: ModelAuthPlanInput): ModelAuthPlan {
+  if (input.modelsJsonText === undefined) {
+    return {
+      ok: false,
+      reason: "宿主缺少可读的 pi models.json，--with-model-auth 无法准备模型配置",
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(input.modelsJsonText);
+  } catch {
+    return { ok: false, reason: "宿主 pi models.json 不是合法 JSON" };
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    return { ok: false, reason: "宿主 pi models.json 不是对象" };
+  }
+  const providers = (parsed as Record<string, unknown>).providers;
+  if (typeof providers !== "object" || providers === null) {
+    return { ok: false, reason: "宿主 pi models.json 缺少 providers" };
+  }
+  const modelArg = input.modelArg?.trim() ?? "";
+  const slash = modelArg.indexOf("/");
+  if (slash <= 0 || slash === modelArg.length - 1) {
+    return { ok: false, reason: "--model 需要 <provider/model> 格式（含非空 provider 与模型名）" };
+  }
+  const provider = modelArg.slice(0, slash);
+  const modelId = modelArg.slice(slash + 1);
+  const loopbackProviders: Record<string, Record<string, unknown>> = {};
+  for (const [name, entry] of Object.entries(providers as Record<string, unknown>)) {
+    if (typeof entry === "object" && entry !== null) {
+      const record = entry as Record<string, unknown>;
+      if (isLoopbackBaseUrl(record.baseUrl)) {
+        loopbackProviders[name] = { ...record, apiKey: "none" };
+      }
+    }
+  }
+  const target = loopbackProviders[provider];
+  if (target === undefined) {
+    return {
+      ok: false,
+      reason: `模型 provider ${provider} 不是本机 loopback 网关，--with-model-auth 拒绝使用外部凭据`,
+    };
+  }
+  return {
+    ok: true,
+    provider,
+    modelId,
+    apiBase: String(target.baseUrl),
+    providers: loopbackProviders,
+  };
+}
+
+export function resolveModelAuthArg(
+  innerCmd: readonly string[],
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  for (let i = 0; i < innerCmd.length; i++) {
+    const arg = innerCmd[i]!;
+    if (arg === "--model") {
+      const next = innerCmd[i + 1];
+      if (next !== undefined && next.trim() !== "" && !next.startsWith("--")) return next;
+    } else if (arg.startsWith("--model=")) {
+      const value = arg.slice("--model=".length);
+      if (value.trim() !== "") return value;
+    }
+  }
+  const fromEnv = env.PI_DISPATCH_TEST_MODEL?.trim();
+  return fromEnv ? fromEnv : undefined;
+}
+
+function writeModelAuthFiles(sbHome: string, plan: Extract<ModelAuthPlan, { ok: true }>): void {
+  const agentDir = join(sbHome, ".pi", "agent");
+  const fhDir = join(sbHome, ".freehand");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(fhDir, { recursive: true });
+  writeFileSync(
+    join(agentDir, "models.json"),
+    JSON.stringify({ providers: plan.providers }, null, 2),
+    { mode: 0o600 },
+  );
+  writeFileSync(join(agentDir, "auth.json"), "{}\n", { mode: 0o600 });
+  writeFileSync(
+    join(agentDir, "settings.json"),
+    JSON.stringify({
+      enableInstallTelemetry: false,
+      defaultProvider: plan.provider,
+      defaultModel: plan.modelId,
+    }),
+    { mode: 0o600 },
+  );
+  writeFileSync(
+    join(fhDir, "config.json"),
+    JSON.stringify({
+      provider: "openai-chat",
+      api_base: plan.apiBase,
+      model: plan.modelId,
+      auth: "none",
+    }),
+    { mode: 0o600 },
+  );
+}
+
 export async function runMacosSandbox(argv: string[], deps: SandboxDeps = {}): Promise<number> {
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
@@ -417,6 +564,11 @@ export async function runMacosSandbox(argv: string[], deps: SandboxDeps = {}): P
     return 2;
   }
   const opts = parsed;
+
+  if (opts.withModelAuth && (platform !== "darwin" || env.PD_SEATBELT_ACTIVE === "1")) {
+    console.error("--with-model-auth 需要在外层 macOS Seatbelt 沙箱中运行，拒绝透传绕过沙箱");
+    return 2;
+  }
 
   if (platform !== "darwin" || env.PD_SEATBELT_ACTIVE === "1") {
     const result = runSync(opts.innerCmd[0]!, opts.innerCmd.slice(1), {
@@ -474,7 +626,42 @@ export async function runMacosSandbox(argv: string[], deps: SandboxDeps = {}): P
       if (arg.startsWith(`${hostRepo}/`)) return join(repoDir, arg.slice(hostRepo.length + 1));
       return arg;
     });
-    const realHome = realpathSync(homedir());
+    const realHome = deps.realHome ?? realpathSync(homedir());
+    let stagedEnv: NodeJS.ProcessEnv = {};
+    let piDirMtimeBefore: number | undefined;
+    if (opts.withModelAuth) {
+      const modelArg = resolveModelAuthArg(opts.innerCmd, env);
+      if (modelArg === undefined) {
+        console.error(
+          "--with-model-auth 需要内层显式传 --model <provider/model>（或设 PI_DISPATCH_TEST_MODEL）",
+        );
+        return 2;
+      }
+      let modelsJsonText: string | undefined;
+      try {
+        modelsJsonText = readFileSync(join(realHome, ".pi", "agent", "models.json"), "utf8");
+      } catch {
+        modelsJsonText = undefined;
+      }
+      const plan = planModelAuth({ modelsJsonText, modelArg });
+      if (!plan.ok) {
+        console.error(plan.reason);
+        return 2;
+      }
+      const sbHome = join(sbRoot, "home");
+      writeModelAuthFiles(sbHome, plan);
+      piDirMtimeBefore = statSync(join(realHome, ".pi")).mtimeMs;
+      stagedEnv = {
+        PI_CODING_AGENT_DIR: join(sbHome, ".pi", "agent"),
+        FREEHAND_HOME: join(sbHome, ".freehand"),
+      };
+      const siteRun = runSync("python3", ["-c", "import site; print(site.getusersitepackages())"], {
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      const userSite = siteRun.status === 0 ? String(siteRun.stdout ?? "").trim() : "";
+      if (userSite !== "") stagedEnv.PYTHONPATH = userSite;
+    }
     const profilePath = join(sbRoot, "sandbox.sb");
     writeFileSync(
       profilePath,
@@ -485,7 +672,10 @@ export async function runMacosSandbox(argv: string[], deps: SandboxDeps = {}): P
         allowNetwork: opts.allowNet,
       }),
     );
-    const sbEnv = sandboxEnv(env, sbRoot, realpathSync(dirname(process.execPath)));
+    const sbEnv = {
+      ...sandboxEnv(env, sbRoot, realpathSync(dirname(process.execPath))),
+      ...stagedEnv,
+    };
 
     const preflight = runSync(
       SANDBOX_EXEC,
@@ -549,6 +739,15 @@ export async function runMacosSandbox(argv: string[], deps: SandboxDeps = {}): P
       });
     });
     if (code !== 0 && !opts.keep) salvageAuditLogs(sbRoot, parent);
+    if (opts.withModelAuth && piDirMtimeBefore !== undefined) {
+      const afterMtime = statSync(join(realHome, ".pi")).mtimeMs;
+      if (afterMtime !== piDirMtimeBefore) {
+        console.error(
+          `沙箱运行期间宿主 ~/.pi mtime 发生变化（${piDirMtimeBefore} → ${afterMtime}）`,
+        );
+        return 1;
+      }
+    }
     return code;
   } finally {
     if (opts.keep) {

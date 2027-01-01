@@ -8,11 +8,13 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -20,6 +22,8 @@ import {
   evaluatePreflight,
   filterCopyPaths,
   parseSandboxArgs,
+  planModelAuth,
+  resolveModelAuthArg,
   runMacosSandbox,
   sandboxEnv,
 } from "../scripts/macos-sandbox.ts";
@@ -438,5 +442,305 @@ describe("runMacosSandbox 编排分支（注入假 deps）", () => {
       assert.equal(syncCalls, 0);
       assert.equal(asyncCalls, 0);
     });
+  });
+});
+
+const U6_MODELS = JSON.stringify({
+  providers: {
+    "local-gw": {
+      baseUrl: "http://127.0.0.1:3425/v1",
+      api: "openai-completions",
+      apiKey: "host-loopback-key",
+      models: [{ id: "group/example" }],
+    },
+    "external-gw": {
+      baseUrl: "https://api.example.com/v1",
+      api: "openai-completions",
+      apiKey: "external-secret-key",
+      models: [{ id: "group/other-code" }],
+    },
+  },
+});
+
+test("U6 参数：with-model-auth 与 allow-net 互斥且默认超时给足", () => {
+  const def = parseSandboxArgs(["--with-model-auth", "--", "node", "x.mjs"]);
+  assert.ok(!("error" in def));
+  assert.equal(def.withModelAuth, true);
+  assert.equal(def.timeoutMs, 1200000);
+  const explicit = parseSandboxArgs(["--with-model-auth", "--timeout-ms", "5000", "--", "node"]);
+  assert.ok(!("error" in explicit));
+  assert.equal(explicit.timeoutMs, 5000);
+  const plain = parseSandboxArgs(["--"]);
+  assert.ok(!("error" in plain));
+  assert.equal(plain.withModelAuth, false);
+  assert.equal(plain.timeoutMs, 300000);
+  for (const argv of [
+    ["--with-model-auth", "--allow-net", "--", "node"],
+    ["--allow-net", "--with-model-auth", "--", "node"],
+  ]) {
+    const r = parseSandboxArgs(argv);
+    assert.ok("error" in r, "--with-model-auth 与 --allow-net 必须拒绝同时出现");
+    assert.match(r.error, /--allow-net/);
+  }
+});
+
+test("U6 凭据规划：只搬 loopback provider 且 apiKey 固定占位", () => {
+  const plan = planModelAuth({ modelsJsonText: U6_MODELS, modelArg: "local-gw/group/example" });
+  assert.ok(plan.ok);
+  assert.deepEqual(Object.keys(plan.providers), ["local-gw"]);
+  assert.equal(plan.providers["local-gw"]?.apiKey, "none");
+  assert.equal(plan.apiBase, "http://127.0.0.1:3425/v1");
+  assert.equal(plan.provider, "local-gw");
+  assert.equal(plan.modelId, "group/example");
+  const v6 = planModelAuth({
+    modelsJsonText: JSON.stringify({
+      providers: { v6gw: { baseUrl: "http://[::1]:9000/v1", apiKey: "k" } },
+    }),
+    modelArg: "v6gw/group/example",
+  });
+  assert.ok(v6.ok);
+});
+
+test("U6 凭据规划：非 loopback 目标 provider 拒绝，缺文件与坏格式也拒绝", () => {
+  const ext = planModelAuth({
+    modelsJsonText: U6_MODELS,
+    modelArg: "external-gw/group/other-code",
+  });
+  assert.equal(ext.ok, false);
+  if (!ext.ok) assert.match(ext.reason, /external-gw/);
+  assert.equal(planModelAuth({ modelsJsonText: undefined, modelArg: "local-gw/x" }).ok, false);
+  assert.equal(planModelAuth({ modelsJsonText: "{bad", modelArg: "local-gw/x" }).ok, false);
+  assert.equal(planModelAuth({ modelsJsonText: "null", modelArg: "local-gw/x" }).ok, false);
+  assert.equal(planModelAuth({ modelsJsonText: "{}", modelArg: "local-gw/x" }).ok, false);
+  for (const bad of [undefined, "", "noslash", "/model", "local-gw/"]) {
+    assert.equal(
+      planModelAuth({ modelsJsonText: U6_MODELS, modelArg: bad }).ok,
+      false,
+      `非法 modelArg ${String(bad)} 应拒绝`,
+    );
+  }
+});
+
+test("U6 参数解析：内层 --model 优先且缺省不兜底默认模型", () => {
+  assert.equal(
+    resolveModelAuthArg(["node", "live.ts", "--model", "a/b"], { PI_DISPATCH_TEST_MODEL: "c/d" }),
+    "a/b",
+  );
+  assert.equal(resolveModelAuthArg(["node", "--model=a/b"], {}), "a/b");
+  assert.equal(resolveModelAuthArg(["node"], { PI_DISPATCH_TEST_MODEL: " c/d " }), "c/d");
+  assert.equal(resolveModelAuthArg(["node", "--model", "--pairs"], {}), undefined);
+  assert.equal(resolveModelAuthArg(["node"], {}), undefined);
+});
+
+test("U6 沙箱编排：非 darwin 或已沙箱内时 with-model-auth 拒透传返回 2", async () => {
+  for (const [platform, env] of [
+    ["linux", {}],
+    ["darwin", { PD_SEATBELT_ACTIVE: "1" }],
+  ] as const) {
+    let syncCalls = 0;
+    let asyncCalls = 0;
+    const code = await runMacosSandbox(
+      ["--with-model-auth", "--", "node", "x.mjs", "--model", "a/b"],
+      {
+        platform,
+        env,
+        spawnSync: () => {
+          syncCalls++;
+          return { status: 0 };
+        },
+        spawn: () => {
+          asyncCalls++;
+          throw new Error("拒透传时不应起子进程");
+        },
+      },
+    );
+    assert.equal(code, 2);
+    assert.equal(syncCalls, 0);
+    assert.equal(asyncCalls, 0);
+  }
+});
+
+function u6DepsBase(hostRepo: string, tempParent: string, realHome: string) {
+  let innerSpawned = 0;
+  const runSync: SpawnSyncLike = (cmd) => {
+    if (cmd === "git") return { status: 0, stdout: "package.json\0", stderr: "" };
+    if (cmd === "python3") return { status: 0, stdout: "/fixture/user-site\n", stderr: "" };
+    if (cmd === "/usr/bin/sandbox-exec") {
+      return {
+        status: 0,
+        stdout: JSON.stringify({ readHost: false, writeHost: false, netExternal: false }),
+        stderr: "",
+      };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  return {
+    innerSpawned: () => innerSpawned,
+    deps: (over: Partial<SandboxDeps> = {}): SandboxDeps => ({
+      platform: "darwin",
+      env: {},
+      hasSandboxExec: () => true,
+      hostRepo,
+      tempParent,
+      realHome,
+      spawnSync: runSync,
+      spawn: (_cmd, _args, options) => {
+        innerSpawned++;
+        void options;
+        return makeFakeChild((child) => {
+          setImmediate(() => child.emit("close", 0, null));
+        });
+      },
+      ...over,
+    }),
+  };
+}
+
+test("U6 沙箱编排：缺 models.json / 非 loopback / 缺 --model 均退 2 且内层 0 启动、沙箱目录拆净", async () => {
+  await withFixture(async ({ hostRepo, tempParent }) => {
+    const realHome = join(tempParent, "realhome");
+    mkdirSync(join(realHome, ".pi", "agent"), { recursive: true });
+    const base = u6DepsBase(hostRepo, tempParent, realHome);
+
+    const missing = await runMacosSandbox(
+      [
+        "--with-model-auth",
+        "--",
+        process.execPath,
+        "live-suite.ts",
+        "--model",
+        "local-gw/group/example",
+      ],
+      base.deps(),
+    );
+    assert.equal(missing, 2);
+
+    writeFileSync(
+      join(realHome, ".pi", "agent", "models.json"),
+      JSON.stringify({ providers: { "external-gw": { baseUrl: "https://api.example.com/v1" } } }),
+    );
+    const ext = await runMacosSandbox(
+      ["--with-model-auth", "--", process.execPath, "live-suite.ts", "--model", "external-gw/x"],
+      base.deps(),
+    );
+    assert.equal(ext, 2);
+
+    writeFileSync(join(realHome, ".pi", "agent", "models.json"), U6_MODELS);
+    const noModel = await runMacosSandbox(
+      ["--with-model-auth", "--", process.execPath, "live-suite.ts"],
+      base.deps(),
+    );
+    assert.equal(noModel, 2);
+
+    assert.equal(base.innerSpawned(), 0, "拒绝启动时内层子进程必须一次都没起");
+    assert.deepEqual(
+      readdirSync(tempParent).filter((n) => n !== "realhome"),
+      [],
+    );
+  });
+});
+
+test("U6 沙箱编排：staging 落盘正确、假 HOME 生效、Seatbelt 仍禁外网与真实 .pi", async () => {
+  await withFixture(async ({ hostRepo, tempParent }) => {
+    const realHome = join(tempParent, "realhome");
+    mkdirSync(join(realHome, ".pi", "agent"), { recursive: true });
+    writeFileSync(join(realHome, ".pi", "agent", "models.json"), U6_MODELS);
+    writeFileSync(join(realHome, ".pi", "agent", "auth.json"), '{"oauth":"host-token"}');
+    const modelsBefore = readFileSync(join(realHome, ".pi", "agent", "models.json"), "utf8");
+    const base = u6DepsBase(hostRepo, tempParent, realHome);
+
+    let sbRoot = "";
+    let innerEnv: NodeJS.ProcessEnv = {};
+    const innerArgsSeen: string[][] = [];
+    const runSync: SpawnSyncLike = (cmd, args) => {
+      if (cmd === "git") return { status: 0, stdout: "package.json\0", stderr: "" };
+      if (cmd === "python3") return { status: 0, stdout: "/fixture/user-site\n", stderr: "" };
+      if (cmd === "/usr/bin/sandbox-exec") {
+        const profilePath = String(args[1]);
+        sbRoot = profilePath.slice(0, profilePath.indexOf("/sandbox.sb"));
+        const profile = readFileSync(profilePath, "utf8");
+        assert.ok(!profile.split("\n").includes("(allow network-outbound)"));
+        assert.ok(profile.includes(`(subpath ${JSON.stringify(join(realHome, ".pi"))})`));
+        const agentDir = join(sbRoot, "home", ".pi", "agent");
+        const stagedModels = JSON.parse(readFileSync(join(agentDir, "models.json"), "utf8"));
+        assert.deepEqual(Object.keys(stagedModels.providers), ["local-gw"]);
+        assert.equal(stagedModels.providers["local-gw"].apiKey, "none");
+        assert.deepEqual(JSON.parse(readFileSync(join(agentDir, "auth.json"), "utf8")), {});
+        const settings = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8"));
+        assert.equal(settings.defaultModel, "group/example");
+        assert.ok(!("packages" in settings));
+        const fhCfg = JSON.parse(
+          readFileSync(join(sbRoot, "home", ".freehand", "config.json"), "utf8"),
+        );
+        assert.equal(fhCfg.model, "group/example");
+        assert.equal(fhCfg.auth, "none");
+        assert.equal(fhCfg.api_base, "http://127.0.0.1:3425/v1");
+      }
+      return {
+        status: 0,
+        stdout:
+          cmd === "/usr/bin/sandbox-exec"
+            ? JSON.stringify({ readHost: false, writeHost: false, netExternal: false })
+            : "",
+        stderr: "",
+      };
+    };
+
+    const code = await runMacosSandbox(
+      [
+        "--with-model-auth",
+        "--",
+        process.execPath,
+        "scripts/live-suite.ts",
+        "--suite",
+        "blind-route",
+        "--model",
+        "local-gw/group/example",
+      ],
+      base.deps({
+        spawnSync: runSync,
+        spawn: (_cmd, args, options) => {
+          innerArgsSeen.push(args.map(String));
+          innerEnv = options.env as NodeJS.ProcessEnv;
+          return makeFakeChild((child) => {
+            setImmediate(() => child.emit("close", 0, null));
+          });
+        },
+      }),
+    );
+    assert.equal(code, 0);
+    assert.equal(innerEnv.PD_SEATBELT_ACTIVE, "1");
+    assert.equal(innerEnv.HOME, join(sbRoot, "home"));
+    assert.equal(innerEnv.PI_CODING_AGENT_DIR, join(sbRoot, "home", ".pi", "agent"));
+    assert.equal(innerEnv.FREEHAND_HOME, join(sbRoot, "home", ".freehand"));
+    assert.equal(innerEnv.PYTHONPATH, "/fixture/user-site");
+    assert.equal(innerArgsSeen.length, 1);
+    assert.equal(readFileSync(join(realHome, ".pi", "agent", "models.json"), "utf8"), modelsBefore);
+    assert.equal(existsSync(sbRoot), false);
+  });
+});
+
+test("U6 沙箱编排：宿主 ~/.pi mtime 变化时即使内层绿也判 1", async () => {
+  await withFixture(async ({ hostRepo, tempParent }) => {
+    const realHome = join(tempParent, "realhome");
+    mkdirSync(join(realHome, ".pi", "agent"), { recursive: true });
+    writeFileSync(join(realHome, ".pi", "agent", "models.json"), U6_MODELS);
+    const piDir = join(realHome, ".pi");
+    const base = u6DepsBase(hostRepo, tempParent, realHome);
+    const code = await runMacosSandbox(
+      ["--with-model-auth", "--", process.execPath, "live.ts", "--model", "local-gw/group/example"],
+      base.deps({
+        spawn: () =>
+          makeFakeChild((child) => {
+            setImmediate(() => {
+              const future = new Date(Date.now() + 60_000);
+              utimesSync(piDir, future, future);
+              child.emit("close", 0, null);
+            });
+          }),
+      }),
+    );
+    assert.equal(code, 1);
+    assert.ok(statSync(piDir).mtimeMs > Date.now(), "utimes 确实改过 mtime");
   });
 });

@@ -1,12 +1,13 @@
 // 离线盲审纯规则与负控快层（pure）：毫秒级状态机、Diff/Undo 判分负控与入口参数自检。
 // 重台架 runBlind 留在慢层 test/freehand-snapshot-blind.test.ts；真模型盲测走 pnpm test:mode --suite。
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { checkBlindArtifactDir, findArtifactSecrets } from "../scripts/blind-artifact-scan.ts";
 import { BlindGate, gradeBlindReview, gradeBlindUndo } from "../scripts/freehand-snapshot-blind.ts";
 import { isDirectInvocation } from "../scripts/test.ts";
 
@@ -186,4 +187,39 @@ test("盲测报告扩展与负控：Wilson 区间/配对完整数计算、缺密
     scanText(JSON.stringify({ answer: "clean report without secrets" }), "clean.json"),
     [],
   );
+});
+
+test("U6 脱敏扫描：只拦 secret 命中，放过路由名与路径", () => {
+  const routeOnly = JSON.stringify({
+    model: ["testvendor", ["group", "private-route"].join("/")].join("/"),
+    dir: ["", "Users", "somebody123", "work"].join("/"),
+  });
+  assert.deepEqual(findArtifactSecrets(routeOnly, "route-only.json"), []);
+  const fakeKey = "sk-" + "1234567890abcdef";
+  const withSecret = `model group route ok\n{\n  "answer": "${fakeKey}"\n}`;
+  const hits = findArtifactSecrets(withSecret, "answer.txt");
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0]?.kind, "secret:openai-key");
+  assert.equal(hits[0]?.line, 3);
+});
+
+test("U6 脱敏扫描：目录扫描检出模拟 token 时退出码非零、干净目录为 0，报告不回显原文", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "pd-blind-scan-"));
+  try {
+    const pack = path.join(dir, "blind-packs", "pair-000", "A");
+    mkdirSync(pack, { recursive: true });
+    writeFileSync(path.join(dir, "report.json"), JSON.stringify({ model: "group/example" }));
+    writeFileSync(path.join(pack, "answer.txt"), "clean answer");
+    writeFileSync(path.join(pack, "x.png"), `sk-${"1234567890abcdef"}`);
+    assert.deepEqual(checkBlindArtifactDir(dir), { exitCode: 0, report: "" });
+
+    const token = "sk-" + "abcdef123456789";
+    writeFileSync(path.join(pack, "delivery.diff"), `line1\nline2\n+ ${token}\n`);
+    const dirty = checkBlindArtifactDir(dir);
+    assert.equal(dirty.exitCode, 1, "含模拟 token 的产物目录必须给非零退出码");
+    assert.match(dirty.report, /delivery\.diff:3 \[secret:openai-key\]/);
+    assert.ok(!dirty.report.includes(token), "脱敏报告不得包含 token 原文");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

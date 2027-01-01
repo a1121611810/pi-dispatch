@@ -48,6 +48,8 @@ macOS 上 `pnpm test`、`pnpm check:breakpoints`、`pnpm mutate` 默认经 `scri
 
 `pnpm test:mode` 是手动真机统一入口（花模型钱，不进默认测试）：默认 modes 腿用于改拼命令/事件解析/报告通道/用量或 TUI 人看面后验收；其它真机套件用 `pnpm test:mode --suite <fh-switch|fh-undo-tui|blind-route|blind-ab>`（开关验证、Undo TUI、盲测 A 路由核对、盲测 B 匿名对照）。完成线：全用例 ✅、tui 腿「在飞上过屏、跑完面板即清」、报告通道 none 时用量非零；盲测看物证评分退出码。
 
+沙箱内跑盲测用 `node scripts/macos-sandbox.ts --with-model-auth -- node scripts/live-suite.ts --suite <blind-route|blind-ab> --model <路由模型>`（只走本机 loopback 模型网关，与 `--allow-net` 互斥；产物跑完在沙箱销毁前做密钥扫描）。
+
 ## 文档分工
 
 | 文件                       | 角色                         |

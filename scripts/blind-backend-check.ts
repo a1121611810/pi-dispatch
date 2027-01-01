@@ -16,6 +16,7 @@ import {
 } from "../src/core/blind-backend.ts";
 import { classifyFreehandExec } from "../src/core/freehand-verify.ts";
 import { evaluateTuiLegResult } from "../src/core/freehand-verify.ts";
+import { checkBlindArtifactDir } from "./blind-artifact-scan.ts";
 import {
   FREEHAND_TUI_DRIVER,
   closedLoopbackPort,
@@ -238,6 +239,11 @@ async function main(): Promise<number> {
     }
 
     writeFileSync(join(root, "evidence.json"), JSON.stringify(evidenceByIndex, null, 2));
+    const artifactGate = checkBlindArtifactDir(root);
+    if (artifactGate.exitCode !== 0) {
+      console.error(`盲测 A 产物脱敏扫描未通过：${artifactGate.report}`);
+      return artifactGate.exitCode;
+    }
     // 跑完才在这里读 sealed-plan.json 解封。
     const verdict = unblindAndJudgeBlindBackend(planPath, evidenceByIndex, totalFrames);
     if (!verdict.ok) {
