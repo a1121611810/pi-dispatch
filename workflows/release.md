@@ -44,7 +44,7 @@ dist 入库（`pi install git:` 靠它），所以版本号改完也要重建一
 ```bash
 export TMPDIR=$(getconf DARWIN_USER_TEMP_DIR)   # 本机必须，否则 worktree 用例假红
 pnpm build
-pnpm fmt:check && pnpm lint && pnpm check && pnpm test && pnpm check:privacy
+pnpm exec oxfmt --check && pnpm lint && pnpm check && pnpm test && pnpm check:privacy
 pnpm build:check                                # 提交后才有意义：产物与源码一致
 ```
 

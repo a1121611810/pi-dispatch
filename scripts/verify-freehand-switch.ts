@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 手动真机验收（花模型钱，绝不接进 pnpm test）：真 pi + 打包 dist/index.js + pty/pyte。
-// 用法：pnpm build && pnpm test:freehand -- --model <provider/model>
+// 用法：pnpm build && pnpm test:mode --suite fh-switch --model <provider/model>
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";

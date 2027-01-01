@@ -1101,7 +1101,9 @@ test("Skill 与包接线契约：pi.skills、files、version 0.18.0、SKILL.md f
   assert.equal(pkg.version, "0.18.0");
   assert.ok(pkg.files.includes("skills/"));
   assert.deepEqual(pkg.pi.skills, ["./skills"]);
-  assert.equal(pkg.scripts["check:mutations"], "node scripts/check-mutations.ts");
+  assert.ok(pkg.scripts.mutate!.includes("scripts/mutate-scoped.ts"));
+  assert.ok(pkg.scripts.mutate!.includes("scripts/macos-sandbox.ts"));
+  assert.ok(Object.values(pkg.scripts).every((v) => !v.includes("mutator")));
 
   const text = readFileSync(SKILL_SRC, "utf8");
   assert.match(

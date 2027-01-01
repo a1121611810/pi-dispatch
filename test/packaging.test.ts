@@ -184,14 +184,12 @@ test("打包：审计库面有子路径导出", () => {
   );
 });
 
-test("打包：mutate:audit 白名单含 opencode 的测试文件", () => {
-  // 白名单漏文件的后果是静默的：新覆盖对 mutator 完全不可见，幸存点虚高，
-  // 看起来「变异全杀」其实新代码一条都没被扫描到。写成检查，不写成段落。
-  assert.match(
-    scripts["mutate:audit"] ?? "",
-    /test\/session-audit-opencode\.test\.ts/,
-    "package.json 的 mutate:audit 要列出 opencode 的测试文件",
-  );
+test("打包：mutate:audit 白名单配置并入窄变异 audit 套件且含 opencode 测试文件", async () => {
+  // 审计测试白名单漏文件的后果是静默的：新覆盖对 mutator 不可见。
+  // 改检查窄变异内核导出的 audit 预设本身（不再绑死某个 npm script 键名字符串）。
+  const { AUDIT_PRESET_TEST_FILES } = await import("../scripts/mutate-scoped.ts");
+  assert.equal(AUDIT_PRESET_TEST_FILES.length, 6);
+  assert.ok(AUDIT_PRESET_TEST_FILES.includes("test/session-audit-opencode.test.ts"));
 });
 
 test("打包：MCP stdio 入口 dist/mcp.js 存在且带 shebang、SDK 已打包进单文件", () => {

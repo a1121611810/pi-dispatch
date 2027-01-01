@@ -11544,38 +11544,45 @@ function main(): void {
     process.exit(2);
   }
   let pool: readonly Breakpoint[] = CASES;
+  let changedFilesUsed: string[] = [];
   if (parsedArgs.changed) {
-    const tracked = spawnSync("git", ["diff", "--name-only", "HEAD"], {
-      encoding: "utf8",
-      env: scrubbedEnv(),
-    });
+    let diffArgs = ["diff", "--name-only", "HEAD"];
+    if (parsedArgs.base !== undefined) diffArgs = ["diff", "--name-only", parsedArgs.base, "HEAD"];
+    const env = scrubbedEnv();
+    const tracked = spawnSync("git", diffArgs, { encoding: "utf8", env });
     const untracked = spawnSync("git", ["ls-files", "--others", "--exclude-standard"], {
       encoding: "utf8",
-      env: scrubbedEnv(),
+      env,
     });
     if (tracked.status !== 0 || untracked.status !== 0) {
       lock.release();
       console.error("读取 git 变更文件失败，无法执行 --changed");
       process.exit(2);
     }
-    const changedFiles = `${tracked.stdout ?? ""}\n${untracked.stdout ?? ""}`
+    const raw = String(tracked.stdout ?? "") + "\n" + String(untracked.stdout ?? "");
+    changedFilesUsed = raw
       .split("\n")
       .map((x) => x.trim())
       .filter((x) => x !== "");
-    pool = selectBreakpointSubset(pool, { changedFiles });
+    pool = selectBreakpointSubset(pool, { changedFiles: changedFilesUsed });
   }
   if (parsedArgs.shard) {
     pool = selectBreakpointSubset(pool, { shard: parsedArgs.shard });
   }
   const filter = parsedArgs.filters;
-  const cases = filter.length
+  let cases: readonly Breakpoint[] = filter.length
     ? pool.filter((c) => filter.some((f) => c.feature.includes(f)))
     : pool;
+  if (parsedArgs.changed && filter.length === 0) {
+    const why = changedScopeFallbackReason(changedFilesUsed, cases.length);
+    if (why !== undefined) {
+      console.log("--changed 子集自动回落全量防漏: " + why);
+      cases = CASES;
+    }
+  }
   if (cases.length === 0) {
     lock.release();
-    const subsetNote =
-      parsedArgs.changed || parsedArgs.shard ? "子集模式（--changed / --shard）下" : "";
-    console.error(`${subsetNote}没有匹配的功能点`);
+    console.error("没有匹配的功能点");
     process.exit(2);
   }
 
@@ -11605,10 +11612,13 @@ if (isDirectInvocation(process.argv[1], fileURLToPath(import.meta.url))) main();
 /** 解析破坏点过滤参数：位置串仍做模糊匹配；--changed 按变更文件过滤；--shard i/n 按序取模分片。 */
 export function parseBreakpointFilterArgs(
   argv: string[],
-): { filters: string[]; changed: boolean; shard?: { i: number; n: number } } | { error: string } {
+):
+  | { filters: string[]; changed: boolean; shard?: { i: number; n: number }; base?: string }
+  | { error: string } {
   const filters: string[] = [];
   let changed = false;
   let shard: { i: number; n: number } | undefined;
+  let base: string | undefined;
 
   const parseShard = (raw: string | undefined): string | undefined => {
     if (raw === undefined || shard !== undefined) return "shard 重复或未给值";
@@ -11634,13 +11644,49 @@ export function parseBreakpointFilterArgs(
     } else if (arg.startsWith("--shard=")) {
       const err = parseShard(arg.slice("--shard=".length));
       if (err) return { error: err };
+    } else if (arg === "--base") {
+      const val = argv[++k];
+      if (base !== undefined || !val || val.startsWith("-")) {
+        return { error: "--base 需要非选项的 git ref 且只能给一次" };
+      }
+      base = val;
     } else if (arg.startsWith("--")) {
-      return { error: `未知的破坏点过滤旗标：${arg}` };
+      return { error: "未知的破坏点过滤旗标: " + arg };
     } else {
       filters.push(arg);
     }
   }
-  return shard === undefined ? { filters, changed } : { filters, changed, shard };
+  const out: {
+    filters: string[];
+    changed: boolean;
+    shard?: { i: number; n: number };
+    base?: string;
+  } = {
+    filters,
+    changed,
+  };
+  if (shard !== undefined) out.shard = shard;
+  if (base !== undefined) out.base = base;
+  return out;
+}
+
+export const DEFAULT_BREAKPOINT_INFRA_FILES: readonly string[] = [
+  "scripts/breakpoints.ts",
+  "scripts/test.ts",
+  "scripts/macos-sandbox.ts",
+  "scripts/test-tiers.ts",
+  "scripts/test-env.ts",
+];
+
+export function changedScopeFallbackReason(
+  changedFiles: readonly string[],
+  matchedCount: number,
+  infraFiles: readonly string[] = DEFAULT_BREAKPOINT_INFRA_FILES,
+): string | undefined {
+  if (matchedCount === 0) return "--changed 没有匹配到直接条目（防 0 条假绿）";
+  const infra = infraFiles.find((f) => changedFiles.includes(f));
+  if (infra !== undefined) return "改动涉及测试基建 " + infra + "（子集可能漏交互）";
+  return undefined;
 }
 
 /**

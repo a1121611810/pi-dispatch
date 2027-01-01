@@ -526,7 +526,7 @@ export function parseCheckMutationsCli(
   if (!group && !full) {
     return {
       error:
-        "拒绝默认全跑 A–D 四组（约 1,815 个位点，历史几十分钟）。日常窄变异用 pnpm mutate <文件>；跑单组用 pnpm check:mutations --group a；确要全四组请显式加 --full。",
+        "拒绝默认全跑 A–D 四组（约 1,815 个位点，历史几十分钟）。日常窄变异请用 pnpm mutate <文件>；分组套件改用 pnpm mutate --suite a（可换 b/c/d）。",
     };
   }
   return group === undefined ? { full, maxSites } : { group, full, maxSites };

@@ -611,7 +611,7 @@ Freehand 智能体进程：用自己的配置、默认模型、登录态和工�
 - **收据来源**：bash 退出码解析自 harness 固定尾标，钩子/参数拦截未执行的命令不记出勤；写路径在命令整体 exit 0 时按与 pi 相同的重定向归因。`result.usage` 里的输入数含缓存，账本映射时减去 `cached` 与 `cache_write` 防重复计；`cost_usd` 在模型组无单价时可能静默为 0，默认不写进账本（profile `trustCostUsd` 可开）。
 - **目录信任**：worktree 新路径若在 Freehand 中未被 `trusted`，Freehand 不弹窗、只跳过项目 AGENTS.md 与项目技能（用户个人 AGENTS.md 仍加载）。pi-dispatch 不替用户改 Freehand 信任配置；这种情况在 `projectInstructionsApplied: false`、`dispatch_list` 和终态通知里如实提示，不触发降级 pi。
 - **停止与重启清理**：Freehand 的 bash 各自跑在独立新会话里，停止先给 Freehand 直接 pid 发 SIGINT 让它自清理当前命令，宽限后按进程树清单强杀剩余后代；`ownedProcess` 落盘后重启会核验进程身份清理孤儿并标 `lost`。原始流脱敏落 `trace.jsonl` 供复查，`dispatch_read` 直接读交付正文。
-- **手动真机验收脚本**（花模型钱，不进默认测试）：`pnpm build` 后可用 `pnpm test:freehand` 跑开关四场景真机检查（含真 pty/pyte 黄字色值验证，缺 pyte 非零退出不假绿）；仓库 `scripts/` 下另有手动盲测 A/B 脚本按需运行。
+- **手动真机验收入口**（花模型钱，不进默认测试）：`pnpm build` 后用 `pnpm test:mode` 跑默认模式腿、`pnpm test:mode --suite fh-switch` 跑开关四场景（真 pty/pyte 黄字核对，缺 pyte 非零退出不假绿）、`pnpm test:mode --suite blind-route` 跑盲测 A（路由盲核对）或 `pnpm test:mode --suite blind-ab` 跑盲测 B（pi 与 Freehand 匿名 A/B 对照）。
 
 ## 文档
 

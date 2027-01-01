@@ -130,3 +130,41 @@ test("推前钩子：.vite-hooks/pre-push 存在、可执行、接线到门禁�
   const text = readFileSync(HOOK, "utf8");
   assert.ok(text.includes("scripts/prepush-breakpoints.ts"), "钩子要接线到门禁脚本");
 });
+
+test("本地推前子集规划与回落：单子集带基线，拿不准/多基线回落全量", async () => {
+  const mod = await import("../scripts/prepush-breakpoints.ts");
+  const { planLocalPushScope, buildBreakpointsCommand: buildCmd, collectPushBases } = mod;
+  const sub = planLocalPushScope({ files: ["src/a.ts"], uncertain: [], bases: [SHA_B] });
+  assert.equal(sub.mode, "subset");
+  assert.equal(sub.base, SHA_B);
+  assert.deepEqual(buildCmd(sub.mode, sub.base), {
+    cmd: "pnpm",
+    args: ["check:breakpoints", "--changed", "--base", SHA_B],
+  });
+  assert.equal(
+    planLocalPushScope({ files: [], uncertain: ["坏输入"], bases: [SHA_B] }).mode,
+    "full",
+  );
+  assert.equal(planLocalPushScope({ files: [], uncertain: [], bases: [] }).mode, "full");
+  assert.equal(
+    planLocalPushScope({ files: [], uncertain: [], bases: [SHA_A, SHA_B] }).mode,
+    "full",
+  );
+  const bases = collectPushBases([update()], () => "");
+  assert.deepEqual(bases, [SHA_B]);
+});
+
+test("--changed 的 --base 参数解析与测试基建/0 命中全量回落判定", async () => {
+  const bp = await import("../scripts/breakpoints.ts");
+  const { parseBreakpointFilterArgs: parse, changedScopeFallbackReason: fallback } = bp;
+  assert.deepEqual(parse(["--changed", "--base", SHA_A]), {
+    filters: [],
+    changed: true,
+    base: SHA_A,
+  });
+  assert.ok("error" in parse(["--changed", "--base", "-x"]));
+  assert.ok("error" in parse(["--base", "a", "--base", "b"]));
+  assert.ok(fallback([], 0) !== undefined);
+  assert.ok(fallback(["scripts/breakpoints.ts"], 10) !== undefined);
+  assert.equal(fallback(["src/core/budget.ts"], 5), undefined);
+});

@@ -108,9 +108,59 @@ export function decidePush(files: readonly string[], uncertain: readonly string[
   };
 }
 
-/** 全量 = 不带过滤参数。过滤跑的子集不算验证——本钩子就是为这个存在。 */
-export function buildBreakpointsCommand(): { cmd: string; args: string[] } {
-  return { cmd: "pnpm", args: ["check:breakpoints"] };
+/** 本地推前：默认改动子集（--changed 配合 base），全量模式不带过滤参数（供回落与 CI）。 */
+export function buildBreakpointsCommand(
+  mode: "full" | "subset" = "full",
+  baseRef?: string,
+): { cmd: string; args: string[] } {
+  if (mode === "full") {
+    return { cmd: "pnpm", args: ["check:breakpoints"] };
+  }
+  if (baseRef === undefined) {
+    return { cmd: "pnpm", args: ["check:breakpoints", "--changed"] };
+  }
+  return { cmd: "pnpm", args: ["check:breakpoints", "--changed", "--base", baseRef] };
+}
+
+export function collectPushBases(updates: readonly RefUpdate[], git: Git): string[] {
+  const bases: string[] = [];
+  for (const u of updates) {
+    if (u.localSha === ZERO_SHA) continue;
+    if (u.remoteSha !== ZERO_SHA) {
+      bases.push(u.remoteSha);
+      continue;
+    }
+    for (const candidate of TARGET_CANDIDATES) {
+      try {
+        const merged = git(["merge-base", candidate, u.localSha]).trim();
+        if (merged !== "") {
+          bases.push(merged);
+          break;
+        }
+      } catch {
+        // 试下一个候选分支
+      }
+    }
+  }
+  return [...new Set(bases)];
+}
+
+export function planLocalPushScope(input: {
+  files: readonly string[];
+  uncertain: readonly string[];
+  bases: readonly string[];
+}): { mode: "full" | "subset"; base?: string; reason: string } {
+  if (input.uncertain.length > 0) {
+    return { mode: "full", reason: "输入基线拿不准，本地预推按全量兜底（宁可慢不可漏）" };
+  }
+  if (input.bases.length !== 1) {
+    return { mode: "full", reason: "多 ref 或缺推送基线，本地预推回落全量" };
+  }
+  return {
+    mode: "subset",
+    base: input.bases[0]!,
+    reason: "本地按推送改动范围跑 --changed（全量由远端 CI 强制兜底；基建/空命中由跑器回落全量）",
+  };
 }
 
 /** git 调用（可注入：夹具喂假 git，断言「问了什么、怎么汇总」）。 */
@@ -186,19 +236,19 @@ function main(): void {
     process.exit(2);
   }
   const { updates, malformed } = parseRefUpdates(readFileSync(0, "utf8"));
-  const { files, uncertain } = collectChangedFiles(updates, (args) =>
-    execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }),
-  );
-  const decision = decidePush(files, [
-    ...malformed.map((line) => `stdin 畸形行：${line}`),
-    ...uncertain,
-  ]);
-  console.log(`推前门禁：${decision.reason}${decision.kind === "skip" ? " ⇒ 跳过全量破坏点" : ""}`);
+  const gitRun: Git = (args) =>
+    execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  const { files, uncertain } = collectChangedFiles(updates, gitRun);
+  const allUncertain = [...malformed.map((line) => "stdin 畸形行：" + line), ...uncertain];
+  const decision = decidePush(files, allUncertain);
+  console.log("推前门禁：" + decision.reason);
   if (decision.kind === "skip") return;
 
-  const { cmd, args } = buildBreakpointsCommand();
-  console.log("正在跑全量破坏点（不带过滤参数；要几分钟到十几分钟，条数与耗时由跑器自报）。");
-  console.log("不想等：git push --no-verify 能绕过本钩子，但 CI 会拦——绕过只是把等待挪到 CI。");
+  const bases = collectPushBases(updates, gitRun);
+  const scope = planLocalPushScope({ files, uncertain: allUncertain, bases });
+  const { cmd, args } = buildBreakpointsCommand(scope.mode, scope.base);
+  console.log("正在跑" + (scope.mode === "full" ? "全量" : "子集") + "破坏点：" + scope.reason);
+
   const tmp = darwinUserTempDir();
   const startedAt = Date.now();
   const result = spawnSync(cmd, args, {
@@ -207,18 +257,25 @@ function main(): void {
   });
   const elapsed = formatElapsed(Date.now() - startedAt);
   if (result.error) {
-    console.error(`推前门禁：全量破坏点跑不成（${result.error.message}）⇒ 挡下推送（fail closed）`);
+    console.error(
+      "推前门禁：破坏点跑不成（" + result.error.message + "）⇒ 挡下推送（fail closed）",
+    );
     process.exit(2);
   }
   if (result.status !== 0) {
-    // 退出码 2 是跑器自己没跑成（并发锁被占 / 用法错），不是「有破坏点没杀到」——说清，别误导。
     const what = result.status === 2 ? "没跑成" : "没过";
     console.error(
-      `推前门禁：全量破坏点${what}（退出码 ${result.status ?? "被信号带走"}，耗时 ${elapsed}）⇒ 挡下推送`,
+      "推前门禁：破坏点" +
+        what +
+        "（退出码 " +
+        (result.status ?? 1) +
+        "，耗时 " +
+        elapsed +
+        "）⇒ 挡下推送",
     );
     process.exit(result.status ?? 2);
   }
-  console.log(`推前门禁：全量破坏点通过，耗时 ${elapsed}`);
+  console.log("推前门禁：破坏点通过（模式 " + scope.mode + "），耗时 " + elapsed);
 }
 
 if (isDirectInvocation(process.argv[1], fileURLToPath(import.meta.url))) main();

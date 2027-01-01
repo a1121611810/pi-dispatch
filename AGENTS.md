@@ -31,7 +31,7 @@ pnpm check:discipline             # 纪律检查：src 行为变了要有测试�
 
 纪律检查的那条规则（收尾清单）只在 `scripts/discipline.ts` 里实现一次，钩子与 CI 都调它。
 
-推之前跑**全量**破坏点：`pnpm check:breakpoints` 不带过滤参数——过滤跑的子集不算验证（全量才会撞上的用例，子集漏得无声无息）。执法点是 `.vite-hooks/pre-push`：推送的提交碰到 `src/` `test/` `scripts/` `package.json` 就自动跑全量；`git push --no-verify` 能绕过，但 CI 会拦。
+本地推前门禁在 `.vite-hooks/pre-push`：纯文档改动跳过；普通 `src` 改动跑 `--changed` 改动子集（全量由远端 CI 的 `gate:breakpoints` 强制兜底）；拿不准基线、多 ref 推送、改了测试基建或子集匹配 0 条时自动回落全量（沙箱内执行）。发版前想本机跑全量仍用 `pnpm check:breakpoints` 不带参数。
 
 ## 摸代码：先 codegraph，后读文件
 
@@ -52,7 +52,7 @@ pnpm check:discipline             # 纪律检查：src 行为变了要有测试�
 
 - `pnpm check:static-rules`：毫秒级静态检查（4 条零豁免规则：指定 timer 禁 unref、freehand-skip 禁 while、禁裸 node --test、package.json 禁裸调 mutator 且窄变异须套沙箱）。
 - `pnpm test:fast`：Mac 沙箱内只跑 pure 快层（`--tier pure`）；分层名单在 scripts/test-tiers.ts 的 `INTEGRATION_TESTS`，其余归 pure。
-- 变异预算与入口（默认都进 Mac 沙箱，超时/未闭合小票不算 KILLED）：日常用 `pnpm mutate <文件>`（`mutate-scoped.ts`，默认基线 `HEAD`，默认上限 `--max-files 3` 文件 / `--max-sites 120` 位点 / `--budget-minutes 5` 总分钟；超位点预算在起跑前退 2 绝不偷偷抽样，时间耗尽未跑目标按未验证退 1；显式提预算须同时保证外层包装超时更宽裕）。深度组门禁 `pnpm check:mutations` 裸跑退 2 拒绝全四组 1,815 位点，须 `--group a|b|c|d`（默认 `--max-sites 600` 预算）或显式 `--full`（进沙箱并接 T0 回执审计）；`mutate:audit` 只跑 HEAD 改动的 `src/audit` 文件与固定 6 个测试。
+- 变异入口统一为 `pnpm mutate`（进 Mac 沙箱，带 T0 小票审计，超时不算 KILLED）：日常窄变异 `pnpm mutate <文件>`（默认基线 `HEAD`、上限 `--max-files 3` / `--max-sites 120` / 总时间 `--budget-minutes 5` 分钟；超位点预算起跑前退 2 绝不偷偷抽样，时间耗尽未跑目标按未验证退 1，`--budget-minutes` 上限 15 分钟，外层沙箱 20 分钟兜底内层先停）。预设组套件用 `pnpm mutate --suite <a|b|c|d|audit>`（复用原四组与审计测试表；未显式给位宽上限时由 5 分钟时间预算封顶，跑不完按未验证退非零）。
 - `pnpm verify:invariants`：业务底线不变量（座位不超卖、预算单调不回松、进程树不误杀自身）+ preflight TTL 状态机 1,364 条轨迹对拍与并发单飞验证，产出验证状态图；加 `--out-dir <目录>` 导出 report.json、statechart.mmd、summary.md。验证逻辑在 scripts/verify-invariants.ts。
 
 - 静态分析不走 `vp check`：它带自己那份 tsrs，和仓里钉的 tsrs 是两个类型检查事实源。lint/fmt 配置在 `.oxlintrc.json` / `.oxfmtrc.json`，格式化器与类型检查器都用仓里钉的版本。
@@ -61,7 +61,7 @@ pnpm check:discipline             # 纪律检查：src 行为变了要有测试�
 
 ## 何时跑真机
 
-`pnpm test:mode` 花真模型钱，只在改了这三处后手动跑：拼命令（`buildPiArgv`）、事件流解析（`parseChildStream`）、报告通道 / 用量。外加：TUI 人看面（`src/tui.ts` 的渲染/接线/清面）——完成线含 tui 腿「在飞上过屏、跑完面板即清」全 ✅。其余腿的完成线照旧：全部用例 ✅，含「没交报告账上也有数」（`reportChannel=none` 时用量仍非零）。
+`pnpm test:mode` 是手动真机统一入口（花模型钱，不进默认测试）：默认 modes 腿用于改拼命令/事件解析/报告通道/用量或 TUI 人看面后验收；其它真机套件用 `pnpm test:mode --suite <fh-switch|fh-undo-tui|blind-route|blind-ab>`（原开关验证、Undo TUI、盲测 A 路由盲核对、盲测 B 匿名对照都归这一入口）。完成线：全用例 ✅、tui 腿「在飞上过屏、跑完面板即清」、报告通道 none 时用量非零；盲测套件看各自物证评分退出码。
 
 ## 文档分工（各司其职）
 

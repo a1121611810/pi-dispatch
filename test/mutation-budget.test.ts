@@ -47,8 +47,9 @@ test("窄变异默认预算：只测 HEAD 改动、有文件/位点/时间默认
   assert.equal(p.budgetMinutes, DEFAULT_MUTATE_BUDGET_MIN);
   assert.equal(p.maxMinutes, DEFAULT_PER_TARGET_MAX_MIN);
 
-  const innerBudgetMs = (DEFAULT_MUTATE_BUDGET_MIN + DEFAULT_PER_TARGET_MAX_MIN) * 60_000;
-  for (const name of ["mutate", "mutate:audit"]) {
+  assert.ok("error" in parseMutateScopedArgs(["--budget-minutes", "16"]), "预算分钟上限锁 15 分钟");
+  const innerBudgetMs = (15 + DEFAULT_PER_TARGET_MAX_MIN) * 60_000;
+  for (const name of ["mutate"]) {
     const cmd = pkgScripts[name] ?? "";
     assert.ok(cmd.includes("scripts/macos-sandbox.ts"), `${name} 必须经沙箱包装`);
     const idx = cmd.indexOf("--timeout-ms");

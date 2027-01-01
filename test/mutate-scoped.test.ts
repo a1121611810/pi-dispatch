@@ -324,3 +324,36 @@ test("breakpoints --changed / --shard 参数解析与子集选择纯函数", () 
     [1, 2, 3, 4, 5],
   );
 });
+
+test("--suite 预设：复用分组文件与测试表，受总时间预算约束且与位置参数互斥", async () => {
+  const mod = await import("../scripts/mutate-scoped.ts");
+  const cm = await import("../scripts/check-mutations.ts");
+  const { parseMutateScopedArgs: parse, runMutateScoped: run } = mod;
+  assert.ok("error" in parse(["--suite", "bad"]));
+  assert.ok("error" in parse(["--suite", "b", "src/a.ts"]));
+  const p = parse(["--suite", "b"]);
+  assert.ok(!("error" in p) && p.suite === "b");
+
+  const seen: Array<{ target: string; tests: string[] }> = [];
+  let nowMs = 0;
+  const code = run(["--suite", "b", "--budget-minutes", "1"], {
+    exists: () => true,
+    now: () => nowMs,
+    findMutator: () => "/fake-bin/tool",
+    scan: (_bin: string, target: string) => ({
+      status: 0,
+      stdout: "  " + target + ":1 a -> b  [defn/f]\n",
+    }),
+    audit: (opts: { target: string; tests: readonly string[] }) => {
+      seen.push({ target: opts.target, tests: [...opts.tests] });
+      nowMs += 61_000;
+      return { ok: true, survived: 0, problems: [], detail: "ok" };
+    },
+    out: () => {},
+    err: () => {},
+  });
+  assert.equal(code, 1);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.target, cm.GROUP_B.files[0]);
+  assert.ok(seen[0]!.tests.includes("test/init-cli.test.ts"));
+});

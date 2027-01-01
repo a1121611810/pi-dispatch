@@ -83,7 +83,7 @@ pnpm exec vp config
 
 ```bash
 export TMPDIR=$(getconf DARWIN_USER_TEMP_DIR)
-pnpm build && pnpm fmt:check && pnpm lint && pnpm check && pnpm test && pnpm check:privacy
+pnpm build && pnpm exec oxfmt --check && pnpm lint && pnpm check && pnpm test && pnpm check:privacy
 pnpm check:discipline
 ```
 

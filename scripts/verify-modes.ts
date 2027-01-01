@@ -3,7 +3,7 @@
 // 另有隔离（worktree）、黑板往返、非 git 拒绝三条腿。
 // 手动触发：pnpm test:mode
 // 真模型调用，慢且花钱——不进 node --test 快腿。
-// tui 腿另需 python3 + pyte（缺了跳过不判失败），用真 pty 重建屏幕帧断言常驻面板。
+// tui 腿需 python3 + pyte（缺时默认非零判未验证不假绿；仅显式 --allow-skip 才跳过且不计通过），用真 pty 断言面板。
 import { spawn, execFileSync } from "node:child_process";
 import {
   mkdtempSync,

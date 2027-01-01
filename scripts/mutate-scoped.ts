@@ -9,7 +9,7 @@ import { posix } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { CASES } from "./breakpoints.ts";
-import { findMutatorExecutable } from "./check-mutations.ts";
+import { MUTATION_GROUPS, findMutatorExecutable } from "./check-mutations.ts";
 import { runAuditedMutator } from "./mutation-audit.ts";
 import type { AuditRunResult } from "./mutation-audit.ts";
 import { parseFunctionScan } from "./t0-mutation-gate.ts";
@@ -29,6 +29,8 @@ interface ScopedPlan {
   maxMinutes: number;
   budgetMinutes: number;
   dir?: string;
+  suite?: string;
+  maxSitesExplicit?: boolean;
 }
 
 export const DEFAULT_MUTATE_TIMEOUT_FACTOR = 10;
@@ -36,6 +38,16 @@ export const DEFAULT_MUTATE_MAX_FILES = 3;
 export const DEFAULT_MUTATE_MAX_SITES = 120;
 export const DEFAULT_MUTATE_BUDGET_MIN = 5;
 export const DEFAULT_PER_TARGET_MAX_MIN = 3;
+export const MAX_MUTATE_BUDGET_MIN = 15;
+export const AUDIT_PRESET_TEST_FILES: readonly string[] = [
+  "test/session-audit.test.ts",
+  "test/session-audit-normalize.test.ts",
+  "test/session-audit-fuzz.test.ts",
+  "test/session-audit-normalize-fuzz.test.ts",
+  "test/session-audit-omp-malformed.test.ts",
+  "test/session-audit-opencode.test.ts",
+];
+const SUITE_NAMES = new Set(["a", "b", "c", "d", "audit"]);
 
 export function remainingTargetMinutes(
   remainingMs: number,
@@ -63,6 +75,8 @@ export function parseMutateScopedArgs(argv: readonly string[]): ScopedPlan | { e
   let lineSet: Set<number> | undefined;
   let maxFiles = DEFAULT_MUTATE_MAX_FILES;
   let maxSites = DEFAULT_MUTATE_MAX_SITES;
+  let maxSitesExplicit = false;
+  let suite: string | undefined;
   let timeoutFactor = DEFAULT_MUTATE_TIMEOUT_FACTOR;
   let maxWorkers = 4;
   let maxMinutes = DEFAULT_PER_TARGET_MAX_MIN;
@@ -130,15 +144,26 @@ export function parseMutateScopedArgs(argv: readonly string[]): ScopedPlan | { e
       const n = parsePositiveInt(raw, flag);
       if (typeof n === "string") return { error: n };
       maxSites = n;
+      maxSitesExplicit = true;
     } else if (flag === "--budget-minutes") {
       const n = parsePositiveInt(raw, flag);
       if (typeof n === "string") return { error: n };
+      if (n > MAX_MUTATE_BUDGET_MIN) {
+        return {
+          error: `--budget-minutes 最大 ${MAX_MUTATE_BUDGET_MIN} 分钟（与外层沙箱超时配套保证内层先停），收到 ${n}`,
+        };
+      }
       budgetMinutes = n;
     } else if (flag === "--dir") {
       if (dir !== undefined || !raw.startsWith("src/") || raw.includes("..")) {
         return { error: `--dir 需为 src/ 下的子目录（只能指定一次），收到 ${raw}` };
       }
       dir = raw.replace(/\/$/, "");
+    } else if (flag === "--suite") {
+      if (suite !== undefined || !SUITE_NAMES.has(raw)) {
+        return { error: `--suite 只接受 a、b、c、d 或 audit（只能指定一次），收到 ${raw}` };
+      }
+      suite = raw;
     } else if (flag === "--timeout-factor") {
       const n = Number(raw);
       if (!Number.isFinite(n) || n <= 0) return { error: `--timeout-factor 需要正数，收到 ${raw}` };
@@ -154,12 +179,22 @@ export function parseMutateScopedArgs(argv: readonly string[]): ScopedPlan | { e
   if (dir !== undefined && (baseGiven || positionals.length > 0)) {
     return { error: "--dir 不能与 --base 或位置参数文件同时使用（--dir 只过滤 HEAD 变更）" };
   }
+  if (
+    suite !== undefined &&
+    (positionals.length > 0 || baseGiven || dir !== undefined || tests !== undefined)
+  ) {
+    return {
+      error: "--suite 不能与位置参数、--base、--dir 或 --tests 同时使用（预设自带目标与测试）",
+    };
+  }
   return {
     positionals,
     base,
     ...(tests !== undefined ? { tests } : {}),
     ...(lines !== undefined ? { lines, lineSet } : {}),
     ...(dir !== undefined ? { dir } : {}),
+    ...(suite !== undefined ? { suite } : {}),
+    ...(maxSitesExplicit ? { maxSitesExplicit: true } : {}),
     maxFiles,
     maxSites,
     timeoutFactor,
@@ -364,49 +399,76 @@ export function runMutateScoped(argv: readonly string[], deps: MutateScopedDeps 
     }
   }
 
-  const picked = pickTargetFiles(
-    {
-      positionals: parsed.positionals,
-      base: parsed.base,
-      maxFiles: parsed.maxFiles,
-      ...(parsed.lines !== undefined ? { lines: parsed.lines } : {}),
-      ...(parsed.dir !== undefined ? { dir: parsed.dir } : {}),
-    },
-    { exists, listBase: deps.listBase ?? defaultListBase },
-  );
-  if (picked.error !== undefined) {
-    err(`mutate-scoped 目标错误：${picked.error}`);
-    return 2;
-  }
-  const targets = picked.files;
-
+  let targets: string[] = [];
   let testsByTarget: Record<string, string[]> = {};
-  if (parsed.tests !== undefined) {
-    for (const t of targets) testsByTarget[t] = [...parsed.tests];
-  } else {
-    const listTs = deps.listTsFiles ?? defaultListTsFiles;
-    const allTs = listTs().filter(
-      (f) => !(f === "test/fixtures" || f.startsWith("test/fixtures/")),
+
+  const listBase = deps.listBase ?? defaultListBase;
+  const targetDeps = { exists, listBase };
+
+  if (parsed.suite === "audit") {
+    const auditPick = pickTargetFiles(
+      { positionals: [], base: "HEAD", maxFiles: parsed.maxFiles, dir: "src/audit" },
+      targetDeps,
     );
-    const testFiles = allTs.filter((f) => f.startsWith("test/") && f.endsWith(".test.ts"));
-    const texts: Record<string, string> = {};
-    for (const f of allTs) {
-      try {
-        texts[f] = readText(f);
-      } catch {
-        // 并发删除或不可读的非测试源码不影响 import 扫描其余文件
-      }
+    if (auditPick.error !== undefined) {
+      err("mutate-scoped --suite audit 无可用变更目标: " + auditPick.error);
+      return 2;
     }
-    const casePairs = deps.casePairs ?? CASES.map((c) => ({ file: c.file, test: c.test }));
-    for (const target of targets) {
-      const mapped = mapTestsForTarget(target, casePairs, texts, testFiles);
-      if (mapped.length === 0) {
-        err(
-          `mutate-scoped 无法为 ${target} 映射到任何测试（既不在破坏点 CASES 中，也没有测试 import 它）；请用 --tests a.test.ts,b.test.ts 显式指定（绝不退回全量测试）`,
-        );
-        return 2;
+    targets = auditPick.files;
+    for (const t of targets) testsByTarget[t] = [...AUDIT_PRESET_TEST_FILES];
+  } else if (parsed.suite !== undefined) {
+    const group = MUTATION_GROUPS.find((g) => g.id === parsed.suite);
+    if (!group) {
+      err("mutate-scoped 未知 suite: " + parsed.suite);
+      return 2;
+    }
+    targets = [...group.files];
+    const tests = group.testCommand.split(/\s+/).filter((t) => t.endsWith(".test.ts"));
+    for (const t of targets) testsByTarget[t] = [...tests];
+  } else {
+    const picked = pickTargetFiles(
+      {
+        positionals: parsed.positionals,
+        base: parsed.base,
+        maxFiles: parsed.maxFiles,
+        ...(parsed.lines !== undefined ? { lines: parsed.lines } : {}),
+        ...(parsed.dir !== undefined ? { dir: parsed.dir } : {}),
+      },
+      targetDeps,
+    );
+    if (picked.error !== undefined) {
+      err("mutate-scoped 目标错误: " + picked.error);
+      return 2;
+    }
+    targets = picked.files;
+    if (parsed.tests !== undefined) {
+      for (const t of targets) testsByTarget[t] = [...parsed.tests];
+    } else {
+      const allTs = (deps.listTsFiles ?? defaultListTsFiles)().filter(
+        (f) => !(f === "test/fixtures" || f.startsWith("test/fixtures/")),
+      );
+      const testFiles = allTs.filter((f) => f.startsWith("test/") && f.endsWith(".test.ts"));
+      const texts: Record<string, string> = {};
+      for (const f of allTs) {
+        try {
+          texts[f] = readText(f);
+        } catch {
+          // 并发删除或不可读文件跳过
+        }
       }
-      testsByTarget[target] = mapped;
+      const casePairs = deps.casePairs ?? CASES.map((c) => ({ file: c.file, test: c.test }));
+      for (const target of targets) {
+        const mapped = mapTestsForTarget(target, casePairs, texts, testFiles);
+        if (mapped.length === 0) {
+          err(
+            "mutate-scoped 无法为 " +
+              target +
+              " 映射到测试；请用 --tests 显式指定（绝不退回全量测试）",
+          );
+          return 2;
+        }
+        testsByTarget[target] = mapped;
+      }
     }
   }
 
@@ -458,7 +520,11 @@ export function runMutateScoped(argv: readonly string[], deps: MutateScopedDeps 
 
   // 内环位点总预算：超预算在启动任何 mutator 前退出码 2，绝不偷偷抽样冒充全量。
   const totalPlannedSites = [...expectedByTarget.values()].reduce((sum, n) => sum + n, 0);
-  if (totalPlannedSites > parsed.maxSites) {
+  const maxSitesLimit =
+    parsed.suite !== undefined && parsed.maxSitesExplicit !== true
+      ? Number.POSITIVE_INFINITY
+      : parsed.maxSites;
+  if (totalPlannedSites > maxSitesLimit) {
     const breakdown = targets.map((t) => `${t}=${expectedByTarget.get(t)}`).join(", ");
     err(
       `mutate-scoped 计划位点总数 ${totalPlannedSites} 超过 --max-sites=${parsed.maxSites} 内环预算（${breakdown}）。` +

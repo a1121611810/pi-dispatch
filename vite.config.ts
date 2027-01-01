@@ -11,7 +11,7 @@ export default defineConfig({
       // 一条命令跑完静态检查 + 单测 + 隐私门禁 + dist 产物一致性（CI 与本地共用同一入口）。
       gate: {
         command: [
-          "pnpm fmt:check",
+          "pnpm exec oxfmt --check",
           "pnpm lint",
           "pnpm check",
           "pnpm test",
