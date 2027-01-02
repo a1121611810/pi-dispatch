@@ -122,7 +122,10 @@ export function runAuditedMutator(
   const tmpRoot = realpathSync(deps.tmpParent ?? env.TMPDIR ?? tmpdir());
   const logDir = mkdtempSync(join(tmpRoot, "pd-mut-audit-"));
   const wrapperLog = join(logDir, "wrapper.jsonl");
-  const testCommand = buildWrapperTestCommand(opts.tests, wrapperLog);
+  // wrapper 超时必须盖住 mutator 的突变体超时（基线 × timeoutFactor，下限 2s），
+  // 否则死循环突变体会被 wrapper 先 SIGKILL ⇒ 账面出现「未闭合」⇒ 门禁误红。
+  const wrapperTimeoutMs = (opts.plan.timeoutFactor + 2) * 60_000;
+  const testCommand = buildWrapperTestCommand(opts.tests, wrapperLog, { wrapperTimeoutMs });
   const args = buildMutatorArgs({
     target: opts.target,
     tests: opts.tests,

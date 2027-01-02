@@ -78,6 +78,7 @@ export function parseMutateScopedArgs(argv: readonly string[]): ScopedPlan | { e
   let maxSitesExplicit = false;
   let suite: string | undefined;
   let timeoutFactor = DEFAULT_MUTATE_TIMEOUT_FACTOR;
+  // 默认 4 worker：不吃满 CPU（10 核机器的 40%）——并发太高会卡死系统，且测试互相抢 CPU 放大墙钟。
   let maxWorkers = 4;
   let maxMinutes = DEFAULT_PER_TARGET_MAX_MIN;
   let budgetMinutes = DEFAULT_MUTATE_BUDGET_MIN;

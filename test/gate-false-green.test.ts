@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { classifyBreakpointOutcome, type Breakpoint } from "../scripts/breakpoints.ts";
+import { checkDiscipline } from "../scripts/discipline.ts";
 import { gradeBlindReview } from "../scripts/freehand-snapshot-blind.ts";
 import { evaluateMutationCore } from "../scripts/mutation-analysis.ts";
 import { evaluateAuditedRun } from "../scripts/mutation-audit.ts";
@@ -122,7 +123,7 @@ test("门禁假绿 5：破坏点标题写错 0 命中不能算 killed（文件�
   assert.equal(r.outcome, "bad-title");
 });
 
-test("门禁假绿 6：mutator 把超时/强杀记成 KILLED 或基线坏了时，全满 KILLED 数也不放行", () => {
+test("门禁假绿 6：mutator 把超时记成 KILLED 或基线坏了时不放行；SIGKILL 丢回执在账平时放行", () => {
   const parsed = {
     totalRowKilled: 2,
     totalRowSurvived: 0,
@@ -143,10 +144,13 @@ test("门禁假绿 6：mutator 把超时/强杀记成 KILLED 或基线坏了时�
     evaluateAuditedRun({ ...base, wrapper: { ...baseWrapper(), selfTimeouts: 1 } }).ok,
     false,
   );
+  // 回执缺失（mutator SIGKILL 挂起突变体，来不及写 end）在账平时不判红；
+  // 但回执多于启动是假回执，仍要红。
   assert.equal(
-    evaluateAuditedRun({ ...base, wrapper: { ...baseWrapper(), unterminated: 1 } }).ok,
-    false,
+    evaluateAuditedRun({ ...base, wrapper: { ...baseWrapper(), unterminated: 1, ends: 2 } }).ok,
+    true,
   );
+  assert.equal(evaluateAuditedRun({ ...base, wrapper: { ...baseWrapper(), ends: 5 } }).ok, false);
   assert.equal(
     evaluateAuditedRun({ ...base, signal: "SIGKILL", wrapper: baseWrapper() }).ok,
     false,
@@ -193,4 +197,43 @@ test("门禁假绿 8：盲审正文谎报改动路径或样本数不符时 grade
   assert.equal(lied.ok, false);
   const missing = gradeBlindReview({ samples: [], expectedById: expected, totalExpected: 1 });
   assert.equal(missing.ok, false);
+});
+
+test("门禁假绿 9：D1 拿无关 file 的 CASE 和字符串里的 test( 凑数时必须判 error", () => {
+  const normalizer = (_path: string, text: string) => ({ text, ok: true });
+  const make = (caseFile: string, realTest: boolean) => ({
+    base: "HEAD",
+    files: [
+      {
+        path: "src/core/x.ts",
+        status: "modified" as const,
+        before: "const a = 1;\n",
+        after: "const a = 2;\n",
+      },
+      {
+        path: "scripts/breakpoints.ts",
+        status: "modified" as const,
+        before: "const CASES = [];\n",
+        after: `const CASES = [{ feature: "新", file: ${JSON.stringify(caseFile)} }];\n`,
+      },
+      {
+        path: "test/x.test.ts",
+        status: "modified" as const,
+        before: "",
+        after: realTest
+          ? 'test("真用例", () => {});\n'
+          : "const fixture = " + JSON.stringify('test("假", () => {});') + ";\n",
+      },
+    ],
+  });
+
+  const bad = checkDiscipline(make("scripts/changelog.ts", false), { normalizer });
+  const errs = bad.filter((v) => v.severity === "error");
+  assert.equal(errs.length, 2);
+  assert.ok(errs.every((v) => v.rule === "D1"));
+  assert.match(errs[0]!.message, /破坏点表没长/);
+  assert.match(errs[1]!.message, /测试没长/);
+
+  const good = checkDiscipline(make("src/core/x.ts", true), { normalizer });
+  assert.deepEqual(good, []);
 });

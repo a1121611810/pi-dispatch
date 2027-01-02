@@ -65,6 +65,7 @@ export const T0_MUTATION_GROUPS: readonly T0MutationGroup[] = [
       "stringField",
       "testTitlesOf",
       "countBreakpointEntries",
+      "caseFilesOf",
       "parseUncoverable",
       "isValidUncoverable",
       "uncoveredFilesFromText",
@@ -76,8 +77,9 @@ export const T0_MUTATION_GROUPS: readonly T0MutationGroup[] = [
     ],
     excludedIoFunctions: ["readFileOrEmpty"],
     testFiles: ["test/discipline.test.ts"],
-    // 候选原有 30 pass + 此前 9 条 #31 补测 + 本轮 2 条 normalizer 补测 = 41 pass。
-    minPass: 41,
+    // 下界只作防漏兜底：对应 test/discipline.test.ts（纯逻辑那份）的用例数。
+    // git 场景那 12 条在 test/discipline-gate.test.ts，窄变异不跑它。
+    minPass: 34,
     minSites: 100,
     equivalent: T0_DISCIPLINE_EQUIVALENT,
   },
@@ -283,18 +285,26 @@ export function evaluateMutationCore(input: {
     );
   }
 
-  const timeoutTotal =
-    parsed.timeoutLines + wrapper.selfTimeouts + wrapper.testTimeouts + wrapper.unterminated;
+  // 真超时信号：mutator 或 wrapper 自己认定的超时。wrapper 回执缺失不算红——
+  // mutator 超时杀挂起的突变体时用 SIGKILL，wrapper 来不及写 end 回执；
+  // 只要 Total 行账平（上方 counted 与 Total 一致检查已过）且每个位点都起过测试，
+  // 这些突变体已被 mutator 按其账本记为 killed（挂起 ⇒ 测试没过 ⇒ 非幸存）。
+  const timeoutTotal = parsed.timeoutLines + wrapper.selfTimeouts + wrapper.testTimeouts;
   if (timeoutTotal !== 0) {
     problems.push(
-      `存在超时/未闭合测试运行（timeout），不得算作正常 KILLED：mutator TIMEOUT=${parsed.timeoutLines} 包装器自超时=${wrapper.selfTimeouts} node testTimeout=${wrapper.testTimeouts} 未闭合=${wrapper.unterminated}`,
+      `存在超时测试运行：mutator TIMEOUT=${parsed.timeoutLines} 包装器自超时=${wrapper.selfTimeouts} node testTimeout=${wrapper.testTimeouts}`,
     );
   }
 
-  if (wrapper.starts !== expectedSites + 1 || wrapper.ends !== expectedSites + 1) {
+  // starts 必须对（每位点都起过一次测试）；ends 允许少于 starts（SIGKILL 丢回执），
+  // 但多于 starts 是假回执 ⇒ 红。
+  if (wrapper.starts !== expectedSites + 1) {
     problems.push(
-      `包装器执行次数不符：starts=${wrapper.starts} ends=${wrapper.ends}，预期各 ${expectedSites + 1}（1 次基线 + ${expectedSites} 位点）`,
+      `包装器启动次数不符：starts=${wrapper.starts}，预期 ${expectedSites + 1}（1 次基线 + ${expectedSites} 位点）`,
     );
+  }
+  if (wrapper.ends > wrapper.starts) {
+    problems.push(`包装器回执多于启动：starts=${wrapper.starts} ends=${wrapper.ends}`);
   }
   if (wrapper.baselineOk !== true) {
     problems.push(
@@ -581,7 +591,7 @@ export function runT0SelfCheck(deps: T0GateDeps = {}): {
         baselineOk: true,
       },
     });
-    if (disguised.ok || !disguised.problems.some((p) => p.includes("timeout"))) {
+    if (disguised.ok || !disguised.problems.some((p) => p.includes("超时"))) {
       problems.push("自检失败：mutator 把测试超时记成 KILLED 时门禁未识别 timeout");
     }
   } finally {

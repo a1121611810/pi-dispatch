@@ -2,7 +2,7 @@
 //
 // 规则只有一份。入口（scripts/discipline-gate.ts）与 agent 钩子都调它，不各写一套。
 //
-//   D1 收尾清单（error）：src 有行为变更 ⇒ 必须同时长出破坏点条目与测试用例。
+//   D1 收尾清单（error）：src 有行为变更 ⇒ 测试净增，且相关破坏点条目净增或命中豁免。
 //
 // 文档措辞不参与判定：AGENTS.md / GLOSSARY.md 是给使用者的参考，不是铁律。
 // 同一约束该沉到代码与检查里，而不是靠文档兜底。
@@ -38,6 +38,24 @@ export type Uncovered = { feature: string; reason: string; guard: string; files:
 
 /** 只有这些后缀走 oxfmt 规范化。 */
 const SOURCE_RE = /\.(ts|tsx|js|mjs|cjs)$/;
+
+/** 这些关键字之后接表达式，后面可以是正则字面量而不是除法。 */
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  "return",
+  "case",
+  "throw",
+  "else",
+  "do",
+  "typeof",
+  "void",
+  "delete",
+  "in",
+  "of",
+  "yield",
+  "await",
+  "instanceof",
+  "default",
+]);
 
 /** 规范化器：把一份源码规范化。ok=false 表示工具跑不动（调用方要退回逐行比）。 */
 export type Normalizer = (path: string, text: string) => { text: string; ok: boolean };
@@ -255,6 +273,14 @@ export function parseUncoverable(text: string): Uncovered[] {
   return entries;
 }
 
+/** CASES 顶层条目的 file 列表（按对象取字段，不吃字符串里的 feature:/file:）。 */
+function caseFilesOf(text: string): string[] {
+  const clean = stripCodeComments(text);
+  const span = arrayLiteralSpan(clean, "CASES");
+  if (!span) return [];
+  return topLevelObjects(clean.slice(span.start, span.end)).map((obj) => stringField(obj, "file"));
+}
+
 /** 一条豁免条目只有在理由、守护、文件清单都非空时才有效。 */
 export function isValidUncoverable(entry: Uncovered): boolean {
   return entry.reason.trim() !== "" && entry.guard.trim() !== "" && entry.files.length > 0;
@@ -310,10 +336,159 @@ export function uncoveredGuardProblems(
   return problems;
 }
 
-/** 测试用例数（先剥注释，`// test(` 不算新增用例）。 */
+/**
+ * 测试用例数：单遍跳过注释、字符串、模板与正则字面量，只数不带 `.` 接收者的 `test`/`it` 直接调用。
+ * t.test / re.test 等成员调用都不算（仓内成员 .test 实测全是正则或 hint.test 断言）。
+ * shortcut: 轻量词法扫描而非完整 TS parser（正则与除法靠前一个 token 判别）；对象方法
+ *   `const o = { test() {} }` 会被数成 1 个（仓内无此形态），要精确到 AST 口径时换真实 parser。
+ */
 export function countTestCases(text: string): number {
-  const countText = stripCodeComments(text);
-  return (countText.match(/\b(?:test|it)\s*\(/g) ?? []).length;
+  let count = 0;
+  let state: "code" | "line" | "block" | "single" | "double" | "template" | "regex" | "regexClass" =
+    "code";
+  const templateBraces: number[] = [];
+  let curlyDepth = 0;
+  let canStartRegex = true;
+  let lastChar = "";
+  for (let i = 0; i !== text.length; i++) {
+    const ch = text[i]!;
+    const next = text[i + 1];
+    if (state === "line") {
+      if (ch === "\n") state = "code";
+      continue;
+    }
+    if (state === "block") {
+      if (ch === "*" && next === "/") {
+        i++;
+        state = "code";
+      }
+      continue;
+    }
+    if (state === "single" || state === "double") {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if ((state === "single" && ch === "'") || (state === "double" && ch === '"')) {
+        state = "code";
+        lastChar = ch;
+        canStartRegex = false;
+      }
+      continue;
+    }
+    if (state === "template") {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === "`") {
+        state = "code";
+        lastChar = "`";
+        canStartRegex = false;
+        continue;
+      }
+      if (ch === "$" && next === "{") {
+        templateBraces.push(curlyDepth);
+        curlyDepth++;
+        i++;
+        state = "code";
+        canStartRegex = true;
+        lastChar = "{";
+      }
+      continue;
+    }
+    if (state === "regex" || state === "regexClass") {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === "[" && state === "regex") state = "regexClass";
+      else if (ch === "]" && state === "regexClass") state = "regex";
+      else if (ch === "/" && state === "regex") {
+        state = "code";
+        while (i + 1 < text.length && /[a-z]/i.test(text[i + 1]!)) i++;
+        canStartRegex = false;
+        lastChar = "/";
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) continue;
+    if (ch === "/" && next === "/") {
+      state = "line";
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      state = "block";
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      state = "single";
+      continue;
+    }
+    if (ch === '"') {
+      state = "double";
+      continue;
+    }
+    if (ch === "`") {
+      state = "template";
+      continue;
+    }
+    if (ch === "/" && canStartRegex) {
+      state = "regex";
+      continue;
+    }
+    if (ch === "{") {
+      curlyDepth++;
+      canStartRegex = true;
+      lastChar = ch;
+      continue;
+    }
+    if (ch === "}") {
+      if (
+        templateBraces.length > 0 &&
+        curlyDepth - 1 === templateBraces[templateBraces.length - 1]
+      ) {
+        templateBraces.pop();
+        curlyDepth--;
+        state = "template";
+        continue;
+      }
+      curlyDepth = Math.max(0, curlyDepth - 1);
+      canStartRegex = false;
+      lastChar = ch;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      while (i + 1 < text.length && /[A-Za-z0-9_$]/.test(text[i + 1]!)) i++;
+      const word = text.slice(start, i + 1);
+      if (word === "test" || word === "it") {
+        let j = i + 1;
+        while (j < text.length && /\s/.test(text[j]!)) j++;
+        if (text[j] === "(" && lastChar !== ".") count++;
+      }
+      canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
+      lastChar = ch;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      while (i + 1 < text.length && /[A-Za-z0-9_.]/.test(text[i + 1]!)) i++;
+      canStartRegex = false;
+      lastChar = text[i]!;
+      continue;
+    }
+    if ((ch === "+" || ch === "-") && next === ch) {
+      canStartRegex = false;
+      lastChar = ch;
+      i++;
+      continue;
+    }
+    canStartRegex = ch !== ")" && ch !== "]";
+    lastChar = ch;
+  }
+  return count;
 }
 
 /** 逐行 trim 后比较（oxfmt 跑不动时的回落口径）。 */
@@ -364,9 +539,11 @@ export function checkDiscipline(
   const semantic = changedSrcFiles.length > 0;
   if (semantic) {
     const bpChange = cs.files.find((f) => f.path === "scripts/breakpoints.ts");
-    // 剥注释后整文件 before vs after 净增量：只改既有 feature / 测试标题不算新增。
+    const changedPaths = new Set(changedSrcFiles.map((f) => f.path));
+    const relatedCount = (text: string) =>
+      caseFilesOf(text).filter((p) => changedPaths.has(p)).length;
     const newBreakpoints = bpChange
-      ? countBreakpointEntries(bpChange.after) - countBreakpointEntries(bpChange.before)
+      ? relatedCount(bpChange.after) - relatedCount(bpChange.before)
       : 0;
     const newTests = cs.files
       .filter((f) => f.path.startsWith("test/") && f.path.endsWith(".test.ts"))
@@ -378,7 +555,7 @@ export function checkDiscipline(
         rule: "D1",
         severity: "error",
         message:
-          "行为改了，破坏点表没长：src 有行为变更，但 scripts/breakpoints.ts 没有新增破坏点条目。一条功能点 = 一条测试 + 一条破坏点（词见 GLOSSARY）。",
+          "行为改了，破坏点表没长：src 有行为变更，但 scripts/breakpoints.ts 没有新增 file 命中本次改动 src 的破坏点条目（普通算子交给窄变异，CASE 只写窄变异难表达的场景；写不出单行破坏点可配 UNCOVERABLE 豁免）。",
         paths: ["scripts/breakpoints.ts"],
       });
     }

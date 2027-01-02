@@ -144,8 +144,8 @@ function scenario(s: ScenarioSpec): Parameters<typeof evaluateAuditedRun>[0] {
   };
 }
 
-function timeoutProblem(t: number, selfT: number, testT: number, unterm: number): string {
-  return `存在超时/未闭合测试运行（timeout），不得算作正常 KILLED：mutator TIMEOUT=${t} 包装器自超时=${selfT} node testTimeout=${testT} 未闭合=${unterm}`;
+function timeoutProblem(t: number, selfT: number, testT: number): string {
+  return `存在超时测试运行：mutator TIMEOUT=${t} 包装器自超时=${selfT} node testTimeout=${testT}`;
 }
 
 test("evaluateAuditedRun 精确对账：全杀/幸存/最小位点合法输入返回 ok=true", () => {
@@ -192,7 +192,7 @@ test("evaluateAuditedRun 规则 2：边界/组合算子/算术与文案精确锁
   ]);
   // 位点计数含 timeout 项：counted 与 timeout 规则双重覆盖，断言唯一精确文案防相互掩蔽。
   assert.deepEqual(evaluateAuditedRun(scenario({ sites: 3, k: 2, t: 1 })).problems, [
-    timeoutProblem(1, 0, 0, 0),
+    timeoutProblem(1, 0, 0),
   ]);
   assert.deepEqual(evaluateAuditedRun(scenario({ sites: 1, totalRowKilled: 2 })).problems, [
     "Total 行与明细不符：Total(K=2,S=0) vs 明细(K=1,S=0)",
@@ -208,11 +208,11 @@ test("evaluateAuditedRun 规则 2：边界/组合算子/算术与文案精确锁
   ]);
 });
 
-test("evaluateAuditedRun 规则 3：全部 15 个非空超时组合精确判红（防 + 改 - 相互抵消）", () => {
-  const flags = ["t", "selfTimeouts", "testTimeouts", "unterminated"] as const;
-  for (let mask = 1; mask < 16; mask++) {
+test("evaluateAuditedRun 规则 3：全部 7 个真超时组合精确判红；回执缺失在账平时放行", () => {
+  const flags = ["t", "selfTimeouts", "testTimeouts"] as const;
+  for (let mask = 1; mask < 8; mask++) {
     const spec: ScenarioSpec = { sites: 2 };
-    for (let bit = 0; bit < 4; bit++) {
+    for (let bit = 0; bit < 3; bit++) {
       if ((mask & (1 << bit)) !== 0) {
         const f = flags[bit]!;
         if (f === "t") spec.t = 1;
@@ -221,28 +221,34 @@ test("evaluateAuditedRun 规则 3：全部 15 个非空超时组合精确判红�
     }
     if (spec.t !== undefined) spec.k = 2 - spec.t;
     const r = evaluateAuditedRun(scenario(spec));
-    const want = timeoutProblem(
-      spec.t ?? 0,
-      spec.selfTimeouts ?? 0,
-      spec.testTimeouts ?? 0,
-      spec.unterminated ?? 0,
-    );
+    const want = timeoutProblem(spec.t ?? 0, spec.selfTimeouts ?? 0, spec.testTimeouts ?? 0);
     assert.equal(r.ok, false, `组合 mask=${mask} 应判红`);
     assert.deepEqual(r.problems, [want], `组合 mask=${mask} 应只报超时项精确一条`);
   }
+  // 回执缺失（SIGKILL 丢 end）在账平时放行；ends 多于 starts 是假回执 ⇒ 红
+  assert.deepEqual(evaluateAuditedRun(scenario({ sites: 2, unterminated: 1 })), {
+    ok: true,
+    problems: [],
+  });
+  assert.equal(evaluateAuditedRun(scenario({ sites: 2, ends: 4 })).ok, false);
 });
 
-test("evaluateAuditedRun 规则 4/5：执行次数两侧独立校验与文案数字精确，基线必须绿", () => {
-  for (const [starts, ends] of [
-    [1, 5],
-    [5, 2],
-    [2, 6],
+test("evaluateAuditedRun 规则 4/5：启动次数必须精确、回执不许多于启动，基线必须绿", () => {
+  for (const [starts, ends, problems] of [
+    [1, 1, ["包装器启动次数不符：starts=1，预期 5（1 次基线 + 4 位点）"]],
+    [5, 6, ["包装器回执多于启动：starts=5 ends=6"]],
+    [
+      2,
+      6,
+      [
+        "包装器启动次数不符：starts=2，预期 5（1 次基线 + 4 位点）",
+        "包装器回执多于启动：starts=2 ends=6",
+      ],
+    ],
   ] as const) {
     const r = evaluateAuditedRun(scenario({ sites: 4, starts, ends }));
     assert.equal(r.ok, false);
-    assert.deepEqual(r.problems, [
-      `包装器执行次数不符：starts=${starts} ends=${ends}，预期各 5（1 次基线 + 4 位点）`,
-    ]);
+    assert.deepEqual(r.problems, problems);
   }
   assert.deepEqual(evaluateAuditedRun(scenario({ sites: 2, baselineOk: false })), {
     ok: false,
@@ -298,7 +304,7 @@ test("runAuditedMutator：假 spawn 全杀时对账通过并清理 logDir；超�
     const badRes = runAuditedMutator(opts, { spawn: makeFakeSpawn("self-timeout") });
     assert.equal(badRes.ok, false);
     assert.ok(badRes.logDir !== undefined && existsSync(badRes.logDir));
-    assert.ok(badRes.problems.some((p) => p.includes("不得算作正常 KILLED")));
+    assert.ok(badRes.problems.some((p) => p.includes("存在超时测试运行")));
     if (badRes.logDir) dirsToClean.push(badRes.logDir);
 
     const throwRes = runAuditedMutator(opts, {
@@ -322,7 +328,7 @@ test("判定单源契约：窄审计入口与共享核心 evaluateMutationCore �
     scenario({ sites: 2, signal: "SIGKILL" }),
     scenario({ sites: 3, k: 2 }),
     scenario({ sites: 2, t: 1, k: 1 }),
-    scenario({ sites: 2, unterminated: 1 }),
+    scenario({ sites: 2, ends: 4 }),
     scenario({ sites: 2, baselineOk: false }),
   ];
   for (const input of samples) {

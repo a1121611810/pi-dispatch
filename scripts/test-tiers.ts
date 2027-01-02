@@ -13,6 +13,7 @@ export const INTEGRATION_TESTS: readonly string[] = [
   "test/config-cli.test.ts",
   "test/demo-cli.test.ts",
   "test/depends-on.test.ts",
+  "test/discipline-gate.test.ts",
   "test/discipline.test.ts",
   "test/docs-facts.test.ts",
   "test/engine.test.ts",

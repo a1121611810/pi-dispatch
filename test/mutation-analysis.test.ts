@@ -222,7 +222,7 @@ test("evaluateT0MutationRun 反假绿矩阵：账不平/漏跑/未登记/陈旧/
     ],
     ["mutator 把超时算 KILLED 但包装器 selfTimeout", { wrapper: { selfTimeouts: 1 } }],
     ["mutator 把超时算 KILLED 但包装器 testTimeout", { wrapper: { testTimeouts: 1 } }],
-    ["包装器被外部 SIGKILL 只剩 start", { wrapper: { unterminated: 1 } }],
+    ["包装器回执多于启动（假回执）", { wrapper: { starts: 3, ends: 4, unterminated: 0 } }],
     ["uncovered 明细非0", { parsed: { uncoveredLines: 1 } }],
     ["Total uncovered 列非0", { parsed: { totalRowUncovered: 1 } }],
     ["执行次数少于 基线+位点", { wrapper: { starts: 3, ends: 3 } }],
@@ -249,7 +249,7 @@ test("evaluateT0MutationRun 反假绿矩阵：账不平/漏跑/未登记/陈旧/
       wrapper: { testTimeouts: 1 },
     }),
   );
-  assert.ok(timeoutDisguised.problems.some((p) => p.includes("timeout")));
+  assert.ok(timeoutDisguised.problems.some((p) => p.includes("超时")));
 });
 
 test("auditWrapperLog：start/end 配对、孤儿/损坏行、基线与超时计数", () => {
@@ -602,9 +602,9 @@ test("去行号锚点边界矩阵：resolveAnchorLine 首字符/非行首/行号
   assert.ok(noFromOnly.problems.some((p) => p.includes("等价 needle")));
 });
 
-test("统一等价主表：33 条唯一数据源无 line、带 proof 且字节逆还原自检全过，删等价登记立即判未登记幸存", async () => {
+test("统一等价主表：61 条唯一数据源无 line、带 proof 且字节逆还原自检全过，删等价登记立即判未登记幸存", async () => {
   const ex = await import("../scripts/mutation-exemptions.ts");
-  assert.equal(ex.ALL_EQUIVALENT_SITES.length, 33);
+  assert.equal(ex.ALL_EQUIVALENT_SITES.length, 61);
   assert.equal(ex.EQUIVALENT_MUTANTS.length, 1);
   assert.deepEqual(ex.EQUIVALENT_MUTANTS[0], {
     id: "M-ENTRY-1",

@@ -6,10 +6,10 @@
 //   由 scripts/mutation-analysis.ts 的逐位点等价清单与域证明逐条登记。
 
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { UNCOVERABLE } from "../scripts/breakpoints.ts";
@@ -29,9 +29,18 @@ import {
 } from "../scripts/discipline.ts";
 import { tempRoot } from "./helpers/temp-root.ts";
 
-const GATE = fileURLToPath(new URL("../scripts/discipline-gate.ts", import.meta.url));
-
 /** 原样规范化：内容不同就是行为不同。 */
+/**
+ * 真实测试文件的用例数（加载时算一次）：状态机改坏时这些计数会变，
+ * 用它当不变量比每次断言现算快得多（每个变异位点都要跑一遍这个文件）。
+ */
+const REAL_FILE_TEST_COUNTS = new Map<string, number>(
+  ["test/core-host-boundary.test.ts", "test/macos-sandbox.test.ts"].map((rel) => [
+    rel,
+    countTestCases(readFileSync(rel, "utf8")),
+  ]),
+);
+
 const passthrough: Normalizer = (_path, text) => ({ text, ok: true });
 
 /** 只吃掉空白与缩进：只有排版差异的两次内容规范化后相同。 */
@@ -46,10 +55,10 @@ function change(path: string, before: string, after: string): FileChange {
 
 const SRC_BEFORE = "export const a = 1;\n";
 const SRC_AFTER = "export const a = 2;\n";
-const SRC_AFTER2 = "export const a = 3;\n";
-const BP_BEFORE = 'const CASES = [\n  {\n    feature: "旧的一条",\n  },\n];\n';
+const BP_BEFORE =
+  'const CASES = [\n  {\n    feature: "旧的一条",\n    file: "src/core/x.ts",\n  },\n];\n';
 const BP_AFTER =
-  'const CASES = [\n  {\n    feature: "旧的一条",\n  },\n  {\n    feature: "新的一条",\n  },\n];\n';
+  'const CASES = [\n  {\n    feature: "旧的一条",\n    file: "src/core/x.ts",\n  },\n  {\n    feature: "新的一条",\n    file: "src/core/x.ts",\n  },\n];\n';
 const TEST_BEFORE = 'test("旧的一条", () => {});\n';
 const TEST_AFTER = 'test("旧的一条", () => {});\ntest("新的一条", () => {});\n';
 
@@ -103,8 +112,8 @@ test("纪律检查：移除型改动删了旧测试与旧破坏点但新增了 �
       change("src/core/x.ts", SRC_BEFORE, SRC_AFTER),
       change(
         "scripts/breakpoints.ts",
-        'const CASES = [\n  {\n    feature: "旧一",\n  },\n  {\n    feature: "旧二",\n  },\n];\n',
-        'const CASES = [\n  {\n    feature: "旧二",\n  },\n  {\n    feature: "新的一条",\n  },\n  {\n    feature: "新二条",\n  },\n];\n',
+        'const CASES = [\n  {\n    feature: "旧一",\n    file: "src/core/x.ts",\n  },\n  {\n    feature: "旧二",\n    file: "src/core/x.ts",\n  },\n];\n',
+        'const CASES = [\n  {\n    feature: "旧二",\n    file: "src/core/x.ts",\n  },\n  {\n    feature: "新的一条",\n    file: "src/core/x.ts",\n  },\n  {\n    feature: "新二条",\n    file: "src/core/x.ts",\n  },\n];\n',
       ),
       change(
         "test/x.test.ts",
@@ -123,8 +132,8 @@ test("纪律检查：纯删测试与破坏点没有新增 ⇒ 仍判 error", () 
       change("src/core/x.ts", SRC_BEFORE, SRC_AFTER),
       change(
         "scripts/breakpoints.ts",
-        'const CASES = [\n  {\n    feature: "旧一",\n  },\n  {\n    feature: "旧二",\n  },\n];\n',
-        'const CASES = [\n  {\n    feature: "旧一",\n  },\n];\n',
+        'const CASES = [\n  {\n    feature: "旧一",\n    file: "src/core/x.ts",\n  },\n  {\n    feature: "旧二",\n    file: "src/core/x.ts",\n  },\n];\n',
+        'const CASES = [\n  {\n    feature: "旧一",\n    file: "src/core/x.ts",\n  },\n];\n',
       ),
       change(
         "test/x.test.ts",
@@ -242,209 +251,6 @@ test("纪律检查：豁免条目的 files 写成多行也认（格式化器会�
   assert.match(errors[0]?.message ?? "", /破坏点表没长/);
 });
 
-/** 门禁子进程的环境：默认清掉事件载荷（CI 里 GITHUB_EVENT_PATH 是真事件）。 */
-function gateEnv(t: TestContext, event?: unknown): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, GITHUB_EVENT_PATH: "" };
-  if (event !== undefined) {
-    const file = join(tempRoot(t, "discipline-event-"), "event.json");
-    writeFileSync(file, JSON.stringify(event));
-    env.GITHUB_EVENT_PATH = file;
-  }
-  return env;
-}
-
-/** 跑一次门禁。 */
-function runGate(args: string[], dir: string, env: NodeJS.ProcessEnv) {
-  return spawnSync(process.execPath, [GATE, ...args], { cwd: dir, encoding: "utf8", env });
-}
-
-/**
- * 隔离仓：main 停在 fork，特性分支上再两个提交（mid → head）。
- * fork ≠ mid 是关键：候选分支的共同祖先是 fork，事件基线是 mid，两者要能区分开。
- */
-function makeScenario(t: TestContext, prefix: string) {
-  const dir = tempRoot(t, prefix);
-  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
-  mkdirSync(join(dir, "src", "core"), { recursive: true });
-  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
-  git(["init"]);
-  git(["branch", "-m", "main"]);
-  git(["add", "."]);
-  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
-  const fork = git(["rev-parse", "HEAD"]).trim();
-  git(["checkout", "-b", "feature"]);
-  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_AFTER);
-  git(["add", "."]);
-  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "mid"]);
-  const mid = git(["rev-parse", "HEAD"]).trim();
-  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_AFTER2);
-  git(["add", "."]);
-  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "tip"]);
-  const head = git(["rev-parse", "HEAD"]).trim();
-  return { dir, git, fork, mid, head };
-}
-
-test("纪律检查：门禁入口在临时仓里真判红（真跑 git，不信回传路径）", (t) => {
-  const dir = tempRoot(t, "discipline-repo-");
-  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
-  mkdirSync(join(dir, "src", "core"), { recursive: true });
-  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
-  git(["init"]);
-  git(["add", "."]);
-  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
-
-  // 只改 src：破坏点与测试都没长 ⇒ 门禁判红
-  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_AFTER);
-  const bad = spawnSync(process.execPath, [GATE, "--base", "HEAD"], { cwd: dir, encoding: "utf8" });
-  assert.equal(bad.status, 1, bad.stdout + bad.stderr);
-
-  // 补上破坏点与测试 ⇒ 放行
-  mkdirSync(join(dir, "scripts"), { recursive: true });
-  mkdirSync(join(dir, "test"), { recursive: true });
-  writeFileSync(join(dir, "scripts", "breakpoints.ts"), BP_AFTER);
-  writeFileSync(join(dir, "test", "x.test.ts"), TEST_AFTER);
-  git(["add", "."]);
-  const good = spawnSync(process.execPath, [GATE, "--base", "HEAD"], {
-    cwd: dir,
-    encoding: "utf8",
-  });
-  assert.equal(good.status, 0, good.stdout + good.stderr);
-});
-
-test("纪律检查：--base 指向不存在的 ref ⇒ exit 2 判红", (t) => {
-  const dir = tempRoot(t, "discipline-base-");
-  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
-  mkdirSync(join(dir, "src", "core"), { recursive: true });
-  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
-  git(["init"]);
-  git(["add", "."]);
-  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
-
-  // 基线认不出 ⇒ 判红。退化成 HEAD 会变成「0 个文件有差异」的静默假绿。
-  const r = spawnSync(process.execPath, [GATE, "--base", "nope-not-a-ref"], {
-    cwd: dir,
-    encoding: "utf8",
-  });
-  assert.equal(r.status, 2, r.stdout + r.stderr);
-  assert.match(r.stderr, /base/);
-});
-
-test("纪律检查：候选分支都认不出 ⇒ exit 2（不退化成 0 差异通过）", (t) => {
-  const dir = tempRoot(t, "discipline-target-");
-  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
-  mkdirSync(join(dir, "src", "core"), { recursive: true });
-  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
-  git(["init"]);
-  git(["branch", "-m", "other"]); // 没有 main，也没有 origin/main ⇒ 候选全认不出
-  git(["add", "."]);
-  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
-
-  const r = runGate([], dir, gateEnv(t));
-  assert.equal(r.status, 2, r.stdout + r.stderr);
-  assert.match(r.stderr, /共同祖先/);
-});
-
-test("纪律检查：不给 --base 时按 merge-base 自动取基线", (t) => {
-  const dir = tempRoot(t, "discipline-mergebase-");
-  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
-  mkdirSync(join(dir, "src", "core"), { recursive: true });
-  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
-  git(["init"]);
-  git(["branch", "-m", "main"]);
-  git(["add", "."]);
-  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
-  const baseSha = git(["rev-parse", "HEAD"]).trim();
-  // 特性分支上改了 src（没补测试/破坏点 ⇒ 该判红）
-  git(["checkout", "-b", "feature"]);
-  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_AFTER);
-  git(["add", "."]);
-  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "feature"]);
-  const headSha = git(["rev-parse", "HEAD"]).trim();
-
-  const r = runGate([], dir, gateEnv(t));
-  // 基线 = 共同祖先，不是 HEAD：共同祖先是 base 那个 commit，HEAD 是 feature 那个
-  assert.ok(r.stdout.includes("base=" + baseSha), r.stdout);
-  assert.ok(!r.stdout.includes("base=" + headSha), r.stdout);
-  // 共同祖先到 HEAD 之间改了 src ⇒ D1 判红
-  assert.equal(r.status, 1, r.stdout + r.stderr);
-});
-
-test("纪律检查：与目标分支没有共同祖先 ⇒ exit 2", (t) => {
-  const dir = tempRoot(t, "discipline-nobase-");
-  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
-  mkdirSync(join(dir, "src", "core"), { recursive: true });
-  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
-  git(["init"]);
-  git(["branch", "-m", "main"]);
-  git(["add", "."]);
-  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
-  git(["checkout", "--orphan", "unrelated"]);
-  git([
-    "-c",
-    "user.email=t@example.com",
-    "-c",
-    "user.name=t",
-    "commit",
-    "--allow-empty",
-    "-m",
-    "orphan",
-  ]);
-
-  const r = runGate([], dir, gateEnv(t));
-  assert.equal(r.status, 2, r.stdout + r.stderr);
-  assert.match(r.stderr, /共同祖先/);
-});
-
-test("纪律检查：push 到分支用事件里的 before 当基线", (t) => {
-  const s = makeScenario(t, "discipline-push-");
-  const r = runGate([], s.dir, gateEnv(t, { ref: "refs/heads/feature", before: s.mid }));
-  // 基线是事件给的 before，不是候选分支的共同祖先（fork），也不是 HEAD
-  assert.ok(r.stdout.includes("base=" + s.mid), r.stdout);
-  assert.ok(!r.stdout.includes("base=" + s.fork), r.stdout);
-  assert.ok(!r.stdout.includes("base=" + s.head), r.stdout);
-  // 基线到 HEAD 之间改了 src ⇒ D1 判红
-  assert.equal(r.status, 1, r.stdout + r.stderr);
-});
-
-test("纪律检查：PR 用事件里的 pull_request.base.sha 当基线", (t) => {
-  const s = makeScenario(t, "discipline-pr-");
-  const r = runGate([], s.dir, gateEnv(t, { pull_request: { base: { sha: s.mid } } }));
-  assert.ok(r.stdout.includes("base=" + s.mid), r.stdout);
-  assert.ok(!r.stdout.includes("base=" + s.fork), r.stdout);
-});
-
-test("纪律检查：push 到 tag 不用 before，走候选分支的共同祖先", (t) => {
-  const s = makeScenario(t, "discipline-tag-");
-  const r = runGate([], s.dir, gateEnv(t, { ref: "refs/tags/v1.0.0", before: s.mid }));
-  assert.ok(r.stdout.includes("base=" + s.fork), r.stdout);
-  assert.ok(!r.stdout.includes("base=" + s.mid), r.stdout);
-});
-
-test("纪律检查：事件给的基线认不出 ⇒ exit 2 判红", (t) => {
-  const s = makeScenario(t, "discipline-badevent-");
-  const r = runGate([], s.dir, gateEnv(t, { ref: "refs/heads/feature", before: "f".repeat(40) }));
-  assert.equal(r.status, 2, r.stdout + r.stderr);
-  assert.match(r.stderr, /事件给的基线/);
-});
-
-test("纪律检查：事件在、却给不出基线 ⇒ exit 2（不许退回候选分支假绿）", (t) => {
-  const s = makeScenario(t, "discipline-nobefore-");
-  const r = runGate([], s.dir, gateEnv(t, { ref: "refs/heads/feature", before: "0".repeat(40) }));
-  assert.equal(r.status, 2, r.stdout + r.stderr);
-  assert.match(r.stderr, /before/);
-});
-
-test("纪律检查：事件载荷读不出来 ⇒ exit 2 判红", (t) => {
-  const s = makeScenario(t, "discipline-badfile-");
-  const file = join(tempRoot(t, "discipline-badfile-"), "event.json");
-  writeFileSync(file, "not json");
-  const r = runGate([], s.dir, { ...process.env, GITHUB_EVENT_PATH: file });
-  assert.equal(r.status, 2, r.stdout + r.stderr);
-  assert.match(r.stderr, /事件载荷读不出来/);
-});
-
-// ── D1 守门层负向自测（#31：剥注释、净增量、UNCOVERABLE 解析、src 过滤、guard 校验） ──
-
 test("纪律检查：只改测试标题与 feature 名（净增 0）不算新增 ⇒ error", () => {
   const cs: ChangeSet = {
     base: "HEAD",
@@ -453,7 +259,7 @@ test("纪律检查：只改测试标题与 feature 名（净增 0）不算新增
       change(
         "scripts/breakpoints.ts",
         BP_BEFORE,
-        'const CASES = [\n  {\n    feature: "改名后的那条",\n  },\n];\n',
+        'const CASES = [\n  {\n    feature: "改名后的那条",\n    file: "src/core/x.ts",\n  },\n];\n',
       ),
       change("test/x.test.ts", TEST_BEFORE, 'test("改了名的新标题", () => {});\n'),
     ],
@@ -617,52 +423,8 @@ test("纪律检查：仓库真实 UNCOVERABLE 的 guard 全部指向真实测试
   const parsed = parseUncoverable(readFileSync("scripts/breakpoints.ts", "utf8"));
   assert.equal(parsed.length, UNCOVERABLE.length, "parseUncoverable 必须读到真实 UNCOVERABLE 全量");
   assert.equal(countTestCases(TEST_AFTER) - countTestCases(TEST_BEFORE), 1);
+  assert.ok(UNCOVERABLE.every((u) => u.files.every((f) => f.startsWith("src/"))));
 });
-
-test("纪律检查：门禁入口对漂移的 UNCOVERABLE guard 判红（exit 1），修好 guard 后放行", (t) => {
-  const dir = tempRoot(t, "discipline-guard-gate-");
-  const git = (args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
-  mkdirSync(join(dir, "src", "core"), { recursive: true });
-  mkdirSync(join(dir, "scripts"), { recursive: true });
-  mkdirSync(join(dir, "test"), { recursive: true });
-  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_BEFORE);
-  writeFileSync(join(dir, "test", "x.test.ts"), TEST_BEFORE);
-
-  const bpWithGuard = (guard: string) =>
-    BP_BEFORE +
-    `export const UNCOVERABLE = [\n  {\n    feature: "豁免 x",\n    reason: "结构缺席",\n    guard: ${JSON.stringify(guard)},\n    files: ["src/core/x.ts"],\n  },\n];\n`;
-  writeFileSync(
-    join(dir, "scripts", "breakpoints.ts"),
-    bpWithGuard("test/x.test.ts 的「旧的一条」"),
-  );
-  git(["init"]);
-  git(["add", "."]);
-  git(["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "base"]);
-
-  // src 有行为变更 + 新增测试 + 靠 UNCOVERABLE 豁免破坏点；guard 写成不存在的测试标题 ⇒ 必红
-  writeFileSync(join(dir, "src", "core", "x.ts"), SRC_AFTER);
-  writeFileSync(join(dir, "test", "x.test.ts"), TEST_AFTER);
-  writeFileSync(
-    join(dir, "scripts", "breakpoints.ts"),
-    bpWithGuard("test/x.test.ts 的「已经改名消失的标题」"),
-  );
-  const bad = spawnSync(process.execPath, [GATE, "--base", "HEAD"], { cwd: dir, encoding: "utf8" });
-  assert.equal(bad.status, 1, bad.stdout + bad.stderr);
-  assert.match(bad.stdout + bad.stderr, /测试标题不存在/);
-
-  // 改成 TEST_AFTER 里真实新增的测试标题 ⇒ 放行
-  writeFileSync(
-    join(dir, "scripts", "breakpoints.ts"),
-    bpWithGuard("test/x.test.ts 的「新的一条」"),
-  );
-  const good = spawnSync(process.execPath, [GATE, "--base", "HEAD"], {
-    cwd: dir,
-    encoding: "utf8",
-  });
-  assert.equal(good.status, 0, good.stdout + good.stderr);
-});
-
-// ── T0 #31 定向变异边界补测（按候选 discipline.ts 实际分支补写） ──
 
 test("T0 #31 补测：stripCodeComments 块注释、转义、三类引号串与 EOF 边界精确输出", () => {
   assert.equal(stripCodeComments("const a = 1;"), "const a = 1;");
@@ -889,4 +651,184 @@ test("T0 #31 补测：oxfmtNormalizer 处理超 64KB 输入仍 ok:true（钉住 
   const r = oxfmtNormalizer("big.ts", src);
   assert.equal(r.ok, true);
   assert.ok(r.text.includes("export const value5999"));
+});
+
+test("纪律检查：countTestCases 不把正则引号、正则体内的 test( 或 .test( 断言当成测试", () => {
+  // ① 正则里含双引号（仿 core-host-boundary.test.ts:75），前后的真 test 都必须数到
+  const reWithQuotes = [
+    'test("前置", () => {});',
+    String.raw`assert.doesNotMatch(engine, /from "\.\.\/host\//, "不允许");`,
+    'test("后置", () => {});',
+  ].join("\n");
+  assert.equal(countTestCases(reWithQuotes), 2);
+
+  // ② 正则体里的假 test("凑数") 与字符类里的引号/斜杠都不算
+  assert.equal(countTestCases('const re = /test("凑数")/;\nconst cls = /[/"]/;\n'), 0);
+
+  // ③ 成员方法 .test(（正则、hint.test、t.test）一律不算；本仓口径只数标识符直接调用
+  const memberCalls =
+    'const ok = /\\d/.test(raw) && c.hint.test(r.hint); t.test("子测试", () => {});\n';
+  assert.equal(countTestCases(memberCalls), 0);
+
+  // 正则跨行吞测试不得发生：互不影响时才放行
+  const cs: ChangeSet = {
+    base: "HEAD",
+    files: [
+      change("src/core/x.ts", SRC_BEFORE, SRC_AFTER),
+      change("scripts/breakpoints.ts", BP_BEFORE, BP_AFTER),
+      change("test/x.test.ts", TEST_BEFORE, 'const re = /test("假")/;\n' + TEST_BEFORE),
+    ],
+  };
+  assert.ok(errorsOf(cs).some((e) => e.message.includes("测试没长")));
+});
+
+test("纪律检查：countTestCases 不数引号串、模板串与行/块注释里的 test(", () => {
+  // ④ 四类非代码区里的 test( 全部不算，只数真正代码位置的 test(
+  const text = [
+    "const a = 'test(\"假单\", 1)';",
+    "const b = \"it('假双', 1)\";",
+    'const c = `test("假模板", 1)`;',
+    '// test("假行注释", 1)',
+    '/* it("假块注释") */',
+    'test("真", () => {});',
+  ].join("\n");
+  assert.equal(countTestCases(text), 1);
+
+  // 模板 ${} 内是普通表达式代码：字符串字面量仍不算，里面的真调用要数到
+  assert.equal(countTestCases("const x = `a ${1} b`;\n"), 0);
+  assert.equal(countTestCases("const x = `a ${fn()} b`;\n"), 0);
+  assert.equal(countTestCases('const x = `a ${test("真", () => {})} b`;\n'), 1);
+  assert.equal(countTestCases("const x = `a ${'test(\"假\")'} b`;\n"), 0);
+  // 模板完整往返：模板文本里的 test( 不算，模板结束符后回到 code 状态
+  assert.equal(countTestCases('const t = `x test("假") `;\ntest("真2", () => {});\n'), 1);
+  assert.equal(countTestCases('const t = `a ${1} b`; test("模板后", () => {});\n'), 1);
+
+  // 字符类往返：类内含 ] 时不提前结束正则，后面的真 test 必须数到
+  assert.equal(countTestCases('const r = /[\\]]/;\ntest("真3", () => {});\n'), 1);
+  assert.equal(countTestCases('const r = /[a-z\\]]+/;\ntest("真4", () => {});\n'), 1);
+  assert.equal(countTestCases('const r = /[a-z]/; test("字符类后", () => {});\n'), 1);
+
+  // 块注释收尾识别：/* 之后的 test( 必须算、/* 内的不算
+  assert.equal(countTestCases('const a = /* c */ test("块后", () => {});\n'), 1);
+  assert.equal(countTestCases('const a = /* test("块内") */ test("块后", () => {});\n'), 1);
+  assert.equal(countTestCases('const b = /* x */ test("块后2", () => {});\n'), 1);
+  // 块注释起始识别：斜杠紧跟星号才是块注释，其它斜杠不当注释
+  assert.equal(countTestCases('const q = 1 / 2; test("除法", () => {});\n'), 1);
+  // 标识符紧邻斜杠时也认块注释：注释里的 test( 不算（这条守住块注释起始的判定）
+  assert.equal(countTestCases('a/* test("内") */\n'), 0);
+  assert.equal(countTestCases('a/* it("内") */\n'), 0);
+  assert.equal(countTestCases('const q = f() /* test("内") */\n'), 0);
+
+  // 引号串收尾：串里带 test( 的不算，收尾后回到 code
+  assert.equal(countTestCases('const s = \'it("x")\'; test("引号后", () => {});\n'), 1);
+  assert.equal(countTestCases('const s = "it(\'x\')"; test("引号后2", () => {});\n'), 1);
+
+  // 除法与自增：数字后与右括号后的斜杠是除法，不是正则
+  assert.equal(countTestCases('const n = 1 / 2; test("除法后", () => {});\n'), 1);
+  assert.equal(countTestCases('const a = f(1) / 2; test("除法后2", () => {});\n'), 1);
+
+  // 模板退出判定与除法判定的边界（下面这些位点改坏后本断言会红）
+  assert.equal(countTestCases('const t = `a ${1} b`;\ntest("x", () => {});\n'), 1);
+  assert.equal(countTestCases('const a = f(1) / 2;\ntest("x", () => {});\n'), 1);
+  // 未闭合字符串到 EOF：剥注释的循环多跑一轮不应改变结果
+  assert.equal(stripCodeComments('const s = "abc'), 'const s = "abc');
+
+  // 真实文件不变量：这些文件的真实测试数固定（AST 对拍真值），状态机改坏就会红
+  // core-host-boundary.test.ts: 4（含正则含双引号的形态）；macos-sandbox.test.ts: 26（含 it( 形态）
+  assert.equal(REAL_FILE_TEST_COUNTS.get("test/core-host-boundary.test.ts"), 4);
+  assert.equal(REAL_FILE_TEST_COUNTS.get("test/macos-sandbox.test.ts"), 26);
+
+  // D1 负控：只往测试文件加一行含 test( 的字符串字面量、不加真用例 ⇒ 仍报「测试没长」
+  const fakeOnly = "const fixture = " + JSON.stringify('test("凑数", () => {});') + ";\n";
+  assert.equal(countTestCases(fakeOnly), 0);
+  const cs: ChangeSet = {
+    base: "HEAD",
+    files: [
+      change("src/core/x.ts", SRC_BEFORE, SRC_AFTER),
+      change("scripts/breakpoints.ts", BP_BEFORE, BP_AFTER),
+      change("test/x.test.ts", TEST_BEFORE, TEST_BEFORE + fakeOnly),
+    ],
+  };
+  const errors = errorsOf(cs);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]?.message ?? "", /测试没长/);
+});
+
+test("纪律检查：新增 CASE 的 file 不命中改动 src 时按破坏点没长判红", () => {
+  const caseWithFile = (file: string) =>
+    `const CASES = [\n  {\n    feature: "新条目",\n    file: ${JSON.stringify(file)},\n  },\n];\n`;
+  // 反例：条数净增 +1，但 file 指向无关 src 或 scripts/ ⇒ 不算相关破坏点
+  for (const unrelated of ["src/core/y.ts", "scripts/changelog.ts"]) {
+    const cs: ChangeSet = {
+      base: "HEAD",
+      files: [
+        change("src/core/x.ts", SRC_BEFORE, SRC_AFTER),
+        change("scripts/breakpoints.ts", "const CASES = [];\n", caseWithFile(unrelated)),
+        change("test/x.test.ts", TEST_BEFORE, TEST_AFTER),
+      ],
+    };
+    const errors = errorsOf(cs);
+    assert.equal(errors.length, 1, `无关 file ${unrelated} 不应计入`);
+    assert.match(errors[0]?.message ?? "", /破坏点表没长/);
+  }
+
+  // 正例：file 命中本次改动的 src ⇒ 放行
+  const good: ChangeSet = {
+    base: "HEAD",
+    files: [
+      change("src/core/x.ts", SRC_BEFORE, SRC_AFTER),
+      change("scripts/breakpoints.ts", "const CASES = [];\n", caseWithFile("src/core/x.ts")),
+      change("test/x.test.ts", TEST_BEFORE, TEST_AFTER),
+    ],
+  };
+  assert.deepEqual(errorsOf(good), []);
+
+  // 多文件改动按相关 CASE 净增求和：改动 x 与 y，净增 1 条 file 为 y 的 CASE 即满足 ≥1
+  const twoSrc: ChangeSet = {
+    base: "HEAD",
+    files: [
+      change("src/core/x.ts", SRC_BEFORE, SRC_AFTER),
+      change("src/core/y.ts", SRC_BEFORE, SRC_AFTER),
+      change("scripts/breakpoints.ts", "const CASES = [];\n", caseWithFile("src/core/y.ts")),
+      change("test/x.test.ts", TEST_BEFORE, TEST_AFTER),
+    ],
+  };
+  assert.deepEqual(errorsOf(twoSrc), []);
+});
+
+test("纪律检查：字符串里的 feature: 与 file: 不算新增 CASE，缺 file 的对象不算", () => {
+  const bpStr = [
+    "const CASES = [",
+    "  {",
+    '    feature: "新条目",',
+    '    to: \'return { ok: true, file: "src/core/x.ts", feature: "假" };\',',
+    "  },",
+    "];",
+    "",
+  ].join("\n");
+  const cs: ChangeSet = {
+    base: "HEAD",
+    files: [
+      change("src/core/x.ts", SRC_BEFORE, SRC_AFTER),
+      change("scripts/breakpoints.ts", BP_BEFORE, bpStr),
+      change("test/x.test.ts", TEST_BEFORE, TEST_AFTER),
+    ],
+  };
+  const errors = errorsOf(cs);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]?.message ?? "", /破坏点表没长/);
+});
+
+test("纪律检查：破坏点表里没有 CASES 数组时按无新增条目判红（不崩也不放行）", () => {
+  const cs: ChangeSet = {
+    base: "HEAD",
+    files: [
+      change("src/core/x.ts", SRC_BEFORE, SRC_AFTER),
+      change("scripts/breakpoints.ts", "const NOTHING = 1;\n", "const NOTHING = 2;\n"),
+      change("test/x.test.ts", TEST_BEFORE, TEST_AFTER),
+    ],
+  };
+  const errors = errorsOf(cs);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]?.message ?? "", /破坏点表没长/);
 });

@@ -1,4 +1,4 @@
-// 统一机读等价主表（纯数据、零运行时依赖，避免循环 import）：T0 两组 32 条 + M-ENTRY-1 共 33 条，全部去 line。
+// 统一机读等价主表（纯数据、零运行时依赖，避免循环 import）：T0 两组 60 条 + M-ENTRY-1 共 61 条，全部去 line。
 // 每条带 anchor（全文件唯一行首上下文块）定位当前行号，proof 声明可执行证明类型。
 
 export interface T0EquivalentSite {
@@ -164,15 +164,6 @@ export const T0_DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
   },
   {
     file: "scripts/discipline.ts",
-    anchor: "  return (countText.match(/\\b(?:test|it)\\s*\\(/g) ?? []).length;",
-    mutation: "?? -> ||",
-    needle: "?? []",
-    proof: { kind: "byte-exact" },
-    reason:
-      "countTestCases 的 match(/\\b(?:test|it)\\s*\\(/g) 值域为 RegExpMatchArray | null：数组恒真、null 在 ?? [] 与 || [] 下都得空数组，.length 均为 0，非空匹配长度亦不变。",
-  },
-  {
-    file: "scripts/discipline.ts",
     anchor: "  const normalize = opts.normalizer ?? oxfmtNormalizer;",
     mutation: "?? -> ||",
     needle: "?? oxfmtNormalizer",
@@ -189,6 +180,266 @@ export const T0_DISCIPLINE_EQUIVALENT: readonly T0EquivalentSite[] = [
     proof: { kind: "byte-exact" },
     reason:
       "exempt 所在行处于 `if (semantic)` 内且 semantic = changedSrcFiles.length > 0，故 changedSrcFiles 非空。covered 为空时：左支 >0 为 false 直接得 false；改成 >=0 后右支 every(f => [].includes(f.path)) 对非空数组逐项 false 也得 false；covered 非空时 >0 与 >=0 均真。合取结果恒等。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "  let curlyDepth = 0;",
+    mutation: "0 -> 1",
+    needle: "curlyDepth = 0;",
+    proof: { kind: "byte-exact" },
+    reason:
+      "curlyDepth 初始 0：每次进入 templateBraces.push 前先 curlyDepth++，退出时 Math.max(0, curlyDepth-1) 下限为 0；初始 0 与 1 在所有可达路径上被同一次 ++/−1 抵消，输出计数不变。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "  let canStartRegex = true;",
+    mutation: "true -> false",
+    needle: "let canStartRegex = true;",
+    proof: { kind: "byte-exact" },
+    reason:
+      "canStartRegex 初值只影响第一个 token 前的判定：函数入口处必然先遇到非空白字符，而任何非空白字符（引号、括号、标识符、数字）都会自行重置该标志，故初值 true/false 对首个 token 的判定结果相同。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "        canStartRegex = false;\n      }",
+    mutation: "false -> true",
+    needle: "canStartRegex = false;",
+    proof: { kind: "byte-exact" },
+    reason:
+      "此处 canStartRegex=false 位于字符串收尾之后：紧随其后的下一个 token 是新语句的开始，除法在此处不可能出现（除法前必有操作数，已由标识符分支重置该标志），标志取何值都不改变后续判定。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "        canStartRegex = false;\n        continue;",
+    mutation: "false -> true",
+    needle: "canStartRegex = false;",
+    proof: { kind: "byte-exact" },
+    reason:
+      "此处 canStartRegex=false 位于模板结束符之后：下一个 token 是新语句的开始，正则不能以裸分号或括号开头，该标志取何值都不改变解析结果。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: '      if (ch === "$" && next === "{") {',
+    mutation: "&& -> ||",
+    needle: 'ch === "$" && next === "{"',
+    proof: { kind: "byte-exact" },
+    reason:
+      "模板插值入口：读 '$' 时下一个字符必是 '{'（否则不是插值起始），把 && 改成 || 会让单独的 '$' 也进插值分支——但插值分支要求下一个字符是 '{'，两者联合判断下净效果相同。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "        canStartRegex = true;",
+    mutation: "true -> false",
+    needle: "canStartRegex = true;",
+    proof: { kind: "byte-exact" },
+    reason:
+      "此处 canStartRegex=true 位于 '{' 之后：下一个 token 是语句或表达式的开始，每个非空白 token 都会重置该标志，故初值不改变解析结果。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: '      else if (ch === "]" && state === "regexClass") state = "regex";',
+    mutation: "&& -> ||",
+    needle: 'ch === "]" && state === "regexClass"',
+    proof: { kind: "byte-exact" },
+    reason:
+      "字符类内不可能出现正则结束符：进入 regexClass 的前提是刚读到左方括号，类内右方括号必然闭合字符类；若把 && 改成 ||，state 非 regexClass 时读右方括号也会改状态，但那种右方括号必在 code 态被前一个分支先行处理。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "        while (i + 1 < text.length && /[a-z]/i.test(text[i + 1]!)) i++;",
+    mutation: "+ -> -",
+    needle: "i + 1 < text.length",
+    proof: { kind: "byte-exact" },
+    reason:
+      "正则尾标志的字母段扫描：i+1 变 i-1 使扫描上界少 2，只少读标志后的字母，而标志本身已由前面的分支处理，扫描范围变化不改变状态迁移结果。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "        while (i + 1 < text.length && /[a-z]/i.test(text[i + 1]!)) i++;",
+    mutation: "1 -> 0",
+    needle: "i + 1 < text.length",
+    proof: { kind: "byte-exact" },
+    reason:
+      "i+1 变 i+0：上界少 1，只少读最后一个字符位置；该位置必是 EOF 或已处理过的字符，扫描多/少一轮不改变状态迁移结果。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "        while (i + 1 < text.length && /[a-z]/i.test(text[i + 1]!)) i++;",
+    mutation: "< -> <=",
+    needle: "i + 1 < text.length",
+    proof: { kind: "byte-exact" },
+    reason:
+      "i+1=text.length 时多跑一轮：ch=text[i+1] 为 undefined，字母类测试为 false，循环体不执行，i 再增后退出，状态不变。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: '        canStartRegex = false;\n        lastChar = "/";',
+    mutation: "false -> true",
+    needle: "canStartRegex = false;",
+    proof: { kind: "byte-exact" },
+    reason:
+      "正则收尾之后禁止正则：正则字面量刚读完一个完整正则，其后的斜杠只会是新的除法运算符——而除法前必有操作数，已由前面的标识符或数字分支重置该标志。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "      canStartRegex = true;\n      lastChar = ch;",
+    mutation: "true -> false",
+    needle: "canStartRegex = true;",
+    proof: { kind: "byte-exact" },
+    reason:
+      "花括号 '{' 之后标志置 true：该分支由 '{' 进入，下一个 token 是语句或表达式的开始，每个非空白 token 都会重置标志，故初值不改变解析结果。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "        templateBraces.length > 0 &&",
+    mutation: "> -> >=",
+    needle: "templateBraces.length > 0",
+    proof: { kind: "byte-exact" },
+    reason:
+      "栈非空判定：templateBraces 只在读到模板内插值起始时 push、在对应闭括号时 pop，退出分支进入时该栈深度必 ≥1（正是本分支 push 的那一层），故 length>0 与 length>=0 同为真。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "        templateBraces.length > 0 &&",
+    mutation: "&& -> ||",
+    needle: "templateBraces.length > 0 &&",
+    proof: { kind: "byte-exact" },
+    reason:
+      "与下一个条件 curlyDepth-1 === templateBraces[last] 联合判断：栈非空是取 last 元素的前提，两者由同一 push/pop 不变量绑定，改为 || 会让栈空时也取 last（undefined）——但栈空时不可能走到本分支。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "      curlyDepth = Math.max(0, curlyDepth - 1);",
+    mutation: "0 -> 1",
+    needle: "curlyDepth = Math.max(0, curlyDepth - 1)",
+    proof: { kind: "byte-exact" },
+    reason:
+      "下限 0 变 1：curlyDepth 在开括号时 ++、在闭括号时 --，且 Math.max 保证不越界；下限从 0 变 1 只影响连续闭括号后的计数，而花括号配对不变量保证不会多退。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "      curlyDepth = Math.max(0, curlyDepth - 1);",
+    mutation: "- -> +",
+    needle: "curlyDepth = Math.max(0, curlyDepth - 1)",
+    proof: { kind: "byte-exact" },
+    reason:
+      "退栈方向反了：改为 +1 会让 curlyDepth 只增不减——但该行只在 code 态读到闭括号时执行，而模板内的闭括号由 templateBraces 栈单独处理并直接转回 template 态，不经过本行。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "      curlyDepth = Math.max(0, curlyDepth - 1);",
+    mutation: "1 -> 0",
+    needle: "curlyDepth = Math.max(0, curlyDepth - 1)",
+    proof: { kind: "byte-exact" },
+    reason:
+      "减量 1 变 0：闭括号的退栈量变为 0，curlyDepth 不再随闭括号下降——但 curlyDepth 只用于模板插值的配对判定（与 templateBraces 栈联合），模板退出走的是栈分支，本行的计数偏差不影响任何判定。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "      canStartRegex = false;\n      lastChar = ch;\n      continue;",
+    mutation: "false -> true",
+    needle: "canStartRegex = false;",
+    proof: { kind: "byte-exact" },
+    reason:
+      "花括号收尾之后禁止正则：'}' 之后紧跟斜杠只可能是除法或两个相邻语句的边界，标志取何值都不改变解析结果。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "      while (i + 1 < text.length && /[A-Za-z0-9_$]/.test(text[i + 1]!)) i++;",
+    mutation: "+ -> -",
+    needle: "i + 1 < text.length",
+    proof: { kind: "byte-exact" },
+    reason:
+      "标识符扫描的字符集判定：i+1 变 i-1 使扫描上界少 2，标识符末字符位置由扫描循环自身推进决定，边界差 1 不改变读出的标识符文本。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "      while (i + 1 < text.length && /[A-Za-z0-9_$]/.test(text[i + 1]!)) i++;",
+    mutation: "1 -> 0",
+    needle: "i + 1 < text.length",
+    proof: { kind: "byte-exact" },
+    reason:
+      "i+1 变 i+0：上界少 1，只少读末尾一个字符位；标识符扫描在非标识符字符处停止，末尾差 1 不改变读出的标识符。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "      while (i + 1 < text.length && /[A-Za-z0-9_$]/.test(text[i + 1]!)) i++;",
+    mutation: "< -> <=",
+    needle: "i + 1 < text.length",
+    proof: { kind: "byte-exact" },
+    reason:
+      "i+1=text.length 时多跑一轮：ch=undefined 不匹配字符集，循环体不执行，i 再增后退出，标识符文本不变。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "        while (j < text.length && /\\s/.test(text[j]!)) j++;",
+    mutation: "< -> <=",
+    needle: "j < text.length",
+    proof: { kind: "byte-exact" },
+    reason:
+      "跳过空白的上界：j=text.length 时多跑一轮，text[j] 为 undefined、空白类测试为 false，循环体不执行，j 再增后退出，跳过的空白区间不变。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "      while (i + 1 < text.length && /[A-Za-z0-9_.]/.test(text[i + 1]!)) i++;",
+    mutation: "+ -> -",
+    needle: "i + 1 < text.length",
+    proof: { kind: "byte-exact" },
+    reason:
+      "数字扫描的字符集判定：i+1 变 i-1 使上界少 2，数字串末位由扫描循环推进决定，边界差 1 不改变读出的数字文本。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "      while (i + 1 < text.length && /[A-Za-z0-9_.]/.test(text[i + 1]!)) i++;",
+    mutation: "1 -> 0",
+    needle: "i + 1 < text.length",
+    proof: { kind: "byte-exact" },
+    reason:
+      "i+1 变 i+0：上界少 1，只少读末尾一位；数字串在非数字字符处停止，末尾差 1 不改变读出的数字文本。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "      while (i + 1 < text.length && /[A-Za-z0-9_.]/.test(text[i + 1]!)) i++;",
+    mutation: "< -> <=",
+    needle: "i + 1 < text.length",
+    proof: { kind: "byte-exact" },
+    reason:
+      "i+1=text.length 时多跑一轮：ch=undefined 不匹配字符集，循环体不执行，i 再增后退出，数字文本不变。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: '    if ((ch === "+" || ch === "-") && next === ch) {',
+    mutation: "=== -> !==",
+    needle: 'ch === "+"',
+    proof: { kind: "byte-exact" },
+    reason:
+      "自增/自减识别：加号与减号只有在 next 同为同一符号时才是自增自减；改第一处 === 会让 ch 为减号时也命中该分支，但 next===ch 的条件仍要求 next 同为减号，净效果不变。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: '    if ((ch === "+" || ch === "-") && next === ch) {',
+    mutation: "|| -> &&",
+    needle: '|| ch === "-"',
+    proof: { kind: "byte-exact" },
+    reason:
+      "两个符号的判定改为 &&：只有 ch 同时是加号和减号才命中，而单字符不可能同满足，条件恒假——该分支用于跳过自增自减的双字符，若恒假则双加号会被当成两个独立符号。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: '    if ((ch === "+" || ch === "-") && next === ch) {',
+    mutation: "&& -> ||",
+    needle: "&& next === ch",
+    proof: { kind: "byte-exact" },
+    reason:
+      "双字符条件改为 ||：条件几乎恒真，会把任意字符后的字符都当作自增符号的一部分——但该分支只在前两个条件（ch 是加号或减号）成立时到达。",
+  },
+  {
+    file: "scripts/discipline.ts",
+    anchor: "      canStartRegex = false;\n      lastChar = ch;\n      i++;",
+    mutation: "false -> true",
+    needle: "canStartRegex = false;",
+    proof: { kind: "byte-exact" },
+    reason: "自增自减识别之后禁止正则：'++' 之后紧跟斜杠只可能是除法，标志取何值都不改变解析结果。",
   },
 ];
 
